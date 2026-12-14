@@ -17,7 +17,9 @@ Clone the repository, install dependencies, build the server, and choose a passw
     export ELASTICSEARCH_PASSWORD='choose-a-local-password'
     npm start -- --data ./data --host 127.0.0.1 --port 9200
 
-A new data directory starts with security and HTTPS enabled. The server creates local certificates under ./data/security/. Trust the HTTP certificate when you connect:
+A new data directory starts with security and HTTPS enabled. The server creates local certificates under ./data/security/. Trust the HTTP CA certificate when you connect:
+
+Generated certificates use ECDSA P-256 and include subject and authority key identifiers for strict TLS validation. Valid CA certificates are reused, and refreshed node certificates keep the same CA. When upgrading from an earlier source build, the server refreshes generated CA files once; clients that keep a copied CA certificate should load the updated path printed at startup.
 
     curl --cacert ./data/security/http/http-ca.crt \
       -u "elastic:$ELASTICSEARCH_PASSWORD" \
