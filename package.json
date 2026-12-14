@@ -1,5 +1,5 @@
 {
-  "name": "elastic-search",
+  "name": "elasticsearch-typescript",
   "version": "0.1.0",
   "description": "A self-hosted TypeScript search server with Elasticsearch 9.6 API compatibility.",
   "license": "Apache-2.0",
@@ -25,7 +25,7 @@
     "node": ">=22.15.0"
   },
   "bin": {
-    "elastic-search": "dist/cli.js"
+    "elasticsearch-ts": "dist/cli.js"
   },
   "files": [
     "dist/",

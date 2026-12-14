@@ -21,7 +21,7 @@ import { loadTlsMaterial } from "../dist/http/tls.js";
 cryptoProvider.set(webcrypto);
 const root = await mkdtemp(join(tmpdir(), "elasticsearch-ts-tls-"));
 const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
-assert.equal(packageJson.bin?.["elastic-search"], "dist/cli.js", "the npm CLI path should use its normalized form");
+assert.equal(packageJson.bin?.["elasticsearch-ts"], "dist/cli.js", "the npm CLI path should use its normalized form");
 const cliSource = await readFile(new URL("../dist/cli.js", import.meta.url), "utf8");
 assert.ok(cliSource.startsWith("#!/usr/bin/env node\n"), "the npm CLI should have a Node.js shebang");
 

@@ -2,7 +2,7 @@
 
 An independent search server for Node.js, written in TypeScript. It implements Elasticsearch 9.6-compatible REST APIs with its own search engine and durable local storage. Data stays on disk across restarts.
 
-The npm package is [`elastic-search`](https://www.npmjs.com/package/elastic-search) at version 0.1.0. API coverage is growing; the API inventory shows the current status for each endpoint.
+The npm package is [`elasticsearch-typescript`](https://www.npmjs.com/package/elasticsearch-typescript) at version 0.1.0. API coverage is growing; the API inventory shows the current status for each endpoint.
 
 ## Install from npm
 
@@ -10,9 +10,9 @@ Requirements: Node.js 22.15 or newer and npm.
 
 Install the server globally, choose a password for the built-in elastic user, and start it:
 
-    npm install --global elastic-search
+    npm install --global elasticsearch-typescript
     export ELASTICSEARCH_PASSWORD='choose-a-local-password'
-    elastic-search --data ./data --host 127.0.0.1 --port 9200
+    elasticsearch-ts --data ./data --host 127.0.0.1 --port 9200
 
 The server creates local certificates and prints the CA path at startup. Trust that CA when connecting over HTTPS:
 
@@ -20,7 +20,7 @@ The server creates local certificates and prints the CA path at startup. Trust t
       -u "elastic:$ELASTICSEARCH_PASSWORD" \
       https://127.0.0.1:9200/
 
-## Run from source
+## Quick start
 
 Requirements: Node.js 22.15 or newer and npm.
 
