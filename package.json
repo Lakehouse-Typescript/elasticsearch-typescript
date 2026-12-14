@@ -44,6 +44,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node scripts/verify-generated-tls.mjs",
     "start": "node dist/cli.js",
     "prepack": "npm run build"
   },
@@ -52,6 +53,7 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
-    "selfsigned": "^5.5.0"
+    "@peculiar/x509": "^3.1.0",
+    "reflect-metadata": "^0.2.2"
   }
 }
