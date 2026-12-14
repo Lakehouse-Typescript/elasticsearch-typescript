@@ -38,7 +38,7 @@ The current foundation provides durable index and document operations, primary-s
 
 Each distributed shard query reads documents from the assigned node's durable shard store and verifies its sequence against the current shard state before executing.
 
-GET/HEAD requests for a document, `/_source`, and `/_mget` resolve indices, single-index aliases, and data streams in their existing order, then read from assigned durable shard copies. Reads try the primary first and retry an available replica when a node cannot answer. Multi-get keeps the requested document order and returns a per-document error when no copy can answer.
+GET/HEAD requests for a document, `/_source`, and `/_mget` resolve indices, single-index aliases, and data streams in their existing order, then read from assigned durable shard copies. Reads prioritize primaries and retry through replica copies as needed. Multi-get keeps the requested document order and includes per-document status details. `/_count` runs an exact `size: 0` query on each assigned shard copy and returns merged counts with shard outcomes.
 
 Peer recovery snapshots read from the assigned source store after validating its sequence, then install the recovered shard into the target's durable store.
 
