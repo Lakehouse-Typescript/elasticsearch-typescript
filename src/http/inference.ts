@@ -1,13 +1,35 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { badRequest, conflict, notFound } from "../core/errors.js";
 import {
+  amazonBedrockChatCompletionStream,
+  amazonBedrockCompletionStream,
+  executeAmazonBedrockInference,
+  wrapAmazonBedrockChatCompletionStream,
+  wrapAmazonBedrockCompletionStream,
+} from "../core/amazon-bedrock-inference.js";
+import {
+  executeGoogleAiStudioInference,
+  googleAiStudioCompletionStream,
+  wrapGoogleAiStudioCompletionStream,
+} from "../core/google-ai-studio-inference.js";
+import {
+  anthropicChatCompletionStream,
+  anthropicCompletionStream,
+  cohereCompletionStream,
+  executeCohereInference,
+  executeAnthropicInference,
   executeCustomInference,
   executeOpenAiInference,
+  wrapAnthropicChatCompletionStream,
+  wrapAnthropicCompletionStream,
   openAiChatCompletionStream,
+  openAiCompletionStream,
+  wrapCohereCompletionStream,
   wrapOpenAiChatCompletionStream,
+  wrapOpenAiCompletionStream,
 } from "../core/inference-service.js";
 import type { ElasticsearchEngine } from "../core/engine.js";
-import type { InferenceEndpointRecord } from "../core/types.js";
+import type { InferenceEndpointRecord, InferenceRegionPolicy } from "../core/types.js";
 
 const TASK_TYPES = new Set([
   "sparse_embedding", "text_embedding", "rerank", "completion", "chat_completion", "embedding",
@@ -15,6 +37,57 @@ const TASK_TYPES = new Set([
 ]);
 const CUSTOM_TASK_TYPES = new Set(["sparse_embedding", "text_embedding", "rerank", "completion"]);
 const OPENAI_TASK_TYPES = new Set(["text_embedding", "embedding", "completion", "chat_completion"]);
+const COHERE_TASK_TYPES = new Set(["text_embedding", "rerank", "completion"]);
+const ANTHROPIC_TASK_TYPES = new Set(["completion", "chat_completion"]);
+const AMAZON_BEDROCK_TASK_TYPES = new Set(["text_embedding", "completion", "chat_completion"]);
+const AMAZON_BEDROCK_PROVIDERS = new Set(["amazontitan", "anthropic", "ai21labs", "cohere", "meta", "mistral"]);
+const AZURE_OPENAI_TASK_TYPES = new Set(["text_embedding", "completion", "chat_completion"]);
+const DEEPSEEK_TASK_TYPES = new Set(["completion", "chat_completion"]);
+const FIREWORKSAI_TASK_TYPES = new Set(["text_embedding", "completion", "chat_completion"]);
+const GROQ_TASK_TYPES = new Set(["chat_completion"]);
+const NVIDIA_TASK_TYPES = new Set(["text_embedding", "completion", "chat_completion", "rerank"]);
+const MISTRAL_TASK_TYPES = new Set(["text_embedding", "completion", "chat_completion"]);
+const LLAMA_TASK_TYPES = new Set(["text_embedding", "completion", "chat_completion"]);
+const JINAAI_TASK_TYPES = new Set(["text_embedding", "embedding", "rerank"]);
+const VOYAGEAI_TASK_TYPES = new Set(["text_embedding", "rerank"]);
+const HUGGING_FACE_TASK_TYPES = new Set(["text_embedding", "sparse_embedding", "rerank", "completion", "chat_completion"]);
+const GOOGLE_AI_STUDIO_TASK_TYPES = new Set(["text_embedding", "completion"]);
+const OPENAI_COMPATIBLE_TASK_TYPES: Record<string, Set<string>> = {
+  deepseek: DEEPSEEK_TASK_TYPES,
+  fireworksai: FIREWORKSAI_TASK_TYPES,
+  groq: GROQ_TASK_TYPES,
+  nvidia: NVIDIA_TASK_TYPES,
+  mistral: MISTRAL_TASK_TYPES,
+  llama: LLAMA_TASK_TYPES,
+  jinaai: JINAAI_TASK_TYPES,
+  voyageai: VOYAGEAI_TASK_TYPES,
+  hugging_face: HUGGING_FACE_TASK_TYPES,
+  azureopenai: AZURE_OPENAI_TASK_TYPES,
+};
+const OPENAI_COMPATIBLE_SETTINGS: Record<string, { required: string[]; optional: string[] }> = {
+  deepseek: { required: ["api_key", "model_id"], optional: ["url"] },
+  fireworksai: {
+    required: ["api_key", "model_id"],
+    optional: ["url", "dimensions", "similarity", "rate_limit"],
+  },
+  groq: { required: ["model_id"], optional: ["api_key", "rate_limit"] },
+  nvidia: {
+    required: ["api_key", "model_id"],
+    optional: ["url", "max_input_tokens", "similarity", "rate_limit"],
+  },
+  mistral: {
+    required: ["api_key", "model"],
+    optional: ["dimensions", "max_input_tokens", "rate_limit", "similarity"],
+  },
+  llama: {
+    required: ["url", "model_id"],
+    optional: ["api_key", "dimensions", "max_input_tokens", "rate_limit", "similarity"],
+  },
+  hugging_face: {
+    required: ["api_key", "url"],
+    optional: ["model_id", "dimensions", "max_input_tokens", "rate_limit", "similarity"],
+  },
+};
 
 interface InferenceHttpHelpers {
   maxRequestBytes: number;
@@ -49,11 +122,780 @@ function mergeObjects(current: Record<string, unknown>, incoming: Record<string,
   return result;
 }
 
+function mergeJinaAiTaskSettings(
+  current: Record<string, unknown> | undefined,
+  incoming: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const update = structuredClone(incoming);
+  for (const [field, value] of Object.entries(update)) {
+    if (value === null) delete update[field];
+  }
+  const merged = mergeObjects(current ?? {}, update);
+  return Object.keys(merged).length === 0 ? undefined : merged;
+}
+
 function validTaskSettings(value: unknown, field: string): Record<string, unknown> | undefined {
   if (value === undefined) return undefined;
   const settings = object(value);
   if (!settings) throw badRequest(`[${field}] must be an object`);
   return settings;
+}
+
+function normalizeRegionPolicy(value: unknown): InferenceRegionPolicy {
+  const policy = object(value);
+  if (!policy) throw badRequest("[region_policy] must be an object");
+  const unknownField = Object.keys(policy).find((field) => field !== "allowed_geos" && field !== "allowed_regions");
+  if (unknownField) throw badRequest(`[region_policy] does not support [${unknownField}]`);
+  const hasGeos = Object.hasOwn(policy, "allowed_geos");
+  const hasRegions = Object.hasOwn(policy, "allowed_regions");
+  if (hasGeos === hasRegions) {
+    throw badRequest("[region_policy] requires exactly one of [allowed_geos] or [allowed_regions]");
+  }
+  if (hasGeos) {
+    if (!Array.isArray(policy.allowed_geos)
+      || policy.allowed_geos.some((geo) => typeof geo !== "string" || geo.trim().length === 0)) {
+      throw badRequest("[region_policy.allowed_geos] must be an array of non-empty strings");
+    }
+    return { allowed_geos: [...new Set(policy.allowed_geos as string[])] };
+  }
+  if (!Array.isArray(policy.allowed_regions)) {
+    throw badRequest("[region_policy.allowed_regions] must be an array of cloud regions");
+  }
+  const regions = policy.allowed_regions.map((entry) => {
+    const region = object(entry);
+    if (!region || Object.keys(region).some((field) => field !== "csp" && field !== "region")
+      || typeof region.csp !== "string" || region.csp.trim().length === 0
+      || typeof region.region !== "string" || region.region.trim().length === 0) {
+      throw badRequest("[region_policy.allowed_regions] entries require non-empty [csp] and [region] strings");
+    }
+    return { csp: region.csp, region: region.region };
+  });
+  const unique = new Map(regions.map((region) => [`${region.csp}\u0000${region.region}`, region]));
+  return { allowed_regions: [...unique.values()] };
+}
+
+function validateOpenAiCompatibleSettings(service: string, settings: Record<string, unknown>, taskType?: string): void {
+  const definition = OPENAI_COMPATIBLE_SETTINGS[service];
+  if (!definition) throw badRequest(`inference service [${service}] is not supported`);
+  const optional = service === "hugging_face"
+    ? taskType === "text_embedding"
+      ? ["dimensions", "max_input_tokens", "rate_limit", "similarity"]
+      : taskType === "completion" || taskType === "chat_completion"
+        ? ["model_id", "rate_limit"]
+          : taskType === "sparse_embedding" ? ["max_input_tokens", "rate_limit"] : ["rate_limit"]
+    : service === "mistral" && taskType !== "text_embedding"
+    ? ["rate_limit"]
+    : service === "llama" && taskType !== "text_embedding"
+      ? ["api_key", "rate_limit"]
+      : definition.optional;
+  for (const field of definition.required) {
+    if (typeof settings[field] !== "string" || settings[field].length === 0) {
+      throw badRequest(`${service} inference service requires [service_settings.${field}]`);
+    }
+  }
+  for (const field of ["api_key", "model_id", "model"]) {
+    if (settings[field] !== undefined && typeof settings[field] !== "string") {
+      throw badRequest(`[service_settings.${field}] must be a string`);
+    }
+  }
+  const unknownField = Object.keys(settings).find((field) =>
+    !definition.required.includes(field) && !optional.includes(field));
+  if (unknownField) throw badRequest(`${service} service settings do not support [${unknownField}]`);
+  if (settings.url !== undefined) {
+    if (typeof settings.url !== "string") throw badRequest(`${service} [service_settings.url] must be an absolute HTTP or HTTPS URL`);
+    let url: URL;
+    try {
+      url = new URL(settings.url);
+    } catch {
+      throw badRequest(`${service} [service_settings.url] must be an absolute HTTP or HTTPS URL`);
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      throw badRequest(`${service} [service_settings.url] must be an absolute HTTP or HTTPS URL`);
+    }
+    if (service === "llama" && taskType !== undefined) {
+      const requiredPath = taskType === "text_embedding"
+        ? "/v1/inference/embeddings"
+        : "/v1/openai/v1/chat/completions";
+      if (!url.pathname.includes(requiredPath)) {
+        throw badRequest(`Llama [service_settings.url] must contain [${requiredPath}] for task type [${taskType}]`);
+      }
+    }
+  }
+  for (const field of ["dimensions", "max_input_tokens"]) {
+    if (settings[field] !== undefined && (!Number.isSafeInteger(settings[field]) || (settings[field] as number) <= 0)) {
+      throw badRequest(`[service_settings.${field}] must be a positive integer`);
+    }
+  }
+  if (service === "hugging_face" && taskType === "sparse_embedding"
+    && settings.max_input_tokens !== undefined && settings.max_input_tokens !== 512) {
+    throw badRequest("Hugging Face sparse_embedding [max_input_tokens] is fixed at [512]");
+  }
+  if (settings.similarity !== undefined && !["cosine", "dot_product", "l2_norm"].includes(String(settings.similarity))) {
+    throw badRequest("[service_settings.similarity] must be [cosine], [dot_product], or [l2_norm]");
+  }
+  if (settings.rate_limit !== undefined) {
+    const rateLimit = object(settings.rate_limit);
+    if (!rateLimit || Object.keys(rateLimit).some((field) => field !== "requests_per_minute")
+      || !Number.isSafeInteger(rateLimit.requests_per_minute) || (rateLimit.requests_per_minute as number) <= 0) {
+      throw badRequest("[service_settings.rate_limit] requires a positive integer [requests_per_minute]");
+    }
+  }
+}
+
+function validateGoogleAiStudioServiceSettings(taskType: string, settings: Record<string, unknown>): void {
+  for (const field of ["api_key", "model_id"]) {
+    if (typeof settings[field] !== "string" || settings[field].length === 0) {
+      throw badRequest(`Google AI Studio requires [service_settings.${field}]`);
+    }
+  }
+  const allowed = taskType === "text_embedding"
+    ? ["api_key", "model_id", "max_input_tokens", "dimensions", "similarity", "rate_limit"]
+    : ["api_key", "model_id", "rate_limit"];
+  const unknownField = Object.keys(settings).find((field) => !allowed.includes(field));
+  if (unknownField) throw badRequest(`Google AI Studio [${taskType}] service settings do not support [${unknownField}]`);
+  for (const field of ["dimensions", "max_input_tokens"]) {
+    if (settings[field] !== undefined && (!Number.isSafeInteger(settings[field]) || (settings[field] as number) <= 0)) {
+      throw badRequest(`Google AI Studio [service_settings.${field}] must be a positive integer`);
+    }
+  }
+  if (settings.similarity !== undefined && !["cosine", "dot_product", "l2_norm"].includes(String(settings.similarity))) {
+    throw badRequest("Google AI Studio [service_settings.similarity] must be [cosine], [dot_product], or [l2_norm]");
+  }
+  if (settings.rate_limit !== undefined) {
+    const rateLimit = object(settings.rate_limit);
+    if (!rateLimit || Object.keys(rateLimit).some((field) => field !== "requests_per_minute")
+      || !Number.isSafeInteger(rateLimit.requests_per_minute) || (rateLimit.requests_per_minute as number) <= 0) {
+      throw badRequest("Google AI Studio [service_settings.rate_limit] requires a positive integer [requests_per_minute]");
+    }
+  }
+}
+
+function validateAnthropicServiceSettings(settings: Record<string, unknown>): void {
+  for (const field of ["api_key", "model_id"]) {
+    if (typeof settings[field] !== "string" || settings[field].length === 0) {
+      throw badRequest(`Anthropic inference service requires [service_settings.${field}]`);
+    }
+  }
+  const allowed = ["api_key", "model_id", "url", "rate_limit"];
+  const unknownField = Object.keys(settings).find((field) => !allowed.includes(field));
+  if (unknownField) throw badRequest(`Anthropic service settings do not support [${unknownField}]`);
+  if (settings.url !== undefined) {
+    if (typeof settings.url !== "string") {
+      throw badRequest("Anthropic [service_settings.url] must be an absolute HTTP or HTTPS URL");
+    }
+    let url: URL;
+    try {
+      url = new URL(settings.url);
+    } catch {
+      throw badRequest("Anthropic [service_settings.url] must be an absolute HTTP or HTTPS URL");
+    }
+    if (url.protocol !== "https:" && url.protocol !== "http:") {
+      throw badRequest("Anthropic [service_settings.url] must be an absolute HTTP or HTTPS URL");
+    }
+  }
+  if (settings.rate_limit !== undefined) {
+    const rateLimit = object(settings.rate_limit);
+    if (!rateLimit || Object.keys(rateLimit).some((field) => field !== "requests_per_minute")
+      || !Number.isSafeInteger(rateLimit.requests_per_minute) || (rateLimit.requests_per_minute as number) <= 0) {
+      throw badRequest("Anthropic [service_settings.rate_limit] requires a positive integer [requests_per_minute]");
+    }
+  }
+}
+
+function validateAmazonBedrockServiceSettings(taskType: string, settings: Record<string, unknown>): void {
+  for (const field of ["access_key", "secret_key", "model", "region", "provider"]) {
+    if (typeof settings[field] !== "string" || settings[field].length === 0) {
+      throw badRequest(`Amazon Bedrock inference service requires [service_settings.${field}]`);
+    }
+  }
+  const provider = String(settings.provider).trim().toLowerCase();
+  if (!AMAZON_BEDROCK_PROVIDERS.has(provider)) {
+    throw badRequest("Amazon Bedrock [service_settings.provider] must be [amazontitan], [anthropic], [ai21labs], [cohere], [meta], or [mistral]");
+  }
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*-[0-9]+$/.test(settings.region as string)) {
+    throw badRequest("Amazon Bedrock [service_settings.region] must be a valid AWS region");
+  }
+  const embeddingTask = taskType === "text_embedding";
+  const allowed = ["access_key", "secret_key", "model", "region", "provider", "rate_limit",
+    ...(embeddingTask ? ["max_input_tokens", "similarity"] : [])];
+  const unknownField = Object.keys(settings).find((field) => !allowed.includes(field));
+  if (unknownField) throw badRequest(`Amazon Bedrock service settings do not support [${unknownField}]`);
+  if (embeddingTask && !["amazontitan", "cohere"].includes(provider)) {
+    throw badRequest(`Amazon Bedrock provider [${provider}] does not support [text_embedding]`);
+  }
+  if (settings.max_input_tokens !== undefined
+    && (!Number.isSafeInteger(settings.max_input_tokens) || (settings.max_input_tokens as number) <= 0)) {
+    throw badRequest("Amazon Bedrock [service_settings.max_input_tokens] must be a positive integer");
+  }
+  if (settings.similarity !== undefined && !["cosine", "dot_product", "l2_norm"].includes(String(settings.similarity).toLowerCase())) {
+    throw badRequest("Amazon Bedrock [service_settings.similarity] must be [cosine], [dot_product], or [l2_norm]");
+  }
+  if (settings.rate_limit !== undefined) {
+    const rateLimit = object(settings.rate_limit);
+    if (!rateLimit || Object.keys(rateLimit).some((field) => field !== "requests_per_minute")
+      || !Number.isSafeInteger(rateLimit.requests_per_minute) || (rateLimit.requests_per_minute as number) <= 0) {
+      throw badRequest("Amazon Bedrock [service_settings.rate_limit] requires a positive integer [requests_per_minute]");
+    }
+  }
+}
+
+function normalizedAmazonBedrockServiceSettings(
+  taskType: string,
+  settings: Record<string, unknown>,
+): Record<string, unknown> {
+  const normalized = structuredClone(settings);
+  const provider = String(normalized.provider).trim().toLowerCase();
+  normalized.provider = provider;
+  normalized.rate_limit ??= { requests_per_minute: 240 };
+  if (taskType === "text_embedding") {
+    if (typeof normalized.similarity === "string") normalized.similarity = normalized.similarity.toLowerCase();
+    normalized.similarity ??= provider === "cohere" ? "dot_product" : "cosine";
+  }
+  return normalized;
+}
+
+function normalizedAmazonBedrockTaskSettings(
+  taskType: string,
+  provider: string,
+  taskSettings: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (taskSettings === undefined) return undefined;
+  const normalized = structuredClone(taskSettings);
+  if (taskType === "text_embedding") {
+    const unknownField = Object.keys(normalized).find((field) => field !== "truncate");
+    if (unknownField) throw badRequest(`Amazon Bedrock [text_embedding] task settings do not support [${unknownField}]`);
+    if (normalized.truncate !== undefined) {
+      if (provider !== "cohere") throw badRequest("Amazon Bedrock [truncate] is only supported by the [cohere] provider");
+      if (typeof normalized.truncate !== "string" || !["none", "start", "end"].includes(normalized.truncate.toLowerCase())) {
+        throw badRequest("Amazon Bedrock [task_settings.truncate] must be [NONE], [START], or [END]");
+      }
+      normalized.truncate = normalized.truncate.toUpperCase();
+    }
+    return normalized;
+  }
+  const allowed = ["max_new_tokens", "temperature", "top_k", "top_p"];
+  const unknownField = Object.keys(normalized).find((field) => !allowed.includes(field));
+  if (unknownField) throw badRequest(`Amazon Bedrock [${taskType}] task settings do not support [${unknownField}]`);
+  if (normalized.max_new_tokens !== undefined
+    && (!Number.isSafeInteger(normalized.max_new_tokens) || (normalized.max_new_tokens as number) <= 0)) {
+    throw badRequest("Amazon Bedrock [task_settings.max_new_tokens] must be a positive integer");
+  }
+  for (const field of ["temperature", "top_k", "top_p"]) {
+    if (normalized[field] !== undefined && (typeof normalized[field] !== "number"
+      || !Number.isFinite(normalized[field]) || (normalized[field] as number) < 0 || (normalized[field] as number) > 1)) {
+      throw badRequest(`Amazon Bedrock [task_settings.${field}] must be between [0.0] and [1.0]`);
+    }
+  }
+  if (normalized.top_k !== undefined && !["anthropic", "cohere", "mistral"].includes(provider)) {
+    throw badRequest(`Amazon Bedrock provider [${provider}] does not support [top_k]`);
+  }
+  return normalized;
+}
+
+function mergeAmazonBedrockTaskSettings(
+  current: Record<string, unknown> | undefined,
+  incoming: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const merged = structuredClone(current ?? {});
+  for (const [field, value] of Object.entries(incoming)) {
+    if (value === null) delete merged[field];
+    else merged[field] = structuredClone(value);
+  }
+  return Object.keys(merged).length === 0 ? undefined : merged;
+}
+
+function validateAzureOpenAiServiceSettings(taskType: string, settings: Record<string, unknown>): void {
+  for (const field of ["resource_name", "deployment_id", "api_version"]) {
+    if (typeof settings[field] !== "string" || settings[field].length === 0) {
+      throw badRequest(`Azure OpenAI inference service requires [service_settings.${field}]`);
+    }
+  }
+  const allowed = new Set([
+    "resource_name", "deployment_id", "api_version", "api_key", "entra_id", "client_secret",
+    "client_id", "scopes", "tenant_id", "rate_limit",
+  ]);
+  if (taskType === "text_embedding") {
+    for (const field of ["dimensions", "max_input_tokens", "similarity"]) allowed.add(field);
+  }
+  const unknownField = Object.keys(settings).find((field) => !allowed.has(field));
+  if (unknownField) throw badRequest(`Azure OpenAI service settings do not support [${unknownField}]`);
+  const resourceName = settings.resource_name as string;
+  if (resourceName.length > 64 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(resourceName)) {
+    throw badRequest("Azure OpenAI [service_settings.resource_name] must be a valid resource name");
+  }
+  const authFields = ["api_key", "entra_id", "client_secret"]
+    .filter((field) => Object.hasOwn(settings, field));
+  if (authFields.length !== 1 || typeof settings[authFields[0]!] !== "string" || settings[authFields[0]!] === "") {
+    throw badRequest("Azure OpenAI service settings require exactly one of [api_key], [entra_id], or [client_secret]");
+  }
+  const oauthFields = ["client_id", "scopes", "tenant_id"];
+  const hasOauthFields = oauthFields.some((field) => Object.hasOwn(settings, field));
+  if (authFields[0] === "client_secret") {
+    if (typeof settings.client_id !== "string" || settings.client_id.length === 0
+      || typeof settings.tenant_id !== "string" || settings.tenant_id.length === 0
+      || !Array.isArray(settings.scopes) || settings.scopes.length === 0
+      || settings.scopes.some((scope) => typeof scope !== "string" || scope.length === 0)) {
+      throw badRequest("Azure OpenAI [client_secret] authentication requires [client_id], [scopes], and [tenant_id]");
+    }
+  } else if (hasOauthFields) {
+    throw badRequest("Azure OpenAI [client_id], [scopes], and [tenant_id] require [client_secret] authentication");
+  }
+  for (const field of ["dimensions", "max_input_tokens"]) {
+    if (settings[field] !== undefined && (!Number.isSafeInteger(settings[field]) || (settings[field] as number) <= 0)) {
+      throw badRequest(`Azure OpenAI [service_settings.${field}] must be a positive integer`);
+    }
+  }
+  if (settings.similarity !== undefined
+    && (typeof settings.similarity !== "string" || !["cosine", "dot_product", "l2_norm"].includes(settings.similarity.toLowerCase()))) {
+    throw badRequest("Azure OpenAI [service_settings.similarity] must be [cosine], [dot_product], or [l2_norm]");
+  }
+  if (settings.rate_limit !== undefined) {
+    const rateLimit = object(settings.rate_limit);
+    if (!rateLimit || Object.keys(rateLimit).some((field) => field !== "requests_per_minute")
+      || !Number.isSafeInteger(rateLimit.requests_per_minute) || (rateLimit.requests_per_minute as number) <= 0) {
+      throw badRequest("Azure OpenAI [service_settings.rate_limit] requires a positive integer [requests_per_minute]");
+    }
+  }
+}
+
+function normalizedAzureOpenAiServiceSettings(
+  taskType: string,
+  settings: Record<string, unknown>,
+): Record<string, unknown> {
+  const normalized = structuredClone(settings);
+  normalized.rate_limit ??= { requests_per_minute: taskType === "text_embedding" ? 1_440 : 120 };
+  if (typeof normalized.similarity === "string") normalized.similarity = normalized.similarity.toLowerCase();
+  return normalized;
+}
+
+function normalizedAzureOpenAiTaskSettings(
+  taskSettings: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!taskSettings) return undefined;
+  const unknownField = Object.keys(taskSettings).find((field) => field !== "user" && field !== "headers");
+  if (unknownField) throw badRequest(`Azure OpenAI [task_settings] do not support [${unknownField}]`);
+  if (taskSettings.user !== undefined && (typeof taskSettings.user !== "string" || taskSettings.user.length === 0)) {
+    throw badRequest("Azure OpenAI [task_settings.user] must be a non-empty string");
+  }
+  if (taskSettings.headers !== undefined) {
+    const headers = object(taskSettings.headers);
+    if (!headers) throw badRequest("Azure OpenAI [task_settings.headers] must be an object of string values");
+    try {
+      for (const [name, value] of Object.entries(headers)) {
+        if (typeof value !== "string") throw new Error("header value must be a string");
+        new Headers([[name, value]]);
+      }
+    } catch {
+      throw badRequest("Azure OpenAI [task_settings.headers] must contain valid header names and string values");
+    }
+  }
+  return structuredClone(taskSettings);
+}
+
+function mergeAzureOpenAiTaskSettings(
+  current: Record<string, unknown> | undefined,
+  incoming: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const merged = structuredClone(current ?? {});
+  for (const [field, value] of Object.entries(incoming)) {
+    if (value === null) delete merged[field];
+    else merged[field] = structuredClone(value);
+  }
+  return Object.keys(merged).length === 0 ? undefined : merged;
+}
+
+function normalizedAnthropicServiceSettings(settings: Record<string, unknown>): Record<string, unknown> {
+  return {
+    ...structuredClone(settings),
+    rate_limit: settings.rate_limit ?? { requests_per_minute: 50 },
+  };
+}
+
+function normalizedAnthropicTaskSettings(taskSettings: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!taskSettings) throw badRequest("Anthropic inference requires [task_settings.max_tokens]");
+  const allowed = ["max_tokens", "temperature", "top_k", "top_p"];
+  const unknownField = Object.keys(taskSettings).find((field) => !allowed.includes(field));
+  if (unknownField) throw badRequest(`Anthropic [task_settings] do not support [${unknownField}]`);
+  if (!Number.isSafeInteger(taskSettings.max_tokens) || (taskSettings.max_tokens as number) <= 0) {
+    throw badRequest("Anthropic [task_settings.max_tokens] must be a positive integer");
+  }
+  for (const field of ["temperature", "top_p"]) {
+    if (taskSettings[field] !== undefined && (typeof taskSettings[field] !== "number" || !Number.isFinite(taskSettings[field]))) {
+      throw badRequest(`Anthropic [task_settings.${field}] must be a number`);
+    }
+  }
+  if (taskSettings.top_k !== undefined && !Number.isSafeInteger(taskSettings.top_k)) {
+    throw badRequest("Anthropic [task_settings.top_k] must be an integer");
+  }
+  return structuredClone(taskSettings);
+}
+
+function validateJinaAiServiceSettings(taskType: string, settings: Record<string, unknown>): void {
+  for (const field of ["api_key", "model_id"]) {
+    if (typeof settings[field] !== "string" || settings[field].length === 0) {
+      throw badRequest(`JinaAI inference service requires [service_settings.${field}]`);
+    }
+  }
+  const embeddingTask = taskType === "embedding" || taskType === "text_embedding";
+  const supported = new Set(["api_key", "model_id", "rate_limit"]);
+  if (embeddingTask) {
+    for (const field of ["dimensions", "max_input_tokens", "embedding_type", "similarity"]) supported.add(field);
+  }
+  if (taskType === "embedding") supported.add("multimodal_model");
+  const unknownField = Object.keys(settings).find((field) => !supported.has(field));
+  if (unknownField) throw badRequest(`JinaAI service settings do not support [${unknownField}]`);
+  for (const field of ["dimensions", "max_input_tokens"]) {
+    if (settings[field] !== undefined && (!Number.isSafeInteger(settings[field]) || (settings[field] as number) <= 0)) {
+      throw badRequest(`[service_settings.${field}] must be a positive integer`);
+    }
+  }
+  if (settings.embedding_type !== undefined && (typeof settings.embedding_type !== "string"
+    || !["float", "bit", "binary"].includes(settings.embedding_type.toLowerCase()))) {
+    throw badRequest("JinaAI [service_settings.embedding_type] must be [float], [bit], or [binary]");
+  }
+  if (settings.similarity !== undefined && (typeof settings.similarity !== "string"
+    || !["cosine", "dot_product", "l2_norm"].includes(settings.similarity.toLowerCase()))) {
+    throw badRequest("JinaAI [service_settings.similarity] must be [cosine], [dot_product], or [l2_norm]");
+  }
+  if (settings.multimodal_model !== undefined && typeof settings.multimodal_model !== "boolean") {
+    throw badRequest("JinaAI [service_settings.multimodal_model] must be a boolean");
+  }
+  if (settings.rate_limit !== undefined) {
+    const rateLimit = object(settings.rate_limit);
+    if (!rateLimit || Object.keys(rateLimit).some((field) => field !== "requests_per_minute")
+      || !Number.isSafeInteger(rateLimit.requests_per_minute) || (rateLimit.requests_per_minute as number) <= 0) {
+      throw badRequest("[service_settings.rate_limit] requires a positive integer [requests_per_minute]");
+    }
+  }
+}
+
+function validateVoyageAiServiceSettings(taskType: string, settings: Record<string, unknown>): void {
+  for (const field of ["api_key", "model_id"]) {
+    if (typeof settings[field] !== "string" || settings[field].length === 0) {
+      throw badRequest(`VoyageAI inference service requires [service_settings.${field}]`);
+    }
+  }
+  const supported = new Set(["api_key", "model_id", "rate_limit"]);
+  if (taskType === "text_embedding") {
+    for (const field of ["dimensions", "max_input_tokens", "embedding_type", "similarity"]) supported.add(field);
+  }
+  const unknownField = Object.keys(settings).find((field) => !supported.has(field));
+  if (unknownField) throw badRequest(`VoyageAI service settings do not support [${unknownField}]`);
+  for (const field of ["dimensions", "max_input_tokens"]) {
+    if (settings[field] !== undefined && (!Number.isSafeInteger(settings[field]) || (settings[field] as number) <= 0)) {
+      throw badRequest(`[service_settings.${field}] must be a positive integer`);
+    }
+  }
+  if (settings.embedding_type !== undefined && (typeof settings.embedding_type !== "string"
+    || !["float", "int8", "byte", "bit", "binary"].includes(settings.embedding_type.toLowerCase()))) {
+    throw badRequest("VoyageAI [service_settings.embedding_type] must be [float], [int8], [byte], [bit], or [binary]");
+  }
+  if (settings.similarity !== undefined && (typeof settings.similarity !== "string"
+    || !["cosine", "dot_product", "l2_norm"].includes(settings.similarity.toLowerCase()))) {
+    throw badRequest("VoyageAI [service_settings.similarity] must be [cosine], [dot_product], or [l2_norm]");
+  }
+  if (settings.rate_limit !== undefined) {
+    const rateLimit = object(settings.rate_limit);
+    if (!rateLimit || Object.keys(rateLimit).some((field) => field !== "requests_per_minute")
+      || !Number.isSafeInteger(rateLimit.requests_per_minute) || (rateLimit.requests_per_minute as number) <= 0) {
+      throw badRequest("[service_settings.rate_limit] requires a positive integer [requests_per_minute]");
+    }
+  }
+}
+
+function validateCohereServiceSettings(taskType: string, settings: Record<string, unknown>): void {
+  if (typeof settings.api_key !== "string" || settings.api_key.length === 0) {
+    throw badRequest("Cohere inference service requires [service_settings.api_key]");
+  }
+  if (settings.model_id === undefined && settings.model === undefined) {
+    throw badRequest("Cohere inference service requires [service_settings.model_id]");
+  }
+  for (const field of ["model_id", "model"]) {
+    if (settings[field] !== undefined && (typeof settings[field] !== "string" || settings[field].length === 0)) {
+      throw badRequest(`Cohere [service_settings.${field}] must be a non-empty string`);
+    }
+  }
+  const supported = new Set(["api_key", "model_id", "model", "url", "rate_limit"]);
+  if (taskType === "text_embedding") {
+    supported.add("embedding_type");
+    supported.add("similarity");
+  }
+  const unknownField = Object.keys(settings).find((field) => !supported.has(field));
+  if (unknownField) throw badRequest(`Cohere service settings do not support [${unknownField}]`);
+  if (settings.url !== undefined) {
+    if (typeof settings.url !== "string") throw badRequest("Cohere [service_settings.url] must be an absolute HTTP or HTTPS URL");
+    let url: URL;
+    try {
+      url = new URL(settings.url);
+    } catch {
+      throw badRequest("Cohere [service_settings.url] must be an absolute HTTP or HTTPS URL");
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      throw badRequest("Cohere [service_settings.url] must be an absolute HTTP or HTTPS URL");
+    }
+  }
+  if (settings.embedding_type !== undefined && (typeof settings.embedding_type !== "string"
+    || !["float", "int8", "byte", "binary", "bit"].includes(settings.embedding_type.toLowerCase()))) {
+    throw badRequest("Cohere [service_settings.embedding_type] must be [float], [int8], [byte], [binary], or [bit]");
+  }
+  if (settings.similarity !== undefined && !["cosine", "dot_product", "l2_norm"].includes(String(settings.similarity))) {
+    throw badRequest("Cohere [service_settings.similarity] must be [cosine], [dot_product], or [l2_norm]");
+  }
+  if (settings.rate_limit !== undefined) {
+    const rateLimit = object(settings.rate_limit);
+    if (!rateLimit || Object.keys(rateLimit).some((field) => field !== "requests_per_minute")
+      || !Number.isSafeInteger(rateLimit.requests_per_minute) || (rateLimit.requests_per_minute as number) <= 0) {
+      throw badRequest("[service_settings.rate_limit] requires a positive integer [requests_per_minute]");
+    }
+  }
+}
+
+function normalizedServiceSettings(
+  service: string,
+  taskType: string,
+  settings: Record<string, unknown>,
+): Record<string, unknown> {
+  const normalized = structuredClone(settings);
+  const defaults: Record<string, number> = {
+    fireworksai: 6_000,
+    groq: 1_000,
+    nvidia: 3_000,
+    mistral: 240,
+    llama: 3_000,
+    jinaai: 2_000,
+    voyageai: 2_000,
+    hugging_face: 3_000,
+    googleaistudio: 360,
+    cohere: 10_000,
+  };
+  if (service === "openai") {
+    defaults.openai = taskType === "text_embedding" || taskType === "embedding" ? 3_000 : 500;
+  }
+  if (normalized.rate_limit === undefined && defaults[service] !== undefined) {
+    normalized.rate_limit = { requests_per_minute: defaults[service] };
+  }
+  if (service === "fireworksai") {
+    normalized.url ??= taskType === "text_embedding"
+      ? "https://api.fireworks.ai/inference/v1/embeddings"
+      : "https://api.fireworks.ai/inference/v1/chat/completions";
+    if (taskType === "text_embedding") normalized.similarity ??= "cosine";
+  }
+  if (service === "hugging_face" && taskType === "sparse_embedding") normalized.max_input_tokens ??= 512;
+  if (service === "cohere" && taskType === "text_embedding") normalized.embedding_type ??= "float";
+  return normalized;
+}
+
+function normalizedGoogleAiStudioServiceSettings(
+  taskType: string,
+  settings: Record<string, unknown>,
+): Record<string, unknown> {
+  const normalized = normalizedServiceSettings("googleaistudio", taskType, settings);
+  if (taskType === "text_embedding") normalized.similarity ??= "dot_product";
+  return normalized;
+}
+
+function normalizedGoogleAiStudioTaskSettings(
+  taskSettings: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (taskSettings === undefined) return undefined;
+  if (Object.keys(taskSettings).length > 0) throw badRequest("Google AI Studio does not support [task_settings]");
+  return taskSettings;
+}
+
+function normalizedJinaAiServiceSettings(
+  taskType: string,
+  settings: Record<string, unknown>,
+): Record<string, unknown> {
+  const normalized = structuredClone(settings);
+  const embeddingTask = taskType === "embedding" || taskType === "text_embedding";
+  if (embeddingTask) {
+    const embeddingType = typeof normalized.embedding_type === "string"
+      ? normalized.embedding_type.toLowerCase()
+      : "float";
+    normalized.embedding_type = embeddingType;
+    if (typeof normalized.similarity === "string") normalized.similarity = normalized.similarity.toLowerCase();
+    normalized.similarity ??= embeddingType === "float" ? "dot_product" : "l2_norm";
+  }
+  if (taskType === "embedding") normalized.multimodal_model ??= true;
+  return normalizedServiceSettings("jinaai", taskType, normalized);
+}
+
+function normalizedVoyageAiServiceSettings(
+  taskType: string,
+  settings: Record<string, unknown>,
+): Record<string, unknown> {
+  const normalized = structuredClone(settings);
+  if (taskType === "text_embedding") {
+    const embeddingType = typeof normalized.embedding_type === "string"
+      ? normalized.embedding_type.toLowerCase()
+      : "float";
+    normalized.embedding_type = embeddingType;
+    if (typeof normalized.similarity === "string") normalized.similarity = normalized.similarity.toLowerCase();
+    normalized.similarity ??= "dot_product";
+  }
+  return normalizedServiceSettings("voyageai", taskType, normalized);
+}
+
+function normalizedCohereServiceSettings(
+  taskType: string,
+  settings: Record<string, unknown>,
+): Record<string, unknown> {
+  const normalized = structuredClone(settings);
+  normalized.model_id ??= normalized.model;
+  delete normalized.model;
+  if (typeof normalized.embedding_type === "string") normalized.embedding_type = normalized.embedding_type.toLowerCase();
+  if (typeof normalized.similarity === "string") normalized.similarity = normalized.similarity.toLowerCase();
+  return normalizedServiceSettings("cohere", taskType, normalized);
+}
+
+function normalizedNvidiaTaskSettings(
+  service: string,
+  taskType: string,
+  taskSettings: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (service !== "nvidia" || taskSettings === undefined) return taskSettings;
+  if (taskType !== "text_embedding") {
+    if (Object.keys(taskSettings).length > 0) {
+      throw badRequest("NVIDIA [task_settings] apply only to [text_embedding] endpoints");
+    }
+    return taskSettings;
+  }
+  const unknownField = Object.keys(taskSettings).find((field) => field !== "input_type" && field !== "truncate");
+  if (unknownField) throw badRequest(`NVIDIA [task_settings] do not support [${unknownField}]`);
+  if (taskSettings.input_type !== undefined && (typeof taskSettings.input_type !== "string"
+    || !["ingest", "search"].includes(taskSettings.input_type.toLowerCase()))) {
+    throw badRequest("NVIDIA [task_settings.input_type] must be [ingest] or [search]");
+  }
+  if (taskSettings.truncate !== undefined && (typeof taskSettings.truncate !== "string"
+    || !["end", "none", "start"].includes(taskSettings.truncate.toLowerCase()))) {
+    throw badRequest("NVIDIA [task_settings.truncate] must be [END], [NONE], or [START]");
+  }
+  return taskSettings;
+}
+
+function normalizedHuggingFaceTaskSettings(
+  taskType: string,
+  taskSettings: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (taskSettings === undefined) return undefined;
+  if (taskType !== "rerank") {
+    if (taskType !== "completion" && taskType !== "chat_completion" && Object.keys(taskSettings).length > 0) {
+      throw badRequest(`Hugging Face [${taskType}] task settings are not supported`);
+    }
+    return taskSettings;
+  }
+  const unknownField = Object.keys(taskSettings).find((field) => field !== "top_n" && field !== "return_documents");
+  if (unknownField) throw badRequest(`Hugging Face rerank task settings do not support [${unknownField}]`);
+  if (taskSettings.top_n !== undefined && (!Number.isSafeInteger(taskSettings.top_n) || (taskSettings.top_n as number) <= 0)) {
+    throw badRequest("Hugging Face [task_settings.top_n] must be a positive integer");
+  }
+  if (taskSettings.return_documents !== undefined && typeof taskSettings.return_documents !== "boolean") {
+    throw badRequest("Hugging Face [task_settings.return_documents] must be a boolean");
+  }
+  return taskSettings;
+}
+
+function normalizedCohereTaskSettings(
+  taskType: string,
+  taskSettings: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (taskSettings === undefined) return undefined;
+  const normalized = structuredClone(taskSettings);
+  const allowed = taskType === "text_embedding"
+    ? ["input_type", "truncate"]
+    : taskType === "rerank" ? ["top_n", "return_documents", "max_chunks_per_doc"] : [];
+  const unknownField = Object.keys(normalized).find((field) => !allowed.includes(field));
+  if (unknownField) throw badRequest(`Cohere [${taskType}] task settings do not support [${unknownField}]`);
+  if (taskType === "text_embedding") {
+    if (normalized.input_type !== undefined) {
+      if (typeof normalized.input_type !== "string"
+        || !["ingest", "search", "classification", "clustering", "internal_ingest", "internal_search"]
+          .includes(normalized.input_type.toLowerCase())) {
+        throw badRequest("Cohere [task_settings.input_type] must be [ingest], [search], [classification], or [clustering]");
+      }
+      normalized.input_type = normalized.input_type.toLowerCase();
+    }
+    if (normalized.truncate !== undefined) {
+      if (typeof normalized.truncate !== "string" || !["none", "start", "end"].includes(normalized.truncate.toLowerCase())) {
+        throw badRequest("Cohere [task_settings.truncate] must be [NONE], [START], or [END]");
+      }
+      normalized.truncate = normalized.truncate.toUpperCase();
+    }
+  }
+  if (taskType === "rerank") {
+    for (const field of ["top_n", "max_chunks_per_doc"]) {
+      if (normalized[field] !== undefined && (!Number.isSafeInteger(normalized[field]) || (normalized[field] as number) <= 0)) {
+        throw badRequest(`Cohere [task_settings.${field}] must be a positive integer`);
+      }
+    }
+    if (normalized.return_documents !== undefined && typeof normalized.return_documents !== "boolean") {
+      throw badRequest("Cohere [task_settings.return_documents] must be a boolean");
+    }
+  }
+  return normalized;
+}
+
+function normalizedJinaAiTaskSettings(
+  taskType: string,
+  taskSettings: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (taskSettings === undefined) return undefined;
+  const normalized = structuredClone(taskSettings);
+  const embeddingTask = taskType === "embedding" || taskType === "text_embedding";
+  const allowed = embeddingTask ? ["input_type", "late_chunking"] : ["top_n", "return_documents"];
+  const unknownField = Object.keys(normalized).find((field) => !allowed.includes(field));
+  if (unknownField) throw badRequest(`JinaAI [${taskType}] task settings do not support [${unknownField}]`);
+  if (embeddingTask) {
+    if (normalized.input_type !== undefined) {
+      const inputType = typeof normalized.input_type === "string" ? normalized.input_type.toLowerCase() : "";
+      if (!["ingest", "search", "classification", "clustering", "internal_ingest", "internal_search"].includes(inputType)) {
+        throw badRequest("JinaAI [task_settings.input_type] must be [ingest], [search], [classification], or [clustering]");
+      }
+      normalized.input_type = inputType;
+    }
+    if (normalized.late_chunking !== undefined && typeof normalized.late_chunking !== "boolean") {
+      throw badRequest("JinaAI [task_settings.late_chunking] must be a boolean");
+    }
+  } else {
+    if (normalized.top_n !== undefined && (!Number.isSafeInteger(normalized.top_n) || (normalized.top_n as number) <= 0)) {
+      throw badRequest("JinaAI [task_settings.top_n] must be a positive integer");
+    }
+    if (normalized.return_documents !== undefined && typeof normalized.return_documents !== "boolean") {
+      throw badRequest("JinaAI [task_settings.return_documents] must be a boolean");
+    }
+  }
+  return normalized;
+}
+
+function normalizedVoyageAiTaskSettings(
+  taskType: string,
+  taskSettings: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (taskSettings === undefined) return undefined;
+  const normalized = structuredClone(taskSettings);
+  const allowed = taskType === "text_embedding"
+    ? ["input_type", "truncation"]
+    : ["top_k", "return_documents", "truncation"];
+  const unknownField = Object.keys(normalized).find((field) => !allowed.includes(field));
+  if (unknownField) throw badRequest(`VoyageAI [${taskType}] task settings do not support [${unknownField}]`);
+  if (taskType === "text_embedding" && normalized.input_type !== undefined) {
+    const inputType = typeof normalized.input_type === "string" ? normalized.input_type.toLowerCase() : "";
+    if (!["ingest", "search", "internal_ingest", "internal_search"].includes(inputType)) {
+      throw badRequest("VoyageAI [task_settings.input_type] must be [ingest] or [search]");
+    }
+    normalized.input_type = inputType;
+  }
+  if (taskType === "rerank" && normalized.top_k !== undefined
+    && (!Number.isSafeInteger(normalized.top_k) || (normalized.top_k as number) <= 0)) {
+    throw badRequest("VoyageAI [task_settings.top_k] must be a positive integer");
+  }
+  if (normalized.truncation !== undefined && typeof normalized.truncation !== "boolean") {
+    throw badRequest("VoyageAI [task_settings.truncation] must be a boolean");
+  }
+  if (normalized.return_documents !== undefined && typeof normalized.return_documents !== "boolean") {
+    throw badRequest("VoyageAI [task_settings.return_documents] must be a boolean");
+  }
+  return normalized;
 }
 
 function queryBoolean(url: URL, name: string, fallback = false): boolean {
@@ -72,9 +914,9 @@ function referencesInference(value: unknown, inferenceId: string): boolean {
     || referencesInference(entry, inferenceId));
 }
 
-function inferenceTimeout(url: URL, taskType: string): number {
+function inferenceTimeout(url: URL, taskType: string, defaultTimeoutMs?: number): number {
   const raw = url.searchParams.get("timeout");
-  if (raw === null) return taskType === "completion" || taskType === "chat_completion" ? 120_000 : 30_000;
+  if (raw === null) return defaultTimeoutMs ?? (taskType === "completion" || taskType === "chat_completion" ? 120_000 : 30_000);
   if (raw === "0" || raw === "-1") return 0;
   const match = /^(\d+(?:\.\d+)?)(nanos|micros|ms|s|m|h|d)$/.exec(raw);
   if (!match) throw badRequest("[timeout] must be a valid duration");
@@ -98,15 +940,70 @@ export async function dispatchInferenceRequest(
     const body = object(await helpers.readJson(request, helpers.maxRequestBytes));
     if (!body) throw badRequest("chat_completion inference request body must be an object");
     const endpoint = engine.getInferenceEndpointForExecution(parts[2]!, "chat_completion");
-    if (endpoint.service !== "openai") throw badRequest("streaming chat_completion currently requires an [openai] inference endpoint");
-    const upstream = await openAiChatCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type));
+    if (endpoint.service !== "amazonbedrock" && endpoint.service !== "anthropic" && endpoint.service !== "openai"
+      && !OPENAI_COMPATIBLE_TASK_TYPES[endpoint.service]?.has("chat_completion")) {
+      throw badRequest("streaming chat_completion requires a supported chat inference endpoint");
+    }
+    const upstream = endpoint.service === "amazonbedrock"
+      ? await amazonBedrockChatCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type))
+      : endpoint.service === "anthropic"
+        ? await anthropicChatCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type))
+        : await openAiChatCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type));
     response.statusCode = 200;
     response.setHeader("content-type", "text/event-stream; charset=utf-8");
     response.setHeader("cache-control", "no-cache");
     response.setHeader("connection", "keep-alive");
     response.setHeader("x-elastic-product", "Elasticsearch");
     try {
-      for await (const chunk of wrapOpenAiChatCompletionStream(upstream.body!)) {
+      const chunks = endpoint.service === "amazonbedrock"
+        ? wrapAmazonBedrockChatCompletionStream(upstream.body!, endpoint)
+        : endpoint.service === "anthropic"
+          ? wrapAnthropicChatCompletionStream(upstream.body!)
+          : wrapOpenAiChatCompletionStream(upstream.body!);
+      for await (const chunk of chunks) {
+        if (!response.write(chunk)) await new Promise<void>((resolve) => response.once("drain", resolve));
+      }
+      response.end();
+    } catch {
+      response.destroy();
+    }
+    return true;
+  }
+
+  if (parts.length === 4 && parts[1] === "completion" && parts[3] === "_stream" && method === "POST") {
+    const body = object(await helpers.readJson(request, helpers.maxRequestBytes));
+    if (!body) throw badRequest("completion inference request body must be an object");
+    const endpoint = engine.getInferenceEndpointForExecution(parts[2]!, "completion");
+    if (endpoint.service !== "amazonbedrock" && endpoint.service !== "cohere" && endpoint.service !== "anthropic"
+      && endpoint.service !== "googleaistudio" && endpoint.service !== "openai"
+      && !OPENAI_COMPATIBLE_TASK_TYPES[endpoint.service]?.has("completion")) {
+      throw badRequest("streaming completion requires a supported completion inference endpoint");
+    }
+    const upstream = endpoint.service === "googleaistudio"
+      ? await googleAiStudioCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type, 30_000))
+      : endpoint.service === "amazonbedrock"
+        ? await amazonBedrockCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type, 30_000))
+      : endpoint.service === "cohere"
+        ? await cohereCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type, 30_000))
+      : endpoint.service === "anthropic"
+        ? await anthropicCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type, 30_000))
+        : await openAiCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type, 30_000));
+    response.statusCode = 200;
+    response.setHeader("content-type", "text/event-stream; charset=utf-8");
+    response.setHeader("cache-control", "no-cache");
+    response.setHeader("connection", "keep-alive");
+    response.setHeader("x-elastic-product", "Elasticsearch");
+    try {
+      const chunks = endpoint.service === "googleaistudio"
+        ? wrapGoogleAiStudioCompletionStream(upstream.body!)
+        : endpoint.service === "amazonbedrock"
+          ? wrapAmazonBedrockCompletionStream(upstream.body!)
+        : endpoint.service === "cohere"
+          ? wrapCohereCompletionStream(upstream.body!)
+        : endpoint.service === "anthropic"
+          ? wrapAnthropicCompletionStream(upstream.body!)
+          : wrapOpenAiCompletionStream(upstream.body!);
+      for await (const chunk of chunks) {
         if (!response.write(chunk)) await new Promise<void>((resolve) => response.once("drain", resolve));
       }
       response.end();
@@ -121,7 +1018,31 @@ export async function dispatchInferenceRequest(
     return true;
   }
 
-  if (parts[1] === "_region_policy") return false;
+  if (parts.length === 2 && parts[1] === "_region_policy") {
+    if (method === "GET") {
+      const policy = engine.getInferenceRegionPolicy();
+      if (!policy) throw notFound("resource_not_found_exception", "inference region policy not found");
+      sendJson(response, 200, { region_policy: policy });
+      return true;
+    }
+    if (method === "PUT") {
+      queryBoolean(url, "force");
+      const body = object(await helpers.readJson(request, helpers.maxRequestBytes));
+      if (!body || Object.keys(body).some((field) => field !== "region_policy")) {
+        throw badRequest("inference region policy request requires [region_policy]");
+      }
+      const policy = normalizeRegionPolicy(body.region_policy);
+      const saved = await engine.putInferenceRegionPolicy(policy);
+      sendJson(response, 200, { region_policy: saved });
+      return true;
+    }
+    if (method === "DELETE") {
+      await engine.deleteInferenceRegionPolicy();
+      sendJson(response, 200, { acknowledged: true });
+      return true;
+    }
+    return false;
+  }
 
   if (parts.length === 3 && (parts[2] === "_all" || parts[2] === "*") && method === "GET") {
     const taskType = parts[1]!;
@@ -153,21 +1074,149 @@ export async function dispatchInferenceRequest(
     if (!body) throw badRequest("inference endpoint update body must be an object");
     const existing = engine.getInferenceEndpointForExecution(updatePath.inferenceId, updatePath.taskType);
     const fullServiceSettings = existing.service_settings;
+    const serviceSettingsUpdate = body.service_settings === undefined
+      ? undefined
+      : validTaskSettings(body.service_settings, "service_settings");
+    if (existing.service === "anthropic" && serviceSettingsUpdate !== undefined) {
+      const mutableFields = ["api_key", "rate_limit"];
+      const immutableField = Object.keys(serviceSettingsUpdate).find((field) => !mutableFields.includes(field));
+      if (immutableField) throw badRequest(`Anthropic service setting [${immutableField}] cannot be updated`);
+    }
+    if (existing.service === "amazonbedrock" && serviceSettingsUpdate !== undefined) {
+      const mutableFields = existing.task_type === "text_embedding" ? ["rate_limit", "max_input_tokens"] : ["rate_limit"];
+      const immutableField = Object.keys(serviceSettingsUpdate).find((field) => !mutableFields.includes(field));
+      if (immutableField) throw badRequest(`Amazon Bedrock service setting [${immutableField}] cannot be updated`);
+    }
+    if (existing.service === "azureopenai" && serviceSettingsUpdate !== undefined) {
+      const mutableFields = ["api_key", "entra_id", "client_secret", "client_id", "scopes", "tenant_id", "rate_limit"];
+      if (existing.task_type === "text_embedding") mutableFields.push("max_input_tokens");
+      const immutableField = Object.keys(serviceSettingsUpdate).find((field) => !mutableFields.includes(field));
+      if (immutableField) throw badRequest(`Azure OpenAI service setting [${immutableField}] cannot be updated`);
+    }
+    if (existing.service === "jinaai" && serviceSettingsUpdate !== undefined) {
+      delete serviceSettingsUpdate.api_key;
+      const mutableFields = existing.task_type === "embedding" || existing.task_type === "text_embedding"
+        ? ["max_input_tokens", "rate_limit"]
+        : ["rate_limit"];
+      const immutableField = Object.keys(serviceSettingsUpdate).find((field) => !mutableFields.includes(field));
+      if (immutableField) throw badRequest(`JinaAI service setting [${immutableField}] cannot be updated`);
+    }
+    if (existing.service === "voyageai" && serviceSettingsUpdate !== undefined) {
+      const mutableFields = existing.task_type === "text_embedding"
+        ? ["api_key", "max_input_tokens", "rate_limit"]
+        : ["api_key", "rate_limit"];
+      const immutableField = Object.keys(serviceSettingsUpdate).find((field) => !mutableFields.includes(field));
+      if (immutableField) throw badRequest(`VoyageAI service setting [${immutableField}] cannot be updated`);
+    }
+    if (existing.service === "hugging_face" && serviceSettingsUpdate !== undefined) {
+      const mutableFields = existing.task_type === "text_embedding"
+        ? ["api_key", "max_input_tokens", "rate_limit"]
+        : ["api_key", "rate_limit"];
+      const immutableField = Object.keys(serviceSettingsUpdate).find((field) => !mutableFields.includes(field));
+      if (immutableField) throw badRequest(`Hugging Face service setting [${immutableField}] cannot be updated`);
+    }
+    if (existing.service === "googleaistudio" && serviceSettingsUpdate !== undefined) {
+      const mutableFields = existing.task_type === "text_embedding"
+        ? ["api_key", "max_input_tokens", "rate_limit"]
+        : ["api_key", "rate_limit"];
+      const immutableField = Object.keys(serviceSettingsUpdate).find((field) => !mutableFields.includes(field));
+      if (immutableField) throw badRequest(`Google AI Studio service setting [${immutableField}] cannot be updated`);
+    }
+    if (existing.service === "llama" && serviceSettingsUpdate !== undefined) {
+      const mutableFields = existing.task_type === "text_embedding"
+        ? ["api_key", "max_input_tokens", "rate_limit"]
+        : ["api_key", "rate_limit"];
+      const immutableField = Object.keys(serviceSettingsUpdate).find((field) => !mutableFields.includes(field));
+      if (immutableField) throw badRequest(`Llama service setting [${immutableField}] cannot be updated`);
+    }
     const serviceSettings = body.service_settings === undefined
       ? fullServiceSettings
-      : mergeObjects(fullServiceSettings, validTaskSettings(body.service_settings, "service_settings")!);
+      : mergeObjects(fullServiceSettings, serviceSettingsUpdate!);
+    if (existing.service === "jinaai") {
+      if (serviceSettings.rate_limit === null) delete serviceSettings.rate_limit;
+      if (serviceSettings.max_input_tokens === null) delete serviceSettings.max_input_tokens;
+      validateJinaAiServiceSettings(existing.task_type, serviceSettings);
+    }
+    if (existing.service === "voyageai") {
+      if (serviceSettings.rate_limit === null) delete serviceSettings.rate_limit;
+      if (serviceSettings.max_input_tokens === null) delete serviceSettings.max_input_tokens;
+      validateVoyageAiServiceSettings(existing.task_type, serviceSettings);
+    }
+    if (existing.service === "anthropic") {
+      if (serviceSettings.rate_limit === null) delete serviceSettings.rate_limit;
+    }
+    if (existing.service === "amazonbedrock") {
+      if (serviceSettings.rate_limit === null) delete serviceSettings.rate_limit;
+      if (serviceSettings.max_input_tokens === null) delete serviceSettings.max_input_tokens;
+    }
+    if (existing.service === "azureopenai") {
+      if (serviceSettings.rate_limit === null) delete serviceSettings.rate_limit;
+      if (serviceSettings.max_input_tokens === null) delete serviceSettings.max_input_tokens;
+    }
+    if (existing.service === "googleaistudio") {
+      if (serviceSettings.rate_limit === null) delete serviceSettings.rate_limit;
+      if (serviceSettings.max_input_tokens === null) delete serviceSettings.max_input_tokens;
+    }
+    const taskSettingsUpdate = body.task_settings === undefined
+      ? undefined
+      : validTaskSettings(body.task_settings, "task_settings");
     const taskSettings = body.task_settings === undefined
       ? existing.task_settings
-      : mergeObjects(existing.task_settings ?? {}, validTaskSettings(body.task_settings, "task_settings")!);
+      : existing.service === "azureopenai"
+        ? mergeAzureOpenAiTaskSettings(existing.task_settings, taskSettingsUpdate!)
+      : existing.service === "jinaai" || existing.service === "voyageai"
+        ? mergeJinaAiTaskSettings(existing.task_settings, taskSettingsUpdate!)
+        : mergeObjects(existing.task_settings ?? {}, taskSettingsUpdate!);
     const chunkingSettings = body.chunking_settings === undefined
       ? existing.chunking_settings
       : validTaskSettings(body.chunking_settings, "chunking_settings");
+    if (OPENAI_COMPATIBLE_SETTINGS[existing.service]) {
+      validateOpenAiCompatibleSettings(existing.service, serviceSettings, existing.task_type);
+    }
+    if (existing.service === "cohere") validateCohereServiceSettings(existing.task_type, serviceSettings);
+    if (existing.service === "anthropic") validateAnthropicServiceSettings(serviceSettings);
+    if (existing.service === "amazonbedrock") validateAmazonBedrockServiceSettings(existing.task_type, serviceSettings);
+    if (existing.service === "googleaistudio") validateGoogleAiStudioServiceSettings(existing.task_type, serviceSettings);
+    if (existing.service === "azureopenai") validateAzureOpenAiServiceSettings(existing.task_type, serviceSettings);
+    const normalizedTaskSettings = existing.service === "cohere"
+      ? normalizedCohereTaskSettings(existing.task_type, taskSettings)
+      : existing.service === "anthropic"
+        ? normalizedAnthropicTaskSettings(taskSettings)
+      : existing.service === "amazonbedrock"
+        ? normalizedAmazonBedrockTaskSettings(existing.task_type, String(serviceSettings.provider).toLowerCase(), taskSettings)
+      : existing.service === "azureopenai"
+        ? normalizedAzureOpenAiTaskSettings(taskSettings)
+      : existing.service === "jinaai"
+        ? normalizedJinaAiTaskSettings(existing.task_type, taskSettings)
+        : existing.service === "voyageai"
+          ? normalizedVoyageAiTaskSettings(existing.task_type, taskSettings)
+        : existing.service === "hugging_face"
+          ? normalizedHuggingFaceTaskSettings(existing.task_type, taskSettings)
+        : existing.service === "googleaistudio"
+          ? normalizedGoogleAiStudioTaskSettings(taskSettings)
+          : normalizedNvidiaTaskSettings(existing.service, existing.task_type, taskSettings);
     const saved = await engine.saveInferenceEndpoint({
       inference_id: existing.inference_id,
       task_type: existing.task_type,
       service: existing.service,
-      service_settings: serviceSettings,
-      ...(taskSettings === undefined ? {} : { task_settings: taskSettings }),
+      service_settings: existing.service === "cohere"
+        ? normalizedCohereServiceSettings(existing.task_type, serviceSettings)
+        : existing.service === "anthropic"
+          ? normalizedAnthropicServiceSettings(serviceSettings)
+        : existing.service === "amazonbedrock"
+          ? normalizedAmazonBedrockServiceSettings(existing.task_type, serviceSettings)
+        : existing.service === "azureopenai"
+          ? normalizedAzureOpenAiServiceSettings(existing.task_type, serviceSettings)
+        : existing.service === "jinaai"
+          ? normalizedJinaAiServiceSettings(existing.task_type, serviceSettings)
+          : existing.service === "voyageai"
+            ? normalizedVoyageAiServiceSettings(existing.task_type, serviceSettings)
+          : existing.service === "hugging_face"
+            ? normalizedServiceSettings("hugging_face", existing.task_type, serviceSettings)
+          : existing.service === "googleaistudio"
+            ? normalizedGoogleAiStudioServiceSettings(existing.task_type, serviceSettings)
+            : serviceSettings,
+      ...(normalizedTaskSettings === undefined ? {} : { task_settings: normalizedTaskSettings }),
       ...(chunkingSettings === undefined ? {} : { chunking_settings: chunkingSettings }),
     });
     sendJson(response, 200, responseEndpoint(saved.endpoint));
@@ -191,14 +1240,40 @@ export async function dispatchInferenceRequest(
     if (endpointPath.taskType && body.task_type !== undefined && body.task_type !== endpointPath.taskType) {
       throw badRequest("[task_type] must match the task type in the request path");
     }
+    if (typeof body.service !== "string") throw badRequest("inference endpoint requires a supported [service]");
     if (body.service === "custom" && !CUSTOM_TASK_TYPES.has(taskTypeValue)) {
       throw badRequest(`[task_type] [${taskTypeValue}] is not supported by the custom inference service`);
     }
     if (body.service === "openai" && !OPENAI_TASK_TYPES.has(taskTypeValue)) {
       throw badRequest(`[task_type] [${taskTypeValue}] is not supported by the OpenAI inference service`);
     }
-    if (body.service !== "custom" && body.service !== "openai") {
-      throw badRequest("this inference server currently supports the [custom] and [openai] services");
+    if (body.service === "googleaistudio" && !GOOGLE_AI_STUDIO_TASK_TYPES.has(taskTypeValue)) {
+      throw badRequest(`[task_type] [${taskTypeValue}] is not supported by the Google AI Studio inference service`);
+    }
+    if (body.service === "anthropic" && !ANTHROPIC_TASK_TYPES.has(taskTypeValue)) {
+      throw badRequest(`[task_type] [${taskTypeValue}] is not supported by the Anthropic inference service`);
+    }
+    if (body.service === "amazonbedrock" && !AMAZON_BEDROCK_TASK_TYPES.has(taskTypeValue)) {
+      throw badRequest(`[task_type] [${taskTypeValue}] is not supported by the Amazon Bedrock inference service`);
+    }
+    if (body.service === "azureopenai" && !AZURE_OPENAI_TASK_TYPES.has(taskTypeValue)) {
+      throw badRequest(`[task_type] [${taskTypeValue}] is not supported by the Azure OpenAI inference service`);
+    }
+    if (body.service === "deepseek" && !DEEPSEEK_TASK_TYPES.has(taskTypeValue)) {
+      throw badRequest(`[task_type] [${taskTypeValue}] is not supported by the DeepSeek inference service`);
+    }
+    if (body.service === "cohere" && !COHERE_TASK_TYPES.has(taskTypeValue)) {
+      throw badRequest(`[task_type] [${taskTypeValue}] is not supported by the Cohere inference service`);
+    }
+    if (typeof body.service === "string" && OPENAI_COMPATIBLE_TASK_TYPES[body.service]
+      && !OPENAI_COMPATIBLE_TASK_TYPES[body.service]!.has(taskTypeValue)) {
+      throw badRequest(`[task_type] [${taskTypeValue}] is not supported by the [${body.service}] inference service`);
+    }
+    if (body.service !== "custom" && body.service !== "openai" && body.service !== "cohere" && body.service !== "anthropic"
+      && body.service !== "amazonbedrock"
+      && body.service !== "googleaistudio"
+      && !OPENAI_COMPATIBLE_TASK_TYPES[body.service as string]) {
+      throw badRequest("this inference server currently supports the [custom], [openai], [cohere], [anthropic], [amazonbedrock], [azureopenai], [deepseek], [fireworksai], [googleaistudio], [groq], [hugging_face], [jinaai], [llama], [mistral], [nvidia], and [voyageai] services");
     }
     const serviceSettings = object(body.service_settings);
     if (!serviceSettings) throw badRequest("[service_settings] must be an object");
@@ -212,14 +1287,64 @@ export async function dispatchInferenceRequest(
       if (serviceSettings.url !== undefined && (typeof serviceSettings.url !== "string" || !/^https?:\/\//i.test(serviceSettings.url))) {
         throw badRequest("OpenAI [service_settings.url] must be an absolute HTTP or HTTPS URL");
       }
+      if (serviceSettings.rate_limit !== undefined) {
+        const rateLimit = object(serviceSettings.rate_limit);
+        if (!rateLimit || Object.keys(rateLimit).some((field) => field !== "requests_per_minute")
+          || !Number.isSafeInteger(rateLimit.requests_per_minute) || (rateLimit.requests_per_minute as number) <= 0) {
+          throw badRequest("[service_settings.rate_limit] requires a positive integer [requests_per_minute]");
+        }
+      }
     }
-    const taskSettings = validTaskSettings(body.task_settings, "task_settings");
+    if (body.service === "anthropic") validateAnthropicServiceSettings(serviceSettings);
+    if (body.service === "amazonbedrock") validateAmazonBedrockServiceSettings(taskTypeValue, serviceSettings);
+    if (body.service === "googleaistudio") validateGoogleAiStudioServiceSettings(taskTypeValue, serviceSettings);
+    if (body.service === "azureopenai") validateAzureOpenAiServiceSettings(taskTypeValue, serviceSettings);
+    if (typeof body.service === "string" && OPENAI_COMPATIBLE_SETTINGS[body.service]) {
+      validateOpenAiCompatibleSettings(body.service, serviceSettings, taskTypeValue);
+    }
+    if (body.service === "cohere") validateCohereServiceSettings(taskTypeValue, serviceSettings);
+    if (body.service === "jinaai") validateJinaAiServiceSettings(taskTypeValue, serviceSettings);
+    if (body.service === "voyageai") validateVoyageAiServiceSettings(taskTypeValue, serviceSettings);
+    const inputTaskSettings = validTaskSettings(body.task_settings, "task_settings");
+    const taskSettings = body.service === "cohere"
+      ? normalizedCohereTaskSettings(taskTypeValue, inputTaskSettings)
+      : body.service === "anthropic"
+        ? normalizedAnthropicTaskSettings(inputTaskSettings)
+      : body.service === "amazonbedrock"
+        ? normalizedAmazonBedrockTaskSettings(taskTypeValue, String(serviceSettings.provider).toLowerCase(), inputTaskSettings)
+      : body.service === "azureopenai"
+        ? normalizedAzureOpenAiTaskSettings(inputTaskSettings)
+      : body.service === "jinaai"
+        ? normalizedJinaAiTaskSettings(taskTypeValue, inputTaskSettings)
+        : body.service === "voyageai"
+          ? normalizedVoyageAiTaskSettings(taskTypeValue, inputTaskSettings)
+        : body.service === "hugging_face"
+          ? normalizedHuggingFaceTaskSettings(taskTypeValue, inputTaskSettings)
+        : body.service === "googleaistudio"
+          ? normalizedGoogleAiStudioTaskSettings(inputTaskSettings)
+          : normalizedNvidiaTaskSettings(body.service, taskTypeValue, inputTaskSettings);
     const chunkingSettings = validTaskSettings(body.chunking_settings, "chunking_settings");
     const saved = await engine.saveInferenceEndpoint({
       inference_id: endpointPath.inferenceId,
       task_type: taskTypeValue,
       service: body.service,
-      service_settings: serviceSettings,
+      service_settings: body.service === "cohere"
+        ? normalizedCohereServiceSettings(taskTypeValue, serviceSettings)
+        : body.service === "anthropic"
+          ? normalizedAnthropicServiceSettings(serviceSettings)
+        : body.service === "amazonbedrock"
+          ? normalizedAmazonBedrockServiceSettings(taskTypeValue, serviceSettings)
+        : body.service === "azureopenai"
+          ? normalizedAzureOpenAiServiceSettings(taskTypeValue, serviceSettings)
+        : body.service === "jinaai"
+          ? normalizedJinaAiServiceSettings(taskTypeValue, serviceSettings)
+          : body.service === "voyageai"
+            ? normalizedVoyageAiServiceSettings(taskTypeValue, serviceSettings)
+            : body.service === "hugging_face"
+              ? normalizedServiceSettings("hugging_face", taskTypeValue, serviceSettings)
+            : body.service === "googleaistudio"
+              ? normalizedGoogleAiStudioServiceSettings(taskTypeValue, serviceSettings)
+            : normalizedServiceSettings(body.service, taskTypeValue, serviceSettings),
       ...(taskSettings === undefined ? {} : { task_settings: taskSettings }),
       ...(chunkingSettings === undefined ? {} : { chunking_settings: chunkingSettings }),
     });
@@ -253,7 +1378,15 @@ export async function dispatchInferenceRequest(
     const timeoutMs = inferenceTimeout(url, endpoint.task_type);
     const result = endpoint.service === "custom"
       ? await executeCustomInference(endpoint, body, timeoutMs)
-      : endpoint.service === "openai"
+      : endpoint.service === "googleaistudio"
+        ? await executeGoogleAiStudioInference(endpoint, body, timeoutMs)
+      : endpoint.service === "cohere"
+        ? await executeCohereInference(endpoint, body, timeoutMs)
+      : endpoint.service === "anthropic"
+        ? await executeAnthropicInference(endpoint, body, timeoutMs)
+      : endpoint.service === "amazonbedrock"
+        ? await executeAmazonBedrockInference(endpoint, body, timeoutMs)
+      : OPENAI_COMPATIBLE_TASK_TYPES[endpoint.service] !== undefined || endpoint.service === "openai"
         ? await executeOpenAiInference(endpoint, body, timeoutMs)
         : (() => { throw badRequest(`inference service [${endpoint.service}] is not supported`); })();
     sendJson(response, 200, result);

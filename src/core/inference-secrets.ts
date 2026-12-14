@@ -3,7 +3,7 @@ import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { badRequest } from "./errors.js";
 
-const SECRET_KEY_PATTERN = /(?:api[_-]?key|api[_-]?token|access[_-]?token|client[_-]?secret|secret|password|credential|authorization|private[_-]?key|access[_-]?key)/i;
+const SECRET_KEY_PATTERN = /(?:api[_-]?key|api[_-]?token|access[_-]?token|client[_-]?secret|entra[_-]?id|secret|password|credential|authorization|private[_-]?key|access[_-]?key)/i;
 
 export async function loadInferenceEncryptionKey(dataPath: string, configuredKey?: string): Promise<Buffer> {
   if (configuredKey !== undefined) {

@@ -1,4 +1,4 @@
-import { gunzipSync } from "node:zlib";
+import { gzipSync, gunzipSync } from "node:zlib";
 import { badRequest } from "./errors.js";
 import type { MlTrainedModelRecord } from "./types.js";
 
@@ -15,7 +15,7 @@ function readPath(value: unknown, path: string): unknown {
   }, value);
 }
 
-function readCompressedDefinition(compressed: string): { json?: JsonRecord; bytes: Buffer } {
+function readCompressedDefinition(compressed: string): { json?: JsonRecord; bytes: Buffer; uncompressedLength: number } {
   let bytes: Buffer;
   try {
     bytes = Buffer.from(compressed, "base64");
@@ -27,9 +27,9 @@ function readCompressedDefinition(compressed: string): { json?: JsonRecord; byte
     const uncompressed = gunzipSync(bytes);
     try {
       const json = asRecord(JSON.parse(uncompressed.toString("utf8")));
-      return json === undefined ? { bytes } : { json, bytes };
+      return json === undefined ? { bytes, uncompressedLength: uncompressed.byteLength } : { json, bytes, uncompressedLength: uncompressed.byteLength };
     } catch {
-      return { bytes };
+      return { bytes, uncompressedLength: uncompressed.byteLength };
     }
   } catch {
     throw badRequest("trained model [compressed_definition] must contain valid gzip data");
@@ -111,7 +111,8 @@ export function normalizeMlTrainedModelConfig(modelId: string, rawBody: unknown)
     if (typeof body.compressed_definition !== "string") throw badRequest("trained model [compressed_definition] must be a string");
     const decoded = readCompressedDefinition(body.compressed_definition);
     config.compressed_definition = body.compressed_definition;
-    if (decoded.json) {
+    const decodedModel = asRecord(decoded.json?.trained_model);
+    if (decoded.json && (decodedModel?.tree !== undefined || decodedModel?.ensemble !== undefined)) {
       config.definition = validateDefinition(decoded.json);
       config.model_size_bytes ??= decoded.bytes.length;
     }
@@ -151,6 +152,10 @@ export function tryDecodeMlTrainedModelDefinition(compressed: string): JsonRecor
   return readCompressedDefinition(compressed).json;
 }
 
+export function mlTrainedModelUncompressedDefinitionLength(compressed: string): number {
+  return readCompressedDefinition(compressed).uncompressedLength;
+}
+
 export function trainedModelIsFullyDefined(model: MlTrainedModelRecord): boolean {
   if (model.config.definition !== undefined || model.config.compressed_definition !== undefined) return true;
   return model.definition_parts !== undefined && Object.keys(model.definition_parts.parts).length === model.definition_parts.total_parts;
@@ -164,13 +169,17 @@ export function mlTrainedModelResponse(
     ...structuredClone(model.config),
     model_id: model.model_id,
     create_time: model.create_time,
-    model_aliases: [...model.aliases].sort(),
     fully_defined: trainedModelIsFullyDefined(model),
   };
+  const metadata = asRecord(response.metadata) ?? {};
+  response.metadata = { ...metadata, model_aliases: [...model.aliases].sort() };
   if (!options.includeDefinition) {
     delete response.definition;
     delete response.compressed_definition;
-  } else if (options.decompressDefinition === false && typeof response.compressed_definition === "string") {
+  } else if (options.decompressDefinition === false) {
+    if (typeof response.compressed_definition !== "string" && response.definition !== undefined) {
+      response.compressed_definition = gzipSync(Buffer.from(JSON.stringify(response.definition), "utf8")).toString("base64");
+    }
     delete response.definition;
   } else if (response.definition === undefined && typeof response.compressed_definition === "string") {
     const decoded = tryDecodeMlTrainedModelDefinition(response.compressed_definition);
@@ -185,10 +194,14 @@ export function mlTrainedModelResponse(
   }
   if (options.excludeGenerated) {
     delete response.create_time;
-    delete response.model_aliases;
     delete response.estimated_heap_memory_usage_bytes;
     delete response.estimated_operations;
     delete response.model_size_bytes;
+    const responseMetadata = asRecord(response.metadata);
+    if (responseMetadata) {
+      const { model_aliases: _modelAliases, ...metadataWithoutGeneratedAliases } = responseMetadata;
+      response.metadata = metadataWithoutGeneratedAliases;
+    }
   }
   return response;
 }
@@ -198,8 +211,16 @@ interface TreePrediction {
   featureValues: number[];
 }
 
-function evaluateTree(tree: JsonRecord, document: JsonRecord, fieldMap: JsonRecord, preprocessors: unknown[]): TreePrediction {
-  const featureNames = Array.isArray(tree.feature_names) ? tree.feature_names.filter((name): name is string => typeof name === "string") : [];
+function evaluateTree(
+  tree: JsonRecord,
+  document: JsonRecord,
+  fieldMap: JsonRecord,
+  preprocessors: unknown[],
+  ensembleFeatureNames: string[] = [],
+): TreePrediction {
+  const featureNames = Array.isArray(tree.feature_names)
+    ? tree.feature_names.filter((name): name is string => typeof name === "string")
+    : ensembleFeatureNames;
   const values = new Map<string, unknown>();
   for (const name of featureNames) {
     const mapped = typeof fieldMap[name] === "string" ? fieldMap[name] as string : name;
@@ -302,7 +323,9 @@ export function inferMlTrainedModel(
         const treeContainer = asRecord(rawTree);
         const tree = asRecord(treeContainer?.tree) ?? treeContainer;
         if (!tree) throw badRequest("trained model ensemble entries must contain a tree definition");
-        return evaluateTree(tree, document, fieldMap, preprocessors);
+        const featureNames = Array.isArray(modelDefinition.feature_names)
+          ? modelDefinition.feature_names.filter((name): name is string => typeof name === "string") : [];
+        return evaluateTree(tree, document, fieldMap, preprocessors, featureNames);
       });
       featureValues = predictions[0]?.featureValues ?? [];
       const aggregate = asRecord(modelDefinition.aggregate_output) ?? {};
@@ -353,7 +376,8 @@ export function inferMlTrainedModel(
       const predictionFieldType = String(taskConfig.prediction_field_type ?? (className === undefined ? "number" : "string"));
       predictedValue = className ?? prediction;
       if (predictionFieldType === "number") predictedValue = prediction;
-      else if (predictionFieldType === "boolean") predictedValue = prediction === 1 || prediction === classIndex && classIndex === 1;
+      else if (predictionFieldType === "string") predictedValue = className ?? String(prediction);
+      else if (predictionFieldType === "boolean") predictedValue = classIndex === 1;
       result.prediction_probability = classProbabilities?.get(classIndex) ?? 1;
       const topCount = Math.max(0, Math.floor(Number(taskConfig.num_top_classes ?? 0)));
       if (topCount > 0) {

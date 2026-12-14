@@ -5,22 +5,33 @@ import { resolve } from "node:path";
 import { createSecureContext } from "node:tls";
 import { ClusterMembership, type ClusterNodeInfo } from "../core/cluster.js";
 import { assignmentsFromPlan, planShardAllocations, type ShardCopyAllocation, type ShardAllocationPlan } from "../core/allocation.js";
-import { remoteClusterInfo } from "../core/remote-clusters.js";
+import { configuredRemoteClusters, remoteClusterInfo } from "../core/remote-clusters.js";
 import { RemoteClusterConnections } from "../core/remote-cluster-connections.js";
+import { CcrFollowerService } from "../core/ccr-follower.js";
+import { ccrRetentionLeaseId } from "../core/ccr-retention-transport.js";
 import { analyzedTokens } from "../core/analysis.js";
-import { matchesQuery } from "../core/query.js";
+import { compareSearchSortValues, matchesQuery } from "../core/query.js";
 import { GROK_PATTERNS, matchGrokPattern } from "../core/grok.js";
 import { ApiError, badRequest, conflict, notFound } from "../core/errors.js";
-import { ElasticsearchEngine, type AliasAction, type DataStreamModifyAction, type IndexTransform, type LocalShardCopy } from "../core/engine.js";
+import { ElasticsearchEngine, type AliasAction, type DataStreamModifyAction, type DocumentResult, type IndexTransform, type LocalShardCopy, type QueryDocumentSnapshot, type ShardRecoveryDescriptor, type ShardRecoveryPage, type WriteOptions } from "../core/engine.js";
+import { primaryShardCount, shardsForRouting } from "../core/routing.js";
 import { combineRankEvaluationScores, evaluateRankMetric, type RankEvaluationMetricName, type RankEvaluationRating } from "../core/rank-eval.js";
 import { compileSqlQuery, parseSqlQuery, type SqlPlan, type SqlProjection } from "../core/sql.js";
 import { executeEsql, type EsqlResult, validateEsqlQuerySyntax } from "../core/esql.js";
 import { executeEql, type EqlSearchOptions, type EqlSearchResult, validateEqlQuery } from "../core/eql.js";
 import { SnapshotRepositoryService } from "../core/snapshots.js";
 import { nextSlmExecution } from "../core/slm.js";
-import { ilmDurationMilliseconds } from "../core/ilm.js";
+import { captureNodeHotThreads, type NodeHotThreadsOptions } from "../core/hot-threads.js";
+import { formatIlmDuration, ilmDurationMilliseconds } from "../core/ilm.js";
+import {
+  dataStreamLifecycleResponse,
+  dataStreamRolloverConditionsForExplain,
+  globalRetentionResponse,
+  parseDataStreamRolloverConditions,
+} from "../core/data-stream-lifecycle.js";
+import { normalizeDownsampleConfiguration } from "../core/downsampling.js";
 import { createWatcherRecord, nextWatcherExecution } from "../core/watcher.js";
-import { executeWatcher, matchesWatcherQuery, watcherQueryRecord, watcherRecordResponse } from "../core/watcher-runtime.js";
+import { executeWatcher, matchesWatcherQuery, redactWatcherSecrets, watcherQueryRecord, watcherRecordResponse } from "../core/watcher-runtime.js";
 import { structureFieldValues, structureMessages, structureRecords, structureText, type TextStructureFormat, type TextStructureOptions } from "../core/text-structure.js";
 import { SNAPSHOT_FEATURE_STATES } from "../core/feature-states.js";
 import { isValidSecurityApplicationName, isValidSecurityApplicationPrivilegeName, normalizeSecurityApplicationPrivilege, normalizeSecurityRole } from "../core/security.js";
@@ -34,8 +45,10 @@ import {
 } from "../core/ml-anomaly.js";
 import { searchSecurityRecords, type SecurityQueryRecord } from "../core/security-query.js";
 import { loadTlsMaterial, tlsCertificateInfo, type TlsCertificateInfo } from "./tls.js";
+import { readSecureSettingsKeystore } from "../core/secure-settings.js";
 import { dispatchPrometheusRequest } from "./prometheus.js";
 import { dispatchInferenceRequest } from "./inference.js";
+import { dispatchMvtRequest } from "./mvt.js";
 import { BUILT_IN_SERVICE_ACCOUNTS } from "../core/security-service-accounts.js";
 import { mlTrainedModelResponse } from "../core/ml-trained-model.js";
 import type { TermVectorOptions } from "../core/termvectors.js";
@@ -69,6 +82,7 @@ import type {
 
 export interface ElasticsearchServerOptions {
   dataPath?: string;
+  configPath?: string;
   inferenceEncryptionKey?: string;
   host?: string;
   port?: number;
@@ -88,6 +102,7 @@ export interface ElasticsearchServerOptions {
   maxRequestBytes?: number;
   securityEnabled?: boolean;
   elasticPassword?: string;
+  secureSettingsPassword?: string;
   httpTls?: boolean;
   httpTlsCertificate?: string;
   httpTlsPrivateKey?: string;
@@ -205,6 +220,8 @@ interface ReindexProgress {
   version_conflicts: number;
   failures: Array<Record<string, unknown>>;
   cancelled?: string;
+  slice_id?: number;
+  slices?: Array<Record<string, unknown>>;
 }
 
 interface ReindexTaskContext {
@@ -220,11 +237,46 @@ interface ReindexTaskContext {
   running: boolean;
   cancelled: boolean;
   progress: ReindexProgress;
+  throttleWaiters: Set<() => void>;
   result?: Record<string, unknown>;
   error?: { type: string; reason: string };
   completion: Promise<void>;
   complete: () => void;
   expiresAt: number;
+  retainResult: boolean;
+  resultPersisted: boolean;
+}
+
+interface ByQueryTaskContext {
+  id: string;
+  taskId: string;
+  operation: "update" | "delete";
+  indexPattern: string;
+  description: string;
+  documents: QueryDocumentSnapshot[];
+  partial: Record<string, unknown>;
+  script?: { source: string; params: Record<string, unknown> };
+  pipeline?: string;
+  parentTaskId?: string;
+  parent?: ByQueryTaskContext;
+  sliceId?: number;
+  children?: ByQueryTaskContext[];
+  conflicts: "abort" | "proceed";
+  maxDocs: number;
+  scrollSize: number;
+  startTime: number;
+  running: boolean;
+  cancelled: boolean;
+  processed: number;
+  progress: ReindexProgress;
+  throttleWaiters: Set<() => void>;
+  result?: Record<string, unknown>;
+  error?: { type: string; reason: string };
+  completion: Promise<void>;
+  complete: () => void;
+  expiresAt: number;
+  retainResult: boolean;
+  resultPersisted: boolean;
 }
 
 interface KnnEvalTaskContext {
@@ -248,27 +300,68 @@ interface TaskSnapshot {
   completion?: Promise<void>;
   isRunning: () => boolean;
   cancel?: () => boolean;
+  status?: () => ReindexProgress;
+  response?: () => Record<string, unknown> | undefined;
+  error?: () => { type: string; reason: string } | undefined;
+  persistentResult?: boolean;
+  parentTaskId?: string;
 }
 
 interface RequestContext {
   engine: ElasticsearchEngine;
   cluster: ClusterMembership;
+  configPath: string;
+  interNodeTlsEnabled: boolean;
+  secureSettings: Map<string, Buffer>;
   remoteClusters: RemoteClusterConnections;
+  ccrFollowers: CcrFollowerService;
   securityEnabled: boolean;
   tlsCertificates: TlsCertificateInfo[];
   maxRequestBytes: number;
   httpConnections: { currentOpen: number; totalOpened: number };
+  nodeUsage: { since: number; restActions: Map<string, number> };
   allocationSyncKey?: string;
   allocationSyncPromise?: Promise<void>;
+  localShardSyncKey?: string;
+  localShardSyncPromise?: Promise<void>;
+  shardRecoveries: Map<string, ShardRecoveryStatus>;
   sqlCursors: Map<string, SqlCursorContext>;
   sqlAsyncSearches: Map<string, SqlAsyncContext>;
   esqlAsyncQueries: Map<string, EsqlAsyncContext>;
   eqlAsyncSearches: Map<string, EqlAsyncContext>;
   knnEvalTasks: Map<string, KnnEvalTaskContext>;
   reindexTasks: Map<string, ReindexTaskContext>;
+  byQueryTasks: Map<string, ByQueryTaskContext>;
   migrationReindexStatuses: Map<string, Record<string, unknown>>;
   enrichTasks: Map<string, EnrichTaskContext>;
   snapshots: SnapshotRepositoryService;
+}
+
+interface ShardRecoveryNode {
+  id: string;
+  name: string;
+  host: string;
+  transportAddress: string;
+}
+
+interface ShardRecoveryStatus {
+  index: string;
+  shard: number;
+  copy: number;
+  recoveryId: string;
+  type: "PEER" | "LOCAL_SHARDS";
+  stage: "INIT" | "INDEX" | "TRANSLOG" | "FINALIZE" | "DONE" | "FAILURE";
+  primary: boolean;
+  startTimeInMillis: number;
+  stopTimeInMillis?: number;
+  source: ShardRecoveryNode;
+  target: ShardRecoveryNode;
+  totalBytes: number;
+  recoveredBytes: number;
+  totalDocuments: number;
+  recoveredDocuments: number;
+  translogOperations: number;
+  failureReason?: string;
 }
 
 const ELASTICSEARCH_VERSION_INFO = Object.freeze({
@@ -316,6 +409,29 @@ function queryBooleanParameter(url: URL, name: string, defaultValue: boolean): b
   if (value === "true") return true;
   if (value === "false") return false;
   throw badRequest(`[${name}] must be a boolean`);
+}
+
+function resolvePainlessUpdateScript(
+  engine: ElasticsearchEngine,
+  value: unknown,
+): { source: string; params: Record<string, unknown> } {
+  if (typeof value === "string") return { source: value, params: {} };
+  const script = asObject(value);
+  if (!script) throw badRequest("update script must be a string or an object");
+  const lang = script.lang ?? "painless";
+  if (lang !== "painless") throw badRequest(`script language [${String(lang)}] is not available for document updates`);
+  const params = script.params === undefined ? {} : asObject(script.params);
+  if (!params) throw badRequest("update script [params] must be an object");
+  let source: unknown = script.source;
+  if (source === undefined && script.id !== undefined) {
+    if (typeof script.id !== "string" || script.id.length === 0) throw badRequest("update script [id] must be a non-empty string");
+    const stored = engine.getStoredScriptDefinition(script.id);
+    if (!stored) throw notFound("resource_not_found_exception", `stored script [${script.id}] not found`);
+    if (stored.lang !== "painless") throw badRequest(`stored script [${script.id}] is not a Painless script`);
+    source = stored.source;
+  }
+  if (typeof source !== "string" || source.length === 0) throw badRequest("update script requires [source] or [id]");
+  return { source, params };
 }
 
 function textStructureOptions(url: URL): TextStructureOptions {
@@ -496,6 +612,82 @@ function resolveClusterResponse(context: RequestContext, expression: string | un
   return result;
 }
 
+function resolveFieldUsageIndexNames(context: RequestContext, expression: string, url: URL): string[] {
+  const allowNoIndices = queryBooleanParameter(url, "allow_no_indices", true);
+  const ignoreUnavailable = queryBooleanParameter(url, "ignore_unavailable", false);
+  const expandWildcards = (url.searchParams.get("expand_wildcards") ?? "open").split(",").map((value) => value.trim()).filter(Boolean);
+  const allowedWildcards = new Set(["all", "open", "closed", "hidden", "none"]);
+  if (expandWildcards.length === 0 || expandWildcards.some((value) => !allowedWildcards.has(value))
+    || expandWildcards.includes("all") && expandWildcards.length > 1
+    || expandWildcards.includes("none") && expandWildcards.length > 1
+    || expandWildcards.includes("hidden") && !expandWildcards.some((value) => ["all", "open", "closed"].includes(value))) {
+    throw badRequest("[expand_wildcards] must contain [all], [open], [closed], [hidden], or [none]");
+  }
+  const expressions = expression.split(",").map((value) => value.trim()).filter(Boolean);
+  if (expressions.length === 0) throw badRequest("an index expression is required");
+  const targets = new Map<string, { indices: string[]; open: boolean; hidden: boolean }>();
+  for (const metadata of context.engine.listIndices()) {
+    const hidden = metadata.settings["index.hidden"] === true || metadata.settings["index.hidden"] === "true"
+      || metadata.settings.hidden === true || metadata.settings.hidden === "true";
+    targets.set(metadata.name, { indices: [metadata.name], open: metadata.state === "open", hidden });
+    for (const [alias, rawOptions] of Object.entries(metadata.aliases)) {
+      const options = asObject(rawOptions);
+      targets.set(alias, { indices: [metadata.name], open: metadata.state === "open", hidden: options?.is_hidden === true });
+    }
+  }
+  for (const stream of context.engine.getDataStreams()) {
+    targets.set(stream.name, { indices: [...stream.indices], open: true, hidden: stream.hidden });
+    for (const [alias, rawOptions] of Object.entries(stream.aliases ?? {})) {
+      const options = asObject(rawOptions);
+      targets.set(alias, { indices: [...stream.indices], open: true, hidden: options?.is_hidden === true });
+    }
+  }
+
+  const hasWildcard = (pattern: string): boolean => pattern === "_all" || pattern.includes("*") || pattern.includes("?");
+  const wildcardPattern = (pattern: string): string => pattern === "_all" ? "*" : pattern;
+  const includePatterns = expressions.filter((value) => !value.startsWith("-")).map(wildcardPattern);
+  const excludePatterns = expressions.filter((value) => value.startsWith("-")).map((value) => wildcardPattern(value.slice(1)));
+  const includes = includePatterns.length > 0 ? includePatterns : ["*"];
+  const expandAll = expandWildcards.includes("all");
+  const expandOpen = expandAll || expandWildcards.includes("open");
+  const expandClosed = expandAll || expandWildcards.includes("closed");
+  const expandHidden = expandAll || expandWildcards.includes("hidden");
+  const matching = (pattern: string): Array<[string, { indices: string[]; open: boolean; hidden: boolean }]> => {
+    const wildcard = hasWildcard(pattern);
+    if (wildcard && expandWildcards.includes("none")) {
+      throw badRequest("wildcard expressions are not accepted when [expand_wildcards] is [none]");
+    }
+    return [...targets.entries()].filter(([name, target]) => wildcardMatch(pattern, name)
+      && (!wildcard || !target.hidden || expandHidden)
+      && (target.open ? expandOpen || !wildcard : expandClosed || !wildcard));
+  };
+  const selected = new Set<string>();
+  for (const pattern of includes) {
+    const matches = matching(pattern);
+    if (hasWildcard(pattern) && matches.length === 0 && !allowNoIndices) {
+      throw notFound("index_not_found_exception", `wildcard expression [${pattern}] did not match any indices`);
+    }
+    if (!hasWildcard(pattern) && matches.length === 0) {
+      if (!ignoreUnavailable) throw notFound("index_not_found_exception", `no such index [${pattern}]`);
+      continue;
+    }
+    for (const [name, target] of matches) {
+      if (!target.open) {
+        if (ignoreUnavailable) continue;
+        throw new ApiError(400, "index_closed_exception", `index [${name}] is closed`);
+      }
+      for (const index of target.indices) selected.add(index);
+    }
+  }
+  for (const pattern of excludePatterns) {
+    for (const [, target] of matching(pattern)) for (const index of target.indices) selected.delete(index);
+  }
+  if (selected.size === 0 && !allowNoIndices) {
+    throw notFound("index_not_found_exception", `no indices matched [${expression}]`);
+  }
+  return [...selected].sort();
+}
+
 function settingsView(value: Record<string, unknown>): Record<string, unknown> {
   const flattened: Record<string, unknown> = {};
   const visit = (object: Record<string, unknown>, prefix = ""): void => {
@@ -520,6 +712,17 @@ function settingsView(value: Record<string, unknown>): Record<string, unknown> {
     if (segments.length > 0) current[segments.at(-1)!] = entry;
   }
   return { index };
+}
+
+function indexSettingValue(settings: Record<string, unknown>, name: string): unknown {
+  if (settings[name] !== undefined) return settings[name];
+  const path = name.startsWith("index.") ? name.slice(6) : name;
+  let current: unknown = settings;
+  for (const segment of path.split(".")) {
+    if (current === null || typeof current !== "object" || Array.isArray(current)) return undefined;
+    current = (current as Record<string, unknown>)[segment];
+  }
+  return current;
 }
 
 function sendJson(response: ServerResponse, statusCode: number, value: unknown): void {
@@ -587,7 +790,11 @@ function roleGrantsIndex(role: SecurityRoleDefinition, index: string, privilege:
       if (granted === "all") return true;
       if (privilege === "read") return granted === "read" || granted === "manage";
       if (privilege === "view_index_metadata") return granted === "read" || granted === "manage" || granted === "view_index_metadata";
-      if (privilege === "write") return granted === "write" || granted === "manage" || granted === "index" || granted === "create" || granted === "delete";
+      if (privilege === "write") return granted === "write" || granted === "manage";
+      if (privilege === "index") return granted === "index" || granted === "write" || granted === "manage";
+      if (privilege === "create") return granted === "create" || granted === "create_doc" || granted === "index" || granted === "write" || granted === "manage";
+      if (privilege === "delete") return granted === "delete" || granted === "write" || granted === "manage";
+      if (privilege === "update") return granted === "index" || granted === "write" || granted === "manage";
       if (privilege === "create_index") return granted === "create_index" || granted === "manage";
       if (privilege === "delete_index") return granted === "delete_index" || granted === "manage";
       return granted === privilege || granted === "manage";
@@ -935,7 +1142,7 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
   };
   const queryOperation = parts.find((part) => [
     "_search", "_msearch", "_count", "_async_search", "_update_by_query", "_delete_by_query", "_knn_search",
-    "_terms_enum", "_fleet_search", "_fleet_msearch", "_rank_eval",
+    "_terms_enum", "_fleet_search", "_fleet_msearch", "_rank_eval", "_mvt",
   ].includes(part));
   if (queryOperation && (Number(request.headers["content-length"] ?? 0) > 0 || request.headers["transfer-encoding"] !== undefined)) {
     const body = await readBody(request, context.maxRequestBytes);
@@ -966,6 +1173,111 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
       throw error;
     }
   };
+  const requireIndexSelector = (selector: string, privilege: string): void => {
+    const selectors = selector.split(",").map((entry) => entry.trim()).filter(Boolean);
+    for (const expression of selectors) {
+      const indices = matchingIndices(expression);
+      if (indices.length === 0) {
+        requireIndex(expression, privilege);
+        continue;
+      }
+      const streams = context.engine.getDataStreams(expression, { allowNoMatch: true });
+      for (const index of indices) {
+        const metadata = context.engine.getIndex(index);
+        const relatedStreams = streams.filter((stream) => stream.indices.includes(index)).map((stream) => stream.name);
+        const candidates = [index, expression, ...Object.keys(metadata.aliases), ...relatedStreams];
+        if (!candidates.some((candidate) => principalHasIndexPrivilege(principal, candidate, privilege))) {
+          requireIndex(index, privilege);
+        }
+      }
+    }
+  };
+  const requireAllIndexPrivileges = (privilege: string): void => {
+    const indices = context.engine.listIndices().map((index) => index.name);
+    if (indices.length === 0) {
+      requireCluster("monitor");
+      return;
+    }
+    const streams = context.engine.getDataStreams("*", { allowNoMatch: true });
+    for (const index of indices) {
+      const metadata = context.engine.getIndex(index);
+      const relatedStreams = streams.filter((stream) => stream.indices.includes(index)).map((stream) => stream.name);
+      const candidates = [index, ...Object.keys(metadata.aliases), ...relatedStreams];
+      if (!candidates.some((candidate) => principalHasIndexPrivilege(principal, candidate, privilege))) {
+        requireIndex(index, privilege);
+      }
+    }
+  };
+  if (first && second === "_field_usage_stats" && method === "GET") {
+    requireIndexSelector(first, "manage");
+    return;
+  }
+  if (first === "_dangling"
+    && (method === "GET" && parts.length === 1
+      || ["POST", "DELETE"].includes(method) && parts.length === 2)) {
+    requireCluster("manage");
+    return;
+  }
+  const authorizeBulkBody = async (defaultIndex: string | undefined): Promise<void> => {
+    const lines = (await readBody(request, context.maxRequestBytes)).toString("utf8").split("\n").filter((line) => line.length > 0);
+    for (let position = 0; position < lines.length;) {
+      let action: string | undefined;
+      let metadata: Record<string, unknown> | undefined;
+      try {
+        const actionLine = asObject(JSON.parse(lines[position++]!));
+        const [actionName, rawMetadata] = Object.entries(actionLine ?? {})[0] ?? [];
+        action = actionName;
+        metadata = asObject(rawMetadata) ?? {};
+      } catch {
+        continue;
+      }
+      const target = metadata?._index === undefined ? defaultIndex : String(metadata._index);
+      if (target) {
+        const privilege = action === "create" ? "create"
+          : action === "delete" ? "delete"
+            : action === "update" ? "update" : "index";
+        requireIndexSelector(target, privilege);
+      }
+      if (action !== "delete" && position < lines.length) position += 1;
+    }
+  };
+  const authorizeMgetBody = async (defaultIndex: string | undefined): Promise<void> => {
+    let body: Record<string, unknown> | undefined;
+    try { body = asObject(await readJson(request, context.maxRequestBytes)); } catch { return; }
+    const documents = Array.isArray(body?.docs) ? body.docs : undefined;
+    if (documents) {
+      for (const rawDocument of documents) {
+        const document = asObject(rawDocument);
+        const target = document?._index === undefined ? defaultIndex : String(document._index);
+        if (target) requireIndexSelector(target, "read");
+        else requireAllIndexPrivileges("read");
+      }
+      return;
+    }
+    if (defaultIndex) requireIndexSelector(defaultIndex, "read");
+    else requireAllIndexPrivileges("read");
+  };
+  const authorizeMsearchBody = async (defaultIndex: string | undefined): Promise<void> => {
+    const lines = (await readBody(request, context.maxRequestBytes)).toString("utf8").split("\n").filter((line) => line.trim().length > 0);
+    let hadTarget = false;
+    for (let position = 0; position < lines.length; position += 2) {
+      try {
+        const header = asObject(JSON.parse(lines[position]!)) ?? {};
+        const targetValue = header.index ?? header._index ?? defaultIndex;
+        if (targetValue === undefined) {
+          requireAllIndexPrivileges("read");
+          continue;
+        }
+        hadTarget = true;
+        const target = typeof targetValue === "string" ? targetValue
+          : Array.isArray(targetValue) ? targetValue.map(String).join(",") : String(targetValue);
+        requireIndexSelector(target, "read");
+      } catch (error) {
+        if (error instanceof ApiError && error.statusCode === 403) throw error;
+      }
+    }
+    if (!hadTarget && defaultIndex !== undefined) requireIndexSelector(defaultIndex, "read");
+  };
   const authorizeFleetMultiSearch = async (defaultIndex: string | undefined): Promise<void> => {
     const lines = (await readBody(request, context.maxRequestBytes)).toString("utf8").split("\n").filter((line) => line.length > 0);
     for (let line = 0; line < lines.length; line += 2) {
@@ -991,8 +1303,54 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
     return;
   }
 
+  if (first === "_bulk" || second === "_bulk") {
+    await authorizeBulkBody(first === "_bulk" ? undefined : first);
+    return;
+  }
+  if (first === "_mget" || second === "_mget") {
+    await authorizeMgetBody(first === "_mget" ? undefined : first);
+    return;
+  }
+  if (first === "_msearch" || second === "_msearch") {
+    await authorizeMsearchBody(first === "_msearch" ? undefined : first);
+    return;
+  }
+
+  if (first === "_ccr") {
+    if (second === "stats" && method === "GET") requireCluster("monitor");
+    else requireCluster("manage_ccr");
+    return;
+  }
+
+  if (first === "_data_stream" && second === "_migrate" && third && parts.length === 3 && method === "POST") {
+    requireIndex(third, "manage");
+    return;
+  }
+  if (first === "_data_stream" && second === "_promote" && third && parts.length === 3 && method === "POST") {
+    requireIndexSelector(third, "manage_follow_index");
+    return;
+  }
+
+  if (first && second === "_ccr") {
+    if (third === "info" || third === "stats") {
+      requireCluster("monitor");
+    } else if (third === "forget_follower") {
+      requireIndex(first, "manage_leader_index");
+    } else {
+      requireCluster("manage_ccr");
+      requireIndex(first, "manage_follow_index");
+    }
+    return;
+  }
+
   if (first === "_inference") {
     requireCluster(method === "GET" || method === "POST" ? "monitor_inference" : "manage_inference");
+    return;
+  }
+
+  if (first === "_ingest" && ((second === "geoip" && third === "stats" && method === "GET")
+    || ((second === "geoip" || second === "ip_location") && third === "database"))) {
+    requireCluster(second === "geoip" && third === "stats" ? "monitor" : "manage");
     return;
   }
 
@@ -1145,10 +1503,12 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
       if (requestedUser !== principal.username) throw securityException("users can only check their own privileges", 403);
       return;
     }
-    if (second === "user" && third && parts[3] === "_password" && third === principal.username) return;
+    if (second === "user" && third && parts[3] === "_password" && third === principal.username
+      && principal.authenticationType === "realm") return;
     if (second === "user" && third === "_password" && parts.length === 3 && (method === "POST" || method === "PUT")) {
       const body = asObject(await readJson(request, context.maxRequestBytes));
-      if (typeof body?.username !== "string" || body.username === principal.username) return;
+      if ((typeof body?.username !== "string" || body.username === principal.username)
+        && principal.authenticationType === "realm") return;
     }
     if (second === "api_key") {
       if (method === "POST" && third === "grant" && parts.length === 3) {
@@ -1175,6 +1535,9 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
       const canManageAnyApiKey = principalHasClusterPrivilege(principal, "manage_security")
         || principalHasClusterPrivilege(principal, "manage_api_key");
       if ((method === "POST" || method === "PUT") && parts.length === 2) {
+        if (principal.authenticationType === "api_key") {
+          throw securityException("API key credentials cannot create API keys", 403);
+        }
         if (!principalHasClusterPrivilege(principal, "manage_own_api_key") && !canManageAnyApiKey) requireCluster("manage_own_api_key");
         return;
       }
@@ -1200,6 +1563,11 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
   }
 
   if (first === "_ssl" && second === "certificates" && parts.length === 2 && method === "GET") {
+    requireCluster("monitor");
+    return;
+  }
+
+  if (first === "_nodes" && third === "_repositories_metering") {
     requireCluster("monitor");
     return;
   }
@@ -1237,9 +1605,10 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
       && (method === "GET" || method === "POST" && parts.length <= 5);
     const readsMlDataFrame = second === "data_frame" && (method === "GET" || third === "_evaluate"
       || parts.includes("_preview") || parts.includes("_explain"));
+    const readsMlTrainedModelInference = second === "trained_models" && parts[3] === "_infer" && method === "POST";
     requireCluster(previewsMlDatafeed || managesMlFilters
       ? "manage_ml"
-      : readsMlCalendars || readsMlResults || readsMlSnapshots || readsMlDataFrame || method === "GET" || method === "HEAD" ? "monitor_ml" : "manage_ml");
+      : readsMlCalendars || readsMlResults || readsMlSnapshots || readsMlDataFrame || readsMlTrainedModelInference || method === "GET" || method === "HEAD" ? "monitor_ml" : "manage_ml");
     if (previewsMlDatafeed || method === "PUT" && ((second === "datafeeds" && third) || (second === "anomaly_detectors" && third))) {
       const requestConfig = asObject(await readJson(request, context.maxRequestBytes)) ?? {};
       const existingDatafeedId = previewsMlDatafeed && parts.length === 4 ? third : undefined;
@@ -1536,6 +1905,11 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
     return;
   }
 
+  if (first === "_lifecycle") {
+    requireCluster("monitor");
+    return;
+  }
+
   if (first === "_slm") {
     requireCluster(second === "status" && method === "GET" ? "read_slm" : "manage_slm");
     return;
@@ -1571,18 +1945,16 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
     return;
   }
 
+  if (second === "_lifecycle") {
+    requireIndex(first!, "view_index_metadata");
+    return;
+  }
+
   if (!first || first.startsWith("_")) {
     const readOnly = method === "GET" || method === "HEAD";
-    if (["_search", "_msearch", "_count", "_mget", "_field_caps", "_terms_enum"].includes(first ?? "")) {
-      const indices = context.engine.listIndices().map((index) => index.name);
-      if (indices.length === 0 || !indices.every((index) => principalHasIndexPrivilege(principal, index, "read"))) {
-        requireCluster(readOnly ? "monitor" : "manage");
-      }
-      return;
-    }
-    if (first === "_bulk") {
-      const indices = context.engine.listIndices().map((index) => index.name);
-      if (indices.length === 0 || !indices.every((index) => principalHasIndexPrivilege(principal, index, "write"))) requireCluster("manage");
+    if (["_search", "_count", "_field_caps", "_terms_enum"].includes(first ?? "")) {
+      if (readOnly || method === "POST") requireAllIndexPrivileges("read");
+      else requireCluster("manage");
       return;
     }
     requireCluster(readOnly ? "monitor" : "manage");
@@ -1590,7 +1962,7 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
   }
 
   const operation = parts.find((part) => part.startsWith("_"));
-  const readOperations = new Set(["_search", "_msearch", "_count", "_mget", "_field_caps", "_terms_enum", "_termvectors", "_explain", "_validate", "_pit", "_async_search", "_eql", "_knn_search", "_knn_eval", "_rank_eval"]);
+  const readOperations = new Set(["_search", "_msearch", "_count", "_mget", "_field_caps", "_terms_enum", "_termvectors", "_explain", "_validate", "_pit", "_async_search", "_eql", "_knn_search", "_knn_eval", "_rank_eval", "_mvt"]);
   const writeOperations = new Set(["_doc", "_create", "_update", "_bulk", "_update_by_query", "_delete_by_query"]);
   let privilege: string;
   if (!operation) {
@@ -1600,7 +1972,13 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
   } else if (readOperations.has(operation) || ((operation === "_doc" || operation === "_source") && (method === "GET" || method === "HEAD"))) {
     privilege = "read";
   } else if (writeOperations.has(operation)) {
-    privilege = method === "GET" || method === "HEAD" ? "read" : "write";
+    privilege = method === "GET" || method === "HEAD" ? "read"
+      : operation === "_create" || operation === "_doc"
+          && (url.searchParams.get("op_type") === "create" || method === "POST" && third === undefined) ? "create"
+        : operation === "_doc" && method === "DELETE" ? "delete"
+        : operation === "_delete_by_query" ? "delete"
+          : operation === "_update" || operation === "_update_by_query" ? "update"
+            : "index";
   } else if (method === "GET" || method === "HEAD") {
     privilege = "view_index_metadata";
   } else {
@@ -1673,6 +2051,317 @@ function requestNode(
     }, callback);
   }
   return httpRequest(options, callback);
+}
+
+function hotThreadsDuration(value: string | null, fallback: number, name: string): number {
+  if (value === null) return fallback;
+  if (value === "-1") return -1;
+  if (value === "0") return 0;
+  const match = /^(\d+(?:\.\d+)?)(ms|s|m|h|d|w)$/.exec(value);
+  if (!match) throw badRequest(`hot threads [${name}] duration [${value}] is invalid`);
+  const unit = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 }[match[2] as "ms" | "s" | "m" | "h" | "d" | "w"];
+  const milliseconds = Number(match[1]) * unit;
+  if (!Number.isFinite(milliseconds) || milliseconds < 0) throw badRequest(`hot threads [${name}] duration [${value}] is invalid`);
+  return milliseconds;
+}
+
+function hotThreadsCount(value: string | null, fallback: number, name: string): number {
+  if (value === null) return fallback;
+  if (!/^\d+$/.test(value)) throw badRequest(`hot threads [${name}] must be a positive integer`);
+  const count = Number(value);
+  if (!Number.isSafeInteger(count) || count < 1) throw badRequest(`hot threads [${name}] must be a positive integer`);
+  return count;
+}
+
+function hotThreadsOptions(url: URL): { options: NodeHotThreadsOptions; timeoutMilliseconds: number } {
+  const type = url.searchParams.get("type") ?? "cpu";
+  const supportedTypes = new Set(["cpu", "wait", "block", "gpu", "mem"]);
+  if (!supportedTypes.has(type)) throw badRequest(`hot threads [type] must be one of [cpu, wait, block, gpu, mem]`);
+  if (type !== "cpu" && type !== "mem") throw badRequest(`hot threads [type=${type}] is unavailable for Node.js profiling`);
+
+  const sort = url.searchParams.get("sort") ?? "total";
+  if (sort !== "total" && sort !== "cpu") throw badRequest(`hot threads [sort] must be [total] or [cpu]`);
+  const ignoreIdleValue = url.searchParams.get("ignore_idle_threads");
+  if (ignoreIdleValue !== null && ignoreIdleValue !== "true" && ignoreIdleValue !== "false") {
+    throw badRequest(`hot threads [ignore_idle_threads] must be a boolean`);
+  }
+  const intervalMilliseconds = Math.max(0, hotThreadsDuration(url.searchParams.get("interval"), 500, "interval"));
+  const snapshots = hotThreadsCount(url.searchParams.get("snapshots"), 10, "snapshots");
+  const threads = hotThreadsCount(url.searchParams.get("threads"), 3, "threads");
+  const sampleDurationMilliseconds = intervalMilliseconds + Math.max(0, snapshots - 1) * 10;
+  if (!Number.isSafeInteger(sampleDurationMilliseconds) || sampleDurationMilliseconds > 2_147_483_647) {
+    throw badRequest("hot threads sampling duration exceeds the Node.js timer limit");
+  }
+  const timeoutMilliseconds = hotThreadsDuration(url.searchParams.get("timeout"), 30_000, "timeout");
+  if (timeoutMilliseconds === 0 && sampleDurationMilliseconds > 0
+    || timeoutMilliseconds > 0 && sampleDurationMilliseconds > timeoutMilliseconds) {
+    throw new ApiError(408, "timeout_exception", `hot threads sampling exceeded [${timeoutMilliseconds}ms] timeout`);
+  }
+  return {
+    options: {
+      type,
+      intervalMilliseconds,
+      sampleDurationMilliseconds,
+      snapshots,
+      threads,
+      sort,
+      ignoreIdleThreads: ignoreIdleValue !== "false",
+    },
+    timeoutMilliseconds,
+  };
+}
+
+function requestNodeHotThreads(
+  node: ClusterNodeInfo,
+  path: string,
+  internalToken: string | undefined,
+  timeoutMilliseconds: number,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+    const upstream = requestNode(node, {
+      host: node.httpHost,
+      port: node.httpPort,
+      method: "GET",
+      path,
+      headers: {
+        [FORWARDED_HEADER]: "1",
+        ...(internalToken ? { [INTERNAL_AUTH_HEADER]: internalToken } : {}),
+      },
+      timeout: timeoutMilliseconds < 0 ? 0 : timeoutMilliseconds,
+    }, (upstreamResponse) => {
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      upstreamResponse.on("data", (chunk: Buffer | string) => {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        bytes += buffer.length;
+        if (bytes > 4 * 1024 * 1024) {
+          fail(new Error("hot threads response exceeded 4 MiB"));
+          upstreamResponse.destroy();
+          return;
+        }
+        chunks.push(buffer);
+      });
+      upstreamResponse.on("end", () => {
+        if (settled) return;
+        const body = Buffer.concat(chunks).toString("utf8");
+        if ((upstreamResponse.statusCode ?? 500) >= 400) {
+          fail(new Error(body || `remote hot threads request returned ${upstreamResponse.statusCode}`));
+          return;
+        }
+        settled = true;
+        resolve(body);
+      });
+      upstreamResponse.on("aborted", () => fail(new Error("remote hot threads response was interrupted")));
+      upstreamResponse.on("error", fail);
+    });
+    upstream.on("timeout", () => upstream.destroy(new Error("remote hot threads request timed out")));
+    upstream.on("error", fail);
+    upstream.end();
+  });
+}
+
+class NodeRequestError extends Error {
+  constructor(message: string, readonly statusCode: number) {
+    super(message);
+    this.name = "NodeRequestError";
+  }
+}
+
+function requestNodeJson(
+  node: ClusterNodeInfo,
+  path: string,
+  internalToken: string | undefined,
+  timeoutMilliseconds: number,
+  method: "GET" | "DELETE" | "POST" = "GET",
+  body?: unknown,
+  maxResponseBytes = 4 * 1024 * 1024,
+): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const encodedBody = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
+    let settled = false;
+    const fail = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+    const upstream = requestNode(node, {
+      host: node.httpHost,
+      port: node.httpPort,
+      method,
+      path,
+      headers: {
+        [FORWARDED_HEADER]: "1",
+        ...(internalToken ? { [INTERNAL_AUTH_HEADER]: internalToken } : {}),
+        ...(encodedBody ? {
+          "content-type": "application/json",
+          "content-length": String(encodedBody.length),
+        } : {}),
+      },
+      timeout: timeoutMilliseconds <= 0 ? 0 : timeoutMilliseconds,
+    }, (upstreamResponse) => {
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      upstreamResponse.on("data", (chunk: Buffer | string) => {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        bytes += buffer.length;
+        if (bytes > maxResponseBytes) {
+          fail(new Error(`remote node response exceeded ${maxResponseBytes} bytes`));
+          upstreamResponse.destroy();
+          return;
+        }
+        chunks.push(buffer);
+      });
+      upstreamResponse.on("end", () => {
+        if (settled) return;
+        const body = Buffer.concat(chunks).toString("utf8");
+        if ((upstreamResponse.statusCode ?? 500) >= 400) {
+          fail(new NodeRequestError(body || `remote node request returned ${upstreamResponse.statusCode}`, upstreamResponse.statusCode ?? 500));
+          return;
+        }
+        try {
+          const value = asObject(JSON.parse(body));
+          if (!value) throw new Error("remote node usage response must be an object");
+          settled = true;
+          resolve(value);
+        } catch (error) {
+          fail(error instanceof Error ? error : new Error(String(error)));
+        }
+      });
+      upstreamResponse.on("aborted", () => fail(new Error("remote node usage response was interrupted")));
+      upstreamResponse.on("error", fail);
+    });
+    upstream.on("timeout", () => upstream.destroy(new Error("remote node usage request timed out")));
+    upstream.on("error", fail);
+    upstream.end(encodedBody);
+  });
+}
+
+interface DanglingIndexApiRecord {
+  index_name: string;
+  index_uuid: string;
+  creation_date_millis: number;
+  node_ids: string[];
+}
+
+function danglingIndexApiRecord(metadata: IndexMetadata, nodeId: string): DanglingIndexApiRecord {
+  const creationDate = Date.parse(metadata.createdAt);
+  return {
+    index_name: metadata.name,
+    index_uuid: metadata.uuid ?? metadata.name,
+    creation_date_millis: Number.isFinite(creationDate) ? creationDate : 0,
+    node_ids: [nodeId],
+  };
+}
+
+async function collectDanglingIndexRecords(
+  context: RequestContext,
+  timeoutMilliseconds: number,
+  localOnly: boolean,
+  includeQuery: string,
+): Promise<DanglingIndexApiRecord[]> {
+  const nodes = localOnly
+    ? [context.cluster.localNode]
+    : [...context.cluster.nodes("*")];
+  if (!nodes.some((node) => node.id === context.cluster.localNode.id)) nodes.push(context.cluster.localNode);
+  const internalToken = context.securityEnabled ? context.engine.getSecurityInternalToken() : undefined;
+  let perNode: DanglingIndexApiRecord[][];
+  try {
+    perNode = await Promise.all(nodes.map(async (node): Promise<DanglingIndexApiRecord[]> => {
+      if (node.id === context.cluster.localNode.id) {
+        return (await context.engine.listDanglingIndexMetadata())
+          .map((metadata) => danglingIndexApiRecord(metadata, node.id));
+      }
+      const body = await requestNodeJson(node, `/_dangling?local=true${includeQuery}`, internalToken, timeoutMilliseconds);
+      const values = Array.isArray(body.dangling_indices) ? body.dangling_indices : [];
+      return values.flatMap((raw): DanglingIndexApiRecord[] => {
+        const value = asObject(raw);
+        if (!value || typeof value.index_name !== "string" || typeof value.index_uuid !== "string"
+          || typeof value.creation_date_millis !== "number" || !Number.isFinite(value.creation_date_millis)) return [];
+        return [{
+          index_name: value.index_name,
+          index_uuid: value.index_uuid,
+          creation_date_millis: value.creation_date_millis,
+          node_ids: [node.id],
+        }];
+      });
+    }));
+  } catch (error) {
+    throw new ApiError(503, "remote_transport_exception", error instanceof Error ? error.message : String(error));
+  }
+  const records = new Map<string, DanglingIndexApiRecord>();
+  for (const record of perNode.flat()) {
+    const existing = records.get(record.index_uuid);
+    if (existing) existing.node_ids = [...new Set([...existing.node_ids, ...record.node_ids])].sort();
+    else records.set(record.index_uuid, record);
+  }
+  return [...records.values()].sort((left, right) =>
+    left.index_name.localeCompare(right.index_name) || left.index_uuid.localeCompare(right.index_uuid));
+}
+
+function nodeUsageResponse(
+  context: RequestContext,
+  includeRestActions: boolean,
+  includeAggregations: boolean,
+): Record<string, unknown> {
+  return {
+    since: context.nodeUsage.since,
+    timestamp: Date.now(),
+    ...(includeRestActions ? { rest_actions: Object.fromEntries([...context.nodeUsage.restActions.entries()].sort(([left], [right]) => left.localeCompare(right))) } : {}),
+    ...(includeAggregations ? { aggregations: context.engine.getAggregationUsageStats() } : {}),
+  };
+}
+
+function nodesApiTimeoutMilliseconds(url: URL): number {
+  const value = url.searchParams.get("timeout");
+  if (value === null) return 30_000;
+  if (value === "-1") return -1;
+  if (value === "0") return 0;
+  const match = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)$/.exec(value);
+  if (!match) throw badRequest(`nodes API [timeout] value [${value}] is invalid`);
+  const unit = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 }[match[2] as "ms" | "s" | "m" | "h" | "d"];
+  const milliseconds = Number(match[1]) * unit;
+  if (!Number.isFinite(milliseconds) || milliseconds < 0 || milliseconds > 2_147_483_647) {
+    throw badRequest(`nodes API [timeout] value [${value}] is invalid`);
+  }
+  return milliseconds;
+}
+
+async function reloadSecureSettingsOnLocalNode(
+  context: RequestContext,
+  password: string,
+): Promise<Record<string, unknown>> {
+  const node = context.cluster.localNode;
+  try {
+    const keystore = await readSecureSettingsKeystore(context.configPath, password);
+    for (const value of context.secureSettings.values()) value.fill(0);
+    context.secureSettings.clear();
+    for (const [name, value] of keystore.settings) {
+      context.secureSettings.set(name, Buffer.from(value));
+      value.fill(0);
+    }
+    context.engine.reloadGeoIpSecureSettings(context.secureSettings);
+    return {
+      name: node.name,
+      secure_setting_names: [...context.secureSettings.keys()].sort(),
+      keystore_path: keystore.path,
+      keystore_digest: keystore.digest,
+      keystore_last_modified_time: keystore.lastModifiedTime,
+    };
+  } catch (error) {
+    return {
+      name: node.name,
+      reload_exception: {
+        type: "exception",
+        reason: error instanceof Error ? error.message : String(error),
+      },
+    };
+  }
 }
 
 function requestPrimaryDocumentWrite(
@@ -1751,6 +2440,7 @@ function isNodeLocalRequest(request: IncomingMessage): boolean {
   return pathname === "/_ssl/certificates"
     || pathname === "/_nodes/_local"
     || pathname.startsWith("/_nodes/_local/")
+    || (pathname.startsWith("/_dangling") && url.searchParams.get("local") === "true" && request.headers[FORWARDED_HEADER] === "1")
     || ((pathname === "/_cluster/state" || pathname.startsWith("/_cluster/state/")) && url.searchParams.get("local") === "true");
 }
 
@@ -2248,6 +2938,212 @@ function sameAllocationAssignment(left: ShardAllocationAssignment, right: ShardA
     && left.unassignedReason === right.unassignedReason;
 }
 
+function shardRecoveryKey(status: Pick<ShardRecoveryStatus, "index" | "shard" | "copy" | "target">): string {
+  return `${status.index}\u0000${status.shard}\u0000${status.copy}\u0000${status.target.id}`;
+}
+
+function recoveryNode(node: ClusterNodeInfo): ShardRecoveryNode {
+  return { id: node.id, name: node.name, host: node.host, transportAddress: node.transportAddress };
+}
+
+function saveShardRecoveryStatus(context: RequestContext, status: ShardRecoveryStatus): void {
+  context.shardRecoveries.set(shardRecoveryKey(status), status);
+}
+
+function setShardRecoveryStage(
+  context: RequestContext,
+  status: ShardRecoveryStatus,
+  stage: ShardRecoveryStatus["stage"],
+  update: Partial<ShardRecoveryStatus> = {},
+): ShardRecoveryStatus {
+  const next = { ...status, ...update, stage };
+  saveShardRecoveryStatus(context, next);
+  return next;
+}
+
+async function recoverShardCopy(
+  context: RequestContext,
+  assignment: ShardAllocationAssignment,
+  current: ShardAllocationAssignment[],
+  eligibleNodes: ClusterNodeInfo[],
+): Promise<void> {
+  if (assignment.state !== "STARTED" || !assignment.nodeId) return;
+  const targetNode = context.cluster.nodeById(assignment.nodeId);
+  if (!targetNode) throw new ApiError(503, "shard_recovery_exception", `target node [${assignment.nodeId}] is no longer available`);
+  const recoveryPageBytes = Math.max(1, Math.min(2 * 1024 * 1024, Math.floor((context.maxRequestBytes - 1024) * 0.7)));
+  const sourceNodes = current
+    .filter((candidate) => candidate.index === assignment.index
+      && candidate.shard === assignment.shard
+      && candidate.state === "STARTED"
+      && candidate.nodeId !== undefined
+      && candidate.nodeId !== assignment.nodeId)
+    .sort((left, right) => Number(right.primary) - Number(left.primary) || left.copy - right.copy)
+    .flatMap((candidate) => {
+      const node = context.cluster.nodeById(candidate.nodeId!);
+      return node && eligibleNodes.some((eligible) => eligible.id === node.id) ? [node] : [];
+    });
+  const uniqueSources = [...new Map(sourceNodes.map((node) => [node.id, node])).values()];
+  const sources: Array<{ node: ClusterNodeInfo; allowUnassigned: boolean }> = uniqueSources.map((node) => ({ node, allowUnassigned: false }));
+  if (!sources.some(({ node }) => node.id === context.cluster.localNode.id)) {
+    sources.push({ node: context.cluster.localNode, allowUnassigned: true });
+  }
+
+  const baseStatus: ShardRecoveryStatus = {
+    index: assignment.index,
+    shard: assignment.shard,
+    copy: assignment.copy,
+    recoveryId: randomUUID(),
+    type: sources.length === 1 && sources[0]!.allowUnassigned ? "LOCAL_SHARDS" : "PEER",
+    stage: "INIT",
+    primary: assignment.primary,
+    startTimeInMillis: Date.now(),
+    source: recoveryNode(sources[0]!.node),
+    target: recoveryNode(targetNode),
+    totalBytes: 0,
+    recoveredBytes: 0,
+    totalDocuments: 0,
+    recoveredDocuments: 0,
+    translogOperations: 0,
+  };
+  let lastError: unknown;
+  for (let sourcePosition = 0; sourcePosition < sources.length; sourcePosition += 1) {
+    const source = sources[sourcePosition]!;
+    let status = setShardRecoveryStage(context, {
+      ...baseStatus,
+      recoveryId: randomUUID(),
+      type: source.allowUnassigned ? "LOCAL_SHARDS" : "PEER",
+      source: recoveryNode(source.node),
+      totalBytes: 0,
+      recoveredBytes: 0,
+      totalDocuments: 0,
+      recoveredDocuments: 0,
+      translogOperations: 0,
+    }, "INIT");
+    let descriptor: ShardRecoveryDescriptor | undefined;
+    let targetStarted = false;
+    let targetCompleted = false;
+    const internalToken = context.engine.getSecurityInternalToken();
+    try {
+      if (source.node.id === targetNode.id) {
+        if (!source.allowUnassigned) throw new Error("source and target nodes are the same");
+        const initialized = await context.engine.initializeLocalShardCopy(assignment.index, assignment.shard);
+        setShardRecoveryStage(context, status, "DONE", {
+          totalBytes: initialized.totalBytes,
+          recoveredBytes: initialized.totalBytes,
+          totalDocuments: initialized.documentCount,
+          recoveredDocuments: initialized.documentCount,
+          stopTimeInMillis: Date.now(),
+        });
+        return;
+      }
+
+      const beginBody = {
+        index: assignment.index,
+        shard: assignment.shard,
+        targetNodeId: targetNode.id,
+        allowUnassignedSource: source.allowUnassigned,
+      };
+      const beginResult = source.node.id === context.cluster.localNode.id
+        ? await context.engine.beginShardRecovery(
+          assignment.index,
+          assignment.shard,
+          source.node.id,
+          targetNode.id,
+          source.allowUnassigned,
+        )
+        : await requestNodeJson(source.node, "/_internal/shard_recovery/source/begin", internalToken, 30_000, "POST", beginBody) as unknown as ShardRecoveryDescriptor;
+      descriptor = beginResult;
+      status = setShardRecoveryStage(context, status, "INDEX", {
+        recoveryId: descriptor.recoveryId,
+        type: descriptor.type,
+        totalBytes: descriptor.totalBytes,
+        totalDocuments: descriptor.documentCount,
+      });
+      if (targetNode.id === context.cluster.localNode.id) {
+        await context.engine.beginShardRecoveryTarget(descriptor);
+      } else {
+        await requestNodeJson(targetNode, "/_internal/shard_recovery/target/begin", internalToken, 30_000, "POST", descriptor);
+      }
+      targetStarted = true;
+
+      let offset = 0;
+      while (offset < descriptor.totalBytes) {
+        const pagePath = `/_internal/shard_recovery/source/${encodeURIComponent(descriptor.recoveryId)}/page?offset=${offset}&max_bytes=${recoveryPageBytes}`;
+        const page = source.node.id === context.cluster.localNode.id
+          ? context.engine.getShardRecoveryPage(descriptor.recoveryId, offset, recoveryPageBytes)
+          : await requestNodeJson(source.node, pagePath, internalToken, 30_000, "GET", undefined, 3 * 1024 * 1024) as unknown as ShardRecoveryPage;
+        if (typeof page.chunkBase64 !== "string" || page.offset !== offset || page.nextOffset <= offset
+          || page.nextOffset > descriptor.totalBytes || page.byteLength !== page.nextOffset - offset
+          || page.done !== (page.nextOffset === descriptor.totalBytes)) {
+          throw new Error("source returned an invalid shard recovery page");
+        }
+        const targetPagePath = `/_internal/shard_recovery/target/${encodeURIComponent(descriptor.recoveryId)}/page`;
+        const targetBody = { offset, chunkBase64: page.chunkBase64 };
+        if (targetNode.id === context.cluster.localNode.id) {
+          await context.engine.appendShardRecoveryPage(descriptor.recoveryId, offset, page.chunkBase64);
+        } else {
+          await requestNodeJson(targetNode, targetPagePath, internalToken, 30_000, "POST", targetBody);
+        }
+        offset = page.nextOffset;
+        status = setShardRecoveryStage(context, status, "INDEX", {
+          recoveredBytes: Math.min(descriptor.totalBytes, status.recoveredBytes + page.byteLength),
+        });
+      }
+      status = setShardRecoveryStage(context, status, "TRANSLOG");
+      status = setShardRecoveryStage(context, status, "FINALIZE");
+      const completePath = `/_internal/shard_recovery/target/${encodeURIComponent(descriptor.recoveryId)}/complete`;
+      const completion = targetNode.id === context.cluster.localNode.id
+        ? await context.engine.completeShardRecovery(descriptor.recoveryId)
+        : await requestNodeJson(targetNode, completePath, internalToken, 30_000, "POST") as unknown as {
+          recoveredDocuments: number;
+          recoveredBytes: number;
+          translogOperations: number;
+        };
+      targetCompleted = true;
+      status = setShardRecoveryStage(context, status, "DONE", {
+        recoveredBytes: Math.min(descriptor.totalBytes, completion.recoveredBytes),
+        recoveredDocuments: completion.recoveredDocuments,
+        translogOperations: completion.translogOperations,
+        stopTimeInMillis: Date.now(),
+      });
+      if (source.node.id === context.cluster.localNode.id) context.engine.abortShardRecovery(descriptor.recoveryId);
+      else void requestNodeJson(source.node, `/_internal/shard_recovery/source/${encodeURIComponent(descriptor.recoveryId)}`, internalToken, 5_000, "DELETE").catch(() => undefined);
+      return;
+    } catch (error) {
+      lastError = error;
+      if (descriptor) {
+        if (source.node.id === context.cluster.localNode.id) context.engine.abortShardRecovery(descriptor.recoveryId);
+        else void requestNodeJson(source.node, `/_internal/shard_recovery/source/${encodeURIComponent(descriptor.recoveryId)}`, internalToken, 5_000, "DELETE").catch(() => undefined);
+        if (targetStarted && !targetCompleted) {
+          if (targetNode.id === context.cluster.localNode.id) context.engine.abortShardRecovery(descriptor.recoveryId);
+          else void requestNodeJson(targetNode, `/_internal/shard_recovery/target/${encodeURIComponent(descriptor.recoveryId)}`, internalToken, 5_000, "DELETE").catch(() => undefined);
+        }
+      }
+      if (sourcePosition + 1 < sources.length) continue;
+      setShardRecoveryStage(context, status, "FAILURE", {
+        stopTimeInMillis: Date.now(),
+        failureReason: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  throw new ApiError(503, "shard_recovery_exception", lastError instanceof Error ? lastError.message : String(lastError ?? "shard recovery failed"));
+}
+
+async function recoverDesiredShardCopies(
+  context: RequestContext,
+  current: ShardAllocationAssignment[],
+  desired: ShardAllocationAssignment[],
+  eligibleNodes: ClusterNodeInfo[],
+): Promise<void> {
+  const currentByKey = new Map(current.map((assignment) => [allocationAssignmentKey(assignment), assignment]));
+  for (const assignment of desired) {
+    if (assignment.state !== "STARTED" || !assignment.nodeId) continue;
+    const previous = currentByKey.get(allocationAssignmentKey(assignment));
+    if (previous?.state === "STARTED" && previous.nodeId === assignment.nodeId) continue;
+    await recoverShardCopy(context, assignment, current, eligibleNodes);
+  }
+}
+
 async function reconcileClusterShardAllocations(context: RequestContext): Promise<void> {
   if (context.allocationSyncPromise) return context.allocationSyncPromise;
   const reconciliation = reconcileClusterShardAllocationsOnce(context);
@@ -2298,6 +3194,7 @@ async function reconcileClusterShardAllocationsOnce(context: RequestContext): Pr
     })
     || current.some((assignment) => !desiredByKey.has(allocationAssignmentKey(assignment)));
   if (assignmentsChanged || primaryTerms.length > 0) {
+    await recoverDesiredShardCopies(context, current, desired, nodes);
     await engine.updateShardAllocationAssignments(desired, primaryTerms);
   }
   context.allocationSyncKey = `${coordinatorId}:${engine.allocationGeneration}:${eligibleDataNodes(engine, cluster)
@@ -2574,6 +3471,24 @@ function localShardCopies(engine: ElasticsearchEngine, cluster: ClusterMembershi
   return copies;
 }
 
+async function reconcileLocalShardCopiesForRequest(context: RequestContext): Promise<void> {
+  const nodes = eligibleDataNodes(context.engine, context.cluster);
+  const syncKey = `${context.engine.allocationGeneration}:${nodes.map((node) => node.id).sort().join(",")}`;
+  if (context.localShardSyncKey === syncKey) return;
+  if (context.localShardSyncPromise) {
+    await context.localShardSyncPromise;
+    return reconcileLocalShardCopiesForRequest(context);
+  }
+  const reconciliation = context.engine.reconcileLocalShardCopies(localShardCopies(context.engine, context.cluster));
+  context.localShardSyncPromise = reconciliation;
+  try {
+    await reconciliation;
+    context.localShardSyncKey = syncKey;
+  } finally {
+    if (context.localShardSyncPromise === reconciliation) delete context.localShardSyncPromise;
+  }
+}
+
 function primaryNodeForDocumentWrite(
   context: RequestContext,
   indexName: string,
@@ -2621,6 +3536,53 @@ async function writeDocumentOnPrimary(
     context.maxRequestBytes,
     context.engine.getSecurityInternalToken(),
   );
+}
+
+async function ensureTaskResultsIndex(context: RequestContext): Promise<void> {
+  if (context.engine.hasWriteTarget(".tasks")) return;
+  try {
+    await context.engine.createIndex(".tasks", {
+      settings: {
+        "index.hidden": true,
+        "index.number_of_shards": 1,
+        "index.number_of_replicas": 0,
+      },
+      mappings: {
+        properties: {
+          completed: { type: "boolean" },
+          task: { enabled: false },
+          response: { enabled: false },
+          error: { enabled: false },
+        },
+      },
+    });
+  } catch (error) {
+    if (!context.engine.hasWriteTarget(".tasks")) throw error;
+  }
+}
+
+async function persistAsyncTaskResult(context: RequestContext, task: TaskSnapshot): Promise<void> {
+  const responseBody = task.response?.();
+  const errorBody = task.error?.();
+  const record = {
+    completed: true,
+    task: { ...taskInfo(task, Date.now(), true), cancellable: false },
+    ...(responseBody === undefined ? {} : { response: responseBody }),
+    ...(errorBody === undefined ? {} : { error: errorBody }),
+  };
+  await ensureTaskResultsIndex(context);
+  await writeDocumentOnPrimary(context, ".tasks", task.taskId, undefined, "PUT", "_doc", record);
+}
+
+function readPersistedAsyncTaskResult(context: RequestContext, taskId: string): Record<string, unknown> | undefined {
+  try {
+    const source = context.engine.getDocument(".tasks", taskId)._source;
+    if (source.completed !== true || !asObject(source.task)) return undefined;
+    return source;
+  } catch (error) {
+    if (error instanceof ApiError && error.statusCode === 404) return undefined;
+    throw error;
+  }
 }
 
 async function forwardDocumentWriteToPrimary(context: RequestContext, request: IncomingMessage, response: ServerResponse): Promise<boolean> {
@@ -2746,7 +3708,7 @@ async function flushAllocatedShardCopies(
     }
     throw error;
   }
-  await context.engine.reconcileLocalShardCopies(localShardCopies(context.engine, context.cluster));
+  await reconcileLocalShardCopiesForRequest(context);
   if (localOnly) return context.engine.flush(indexPattern, force, allowNoIndices);
   const nodes = eligibleDataNodes(context.engine, context.cluster);
   if (nodes.length === 0) return context.engine.flush(indexPattern, force, allowNoIndices);
@@ -2977,7 +3939,7 @@ function clusterStateResponse(
       cluster_uuid_committed: cluster.clusterUuid !== undefined,
       cluster_coordination: {
         term: cluster.term,
-        last_committed_config: cluster.voterIds,
+        last_committed_config: cluster.committedVoterIds,
         last_accepted_config: cluster.voterIds,
         voting_config_exclusions: cluster.votingConfigExclusions,
       },
@@ -3229,6 +4191,7 @@ function parseSearchRequest(body: unknown, url: URL): SearchRequest {
         query: url.searchParams.get("q") ?? "",
         default_operator: url.searchParams.get("default_operator") ?? "OR",
         ...(url.searchParams.has("df") ? { default_field: url.searchParams.get("df")! } : {}),
+        ...(url.searchParams.has("analyzer") ? { analyzer: url.searchParams.get("analyzer")! } : {}),
         ...(url.searchParams.has("analyze_wildcard") ? { analyze_wildcard: url.searchParams.get("analyze_wildcard") === "true" } : {}),
         ...(url.searchParams.has("lenient") ? { lenient: url.searchParams.get("lenient") === "true" } : {}),
       },
@@ -3247,6 +4210,11 @@ function parseSearchRequest(body: unknown, url: URL): SearchRequest {
   if (request.track_total_hits === undefined && url.searchParams.has("track_total_hits")) {
     const value = url.searchParams.get("track_total_hits");
     request.track_total_hits = value === "true" ? true : value === "false" ? false : Number(value);
+  }
+  if (url.searchParams.has("allow_partial_search_results")) {
+    const value = url.searchParams.get("allow_partial_search_results");
+    if (value !== "true" && value !== "false") throw badRequest("allow_partial_search_results must be true or false");
+    request.allow_partial_search_results = value === "true";
   }
   return request;
 }
@@ -3922,6 +4890,12 @@ function pruneReindexTasks(context: RequestContext, now = Date.now()): void {
   }
 }
 
+function pruneByQueryTasks(context: RequestContext, now = Date.now()): void {
+  for (const [id, task] of context.byQueryTasks) {
+    if (!task.running && task.expiresAt <= now) context.byQueryTasks.delete(id);
+  }
+}
+
 function pruneKnnEvalTasks(context: RequestContext, now = Date.now()): void {
   for (const [id, task] of context.knnEvalTasks) {
     if (task.expiresAt <= now) context.knnEvalTasks.delete(id);
@@ -3945,12 +4919,376 @@ function reindexTaskProgress(): ReindexProgress {
   };
 }
 
+function reindexRequestsPerSecond(url: URL): number {
+  const raw = url.searchParams.get("requests_per_second");
+  if (raw === null) return -1;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value !== -1 && value <= 0) {
+    throw badRequest("[requests_per_second] must be [-1] or a positive finite number");
+  }
+  return value;
+}
+
+function signalReindexTaskThrottleWaiters(task: ReindexTaskContext): void {
+  for (const wake of task.throttleWaiters) wake();
+}
+
+async function waitForReindexThrottle(
+  task: ReindexTaskContext,
+  batchStartedAt: number,
+  batchSize: number,
+): Promise<void> {
+  while (!task.cancelled) {
+    const requestsPerSecond = task.progress.requests_per_second;
+    if (requestsPerSecond === -1) break;
+    const targetDuration = batchSize * 1_000 / requestsPerSecond;
+    const remaining = targetDuration - (performance.now() - batchStartedAt);
+    if (remaining <= 0) break;
+    task.progress.throttled_until_millis = Math.min(Number.MAX_SAFE_INTEGER, Math.ceil(Date.now() + remaining));
+    const sleepStartedAt = performance.now();
+    await new Promise<void>((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const wake = (): void => {
+        if (timer !== undefined) clearTimeout(timer);
+        task.throttleWaiters.delete(wake);
+        resolve();
+      };
+      task.throttleWaiters.add(wake);
+      timer = setTimeout(wake, Math.min(remaining, 2_147_483_647));
+    });
+    task.progress.throttled_millis += Math.floor(Math.max(0, performance.now() - sleepStartedAt));
+  }
+  task.progress.throttled_until_millis = 0;
+}
+
+function signalByQueryTaskThrottleWaiters(task: ByQueryTaskContext): void {
+  for (const wake of task.throttleWaiters) wake();
+  for (const child of task.children ?? []) signalByQueryTaskThrottleWaiters(child);
+}
+
+function cancelByQueryTask(task: ByQueryTaskContext): boolean {
+  if (!task.running) return false;
+  task.cancelled = true;
+  for (const child of task.children ?? []) child.cancelled = true;
+  signalByQueryTaskThrottleWaiters(task);
+  return true;
+}
+
+function rethrottleByQueryTask(task: ByQueryTaskContext, requestsPerSecond: number): void {
+  task.progress.requests_per_second = requestsPerSecond;
+  const children = task.children ?? [];
+  for (const child of children) {
+    child.progress.requests_per_second = requestsPerSecond === -1 ? -1 : requestsPerSecond / children.length;
+  }
+  if (task.parent) refreshByQueryTaskAggregate(task.parent);
+  else if (task.children) refreshByQueryTaskAggregate(task);
+  signalByQueryTaskThrottleWaiters(task);
+}
+
+async function waitForByQueryThrottle(
+  task: ByQueryTaskContext,
+  batchStartedAt: number,
+  batchSize: number,
+): Promise<void> {
+  while (!task.cancelled) {
+    const requestsPerSecond = task.progress.requests_per_second;
+    if (requestsPerSecond === -1) break;
+    const targetDuration = batchSize * 1_000 / requestsPerSecond;
+    const remaining = targetDuration - (performance.now() - batchStartedAt);
+    if (remaining <= 0) break;
+    task.progress.throttled_until_millis = Math.min(Number.MAX_SAFE_INTEGER, Math.ceil(Date.now() + remaining));
+    if (task.parent) refreshByQueryTaskAggregate(task.parent);
+    const sleepStartedAt = performance.now();
+    await new Promise<void>((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const wake = (): void => {
+        if (timer !== undefined) clearTimeout(timer);
+        task.throttleWaiters.delete(wake);
+        resolve();
+      };
+      task.throttleWaiters.add(wake);
+      timer = setTimeout(wake, Math.min(remaining, 2_147_483_647));
+    });
+    task.progress.throttled_millis += Math.floor(Math.max(0, performance.now() - sleepStartedAt));
+  }
+  task.progress.throttled_until_millis = 0;
+}
+
+function createByQueryTask(
+  context: RequestContext,
+  options: {
+    operation: ByQueryTaskContext["operation"];
+    indexPattern: string;
+    documents: QueryDocumentSnapshot[];
+    partial?: Record<string, unknown>;
+    script?: ByQueryTaskContext["script"];
+    pipeline?: string;
+    parentTaskId?: string;
+    parent?: ByQueryTaskContext;
+    sliceId?: number;
+    conflicts: ByQueryTaskContext["conflicts"];
+    maxDocs: number;
+    scrollSize: number;
+    requestsPerSecond: number;
+    retainResult: boolean;
+  },
+): ByQueryTaskContext {
+  let complete!: () => void;
+  const completion = new Promise<void>((resolve) => { complete = resolve; });
+  const id = randomUUID();
+  const numericId = taskNumericId(id);
+  const taskId = `${context.cluster.localNode.id}:${numericId}`;
+  const progress = reindexTaskProgress();
+  progress.requests_per_second = options.requestsPerSecond;
+  progress.total = options.documents.length;
+  if (options.sliceId !== undefined) progress.slice_id = options.sliceId;
+  return {
+    id,
+    taskId,
+    operation: options.operation,
+    indexPattern: options.indexPattern,
+    description: `${options.operation} by query on [${options.indexPattern}]`,
+    documents: options.documents,
+    partial: options.partial ?? {},
+    ...(options.script === undefined ? {} : { script: options.script }),
+    ...(options.pipeline === undefined ? {} : { pipeline: options.pipeline }),
+    ...(options.parentTaskId === undefined ? {} : { parentTaskId: options.parentTaskId }),
+    ...(options.parent === undefined ? {} : { parent: options.parent }),
+    ...(options.sliceId === undefined ? {} : { sliceId: options.sliceId }),
+    conflicts: options.conflicts,
+    maxDocs: options.maxDocs,
+    scrollSize: options.scrollSize,
+    startTime: Date.now(),
+    running: true,
+    cancelled: false,
+    processed: 0,
+    progress,
+    throttleWaiters: new Set(),
+    completion,
+    complete,
+    expiresAt: Number.MAX_SAFE_INTEGER,
+    retainResult: options.retainResult,
+    resultPersisted: false,
+  };
+}
+
+function byQuerySliceFieldValue(document: QueryDocumentSnapshot, field?: string): string {
+  if (!field || field === "_id") return document._id;
+  let value: unknown = document._source;
+  for (const segment of field.split(".")) {
+    const object = asObject(value);
+    if (!object || !Object.hasOwn(object, segment)) return document._id;
+    value = object[segment];
+    if (Array.isArray(value)) value = value[0];
+  }
+  if (value === undefined || value === null) return document._id;
+  if (typeof value === "string") return value;
+  return JSON.stringify(value) ?? String(value);
+}
+
+function byQuerySliceId(document: QueryDocumentSnapshot, max: number, field?: string): number {
+  const value = byQuerySliceFieldValue(document, field);
+  let hash = 0;
+  for (let index = 0; index < value.length; index += 1) hash = (Math.imul(hash, 31) + value.charCodeAt(index)) | 0;
+  return ((hash % max) + max) % max;
+}
+
+function byQuerySliceCount(context: RequestContext, indexPattern: string, url: URL): number {
+  const raw = url.searchParams.get("slices");
+  if (raw === null) return 1;
+  if (raw === "auto") {
+    const shardCounts = context.engine.listIndices(indexPattern).map(primaryShardCount);
+    return Math.max(1, Math.min(1_024, shardCounts.length === 0 ? 1 : Math.min(...shardCounts)));
+  }
+  const slices = Number(raw);
+  if (!Number.isSafeInteger(slices) || slices < 1 || slices > 1_024) {
+    throw badRequest("[slices] must be [auto] or a positive integer less than or equal to [1024]");
+  }
+  return slices;
+}
+
+function manualByQuerySlice(value: unknown): { id: number; max: number; field?: string } | undefined {
+  if (value === undefined) return undefined;
+  const slice = asObject(value);
+  if (!slice) throw badRequest("[slice] must be an object");
+  const id = typeof slice.id === "number" ? slice.id : typeof slice.id === "string" ? Number(slice.id) : Number.NaN;
+  const max = typeof slice.max === "number" ? slice.max : typeof slice.max === "string" ? Number(slice.max) : Number.NaN;
+  if (!Number.isSafeInteger(max) || max < 1 || !Number.isSafeInteger(id) || id < 0 || id >= max) {
+    throw badRequest("[slice] requires an integer [id] from zero to less than a positive integer [max]");
+  }
+  if (slice.field !== undefined && (typeof slice.field !== "string" || !slice.field)) {
+    throw badRequest("[slice.field] must be a non-empty string");
+  }
+  return { id, max, ...(typeof slice.field === "string" ? { field: slice.field } : {}) };
+}
+
+function createByQuerySliceTasks(context: RequestContext, task: ByQueryTaskContext, sliceCount: number): void {
+  const partitions = Array.from({ length: sliceCount }, () => [] as QueryDocumentSnapshot[]);
+  for (const document of task.documents) partitions[byQuerySliceId(document, sliceCount)]!.push(document);
+  const requestsPerSecond = task.progress.requests_per_second;
+  const baseMaxDocs = Math.floor(task.maxDocs / sliceCount);
+  const remainder = task.maxDocs % sliceCount;
+  task.children = partitions.map((documents, sliceId) => {
+    const child = createByQueryTask(context, {
+      operation: task.operation,
+      indexPattern: task.indexPattern,
+      documents,
+      partial: task.partial,
+      ...(task.script === undefined ? {} : { script: task.script }),
+      ...(task.pipeline === undefined ? {} : { pipeline: task.pipeline }),
+      parentTaskId: task.taskId,
+      parent: task,
+      sliceId,
+      conflicts: task.conflicts,
+      maxDocs: baseMaxDocs + (sliceId < remainder ? 1 : 0),
+      scrollSize: task.scrollSize,
+      requestsPerSecond: requestsPerSecond === -1 ? -1 : requestsPerSecond / sliceCount,
+      retainResult: false,
+    });
+    child.progress.slice_id = sliceId;
+    context.byQueryTasks.set(child.id, child);
+    return child;
+  });
+  task.documents = [];
+  refreshByQueryTaskAggregate(task);
+}
+
+function refreshByQueryTaskAggregate(task: ByQueryTaskContext): void {
+  if (!task.children) return;
+  const children = task.children;
+  task.processed = children.reduce((total, child) => total + child.processed, 0);
+  task.progress.total = children.reduce((total, child) => total + child.progress.total, 0);
+  task.progress.updated = children.reduce((total, child) => total + child.progress.updated, 0);
+  task.progress.deleted = children.reduce((total, child) => total + child.progress.deleted, 0);
+  task.progress.noops = children.reduce((total, child) => total + child.progress.noops, 0);
+  task.progress.batches = children.reduce((total, child) => total + child.progress.batches, 0);
+  task.progress.version_conflicts = children.reduce((total, child) => total + child.progress.version_conflicts, 0);
+  task.progress.retries = {
+    bulk: children.reduce((total, child) => total + child.progress.retries.bulk, 0),
+    search: children.reduce((total, child) => total + child.progress.retries.search, 0),
+  };
+  task.progress.throttled_millis = children.reduce((total, child) => total + child.progress.throttled_millis, 0);
+  task.progress.throttled_until_millis = Math.max(0, ...children.map((child) => child.progress.throttled_until_millis));
+  task.progress.failures = children.flatMap((child) => child.progress.failures);
+  task.progress.slices = children.map((child) => ({ slice_id: child.sliceId, ...child.progress }));
+}
+
+async function runByQueryTask(context: RequestContext, task: ByQueryTaskContext): Promise<void> {
+  const startedAt = performance.now();
+  try {
+    if (task.children) {
+      await Promise.all(task.children.map((child) => runByQueryTask(context, child)));
+      refreshByQueryTaskAggregate(task);
+      const childError = task.children.find((child) => child.error)?.error;
+      if (childError) task.error = childError;
+    } else {
+      let batchStartedAt = performance.now();
+      let batchSize = 0;
+      for (let index = 0; index < task.documents.length; index += 1) {
+        if (task.cancelled || task.processed >= task.maxDocs) break;
+        const document = task.documents[index]!;
+        batchSize += 1;
+        const writeParameters = new URLSearchParams({
+          if_seq_no: String(document._seq_no),
+          if_primary_term: String(document._primary_term),
+        });
+        if (task.script) writeParameters.set("_update_by_query", "true");
+        if (task.pipeline !== undefined) writeParameters.set("pipeline", task.pipeline);
+        let stopAfterBatch = false;
+        try {
+          if (task.operation === "delete") {
+            await writeDocumentOnPrimary(context, document._index, document._id, document._routing,
+              "DELETE", "_doc", undefined, writeParameters);
+            task.progress.deleted += 1;
+          } else {
+            const updateBody = task.script
+              ? { script: { source: task.script.source, params: task.script.params } }
+              : { doc: task.partial };
+            const result = asObject(await writeDocumentOnPrimary(context, document._index, document._id, document._routing,
+              "POST", "_update", updateBody, writeParameters));
+            if (result?.result === "noop") task.progress.noops += 1;
+            else if (result?.result === "deleted") task.progress.deleted += 1;
+            else task.progress.updated += 1;
+          }
+          task.processed += 1;
+        } catch (error) {
+          const failure = bulkError(error);
+          if (failure.status === 409) task.progress.version_conflicts += 1;
+          task.progress.failures.push({
+            _index: document._index,
+            _id: document._id,
+            status: failure.status,
+            cause: { type: failure.type, reason: failure.reason },
+          });
+          if (failure.status !== 409 || task.conflicts === "abort") stopAfterBatch = true;
+        }
+        if (task.parent) refreshByQueryTaskAggregate(task.parent);
+        const batchComplete = batchSize >= task.scrollSize || index === task.documents.length - 1
+          || stopAfterBatch || task.cancelled || task.processed >= task.maxDocs;
+        if (batchComplete) {
+          task.progress.batches += 1;
+          await waitForByQueryThrottle(task, batchStartedAt, batchSize);
+          if (task.parent) refreshByQueryTaskAggregate(task.parent);
+          batchStartedAt = performance.now();
+          batchSize = 0;
+        }
+        if (stopAfterBatch || task.cancelled || task.processed >= task.maxDocs) break;
+      }
+    }
+    if (task.parent) refreshByQueryTaskAggregate(task.parent);
+    if (task.cancelled) task.progress.cancelled = "Task cancelled";
+    task.result = {
+      took: Math.max(0, Math.floor(performance.now() - startedAt)),
+      timed_out: false,
+      total: task.processed,
+      updated: task.progress.updated,
+      deleted: task.progress.deleted,
+      batches: task.progress.batches,
+      version_conflicts: task.progress.version_conflicts,
+      noops: task.progress.noops,
+      retries: task.progress.retries,
+      throttled_millis: task.progress.throttled_millis,
+      throttled_until_millis: 0,
+      requests_per_second: task.progress.requests_per_second,
+      failures: task.progress.failures,
+      ...(task.sliceId === undefined ? {} : { slice_id: task.sliceId }),
+      ...(task.children ? { slices: task.progress.slices ?? [] } : {}),
+      ...(task.progress.cancelled === undefined ? {} : { cancelled: task.progress.cancelled }),
+    };
+  } catch (error) {
+    task.error = error instanceof ApiError
+      ? { type: error.type, reason: error.message }
+      : { type: "internal_server_error", reason: error instanceof Error ? error.message : String(error) };
+  } finally {
+    task.documents = [];
+    task.expiresAt = task.retainResult ? Date.now() + 24 * 60 * 60 * 1_000 : Date.now();
+    if (task.retainResult) {
+      const snapshot = trackedTasks(context, Date.now(), true).find((candidate) => candidate.taskId === task.taskId);
+      if (snapshot) {
+        try {
+          await persistAsyncTaskResult(context, snapshot);
+          task.resultPersisted = true;
+        } catch (error) {
+          task.error ??= error instanceof ApiError
+            ? { type: error.type, reason: error.message }
+            : { type: "internal_server_error", reason: error instanceof Error ? error.message : String(error) };
+        }
+      }
+    }
+    task.running = false;
+    task.complete();
+    if (!task.retainResult) context.byQueryTasks.delete(task.id);
+  }
+}
+
 function createReindexTask(
   context: RequestContext,
   sourceIndex: string,
   destinationIndex: string,
   documents: ReindexTaskContext["documents"],
   opType: "index" | "create",
+  requestsPerSecond: number,
+  retainResult: boolean,
   pipeline?: string,
 ): ReindexTaskContext {
   let complete!: () => void;
@@ -3970,19 +5308,26 @@ function createReindexTask(
     startTime: Date.now(),
     running: true,
     cancelled: false,
-    progress: reindexTaskProgress(),
+    progress: { ...reindexTaskProgress(), requests_per_second: requestsPerSecond },
+    throttleWaiters: new Set(),
     completion,
     complete,
     expiresAt: Number.MAX_SAFE_INTEGER,
+    retainResult,
+    resultPersisted: false,
   };
 }
 
 async function runReindexTask(context: RequestContext, task: ReindexTaskContext): Promise<void> {
-  const startedAt = task.startTime;
+  const startedAt = performance.now();
   try {
-    for (const document of task.documents) {
+    let batchStartedAt = performance.now();
+    let batchSize = 0;
+    for (let documentIndex = 0; documentIndex < task.documents.length; documentIndex += 1) {
+      const document = task.documents[documentIndex]!;
       if (task.cancelled) break;
       task.progress.total += 1;
+      batchSize += 1;
       const queryParameters = new URLSearchParams();
       if (task.pipeline !== undefined) queryParameters.set("pipeline", task.pipeline);
       try {
@@ -4009,6 +5354,11 @@ async function runReindexTask(context: RequestContext, task: ReindexTaskContext)
         });
       }
       task.progress.batches = Math.ceil(task.progress.total / 1_000);
+      if (batchSize === 1_000 || documentIndex === task.documents.length - 1) {
+        await waitForReindexThrottle(task, batchStartedAt, batchSize);
+        batchStartedAt = performance.now();
+        batchSize = 0;
+      }
     }
     if (task.cancelled) task.progress.cancelled = "Task cancelled";
     task.result = {
@@ -4032,9 +5382,23 @@ async function runReindexTask(context: RequestContext, task: ReindexTaskContext)
       : { type: "internal_server_error", reason: error instanceof Error ? error.message : String(error) };
   } finally {
     task.documents = [];
+    task.expiresAt = task.retainResult ? Date.now() + 24 * 60 * 60 * 1_000 : Date.now();
+    if (task.retainResult) {
+      const snapshot = trackedTasks(context, Date.now(), true).find((candidate) => candidate.taskId === task.taskId);
+      if (snapshot) {
+        try {
+          await persistAsyncTaskResult(context, snapshot);
+          task.resultPersisted = true;
+        } catch (error) {
+          task.error ??= error instanceof ApiError
+            ? { type: error.type, reason: error.message }
+            : { type: "internal_server_error", reason: error instanceof Error ? error.message : String(error) };
+        }
+      }
+    }
     task.running = false;
-    task.expiresAt = Date.now() + 24 * 60 * 60 * 1_000;
     task.complete();
+    if (!task.retainResult) context.reindexTasks.delete(task.id);
   }
 }
 
@@ -4054,11 +5418,87 @@ function reindexTaskResponse(task: ReindexTaskContext, now = Date.now(), human =
   };
 }
 
+function reindexTaskResponseFromStoredResult(
+  taskId: string,
+  record: Record<string, unknown>,
+  now = Date.now(),
+  human = false,
+): Record<string, unknown> | undefined {
+  const task = asObject(record.task);
+  if (!task || task.action !== "indices:data/write/reindex") return undefined;
+  const startTime = typeof task.start_time_in_millis === "number" ? task.start_time_in_millis : now;
+  const elapsed = Math.max(0, now - startTime);
+  return {
+    completed: true,
+    id: taskId,
+    description: String(task.description ?? ""),
+    start_time_in_millis: startTime,
+    ...(human ? { start_time: new Date(startTime).toISOString(), running_time: `${elapsed}ms` } : {}),
+    running_time_in_nanos: elapsed * 1_000_000,
+    cancelled: task.cancelled === true,
+    ...(task.status === undefined ? {} : { status: task.status }),
+    ...(record.error === undefined ? {} : { error: record.error }),
+    ...(record.response === undefined ? {} : { response: record.response }),
+  };
+}
+
+function reindexRethrottleResponse(
+  context: RequestContext,
+  task: ReindexTaskContext,
+  groupBy: "nodes" | "parents" | "none",
+): Record<string, unknown> {
+  const now = Date.now();
+  const snapshot = trackedTasks(context, now, true).find((candidate) => candidate.taskId === task.taskId);
+  if (!snapshot) throw notFound("task_not_found_exception", `reindex task [${task.taskId}] was not found`);
+  const taskResponse = { ...taskInfo(snapshot, now, true), status: task.progress };
+  if (groupBy === "none") return { tasks: [taskResponse], task_failures: [] };
+  if (groupBy === "parents") {
+    return { tasks: { [task.taskId]: { ...taskResponse, children: [] } }, task_failures: [] };
+  }
+  const node = context.cluster.localNode;
+  return {
+    nodes: {
+      [node.id]: {
+        name: node.name,
+        transport_address: node.transportAddress,
+        host: node.host,
+        ip: node.ip,
+        roles: node.roles,
+        attributes: {},
+        tasks: { [task.taskId]: taskResponse },
+      },
+    },
+    task_failures: [],
+    node_failures: [],
+  };
+}
+
+function byQueryRethrottleResponse(
+  context: RequestContext,
+  task: ByQueryTaskContext,
+  groupBy: "nodes" | "parents" | "none",
+): Record<string, unknown> {
+  const now = Date.now();
+  const root = task.parent ?? task;
+  const snapshots = trackedTasks(context, now, true).filter((candidate) =>
+    candidate.taskId === root.taskId || candidate.parentTaskId === root.taskId);
+  if (!snapshots.some((candidate) => candidate.taskId === task.taskId)) {
+    throw notFound("task_not_found_exception", `by-query task [${task.taskId}] was not found`);
+  }
+  const response = taskListResponse(snapshots, groupBy, now, true);
+  return {
+    ...response,
+    task_failures: [],
+    ...(groupBy === "nodes" ? { node_failures: [] } : {}),
+  };
+}
+
 function trackedTasks(context: RequestContext, now = Date.now(), includeCompleted = false): TaskSnapshot[] {
   pruneEnrichTasks(context, now);
   pruneEqlAsyncSearches(context, now);
   pruneEsqlAsyncQueries(context, now);
   pruneReindexTasks(context, now);
+  pruneByQueryTasks(context, now);
   pruneKnnEvalTasks(context, now);
   const node = context.cluster.localNode;
   const tasks: TaskSnapshot[] = [];
@@ -4068,7 +5508,17 @@ function trackedTasks(context: RequestContext, now = Date.now(), includeComplete
     description: string,
     startTime: number,
     isRunning: () => boolean,
-    options: { cancellable?: boolean; cancelled?: boolean; completion?: Promise<void>; cancel?: () => boolean } = {},
+    options: {
+      cancellable?: boolean;
+      cancelled?: boolean;
+      completion?: Promise<void>;
+      cancel?: () => boolean;
+      status?: () => ReindexProgress;
+      response?: () => Record<string, unknown> | undefined;
+      error?: () => { type: string; reason: string } | undefined;
+      persistentResult?: boolean;
+      parentTaskId?: string;
+    } = {},
   ): void => {
     const numericId = taskNumericId(id);
     if (!Number.isSafeInteger(numericId)) return;
@@ -4084,6 +5534,11 @@ function trackedTasks(context: RequestContext, now = Date.now(), includeComplete
       ...(options.completion ? { completion: options.completion } : {}),
       isRunning,
       ...(options.cancel ? { cancel: options.cancel } : {}),
+      ...(options.status ? { status: options.status } : {}),
+      ...(options.response ? { response: options.response } : {}),
+      ...(options.error ? { error: options.error } : {}),
+      ...(options.persistentResult === undefined ? {} : { persistentResult: options.persistentResult }),
+      ...(options.parentTaskId === undefined ? {} : { parentTaskId: options.parentTaskId }),
     });
   };
   for (const task of context.enrichTasks.values()) {
@@ -4122,11 +5577,32 @@ function trackedTasks(context: RequestContext, now = Date.now(), includeComplete
           cancellable: task.running,
           cancelled: task.cancelled,
           completion: task.completion,
+          status: () => task.progress,
+          response: () => task.result,
+          error: () => task.error,
+          persistentResult: task.retainResult && task.resultPersisted,
           ...(task.running ? { cancel: () => {
             if (!task.running) return false;
             task.cancelled = true;
+            signalReindexTaskThrottleWaiters(task);
             return true;
           } } : {}),
+        });
+    }
+  }
+  for (const task of context.byQueryTasks.values()) {
+    if (task.running || includeCompleted) {
+      add(task.id, `indices:data/write/${task.operation}/byquery`, task.description, task.startTime,
+        () => task.running, {
+          cancellable: task.running,
+          cancelled: task.cancelled,
+          completion: task.completion,
+          status: () => task.progress,
+          response: () => task.result,
+          error: () => task.error,
+          persistentResult: task.retainResult && task.resultPersisted,
+          ...(task.parentTaskId === undefined ? {} : { parentTaskId: task.parentTaskId }),
+          ...(task.running ? { cancel: () => cancelByQueryTask(task) } : {}),
         });
     }
   }
@@ -4151,14 +5627,27 @@ function taskInfo(task: TaskSnapshot, now = Date.now(), detailed = true): Record
     running_time_in_nanos: elapsed * 1_000_000,
     cancellable: task.cancellable,
     cancelled: task.cancelled,
+    ...(task.parentTaskId === undefined ? {} : { parent_task_id: task.parentTaskId }),
     headers: {},
+    ...(detailed && task.status ? { status: task.status() } : {}),
   };
 }
 
 function taskListResponse(tasks: TaskSnapshot[], groupBy: "nodes" | "parents" | "none", now = Date.now(), detailed = false): Record<string, unknown> {
   if (groupBy === "none") return { tasks: tasks.map((task) => taskInfo(task, now, detailed)) };
   if (groupBy === "parents") {
-    return { tasks: Object.fromEntries(tasks.map((task) => [task.taskId, { ...taskInfo(task, now, detailed), children: [] }])) };
+    const grouped: Record<string, Record<string, unknown> & { children: Record<string, unknown>[] }> = {};
+    for (const task of tasks) {
+      if (task.parentTaskId !== undefined) continue;
+      grouped[task.taskId] = { ...taskInfo(task, now, detailed), children: [] };
+    }
+    for (const task of tasks) {
+      if (task.parentTaskId === undefined) continue;
+      const parent = grouped[task.parentTaskId];
+      if (parent) parent.children.push(taskInfo(task, now, detailed));
+      else grouped[task.taskId] = { ...taskInfo(task, now, detailed), children: [] };
+    }
+    return { tasks: grouped };
   }
   const nodes: Record<string, Record<string, unknown>> = {};
   for (const task of tasks) {
@@ -4689,7 +6178,7 @@ async function handleAsyncSearchSubmit(
     keepAlive: url.searchParams.get("keep_alive") ?? undefined,
     keepOnCompletion: url.searchParams.get("keep_on_completion") === "true",
   });
-  sendJson(response, 200, result);
+  sendJson(response, 200, redactWatcherHistoryPayload(result));
 }
 
 function bulkError(error: unknown): { type: string; reason: string; status: number } {
@@ -4748,6 +6237,7 @@ async function handleBulk(
       if ((action === "delete" || action === "update") && !id) {
         throw badRequest(`bulk ${action} action requires an _id`);
       }
+      const conditionalOptions = writeOptionsFromMetadata(metadata);
       const routing = metadata.routing === undefined ? undefined : String(metadata.routing);
       const canRoute = action === "index" || action === "create" || action === "delete" || action === "update";
       const primary = canRoute && id
@@ -4762,6 +6252,7 @@ async function handleBulk(
       if (primary && primary.id !== context.cluster.localNode.id && id) {
         const parameters = new URLSearchParams();
         if (routing !== undefined) parameters.set("routing", routing);
+        for (const [queryName, value] of Object.entries(conditionalQueryParameters(conditionalOptions))) parameters.set(queryName, value);
         const pipeline = metadata.pipeline ?? url.searchParams.get("pipeline");
         if (pipeline !== undefined && pipeline !== null) parameters.set("pipeline", String(pipeline));
         const refresh = url.searchParams.get("refresh");
@@ -4786,15 +6277,18 @@ async function handleBulk(
         continue;
       }
       if (action === "index" || action === "create") {
+        const pipeline = metadata.pipeline ?? url.searchParams.get("pipeline");
         const result = await context.engine.indexDocument(indexName, id, source, {
+          ...conditionalOptions,
           opType: action === "create" ? "create" : "index",
           ...(metadata.routing === undefined ? {} : { routing: String(metadata.routing) }),
-          ...((metadata.pipeline ?? url.searchParams.get("pipeline")) === undefined ? {} : { pipeline: String(metadata.pipeline ?? url.searchParams.get("pipeline")) }),
+          ...(pipeline === null || pipeline === undefined ? {} : { pipeline: String(pipeline) }),
         });
         items.push({ [action]: writeResponse(context, result, url.searchParams.get("refresh")) });
       } else if (action === "delete") {
         if (!id) throw badRequest("bulk delete action requires an _id");
-        const result = await context.engine.deleteDocument(indexName, id, metadata.routing === undefined ? undefined : String(metadata.routing));
+        const result = await context.engine.deleteDocument(indexName, id,
+          metadata.routing === undefined ? undefined : String(metadata.routing), conditionalOptions);
         items.push({ delete: { ...result, _shards: context.engine.writeShardStats(result._index, context.cluster.dataNodeCount) } });
       } else if (action === "update") {
         if (!id) throw badRequest("bulk update action requires an _id");
@@ -4805,9 +6299,13 @@ async function handleBulk(
           try { context.engine.getDocument(indexName, id, metadata.routing === undefined ? undefined : String(metadata.routing)); return false; } catch { return true; }
         })()) {
           if (update.doc_as_upsert !== true && update.upsert === undefined) throw notFound("document_missing_exception", `document [${id}] not found`);
-          result = await context.engine.indexDocument(indexName, id, update.upsert ?? partial, metadata.routing === undefined ? {} : { routing: String(metadata.routing) });
+          result = await context.engine.indexDocument(indexName, id, update.upsert ?? partial, {
+            ...conditionalOptions,
+            ...(metadata.routing === undefined ? {} : { routing: String(metadata.routing) }),
+          });
         } else {
-          result = await context.engine.updateDocument(indexName, id, partial, metadata.routing === undefined ? undefined : String(metadata.routing));
+          result = await context.engine.updateDocument(indexName, id,
+            partial, metadata.routing === undefined ? undefined : String(metadata.routing), conditionalOptions);
         }
         items.push({ update: writeResponse(context, result, url.searchParams.get("refresh")) });
       } else {
@@ -4846,7 +6344,7 @@ async function handleMultiGet(
         _seq_no: result._seq_no,
         _primary_term: result._primary_term,
         found: true,
-        _source: result._source,
+        _source: redactWatcherHistoryDocument(result._index, result._source),
       };
     } catch (error) {
       if (!(error instanceof ApiError) || error.statusCode !== 404) throw error;
@@ -4874,7 +6372,7 @@ async function handleMultiSearch(
       const selectedIndex = String(header.index ?? header._index ?? defaultIndex ?? "") || undefined;
       const searchRequest = parseSearchRequest(body, url);
       if (header.routing !== undefined) searchRequest.routing = String(header.routing);
-      responses.push(context.engine.search(selectedIndex, searchRequest));
+      responses.push(redactWatcherHistorySearch(context.engine.search(selectedIndex, searchRequest)));
     } catch (error) {
       responses.push({ error: bulkError(error), status: error instanceof ApiError ? error.statusCode : 500 });
     }
@@ -4968,7 +6466,7 @@ async function handleFleetMultiSearch(
       }
       const searchRequest = parseSearchRequest(body, url);
       if (header.routing !== undefined) searchRequest.routing = String(header.routing);
-      responses.push(context.engine.search(selectedIndex, searchRequest));
+      responses.push(redactWatcherHistorySearch(context.engine.search(selectedIndex, searchRequest)));
     } catch (error) {
       responses.push({ error: bulkError(error), status: error instanceof ApiError ? error.statusCode : 500 });
     }
@@ -5001,7 +6499,7 @@ async function dispatchFleetRequest(
     if (checkpoints.length > 0) await waitForFleetSearchCheckpoints(context, first, checkpoints, url);
     const hasBody = Number(request.headers["content-length"] ?? 0) > 0 || request.headers["transfer-encoding"] !== undefined;
     const body = method === "GET" && !hasBody ? {} : await readJson(request, context.maxRequestBytes);
-    sendJson(response, 200, context.engine.search(first, parseSearchRequest(body, url)));
+    sendJson(response, 200, redactWatcherHistorySearch(context.engine.search(first, parseSearchRequest(body, url))));
     return true;
   }
   if (first && !first.startsWith("_") && second === "_fleet" && third === "global_checkpoints"
@@ -5039,7 +6537,7 @@ async function handleMultiSearchTemplate(
       const rendered = context.engine.renderSearchTemplate(template);
       const searchRequest = parseSearchRequest(rendered.template_output, url);
       if (header.routing !== undefined) searchRequest.routing = String(header.routing);
-      responses.push(context.engine.search(selectedIndex, searchRequest));
+      responses.push(redactWatcherHistorySearch(context.engine.search(selectedIndex, searchRequest)));
     } catch (error) {
       responses.push({ error: bulkError(error), status: error instanceof ApiError ? error.statusCode : 500 });
     }
@@ -7392,6 +8890,9 @@ async function dispatchSecurityRequest(
   }
   if (resource === "api_key" && parts.length === 2 && (method === "POST" || method === "PUT")) {
     if (!principal) throw securityException("authentication is required to create an API key");
+    if (principal.authenticationType === "api_key") {
+      throw securityException("API key credentials cannot create API keys", 403);
+    }
     const body = asObject(await readJson(request, context.maxRequestBytes));
     if (!body || typeof body.name !== "string") throw badRequest("API key creation requires a name");
     const expirationDuration = body.expiration === undefined ? undefined : eqlDurationMilliseconds(body.expiration, 0);
@@ -9053,6 +10554,83 @@ function optionalQueryInteger(url: URL, name: string): number | undefined {
   return Number(value);
 }
 
+function redactWatcherHistoryDocument(indexName: string, source: DocumentSource | undefined): DocumentSource | undefined {
+  if (!source || !/^\.watcher-history(?:-|$)/.test(indexName)) return source;
+  return redactWatcherSecrets(source) as DocumentSource;
+}
+
+function redactWatcherHistorySearch(result: SearchResult): SearchResult {
+  for (const hit of result.hits.hits) {
+    const source = redactWatcherHistoryDocument(hit._index, hit._source);
+    if (source === undefined) delete hit._source;
+    else hit._source = source;
+  }
+  return result;
+}
+
+function redactWatcherHistoryPayload(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redactWatcherHistoryPayload);
+  const object = asObject(value);
+  if (!object) return value;
+  const result = Object.fromEntries(Object.entries(object).map(([key, child]) => [key, redactWatcherHistoryPayload(child)]));
+  if (typeof object._index === "string" && /^\.watcher-history(?:-|$)/.test(object._index)
+    && asObject(object._source)) {
+    result._source = redactWatcherHistoryDocument(object._index, object._source as DocumentSource);
+  }
+  return result;
+}
+
+function writeOptionsFromQuery(url: URL): WriteOptions {
+  const versionType = url.searchParams.get("version_type") ?? undefined;
+  if (versionType !== undefined && !["internal", "external", "external_gte", "force"].includes(versionType)) {
+    throw badRequest("[version_type] must be [internal], [external], [external_gte], or [force]");
+  }
+  const ifSeqNo = optionalQueryInteger(url, "if_seq_no");
+  const ifPrimaryTerm = optionalQueryInteger(url, "if_primary_term");
+  const version = optionalQueryInteger(url, "version");
+  const pipeline = url.searchParams.get("pipeline") ?? undefined;
+  return {
+    ...(ifSeqNo === undefined ? {} : { ifSeqNo }),
+    ...(ifPrimaryTerm === undefined ? {} : { ifPrimaryTerm }),
+    ...(version === undefined ? {} : { version }),
+    ...(versionType === undefined ? {} : { versionType: versionType as NonNullable<WriteOptions["versionType"]> }),
+    ...(pipeline === undefined ? {} : { pipeline }),
+  };
+}
+
+function writeOptionsFromMetadata(metadata: Record<string, unknown>): WriteOptions {
+  const integer = (field: string): number | undefined => {
+    const value = metadata[field];
+    if (value === undefined) return undefined;
+    const parsed = typeof value === "number" ? value : typeof value === "string" && /^-?\d+$/.test(value) ? Number(value) : Number.NaN;
+    if (!Number.isSafeInteger(parsed)) throw badRequest(`bulk [${field}] must be an integer`);
+    return parsed;
+  };
+  const versionType = metadata.version_type;
+  if (versionType !== undefined && (typeof versionType !== "string"
+    || !["internal", "external", "external_gte", "force"].includes(versionType))) {
+    throw badRequest("bulk [version_type] must be [internal], [external], [external_gte], or [force]");
+  }
+  const ifSeqNo = integer("if_seq_no");
+  const ifPrimaryTerm = integer("if_primary_term");
+  const version = integer("version");
+  return {
+    ...(ifSeqNo === undefined ? {} : { ifSeqNo }),
+    ...(ifPrimaryTerm === undefined ? {} : { ifPrimaryTerm }),
+    ...(version === undefined ? {} : { version }),
+    ...(versionType === undefined ? {} : { versionType: versionType as NonNullable<WriteOptions["versionType"]> }),
+  };
+}
+
+function conditionalQueryParameters(options: WriteOptions): Record<string, string> {
+  return {
+    ...(options.ifSeqNo === undefined ? {} : { if_seq_no: String(options.ifSeqNo) }),
+    ...(options.ifPrimaryTerm === undefined ? {} : { if_primary_term: String(options.ifPrimaryTerm) }),
+    ...(options.version === undefined ? {} : { version: String(options.version) }),
+    ...(options.versionType === undefined ? {} : { version_type: options.versionType }),
+  };
+}
+
 function watchExecutionBoolean(bodyValue: unknown, url: URL, name: string, defaultValue: boolean): boolean {
   if (bodyValue === undefined) return queryBooleanParameter(url, name, defaultValue);
   if (typeof bodyValue !== "boolean") throw badRequest(`[${name}] must be a boolean`);
@@ -10052,15 +11630,18 @@ async function dispatchMachineLearningRequest(
       return true;
     }
     if (parts.length === 5 && third && fourth === "deployment" && parts[4] === "_update" && method === "POST") {
-      const body = asObject(await readJson(request, context.maxRequestBytes));
-      if (!body) throw badRequest("trained model deployment update must be an object");
-      const model = await context.engine.updateMlTrainedModelDeployment(third, body);
+      const body = await readOptionalBody();
+      const options: Record<string, unknown> = { ...body };
+      const numberOfAllocations = url.searchParams.get("number_of_allocations");
+      if (numberOfAllocations !== null) options.number_of_allocations = Number(numberOfAllocations);
+      const model = await context.engine.updateMlTrainedModelDeployment(third, options);
       sendJson(response, 200, assignmentResponse(model));
       return true;
     }
     if (parts.length === 6 && third && fourth === "deployment" && parts[4] === "cache" && parts[5] === "_clear" && method === "POST") {
       const model = context.engine.getMlTrainedModel(third);
       if (model.deployment?.state !== "started") throw notFound("resource_not_found_exception", `trained model deployment [${model.model_id}] is not started`);
+      await context.engine.clearMlTrainedModelInferenceCache(third);
       sendJson(response, 200, { cleared: true });
       return true;
     }
@@ -10982,6 +12563,548 @@ async function dispatchConnectorRequest(
   return false;
 }
 
+async function dispatchCcrRequest(
+  context: RequestContext,
+  request: IncomingMessage,
+  response: ServerResponse,
+  method: string,
+  url: URL,
+  parts: string[],
+): Promise<boolean> {
+  if (parts[0] === "_ccr" && parts[1] === "stats" && parts.length === 2 && method === "GET") {
+    sendJson(response, 200, context.ccrFollowers.getStats());
+    return true;
+  }
+  if (parts[0] && parts[1] === "_ccr" && parts[2] === "forget_follower" && parts.length === 3 && method === "POST") {
+    const leaderIndex = parts[0];
+    const body = asObject(await readJson(request, context.maxRequestBytes));
+    if (!body) throw badRequest("cross-cluster replication forget_follower request must be an object");
+    const requiredFields = ["follower_cluster", "follower_index", "follower_index_uuid", "leader_remote_cluster"];
+    for (const field of requiredFields) {
+      if (typeof body[field] !== "string" || body[field].length === 0) {
+        throw badRequest(`cross-cluster replication forget_follower request requires [${field}]`);
+      }
+    }
+    const unknownField = Object.keys(body).find((field) => !requiredFields.includes(field));
+    if (unknownField) throw badRequest(`cross-cluster replication forget_follower request does not support [${unknownField}]`);
+    const metadata = context.engine.getIndex(leaderIndex);
+    const retentionLeaseId = ccrRetentionLeaseId({
+      localClusterName: body.follower_cluster as string,
+      followerIndex: body.follower_index as string,
+      followerIndexUuid: body.follower_index_uuid as string,
+      remoteClusterAlias: body.leader_remote_cluster as string,
+      leaderIndex: metadata.name,
+      leaderIndexUuid: metadata.uuid ?? metadata.name,
+    });
+    const shards = await context.engine.forgetCcrFollowerRetentionLeases(leaderIndex, retentionLeaseId);
+    sendJson(response, 200, {
+      _shards: {
+        ...shards,
+        failures: shards.failures.map(({ shard, reason }) => ({
+          index: leaderIndex,
+          node: context.cluster.localNode.name,
+          shard,
+          primary: true,
+          status: 404,
+          reason,
+        })),
+      },
+    });
+    return true;
+  }
+  if (parts[0] && parts[1] === "_ccr" && parts.length === 3) {
+    const indexName = parts[0];
+    const operation = parts[2];
+    if (operation === "follow" && method === "PUT") {
+      const body = asObject(await readJson(request, context.maxRequestBytes));
+      if (!body) throw badRequest("cross-cluster replication follow request must be an object");
+      await context.ccrFollowers.createFollower(indexName, body);
+      sendJson(response, 200, {
+        follow_index_created: true,
+        follow_index_shards_acked: true,
+        index_following_started: true,
+      });
+      return true;
+    }
+    if (operation === "info" && method === "GET") {
+      sendJson(response, 200, context.ccrFollowers.getFollowerInfo(indexName));
+      return true;
+    }
+    if (operation === "stats" && method === "GET") {
+      sendJson(response, 200, context.ccrFollowers.getStats(indexName));
+      return true;
+    }
+    if (operation === "pause_follow" && method === "POST") {
+      await context.ccrFollowers.pauseFollower(indexName);
+      sendJson(response, 200, { acknowledged: true });
+      return true;
+    }
+    if (operation === "resume_follow" && method === "POST") {
+      const body = await readJson(request, context.maxRequestBytes);
+      await context.ccrFollowers.resumeFollower(indexName, body);
+      sendJson(response, 200, { acknowledged: true });
+      return true;
+    }
+    if (operation === "unfollow" && method === "POST") {
+      await context.ccrFollowers.unfollow(indexName);
+      sendJson(response, 200, { acknowledged: true });
+      return true;
+    }
+  }
+  if (parts[0] !== "_ccr" || parts[1] !== "auto_follow") return false;
+  const name = parts[2];
+  if (parts.length === 2 && method === "GET") {
+    const patterns = context.engine.getCcrAutoFollowPatterns().map((pattern) => ({
+      name: pattern.name,
+      pattern: {
+        ...pattern.config,
+        active: pattern.active,
+        followed_leader_indices: pattern.followed_leader_indices,
+        failed_leader_indices: pattern.failed_leader_indices,
+      },
+    }));
+    sendJson(response, 200, { patterns });
+    return true;
+  }
+  if (!name) return false;
+  if (parts.length === 3 && method === "GET") {
+    const pattern = context.engine.getCcrAutoFollowPatterns(name)[0]!;
+    sendJson(response, 200, {
+      patterns: [{
+        name: pattern.name,
+        pattern: {
+          ...pattern.config,
+          active: pattern.active,
+          followed_leader_indices: pattern.followed_leader_indices,
+          failed_leader_indices: pattern.failed_leader_indices,
+        },
+      }],
+    });
+    return true;
+  }
+  if (parts.length === 3 && method === "PUT") {
+    const body = asObject(await readJson(request, context.maxRequestBytes));
+    if (!body) throw badRequest("cross-cluster replication auto-follow pattern must be an object");
+    const remoteCluster = typeof body.remote_cluster === "string" ? body.remote_cluster : undefined;
+    if (!remoteCluster || !configuredRemoteClusters(context.engine.getClusterSettings()).some((cluster) => cluster.alias === remoteCluster)) {
+      throw badRequest(`remote cluster [${remoteCluster ?? ""}] must be configured before creating an auto-follow pattern`);
+    }
+    await context.engine.putCcrAutoFollowPattern(name, body);
+    sendJson(response, 200, { acknowledged: true });
+    return true;
+  }
+  if (parts.length === 3 && method === "DELETE") {
+    await context.engine.deleteCcrAutoFollowPattern(name);
+    sendJson(response, 200, { acknowledged: true });
+    return true;
+  }
+  if (parts.length === 4 && method === "POST" && ["pause", "resume"].includes(parts[3]!)) {
+    await context.engine.setCcrAutoFollowPatternActive(name, parts[3] === "resume");
+    sendJson(response, 200, { acknowledged: true });
+    return true;
+  }
+  return false;
+}
+
+function containsObjectKey(value: unknown, expected: string): boolean {
+  if (Array.isArray(value)) return value.some((entry) => containsObjectKey(entry, expected));
+  const object = asObject(value);
+  if (!object) return false;
+  return Object.entries(object).some(([key, entry]) => key === expected || containsObjectKey(entry, expected));
+}
+
+function supportsShardSearch(request: SearchRequest): boolean {
+  const supported = new Set([
+    "query", "routing", "from", "size", "sort", "_source", "highlight", "fields", "docvalue_fields",
+    "track_total_hits", "allow_partial_search_results", "timeout",
+  ]);
+  if (Object.keys(request).some((key) => !supported.has(key))) return false;
+  return asObject(request.query)?.knn === undefined && !containsObjectKey(request.sort, "_shard_doc");
+}
+
+function searchIndexSetting(settings: Record<string, unknown>, name: string): unknown {
+  if (Object.hasOwn(settings, name)) return settings[name];
+  let value: unknown = settings;
+  for (const segment of name.split(".")) {
+    const object = asObject(value);
+    if (!object || !Object.hasOwn(object, segment)) return undefined;
+    value = object[segment];
+  }
+  return value;
+}
+
+interface SearchShardFailureOutcome {
+  index: string;
+  shard: number;
+  node?: string;
+  status: number;
+  reason: { type: string; reason: string };
+}
+
+type SearchShardOutcome =
+  | { index: string; shard: number; result: SearchResult }
+  | SearchShardFailureOutcome;
+
+async function getDocumentFromAssignedShardCopies(
+  context: RequestContext,
+  indexName: string,
+  id: string,
+  routing?: string,
+): Promise<DocumentResult> {
+  await reconcileClusterShardAllocations(context);
+  await reconcileLocalShardCopiesForRequest(context);
+  const targets = context.engine.documentReadShards(indexName, id, routing);
+  const indices = [...new Map(targets.map(({ index }) => [index, context.engine.getIndex(index)])).values()];
+  const allocationPlan = shardAllocationPlan(context.engine, context.cluster, indices);
+  const internalToken = context.engine.getSecurityInternalToken();
+  const maxDocumentResponseBytes = Math.max(4 * 1024 * 1024, context.maxRequestBytes + 1024 * 1024);
+  let unavailable = false;
+  let lastError: unknown;
+
+  for (const target of targets) {
+    const copies = allocationPlan.get(target.index)?.get(target.shardId)
+      ?.filter((copy) => copy.state === "STARTED" && copy.node !== undefined)
+      .sort((left, right) => Number(right.primary) - Number(left.primary) || left.copy - right.copy) ?? [];
+    let targetRead = false;
+    for (const copy of copies) {
+      const node = copy.node!;
+      try {
+        let body: Record<string, unknown>;
+        if (node.id === context.cluster.localNode.id) {
+          const document = await context.engine.getShardDocument(target.index, target.shardId, id);
+          body = { found: document !== undefined, ...(document === undefined ? {} : { document }) };
+        } else {
+          body = await requestNodeJson(
+            node,
+            `/_internal/document/shard/${encodeURIComponent(target.index)}/${target.shardId}`,
+            internalToken,
+            30_000,
+            "POST",
+            { id },
+            maxDocumentResponseBytes,
+          );
+        }
+        if (body.found !== true && body.found !== false) throw new Error("shard document response is invalid");
+        if (body.found === false) {
+          targetRead = true;
+          break;
+        }
+        const document = body.document;
+        if (!document || typeof document !== "object" || Array.isArray(document)
+          || typeof (document as Record<string, unknown>)._index !== "string"
+          || typeof (document as Record<string, unknown>)._id !== "string"
+          || !asObject((document as Record<string, unknown>)._source)) {
+          throw new Error("shard document response did not include a document");
+        }
+        targetRead = true;
+        return document as DocumentResult;
+      } catch (error) {
+        if (error instanceof ApiError && error.statusCode < 500) throw error;
+        if (error instanceof NodeRequestError && error.statusCode < 500) throw apiErrorFromNodeRequest(error);
+        lastError = error;
+      }
+    }
+    if (!targetRead) {
+      unavailable = true;
+      if (copies.length === 0) lastError = new Error(`no started shard copy is available for [${target.index}][${target.shardId}]`);
+    }
+  }
+
+  if (unavailable) {
+    throw new ApiError(
+      503,
+      "unavailable_shards_exception",
+      `no allocated shard copy could answer document [${id}]${lastError instanceof Error ? `: ${lastError.message}` : ""}`,
+    );
+  }
+  throw notFound("document_missing_exception", `document [${id}] not found`);
+}
+
+function apiErrorFromNodeRequest(error: NodeRequestError): ApiError {
+  try {
+    const response = asObject(JSON.parse(error.message));
+    const details = asObject(response?.error);
+    return new ApiError(
+      error.statusCode,
+      typeof details?.type === "string" ? details.type : "remote_exception",
+      typeof details?.reason === "string" ? details.reason : error.message,
+    );
+  } catch {
+    return new ApiError(error.statusCode, "remote_exception", error.message);
+  }
+}
+
+function searchFailureDetails(error: unknown): { status: number; reason: { type: string; reason: string } } {
+  if (error instanceof NodeRequestError) {
+    try {
+      const response = asObject(JSON.parse(error.message));
+      const details = asObject(response?.error);
+      return {
+        status: error.statusCode,
+        reason: {
+          type: typeof details?.type === "string" ? details.type : "transport_exception",
+          reason: typeof details?.reason === "string" ? details.reason : error.message,
+        },
+      };
+    } catch {
+      return { status: error.statusCode, reason: { type: "transport_exception", reason: error.message } };
+    }
+  }
+  return {
+    status: 503,
+    reason: {
+      type: "node_not_connected_exception",
+      reason: error instanceof Error ? error.message : String(error),
+    },
+  };
+}
+
+async function searchWithShardFanOut(
+  context: RequestContext,
+  patterns: string | undefined,
+  request: SearchRequest,
+): Promise<SearchResult | undefined> {
+  if (!supportsShardSearch(request)) return undefined;
+  await context.engine.reconcileLocalShardCopies(localShardCopies(context.engine, context.cluster));
+  const startedAt = Date.now();
+  const indices = context.engine.listIndices(patterns);
+  for (const metadata of indices) context.engine.assertIndexMetadataReadable(metadata.name);
+
+  const fromValue = Number(request.from ?? 0);
+  const sizeValue = Number(request.size ?? 10);
+  if (!Number.isSafeInteger(fromValue) || fromValue < 0) throw badRequest("[from] must be a non-negative integer");
+  if (!Number.isSafeInteger(sizeValue) || sizeValue < 0) throw badRequest("[size] must be a non-negative integer");
+  const resultWindow = indices.reduce((minimum, metadata) => {
+    const configured = searchIndexSetting(metadata.settings, "index.max_result_window");
+    if (configured === undefined) return minimum;
+    const parsed = Number(configured);
+    if (!Number.isSafeInteger(parsed) || parsed < 1) {
+      throw badRequest(`index setting [index.max_result_window] on [${metadata.name}] must be a positive integer`);
+    }
+    return Math.min(minimum, parsed);
+  }, 10_000);
+  if (fromValue + sizeValue > resultWindow) {
+    throw badRequest(`result window is too large, from + size must be less than or equal to [${resultWindow}] but was [${fromValue + sizeValue}]`);
+  }
+
+  const allocationPlan = shardAllocationPlan(context.engine, context.cluster, indices);
+  const targets: Array<{ index: string; shard: number; copies: ShardCopyAllocation[] }> = [];
+  for (const metadata of indices) {
+    const shardIds = request.routing === undefined
+      ? Array.from({ length: primaryShardCount(metadata) }, (_, shard) => shard)
+      : [...new Set(request.routing.split(",").flatMap((routing) => shardsForRouting(metadata, routing)))].sort((left, right) => left - right);
+    const allocatedShards = allocationPlan.get(metadata.name);
+    for (const shard of shardIds) {
+      targets.push({ index: metadata.name, shard, copies: allocatedShards?.get(shard) ?? [] });
+    }
+  }
+
+  const pageSize = fromValue + sizeValue;
+  const shardRequest: SearchRequest = { ...request, from: 0, size: pageSize, track_total_hits: true };
+  const internalToken = context.engine.getSecurityInternalToken();
+  const maxSearchResponseBytes = Math.max(4 * 1024 * 1024, context.maxRequestBytes + 1024 * 1024);
+  let nextTarget = 0;
+  const outcomes = new Array<SearchShardOutcome>(targets.length);
+  const runTarget = async (target: typeof targets[number]): Promise<SearchShardOutcome> => {
+    const copies = target.copies
+      .filter((copy) => copy.state === "STARTED" && copy.node !== undefined)
+      .sort((left, right) => Number(right.primary) - Number(left.primary) || left.copy - right.copy);
+    let lastError: unknown = new Error("no started shard copy is available");
+    let lastNode: string | undefined;
+    for (const copy of copies) {
+      const node = copy.node!;
+      lastNode = node.id;
+      try {
+        const result = node.id === context.cluster.localNode.id
+          ? await context.engine.searchShard(target.index, target.shard, shardRequest)
+          : await requestNodeJson(
+            node,
+            `/_internal/search/shard/${encodeURIComponent(target.index)}/${target.shard}`,
+            internalToken,
+            30_000,
+            "POST",
+            { request: shardRequest },
+            maxSearchResponseBytes,
+          ) as unknown as SearchResult;
+        return { index: target.index, shard: target.shard, result };
+      } catch (error) {
+        if (error instanceof ApiError && error.statusCode < 500) throw error;
+        if (error instanceof NodeRequestError && error.statusCode < 500) throw apiErrorFromNodeRequest(error);
+        lastError = error;
+      }
+    }
+    const details = searchFailureDetails(lastError);
+    return {
+      index: target.index,
+      shard: target.shard,
+      ...(lastNode === undefined ? {} : { node: lastNode }),
+      status: details.status,
+      reason: details.reason,
+    };
+  };
+  const worker = async (): Promise<void> => {
+    while (true) {
+      const position = nextTarget++;
+      if (position >= targets.length) return;
+      outcomes[position] = await runTarget(targets[position]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(16, targets.length) }, () => worker()));
+
+  const successful = outcomes.filter((outcome): outcome is Extract<SearchShardOutcome, { result: SearchResult }> => "result" in outcome);
+  const failures = outcomes.filter((outcome): outcome is SearchShardFailureOutcome => !("result" in outcome));
+  const allowPartial = request.allow_partial_search_results !== false;
+  if (failures.length > 0 && (!allowPartial || successful.length === 0)) {
+    throw new ApiError(503, "search_phase_execution_exception", successful.length === 0
+      ? "all shards failed"
+      : "one or more shards failed and partial search results are disabled");
+  }
+
+  const merged = successful.flatMap(({ index, shard, result }) => result.hits.hits.map((hit) => ({ hit, index, shard })));
+  merged.sort((left, right) => compareSearchSortValues(left.hit.sort ?? [], right.hit.sort ?? [], request.sort)
+    || left.index.localeCompare(right.index)
+    || left.shard - right.shard
+    || left.hit._id.localeCompare(right.hit._id));
+  const pageHits = merged.slice(fromValue, fromValue + sizeValue).map(({ hit }) => hit);
+  const totalExact = successful.reduce((sum, { result }) => sum + result.hits.total.value, 0);
+  const totalLimit = request.track_total_hits === false
+    ? 10_000
+    : typeof request.track_total_hits === "number" ? Math.max(0, request.track_total_hits) : Number.POSITIVE_INFINITY;
+  const totalValue = Math.min(totalExact, totalLimit);
+  const scores = pageHits.flatMap((hit) => typeof hit._score === "number" ? [hit._score] : []);
+  return {
+    took: Math.max(0, Date.now() - startedAt),
+    timed_out: successful.some(({ result }) => result.timed_out),
+    _shards: {
+      total: targets.length,
+      successful: successful.length,
+      skipped: 0,
+      failed: failures.length,
+      ...(failures.length > 0 ? { failures: failures.map(({ index, shard, node, reason, status }) => ({
+        index,
+        shard,
+        ...(node === undefined ? {} : { node }),
+        reason,
+        status,
+      })) } : {}),
+    },
+    hits: {
+      total: {
+        value: totalValue,
+        relation: failures.length > 0 || totalExact > totalValue ? "gte" : "eq",
+      },
+      max_score: scores.length > 0 ? Math.max(...scores) : null,
+      hits: pageHits,
+    },
+  };
+}
+
+async function dispatchInternalShardActions(
+  context: RequestContext,
+  request: IncomingMessage,
+  response: ServerResponse,
+  method: string,
+  parts: string[],
+  url: URL,
+): Promise<void> {
+  const expectedToken = context.engine.getSecurityInternalToken();
+  const requestToken = request.headers[INTERNAL_AUTH_HEADER];
+  if (!expectedToken || typeof requestToken !== "string" || requestToken !== expectedToken) {
+    throw securityException("internal shard action authentication is required");
+  }
+  if (parts[1] === "document" && parts[2] === "shard" && parts.length === 5 && method === "POST") {
+    const index = parts[3]!;
+    const shard = Number(parts[4]);
+    const body = asObject(await readJson(request, context.maxRequestBytes));
+    if (!Number.isSafeInteger(shard) || typeof body?.id !== "string") {
+      throw badRequest("internal shard document request is invalid");
+    }
+    const document = await context.engine.getShardDocument(index, shard, body.id);
+    sendJson(response, 200, { found: document !== undefined, ...(document === undefined ? {} : { document }) });
+    return;
+  }
+  if (parts[1] === "search" && parts[2] === "shard" && parts.length === 5 && method === "POST") {
+    const index = parts[3]!;
+    const shard = Number(parts[4]);
+    const body = asObject(await readJson(request, context.maxRequestBytes));
+    const searchRequest = asObject(body?.request);
+    if (!Number.isSafeInteger(shard) || !searchRequest) throw badRequest("internal shard search request is invalid");
+    await reconcileLocalShardCopiesForRequest(context);
+    sendJson(response, 200, await context.engine.searchShard(index, shard, searchRequest as SearchRequest));
+    return;
+  }
+  if (parts[1] !== "shard_recovery") {
+    throw notFound("no_handler_found_exception", `no handler found for ${method} ${url.pathname}`);
+  }
+  if (parts[2] === "source" && parts[3] === "begin" && parts.length === 4 && method === "POST") {
+    const body = asObject(await readJson(request, context.maxRequestBytes));
+    if (typeof body?.index !== "string" || !Number.isSafeInteger(body.shard)
+      || typeof body.targetNodeId !== "string" || !body.targetNodeId
+      || (body.allowUnassignedSource !== undefined && typeof body.allowUnassignedSource !== "boolean")) {
+      throw badRequest("shard recovery source request is invalid");
+    }
+    const descriptor = await context.engine.beginShardRecovery(
+      body.index,
+      body.shard as number,
+      context.cluster.localNode.id,
+      body.targetNodeId,
+      body.allowUnassignedSource === true,
+    );
+    sendJson(response, 200, descriptor);
+    return;
+  }
+  if (parts[2] === "source" && parts.length === 5 && parts[4] === "page" && method === "GET") {
+    const offset = Number(url.searchParams.get("offset"));
+    const maxBytes = Number(url.searchParams.get("max_bytes") ?? 2 * 1024 * 1024);
+    sendJson(response, 200, context.engine.getShardRecoveryPage(parts[3]!, offset, maxBytes));
+    return;
+  }
+  if (parts[2] === "source" && parts.length === 4 && method === "DELETE") {
+    context.engine.abortShardRecovery(parts[3]!);
+    sendJson(response, 200, { acknowledged: true });
+    return;
+  }
+  if (parts[2] === "target" && parts[3] === "begin" && parts.length === 4 && method === "POST") {
+    const descriptor = await readJson(request, context.maxRequestBytes) as ShardRecoveryDescriptor;
+    await context.engine.beginShardRecoveryTarget(descriptor);
+    sendJson(response, 200, { acknowledged: true });
+    return;
+  }
+  if (parts[2] === "target" && parts.length === 5 && parts[4] === "page" && method === "POST") {
+    const body = asObject(await readJson(request, context.maxRequestBytes));
+    if (!Number.isSafeInteger(body?.offset) || typeof body?.chunkBase64 !== "string") {
+      throw badRequest("shard recovery page request is invalid");
+    }
+    await context.engine.appendShardRecoveryPage(
+      parts[3]!,
+      body.offset as number,
+      body.chunkBase64,
+    );
+    sendJson(response, 200, { acknowledged: true });
+    return;
+  }
+  if (parts[2] === "target" && parts.length === 5 && parts[4] === "complete" && method === "POST") {
+    sendJson(response, 200, await context.engine.completeShardRecovery(parts[3]!));
+    return;
+  }
+  if (parts[2] === "target" && parts.length === 4 && method === "DELETE") {
+    context.engine.abortShardRecovery(parts[3]!);
+    sendJson(response, 200, { acknowledged: true });
+    return;
+  }
+  throw notFound("no_handler_found_exception", `no handler found for ${method} ${url.pathname}`);
+}
+
+function shardRecoveryStatuses(context: RequestContext, indexPattern?: string): ShardRecoveryStatus[] {
+  const indexNames = new Set(context.engine.listIndices(indexPattern).map((metadata) => metadata.name));
+  return [...context.shardRecoveries.values()]
+    .filter((status) => indexNames.has(status.index))
+    .sort((left, right) => left.index.localeCompare(right.index)
+      || left.shard - right.shard
+      || left.copy - right.copy
+      || left.target.id.localeCompare(right.target.id));
+}
+
 async function dispatch(
   context: RequestContext,
   request: IncomingMessage,
@@ -10992,6 +13115,98 @@ async function dispatch(
   const url = new URL(request.url ?? "/", "http://localhost");
   const parts = decodePath(url.pathname);
   const [first, second, third, fourth] = parts;
+
+  if (first === "_internal") {
+    await dispatchInternalShardActions(context, request, response, method, parts, url);
+    return;
+  }
+
+  if (first === "_dangling") {
+    const isListRequest = method === "GET" && parts.length === 1;
+    const isIndexRequest = ["POST", "DELETE"].includes(method) && parts.length === 2;
+    if (!isListRequest && !isIndexRequest) {
+      throw notFound("no_handler_found_exception", `no handler found for ${method} ${url.pathname}`);
+    }
+    const localOnly = request.headers[FORWARDED_HEADER] === "1" && url.searchParams.get("local") === "true";
+    const supportedQuery = new Set([
+      ...(isIndexRequest ? ["accept_data_loss"] : []),
+      "local", "master_timeout", "timeout",
+    ]);
+    const unknownQuery = [...url.searchParams.keys()].find((key) => !supportedQuery.has(key));
+    if (unknownQuery) throw badRequest(`unknown query parameter [${unknownQuery}]`);
+    if (url.searchParams.has("local") && url.searchParams.get("local") !== "true" && url.searchParams.get("local") !== "false") {
+      throw badRequest("[local] must be a boolean");
+    }
+    const timeoutMilliseconds = nodesApiTimeoutMilliseconds(url);
+    const forwardedQuery = new URLSearchParams();
+    for (const name of ["master_timeout", "timeout"]) {
+      for (const value of url.searchParams.getAll(name)) forwardedQuery.append(name, value);
+    }
+    const includeQuery = forwardedQuery.size > 0 ? `&${forwardedQuery.toString()}` : "";
+    if (isListRequest) {
+      const danglingIndices = await collectDanglingIndexRecords(context, timeoutMilliseconds, localOnly, includeQuery);
+      sendJson(response, 200, { dangling_indices: danglingIndices });
+      return;
+    }
+    if (Number(request.headers["content-length"] ?? 0) > 0 || request.headers["transfer-encoding"] !== undefined) {
+      await readBody(request, context.maxRequestBytes);
+      throw badRequest("dangling index requests do not accept a request body");
+    }
+    if (!queryBooleanParameter(url, "accept_data_loss", false)) {
+      throw badRequest("[accept_data_loss] must be true to manage a dangling index");
+    }
+    const indexUuid = second!;
+    if (localOnly) {
+      if (method === "POST") await context.engine.importDanglingIndex(indexUuid);
+      else await context.engine.deleteDanglingIndex(indexUuid);
+      sendJson(response, 200, { acknowledged: true });
+      return;
+    }
+    const danglingIndices = await collectDanglingIndexRecords(context, timeoutMilliseconds, false, includeQuery);
+    const danglingIndex = danglingIndices.find((entry) => entry.index_uuid === indexUuid);
+    if (!danglingIndex) throw notFound("dangling_index_not_found_exception", `dangling index [${indexUuid}] not found`);
+    const targetNodes = danglingIndex.node_ids.map((nodeId) => context.cluster.nodeById(nodeId)).filter(
+      (node): node is ClusterNodeInfo => node !== undefined,
+    );
+    if (targetNodes.length === 0) throw new ApiError(503, "remote_transport_exception", "no live node holds the dangling index");
+    const internalToken = context.securityEnabled ? context.engine.getSecurityInternalToken() : undefined;
+    const nodeQuery = new URLSearchParams({ local: "true", accept_data_loss: "true" });
+    for (const name of ["master_timeout", "timeout"]) {
+      for (const value of url.searchParams.getAll(name)) nodeQuery.append(name, value);
+    }
+    const requestPath = `/_dangling/${encodeURIComponent(indexUuid)}?${nodeQuery.toString()}`;
+    if (method === "POST") {
+      const sourceNode = targetNodes[0]!;
+      if (sourceNode.id === context.cluster.localNode.id) await context.engine.importDanglingIndex(indexUuid);
+      else {
+        try {
+          const imported = await requestNodeJson(sourceNode, requestPath, internalToken, timeoutMilliseconds, "POST");
+          if (imported.acknowledged !== true) {
+            sendJson(response, 200, { acknowledged: false });
+            return;
+          }
+        } catch (error) {
+          throw new ApiError(503, "remote_transport_exception", error instanceof Error ? error.message : String(error));
+        }
+      }
+      sendJson(response, 200, { acknowledged: true });
+      return;
+    }
+    const deleteResults = await Promise.allSettled(targetNodes.map(async (node): Promise<boolean> => {
+      if (node.id === context.cluster.localNode.id) {
+        await context.engine.deleteDanglingIndex(indexUuid);
+        return true;
+      }
+      const deleted = await requestNodeJson(node, requestPath, internalToken, timeoutMilliseconds, "DELETE");
+      return deleted.acknowledged === true;
+    }));
+    sendJson(response, 200, {
+      acknowledged: deleteResults.every((result) => result.status === "fulfilled" && result.value),
+    });
+    return;
+  }
+
+  if (await dispatchCcrRequest(context, request, response, method, url, parts)) return;
 
   if (await dispatchInferenceRequest(context.engine, request, response, method, url, parts, {
     maxRequestBytes: context.maxRequestBytes,
@@ -11098,7 +13313,9 @@ async function dispatch(
       return trackedTasks(context).filter((task) => (targetTaskId === undefined || task.taskId === targetTaskId)
         && actionPatterns.some((pattern) => wildcardMatch(pattern, task.action))
         && selectedNodeIds.has(task.node.id)
-        && (parentTaskId === null || parentTaskId === "-1"));
+        && (parentTaskId === null
+          || parentTaskId === "-1" && task.parentTaskId === undefined
+          || task.parentTaskId === parentTaskId));
     };
     if (parts.length === 1 && method === "GET") {
       const groupBy = url.searchParams.get("group_by") ?? "nodes";
@@ -11131,15 +13348,29 @@ async function dispatch(
     }
     if (parts.length === 2 && second && method === "GET") {
       const task = trackedTasks(context, Date.now(), true).find((candidate) => candidate.taskId === second);
-      if (!task) throw notFound("resource_not_found_exception", `task [${second}] is not running or retained`);
+      if (!task) {
+        const storedResult = readPersistedAsyncTaskResult(context, second);
+        if (!storedResult) throw notFound("resource_not_found_exception", `task [${second}] is not running or retained`);
+        sendJson(response, 200, storedResult);
+        return;
+      }
       const wait = queryBooleanParameter(url, "wait_for_completion", false);
       const timeout = eqlDurationMilliseconds(url.searchParams.get("timeout"), 30_000);
       if (wait) await waitForTasks([task], timeout);
+      if (task.persistentResult && !task.isRunning()) {
+        const storedResult = readPersistedAsyncTaskResult(context, second);
+        if (!storedResult) throw notFound("resource_not_found_exception", `task [${second}] is not running or retained`);
+        sendJson(response, 200, storedResult);
+        return;
+      }
       const evaluation = [...context.knnEvalTasks.values()].find((candidate) => candidate.taskId === second);
+      const taskResponse = task.response?.();
+      const taskError = task.error?.();
       sendJson(response, 200, {
         completed: !task.isRunning(),
         task: taskInfo(task),
-        ...(evaluation ? { response: evaluation.response } : {}),
+        ...(evaluation ? { response: evaluation.response } : taskResponse === undefined ? {} : { response: taskResponse }),
+        ...(taskError === undefined ? {} : { error: taskError }),
       });
       return;
     }
@@ -11189,7 +13420,7 @@ async function dispatch(
         : await readJson(request, context.maxRequestBytes);
       const rendered = context.engine.renderSearchApplication(third, searchApplicationParams(body, url));
       authorizeGeoShapeReferences(context, principal, rendered);
-      sendJson(response, 200, context.engine.search(third, parseSearchRequest(rendered, url)));
+      sendJson(response, 200, redactWatcherHistorySearch(context.engine.search(third, parseSearchRequest(rendered, url))));
       return;
     }
     throw notFound("no_handler_found_exception", "no handler found for " + method + " " + url.pathname);
@@ -11267,6 +13498,12 @@ async function dispatch(
     eqlDurationMilliseconds(url.searchParams.get("timeout"), 30_000);
     const reroute = rerouteCommands(context, await readJson(request, context.maxRequestBytes));
     if (!dryRun) {
+      await recoverDesiredShardCopies(
+        context,
+        context.engine.getShardAllocationAssignments(),
+        reroute.assignments,
+        eligibleDataNodes(context.engine, context.cluster),
+      );
       await context.engine.updateShardAllocationAssignments(reroute.assignments, reroute.primaryTerms);
       for (const shard of reroute.emptyPrimaries) await context.engine.emptyPrimaryShard(shard.index, shard.shard);
     }
@@ -11780,7 +14017,7 @@ async function dispatch(
         id: String(task.id),
         action: task.action,
         task_id: task.taskId,
-        parent_task_id: null,
+        parent_task_id: task.parentTaskId ?? null,
         type: "transport",
         start_time: new Date(task.startTime).toISOString(),
         timestamp: new Date(task.startTime).toISOString().slice(11, 19),
@@ -11802,7 +14039,9 @@ async function dispatch(
     const parentTaskId = url.searchParams.get("parent_task_id");
     const filteredRows = rows.filter((row) => actionPatterns.some((pattern) => globMatch(pattern, row.action ?? ""))
       && selectedNodeIds.has(row.node_id ?? "")
-      && (parentTaskId === null || parentTaskId === "-1"));
+      && (parentTaskId === null
+        || parentTaskId === "-1" && row.parent_task_id === null
+        || row.parent_task_id === parentTaskId));
     sendCatTable(response, url, filteredRows,
       ["id", "action", "task_id", "parent_task_id", "type", "start_time", "timestamp", "hms", "running_time_ns", "time", "running_time", "node_id", "ip", "port", "node", "version", "x_opaque_id"],
       {
@@ -11820,7 +14059,47 @@ async function dispatch(
   }
   if (parts[0] === "_cat" && parts[1] === "recovery" && method === "GET") {
     if (parts.length > 3) throw notFound("no_handler_found_exception", `no handler found for ${method} ${url.pathname}`);
-    sendCatTable(response, url, [], [
+    const rows = shardRecoveryStatuses(context, parts[2]).map((status): Record<string, string | null> => {
+      const totalFiles = status.totalBytes > 0 ? 1 : 0;
+      const recoveredFiles = status.stage === "DONE" ? totalFiles : 0;
+      const duration = Math.max(0, (status.stopTimeInMillis ?? Date.now()) - status.startTimeInMillis);
+      const percent = totalFiles === 0 ? "100.0%" : `${(100 * recoveredFiles / totalFiles).toFixed(1)}%`;
+      const bytes = `${status.recoveredBytes}b/${status.totalBytes}b`;
+      const translog = `${status.translogOperations}/${status.translogOperations}`;
+      return {
+        index: status.index,
+        shard: String(status.shard),
+        start_time: new Date(status.startTimeInMillis).toISOString(),
+        start_time_millis: String(status.startTimeInMillis),
+        stop_time: status.stopTimeInMillis === undefined ? null : new Date(status.stopTimeInMillis).toISOString(),
+        stop_time_millis: status.stopTimeInMillis === undefined ? null : String(status.stopTimeInMillis),
+        time: `${duration}ms`,
+        type: status.type,
+        stage: status.stage,
+        local_retries: "0",
+        priority: "NORMAL",
+        gate: "-",
+        blocked_for_millis: "0",
+        source_host: status.source.host,
+        source_node: status.source.name,
+        target_host: status.target.host,
+        target_node: status.target.name,
+        repository: null,
+        snapshot: null,
+        files: `${recoveredFiles}/${totalFiles}`,
+        files_recovered: String(recoveredFiles),
+        files_percent: percent,
+        files_total: String(totalFiles),
+        bytes,
+        bytes_recovered: `${status.recoveredBytes}b`,
+        bytes_percent: percent,
+        bytes_total: `${status.totalBytes}b`,
+        translog_ops: translog,
+        translog_ops_recovered: String(status.translogOperations),
+        translog_ops_percent: "100.0%",
+      };
+    });
+    sendCatTable(response, url, rows, [
       "index", "shard", "start_time", "start_time_millis", "stop_time", "stop_time_millis", "time", "type", "stage",
       "local_retries", "priority", "gate", "blocked_for_millis", "source_host", "source_node", "target_host", "target_node", "repository", "snapshot", "files",
       "files_recovered", "files_percent", "files_total", "bytes", "bytes_recovered", "bytes_percent", "bytes_total",
@@ -12055,6 +14334,87 @@ async function dispatch(
     }
     return;
   }
+  if (parts[0] === "_nodes" && parts.at(-1) === "reload_secure_settings" && method === "POST") {
+    if (parts.length !== 2 && parts.length !== 3) {
+      throw notFound("no_handler_found_exception", "no handler found for " + method + " " + url.pathname);
+    }
+    const nodeFilter = parts.length === 2 ? "*" : parts[1]!;
+    const rawBody = await readJson(request, context.maxRequestBytes);
+    const body = rawBody === undefined ? {} : asObject(rawBody);
+    if (!body) throw badRequest("secure settings reload request body must be an object");
+    const unknownField = Object.keys(body).find((field) => field !== "secure_settings_password");
+    if (unknownField) throw badRequest("secure settings reload does not support [" + unknownField + "]");
+    if (body.secure_settings_password !== undefined && typeof body.secure_settings_password !== "string") {
+      throw badRequest("[secure_settings_password] must be a string");
+    }
+    const password = typeof body.secure_settings_password === "string" ? body.secure_settings_password : "";
+    const nodeSelectors = nodeFilter.split(",").map((selector) =>
+      selector === "_master" ? context.cluster.masterNodeId ?? selector : selector);
+    const selectedNodes = context.cluster.nodes(nodeSelectors.join(","));
+    const selectsAllNodes = parts.length === 2 || nodeFilter.split(",").some((selector) => selector === "*" || selector === "_all");
+    if ((selectsAllNodes || selectedNodes.length > 1) && !context.interNodeTlsEnabled) {
+      throw badRequest("cluster-wide secure settings reload requires encrypted inter-node communications");
+    }
+    const timeoutMilliseconds = nodesApiTimeoutMilliseconds(url);
+    const internalToken = context.securityEnabled ? context.engine.getSecurityInternalToken() : undefined;
+    const requestBody = body.secure_settings_password === undefined ? {} : { secure_settings_password: password };
+    const nodeResponses: Record<string, Record<string, unknown>> = {};
+    const failures: Array<Record<string, unknown>> = [];
+    await Promise.all(selectedNodes.map(async (node) => {
+      let nodeResponse: Record<string, unknown>;
+      if (node.id === context.cluster.localNode.id) {
+        nodeResponse = await reloadSecureSettingsOnLocalNode(context, password);
+      } else if (!node.httpTls) {
+        nodeResponse = {
+          name: node.name,
+          reload_exception: {
+            type: "exception",
+            reason: "secure settings password forwarding requires HTTP TLS on the target node",
+          },
+        };
+      } else {
+        try {
+          const remotePath = "/_nodes/_local/reload_secure_settings" + url.search;
+          const remote = await requestNodeJson(node, remotePath, internalToken, timeoutMilliseconds, "POST", requestBody);
+          const remoteNodes = asObject(remote.nodes);
+          const remoteNode = asObject(remoteNodes?.[node.id]);
+          if (!remoteNode) throw new Error("remote node response did not include the requested node");
+          nodeResponse = remoteNode;
+        } catch (error) {
+          nodeResponse = {
+            name: node.name,
+            reload_exception: {
+              type: "exception",
+              reason: error instanceof Error ? error.message : String(error),
+            },
+          };
+        }
+      }
+      nodeResponses[node.id] = nodeResponse;
+      const reloadException = asObject(nodeResponse.reload_exception);
+      if (reloadException) {
+        failures.push({
+          type: "failed_node_exception",
+          node_id: node.id,
+          node: node.name,
+          reason: typeof reloadException.reason === "string" ? reloadException.reason : "secure settings reload failed",
+        });
+      }
+    }));
+    const failed = failures.length;
+    sendJson(response, 200, {
+      _nodes: {
+        total: selectedNodes.length,
+        successful: selectedNodes.length - failed,
+        failed,
+        ...(failed > 0 ? { failures } : {}),
+      },
+      cluster_name: context.engine.clusterName,
+      nodes: nodeResponses,
+    });
+    return;
+  }
+
   if (parts[0] === "_nodes" && method === "GET" && parts.slice(1).includes("stats")) {
     const nodeSegments = parts.slice(1);
     const statsPosition = nodeSegments.indexOf("stats");
@@ -12091,6 +14451,147 @@ async function dispatch(
     });
     return;
   }
+  if (parts[0] === "_nodes" && parts[2] === "_repositories_metering"
+    && (method === "GET" && parts.length === 3 || method === "DELETE" && parts.length === 4)) {
+    const nodeFilter = parts[1]!;
+    const maxArchiveVersion = method === "DELETE" ? Number(parts[3]) : undefined;
+    if (maxArchiveVersion !== undefined && (!Number.isSafeInteger(maxArchiveVersion) || maxArchiveVersion < 0)) {
+      throw badRequest(`node repositories metering [max_archive_version] must be a non-negative integer`);
+    }
+    const timeoutMilliseconds = nodesApiTimeoutMilliseconds(url);
+    const nodes = context.cluster.nodes(nodeFilter);
+    const repositoryRecords: Record<string, unknown> = {};
+    const failures: Array<{ node_id: string; node: string; reason: string }> = [];
+    const internalToken = context.securityEnabled ? context.engine.getSecurityInternalToken() : undefined;
+    await Promise.all(nodes.map(async (node) => {
+      if (node.id === context.cluster.localNode.id) {
+        const localRecords = method === "GET"
+          ? context.snapshots.getRepositoryMetering(node.id)
+          : context.snapshots.clearArchivedRepositoryMetering(node.id, maxArchiveVersion!);
+        Object.assign(repositoryRecords, localRecords);
+        return;
+      }
+      const operationPath = method === "GET"
+        ? `/_nodes/_local/_repositories_metering${url.search}`
+        : `/_nodes/_local/_repositories_metering/${maxArchiveVersion}${url.search}`;
+      try {
+        const body = await requestNodeJson(node, operationPath, internalToken, timeoutMilliseconds, method);
+        const remoteRecords = asObject(body.nodes);
+        if (!remoteRecords) throw new Error("remote repository metering response did not include node records");
+        Object.assign(repositoryRecords, remoteRecords);
+      } catch (error) {
+        failures.push({ node_id: node.id, node: node.name, reason: error instanceof Error ? error.message : String(error) });
+      }
+    }));
+    sendJson(response, 200, {
+      _nodes: {
+        total: nodes.length,
+        successful: nodes.length - failures.length,
+        failed: failures.length,
+        ...(failures.length > 0 ? { failures } : {}),
+      },
+      cluster_name: context.engine.clusterName,
+      nodes: repositoryRecords,
+    });
+    return;
+  }
+  if (parts[0] === "_nodes" && method === "GET" && parts.slice(1).includes("usage")) {
+    const nodeSegments = parts.slice(1);
+    const usagePosition = nodeSegments.indexOf("usage");
+    if ((usagePosition !== 1 && usagePosition !== 2) || nodeSegments.length > usagePosition + 2) {
+      throw notFound("no_handler_found_exception", `no handler found for ${method} ${url.pathname}`);
+    }
+    const nodeFilter = nodeSegments.slice(0, usagePosition).join(",") || "*";
+    const metricValue = nodeSegments[usagePosition + 1];
+    const requestedMetrics = new Set((metricValue ?? "_all").split(",").filter(Boolean));
+    const supportedMetrics = new Set(["_all", "rest_actions", "aggregations"]);
+    const unknownMetric = [...requestedMetrics].find((metric) => !supportedMetrics.has(metric));
+    if (unknownMetric) throw badRequest(`unknown node usage metric [${unknownMetric}]`);
+    if (requestedMetrics.size === 0) throw badRequest("node usage metric must not be empty");
+    const includeRestActions = requestedMetrics.has("_all") || requestedMetrics.has("rest_actions");
+    const includeAggregations = requestedMetrics.has("_all") || requestedMetrics.has("aggregations");
+    const timeoutMilliseconds = nodesApiTimeoutMilliseconds(url);
+    const nodes = context.cluster.nodes(nodeFilter);
+    const nodeResponses: Record<string, unknown> = {};
+    const failures: Array<{ node_id: string; node: string; reason: string }> = [];
+    const internalToken = context.securityEnabled ? context.engine.getSecurityInternalToken() : undefined;
+    await Promise.all(nodes.map(async (node) => {
+      if (node.id === context.cluster.localNode.id) {
+        nodeResponses[node.id] = nodeUsageResponse(context, includeRestActions, includeAggregations);
+        return;
+      }
+      const metricPath = metricValue === undefined ? "" : `/${encodeURIComponent(metricValue)}`;
+      const remotePath = `/_nodes/_local/usage${metricPath}${url.search}`;
+      try {
+        const body = await requestNodeJson(node, remotePath, internalToken, timeoutMilliseconds);
+        const remoteNodes = asObject(body.nodes);
+        const remoteNode = remoteNodes?.[node.id];
+        if (!asObject(remoteNode)) throw new Error("remote node usage response did not include the requested node");
+        nodeResponses[node.id] = remoteNode;
+      } catch (error) {
+        failures.push({
+          node_id: node.id,
+          node: node.name,
+          reason: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }));
+    sendJson(response, 200, {
+      _nodes: {
+        total: nodes.length,
+        successful: Object.keys(nodeResponses).length,
+        failed: failures.length,
+        ...(failures.length > 0 ? { failures } : {}),
+      },
+      cluster_name: context.engine.clusterName,
+      nodes: nodeResponses,
+    });
+    return;
+  }
+  if (parts[0] === "_nodes" && parts.at(-1) === "hot_threads" && method === "GET") {
+    if (parts.length !== 2 && parts.length !== 3) {
+      throw notFound("no_handler_found_exception", `no handler found for ${method} ${url.pathname}`);
+    }
+    const nodeFilter = parts.length === 2 ? "*" : parts[1]!;
+    const { options, timeoutMilliseconds } = hotThreadsOptions(url);
+    const nodes = context.cluster.nodes(nodeFilter);
+    const forwarded = request.headers[FORWARDED_HEADER] === "1";
+    const selectedNodes = forwarded
+      ? nodes.filter((node) => node.id === context.cluster.localNode.id)
+      : nodes;
+    const sampledNodes = await Promise.all(selectedNodes.map(async (node) => {
+      const nodeIdentity = {
+        id: node.id,
+        name: node.name,
+        host: node.host,
+        ip: node.ip,
+        transportAddress: node.transportAddress,
+        roles: node.roles,
+      };
+      if (forwarded || node.id === context.cluster.localNode.id) {
+        try {
+          return await captureNodeHotThreads(nodeIdentity, options);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          return `::: {${node.name}}{${node.id}}{${node.host}}{${node.ip}}{${node.transportAddress}}{${node.roles.join("")}}{9.6.0}\nFailed to sample hot threads: ${reason}\n`;
+        }
+      }
+      try {
+        const remotePath = `/_nodes/${encodeURIComponent(node.id)}/hot_threads${url.search}`;
+        const internalToken = context.securityEnabled ? context.engine.getSecurityInternalToken() : undefined;
+        return await requestNodeHotThreads(node, remotePath, internalToken, timeoutMilliseconds);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        return `::: {${node.name}}{${node.id}}{${node.host}}{${node.ip}}{${node.transportAddress}}{${node.roles.join("")}}{9.6.0}\nFailed to sample hot threads: ${reason}\n`;
+      }
+    }));
+    if (sampledNodes.length === 0) {
+      sendText(response, 200, forwarded ? `No local node matched [${nodeFilter}]\n` : `No nodes matched [${nodeFilter}]\n`);
+      return;
+    }
+    sendText(response, 200, `${sampledNodes.join("\n")}\n`);
+    return;
+  }
   if (parts[0] === "_nodes" && method === "GET") {
     const nodeSegments = parts.slice(1);
     const metric = nodeSegments.at(-1);
@@ -12117,6 +14618,45 @@ async function dispatch(
     const patterns = url.searchParams.get("s") === "true" ? Object.fromEntries(entries.sort(([left], [right]) => left.localeCompare(right))) : GROK_PATTERNS;
     sendJson(response, 200, { patterns });
     return;
+  }
+
+  if (first === "_ingest" && second === "geoip" && third === "stats" && parts.length === 3 && method === "GET") {
+    const nodeStats = context.engine.getGeoIpDatabaseNodeStats();
+    sendJson(response, 200, {
+      stats: context.engine.getGeoIpDownloaderStats(),
+      nodes: nodeStats ? { [context.cluster.localNode.id]: nodeStats } : {},
+    });
+    return;
+  }
+
+  if (first === "_ingest" && (second === "geoip" || second === "ip_location") && third === "database"
+    && (parts.length === 3 || parts.length === 4)) {
+    const id = parts.length === 4 ? fourth : undefined;
+    if (method === "GET") {
+      const configurations = context.engine.getGeoIpDatabaseConfigurations(id);
+      sendJson(response, 200, {
+        databases: configurations.map((configuration) => ({
+          id: configuration.id,
+          version: configuration.version,
+          modified_date_millis: configuration.modifiedDateMillis,
+          ...(url.searchParams.get("human") === "true"
+            ? { modified_date: new Date(configuration.modifiedDateMillis).toISOString() }
+            : {}),
+          database: { name: configuration.name, ...configuration.provider },
+        })),
+      });
+      return;
+    }
+    if (id !== undefined && method === "PUT") {
+      await context.engine.putGeoIpDatabaseConfiguration(id, await readJson(request, context.maxRequestBytes));
+      sendJson(response, 200, { acknowledged: true });
+      return;
+    }
+    if (id !== undefined && method === "DELETE") {
+      await context.engine.deleteGeoIpDatabaseConfigurations(id);
+      sendJson(response, 200, { acknowledged: true });
+      return;
+    }
   }
 
   if (first === "_logstash" && second === "pipeline") {
@@ -12268,7 +14808,105 @@ async function dispatch(
     }
   }
 
+  if (first === "_lifecycle" && second === "stats" && parts.length === 2 && method === "GET") {
+    sendJson(response, 200, context.engine.getDataStreamLifecycleStats());
+    return;
+  }
+
+  if (second === "_lifecycle" && third === "explain" && parts.length === 3 && method === "GET") {
+    const includeDefaults = queryBooleanParameter(url, "include_defaults", false);
+    const now = Date.now();
+    const streams = context.engine.getDataStreams();
+    const minimumLifecycleEnabled = context.engine.getEffectiveClusterSetting("data_streams.lifecycle.minimum.enabled") !== false;
+    const defaultRollover = parseDataStreamRolloverConditions(
+      context.engine.getEffectiveClusterSetting("cluster.lifecycle.default.rollover"),
+    );
+    const defaultRetention = context.engine.getEffectiveClusterSetting("data_streams.lifecycle.retention.default");
+    const maxRetention = context.engine.getEffectiveClusterSetting("data_streams.lifecycle.retention.max");
+    const indices: Record<string, Record<string, unknown>> = {};
+    for (const metadata of context.engine.listIndices(first)) {
+      const stream = streams.find((candidate) => candidate.indices.includes(metadata.name));
+      const configuredLifecycle = stream?.lifecycle;
+      const streamLifecycleEnabled = configuredLifecycle !== undefined
+        ? configuredLifecycle.enabled !== false
+        : stream !== undefined && minimumLifecycleEnabled;
+      const policy = indexSettingValue(metadata.settings, "index.lifecycle.name");
+      const rawPreferIlm = indexSettingValue(metadata.settings, "index.lifecycle.prefer_ilm");
+      const preferIlm = rawPreferIlm !== false && rawPreferIlm !== "false";
+      const managedByIlm = typeof policy === "string" && policy.length > 0 && (!streamLifecycleEnabled || preferIlm);
+      const managedByLifecycle = streamLifecycleEnabled && !managedByIlm;
+      let lifecycle: Record<string, unknown> | undefined = configuredLifecycle
+        ? dataStreamLifecycleResponse(configuredLifecycle, defaultRetention, maxRetention, stream?.name.startsWith(".") ?? false)
+        : streamLifecycleEnabled ? { enabled: true } : undefined;
+      if (lifecycle && managedByLifecycle && includeDefaults) {
+        lifecycle.rollover = dataStreamRolloverConditionsForExplain(defaultRollover);
+      }
+      const lifecycleError = context.engine.getDataStreamLifecycleError(metadata.name);
+      if (lifecycleError && managedByLifecycle) {
+        lifecycle ??= { enabled: true };
+        lifecycle.error = lifecycleError;
+      }
+      const result: Record<string, unknown> = {
+        index: metadata.name,
+        managed_by_lifecycle: managedByLifecycle,
+      };
+      if (managedByIlm) {
+        result.managed_by = "Index Lifecycle Management";
+        result.ilm_policy = policy;
+        result.prefer_ilm = preferIlm;
+      } else if (managedByLifecycle) {
+        result.managed_by = "Data stream lifecycle";
+        if (typeof policy === "string" && policy.length > 0) result.ilm_policy = policy;
+        result.prefer_ilm = preferIlm;
+      }
+      if (managedByLifecycle) {
+        const creationDate = Date.parse(metadata.createdAt) || now;
+        result.index_creation_date_millis = creationDate;
+        result.time_since_index_creation = formatIlmDuration(now - creationDate);
+        if (stream) {
+          const position = stream.indices.indexOf(metadata.name);
+          if (position >= 0 && position < stream.indices.length - 1) {
+            const origination = indexSettingValue(metadata.settings, "index.lifecycle.origination_date");
+            const parsedOrigination = typeof origination === "number"
+              ? origination
+              : typeof origination === "string" && /^\d+$/.test(origination) ? Number(origination) : Number.NaN;
+            const nextIndex = context.engine.getIndex(stream.indices[position + 1]!);
+            const generationDate = Number.isFinite(parsedOrigination)
+              ? parsedOrigination
+              : nextIndex ? Date.parse(nextIndex.createdAt) : Number.NaN;
+            if (Number.isFinite(generationDate)) {
+              result.rollover_date_millis = generationDate;
+              result.time_since_rollover = formatIlmDuration(now - generationDate);
+            }
+          }
+        }
+      } else {
+        result.unmanaged_reason = !stream
+          ? "index is not part of a data stream"
+          : managedByIlm
+            ? "index is managed by index lifecycle management"
+            : configuredLifecycle?.enabled === false
+            ? "data stream lifecycle is disabled"
+            : "data stream lifecycle is not enabled";
+      }
+      if (lifecycle) result.lifecycle = lifecycle;
+      indices[metadata.name] = result;
+    }
+    sendJson(response, 200, { indices });
+    return;
+  }
+
   if (first === "_data_stream") {
+    if (second === "_promote" && third && parts.length === 3 && method === "POST") {
+      await context.engine.promoteDataStream(third);
+      sendJson(response, 200, {});
+      return;
+    }
+    if (second === "_migrate" && third && parts.length === 3 && method === "POST") {
+      await context.engine.migrateIndexAliasToDataStream(third);
+      sendJson(response, 200, { acknowledged: true });
+      return;
+    }
     if (second === "_modify" && method === "POST") {
       const actions = parseDataStreamModifyActions(await readJson(request, context.maxRequestBytes));
       await context.engine.modifyDataStreams(actions);
@@ -12378,9 +15016,28 @@ async function dispatch(
     }
     if (second && third === "_lifecycle") {
       if (method === "GET") {
+        const includeDefaults = queryBooleanParameter(url, "include_defaults", false);
+        const minimumLifecycleEnabled = context.engine.getEffectiveClusterSetting("data_streams.lifecycle.minimum.enabled") !== false;
+        const defaultRetention = context.engine.getEffectiveClusterSetting("data_streams.lifecycle.retention.default");
+        const maxRetention = context.engine.getEffectiveClusterSetting("data_streams.lifecycle.retention.max");
+        const rolloverDefaults = includeDefaults
+          ? parseDataStreamRolloverConditions(context.engine.getEffectiveClusterSetting("cluster.lifecycle.default.rollover"))
+          : undefined;
         sendJson(response, 200, {
-          data_streams: context.engine.getDataStreams(second).map((stream) => ({ name: stream.name, lifecycle: stream.lifecycle ?? {} })),
-          global_retention: {},
+          data_streams: context.engine.getDataStreams(second).map((stream) => {
+            const lifecycle = dataStreamLifecycleResponse(
+              stream.lifecycle,
+              defaultRetention,
+              maxRetention,
+              stream.name.startsWith("."),
+            );
+            if (stream.lifecycle === undefined) lifecycle.enabled = minimumLifecycleEnabled;
+            if (rolloverDefaults && lifecycle.enabled !== false) {
+              lifecycle.rollover = dataStreamRolloverConditionsForExplain(rolloverDefaults);
+            }
+            return { name: stream.name, lifecycle };
+          }),
+          global_retention: globalRetentionResponse(defaultRetention, maxRetention),
         });
       } else if (method === "PUT") {
         const lifecycle = asObject(await readJson(request, context.maxRequestBytes)) ?? {};
@@ -12398,20 +15055,48 @@ async function dispatch(
         data_streams: streams.map((stream) => {
           const backing = stream.indices.map((index) => context.engine.getIndex(index));
           const latest = backing.at(-1)!;
+          const minimumLifecycleEnabled = context.engine.getEffectiveClusterSetting("data_streams.lifecycle.minimum.enabled") !== false;
+          const streamLifecycleEnabled = stream.lifecycle !== undefined
+            ? stream.lifecycle.enabled !== false
+            : minimumLifecycleEnabled;
+          const nextDefinition = context.engine.simulateIndexTemplate(stream.name, undefined, {
+            settings: stream.settingsOverride ?? {},
+            mappings: stream.mappingsOverride ?? {},
+          });
+          const nextPolicy = indexSettingValue(nextDefinition.settings ?? {}, "index.lifecycle.name");
+          const nextPreferIlmSetting = indexSettingValue(nextDefinition.settings ?? {}, "index.lifecycle.prefer_ilm");
+          const nextPreferIlm = nextPreferIlmSetting !== false && nextPreferIlmSetting !== "false";
+          const nextManagedBy = typeof nextPolicy === "string" && nextPolicy.length > 0 && (!streamLifecycleEnabled || nextPreferIlm)
+            ? "Index Lifecycle Management"
+            : streamLifecycleEnabled ? "Data stream lifecycle" : "Unmanaged";
           return {
             name: stream.name,
             timestamp_field: { name: stream.timestampField },
-            indices: backing.map((metadata) => ({ index_name: metadata.name, index_uuid: metadata.uuid ?? metadata.createdAt })),
+            indices: backing.map((metadata) => {
+              const policy = indexSettingValue(metadata.settings, "index.lifecycle.name");
+              const preferIlmSetting = indexSettingValue(metadata.settings, "index.lifecycle.prefer_ilm");
+              const preferIlm = preferIlmSetting !== false && preferIlmSetting !== "false";
+              const managedBy = typeof policy === "string" && policy.length > 0 && (!streamLifecycleEnabled || preferIlm)
+                ? "Index Lifecycle Management"
+                : streamLifecycleEnabled && (!policy || !preferIlm) ? "Data stream lifecycle" : "Unmanaged";
+              return {
+                index_name: metadata.name,
+                index_uuid: metadata.uuid ?? metadata.createdAt,
+                ...(typeof policy === "string" && policy.length > 0 ? { ilm_policy: policy } : {}),
+                managed_by: managedBy,
+                prefer_ilm: preferIlm,
+              };
+            }),
             generation: stream.generation,
             status: context.engine.health(stream.indices.join(","), context.cluster.dataNodeCount).status.toUpperCase(),
-            next_generation_managed_by: "Unmanaged",
-            prefer_ilm: false,
+            next_generation_managed_by: nextManagedBy,
+            prefer_ilm: nextPreferIlm,
             settings: { index: latest.settings },
             mappings: latest.mappings,
             template: stream.templateName,
             hidden: stream.hidden,
             allow_custom_routing: stream.allowCustomRouting,
-            replicated: false,
+            replicated: stream.replicated === true,
             rollover_on_write: false,
           };
         }),
@@ -12446,6 +15131,14 @@ async function dispatch(
       dry_run: dryRun,
       conditions: result.conditions,
     });
+    return;
+  }
+
+  if (first && second === "_downsample" && third && parts.length === 3 && method === "POST") {
+    const body = asObject(await readJson(request, context.maxRequestBytes)) ?? {};
+    const configuration = normalizeDownsampleConfiguration(body);
+    await context.engine.downsampleDataStreamIndex(first, third, configuration);
+    sendJson(response, 200, {});
     return;
   }
 
@@ -12692,72 +15385,94 @@ async function dispatch(
     sendJson(response, 200, context.engine.getTermVectors(first, id, artificialDocument, parseTermVectorOptions(body, url)));
     return;
   }
-  if ((first === "_delete_by_query" || second === "_delete_by_query") && method === "POST") {
-    const body = asObject(await readJson(request, context.maxRequestBytes)) ?? {};
-    const indexPattern = first === "_delete_by_query" ? String(body.index ?? "*") : first!;
-    const startedAt = performance.now();
-    const documents = context.engine.documentsMatchingQuery(indexPattern, body.query ?? { match_all: {} }, url.searchParams.get("routing") ?? undefined);
-    let deleted = 0;
-    let versionConflicts = 0;
-    const failures: Array<Record<string, unknown>> = [];
-    for (const document of documents) {
-      try {
-        await writeDocumentOnPrimary(context, document._index, document._id, document._routing, "DELETE", "_doc", undefined);
-        deleted += 1;
-      } catch (error) {
-        const failure = bulkError(error);
-        if (failure.status === 409) versionConflicts += 1;
-        failures.push({ _index: document._index, _id: document._id, status: failure.status, cause: { type: failure.type, reason: failure.reason } });
-      }
+  if ((first === "_delete_by_query" || first === "_update_by_query")
+    && second && third === "_rethrottle" && parts.length === 3 && method === "POST") {
+    if (!url.searchParams.has("requests_per_second")) {
+      throw badRequest("required parameter [requests_per_second] is missing");
     }
-    sendJson(response, 200, {
-      took: Math.max(0, Math.floor(performance.now() - startedAt)),
-      timed_out: false,
-      total: documents.length,
-      deleted,
-      batches: Math.ceil(documents.length / 1_000),
-      version_conflicts: versionConflicts,
-      noops: 0,
-      retries: { bulk: 0, search: 0 },
-      throttled_millis: 0,
-      requests_per_second: -1,
-      failures,
-    });
+    const requestsPerSecond = reindexRequestsPerSecond(url);
+    const groupBy = url.searchParams.get("group_by") ?? "nodes";
+    if (groupBy !== "nodes" && groupBy !== "parents" && groupBy !== "none") {
+      throw badRequest("[group_by] must be [nodes], [parents], or [none]");
+    }
+    const task = [...context.byQueryTasks.values()].find((candidate) => candidate.taskId === second);
+    if (!task?.running || (first === "_delete_by_query" ? "delete" : "update") !== task.operation) {
+      throw notFound("task_not_found_exception", `by-query task [${second}] was not found or has completed`);
+    }
+    rethrottleByQueryTask(task, requestsPerSecond);
+    sendJson(response, 200, byQueryRethrottleResponse(context, task, groupBy));
     return;
   }
-  if ((first === "_update_by_query" || second === "_update_by_query") && method === "POST") {
+  if ((first === "_delete_by_query" || first === "_update_by_query" || second === "_delete_by_query" || second === "_update_by_query")
+    && method === "POST" && parts.length <= 2) {
+    const operation = first === "_delete_by_query" || second === "_delete_by_query" ? "delete" : "update";
     const body = asObject(await readJson(request, context.maxRequestBytes)) ?? {};
-    const indexPattern = first === "_update_by_query" ? String(body.index ?? "*") : first!;
-    const partial = asObject(body.doc) ?? {};
-    const startedAt = performance.now();
-    const documents = context.engine.documentsMatchingQuery(indexPattern, body.query ?? { match_all: {} }, url.searchParams.get("routing") ?? undefined);
-    let updated = 0;
-    let versionConflicts = 0;
-    const failures: Array<Record<string, unknown>> = [];
-    for (const document of documents) {
-      try {
-        await writeDocumentOnPrimary(context, document._index, document._id, document._routing, "POST", "_update", { doc: partial });
-        updated += 1;
-      } catch (error) {
-        const failure = bulkError(error);
-        if (failure.status === 409) versionConflicts += 1;
-        failures.push({ _index: document._index, _id: document._id, status: failure.status, cause: { type: failure.type, reason: failure.reason } });
-      }
+    queryBooleanParameter(url, "refresh", false);
+    const pipeline = url.searchParams.get("pipeline") ?? undefined;
+    if (operation === "delete" && pipeline !== undefined) {
+      throw badRequest("[pipeline] is only supported by update-by-query");
     }
-    sendJson(response, 200, {
-      took: Math.max(0, Math.floor(performance.now() - startedAt)),
-      timed_out: false,
-      total: documents.length,
-      updated,
-      deleted: 0,
-      batches: Math.ceil(documents.length / 1_000),
-      version_conflicts: versionConflicts,
-      noops: 0,
-      retries: { bulk: 0, search: 0 },
-      throttled_millis: 0,
-      requests_per_second: -1,
-      failures,
+    const indexPattern = first === "_delete_by_query" || first === "_update_by_query"
+      ? String(body.index ?? "*")
+      : first!;
+    const manualSlice = manualByQuerySlice(body.slice);
+    if (manualSlice && url.searchParams.has("slices")) {
+      throw badRequest("[slice] cannot be combined with [slices]");
+    }
+    const slices = manualSlice ? 1 : byQuerySliceCount(context, indexPattern, url);
+    const partial = asObject(body.doc) ?? {};
+    if (operation === "update" && body.script !== undefined && body.doc !== undefined) {
+      throw badRequest("update-by-query cannot specify both [script] and [doc]");
+    }
+    const script = operation === "update" && body.script !== undefined
+      ? resolvePainlessUpdateScript(context.engine, body.script)
+      : undefined;
+    const conflicts = url.searchParams.get("conflicts") ?? "abort";
+    if (conflicts !== "abort" && conflicts !== "proceed") throw badRequest("[conflicts] must be [abort] or [proceed]");
+    const requestsPerSecond = reindexRequestsPerSecond(url);
+    const scrollSizeValue = url.searchParams.get("scroll_size");
+    const scrollSize = scrollSizeValue === null ? 1_000 : Number(scrollSizeValue);
+    if (!Number.isSafeInteger(scrollSize) || scrollSize < 1) throw badRequest("[scroll_size] must be a positive integer");
+    const maxDocsValue = url.searchParams.has("max_docs") ? url.searchParams.get("max_docs") : body.max_docs;
+    const maxDocs = maxDocsValue === undefined ? Number.MAX_SAFE_INTEGER : Number(maxDocsValue);
+    if (maxDocsValue === null || typeof maxDocsValue === "string" && !maxDocsValue.trim()
+      || !Number.isSafeInteger(maxDocs) || maxDocs < 0) {
+      throw badRequest("[max_docs] must be a non-negative integer");
+    }
+    const query = parseSearchRequest(body, url).query ?? { match_all: {} };
+    const matchingDocuments = context.engine.documentsMatchingQuery(
+      indexPattern,
+      query,
+      url.searchParams.get("routing") ?? undefined,
+    );
+    const documents = manualSlice
+      ? matchingDocuments.filter((document) => byQuerySliceId(document, manualSlice.max, manualSlice.field) === manualSlice.id)
+      : matchingDocuments;
+    const waitForCompletion = queryBooleanParameter(url, "wait_for_completion", true);
+    const task = createByQueryTask(context, {
+      operation,
+      indexPattern,
+      documents,
+      partial,
+      ...(script === undefined ? {} : { script }),
+      ...(pipeline === undefined ? {} : { pipeline }),
+      ...(manualSlice === undefined ? {} : { sliceId: manualSlice.id }),
+      conflicts,
+      maxDocs,
+      scrollSize,
+      requestsPerSecond,
+      retainResult: !waitForCompletion,
     });
+    if (slices > 1) createByQuerySliceTasks(context, task, slices);
+    context.byQueryTasks.set(task.id, task);
+    if (!waitForCompletion) {
+      void runByQueryTask(context, task);
+      sendJson(response, 200, { task: task.taskId });
+      return;
+    }
+    await runByQueryTask(context, task);
+    if (task.error) throw new ApiError(500, task.error.type, task.error.reason);
+    sendJson(response, 200, task.result ?? {});
     return;
   }
   if (first === "_reindex" && method === "GET" && parts.length === 1) {
@@ -12782,10 +15497,31 @@ async function dispatch(
   if (first === "_reindex" && second && parts.length === 2 && method === "GET") {
     pruneReindexTasks(context);
     const task = [...context.reindexTasks.values()].find((candidate) => candidate.taskId === second);
-    if (!task) throw notFound("resource_not_found_exception", `Reindex operation [${second}] not found`);
+    if (!task || task.resultPersisted && !task.running) {
+      const storedResult = readPersistedAsyncTaskResult(context, second);
+      const responseBody = storedResult
+        ? reindexTaskResponseFromStoredResult(second, storedResult, Date.now(), queryBooleanParameter(url, "human", false))
+        : undefined;
+      if (responseBody !== undefined) {
+        sendJson(response, 200, responseBody);
+        return;
+      }
+      if (!task) throw notFound("resource_not_found_exception", `Reindex operation [${second}] not found`);
+    }
     if (queryBooleanParameter(url, "wait_for_completion", false)) {
       const taskSnapshot = trackedTasks(context, Date.now(), true).find((candidate) => candidate.taskId === task.taskId);
       if (taskSnapshot) await waitForTasks([taskSnapshot], eqlDurationMilliseconds(url.searchParams.get("timeout"), 30_000));
+    }
+    if (task.resultPersisted && !task.running) {
+      const storedResult = readPersistedAsyncTaskResult(context, second);
+      const responseBody = storedResult
+        ? reindexTaskResponseFromStoredResult(second, storedResult, Date.now(), queryBooleanParameter(url, "human", false))
+        : undefined;
+      if (responseBody !== undefined) {
+        sendJson(response, 200, responseBody);
+        return;
+      }
+      throw notFound("resource_not_found_exception", `Reindex operation [${second}] not found`);
     }
     sendJson(response, 200, reindexTaskResponse(task, Date.now(), queryBooleanParameter(url, "human", false)));
     return;
@@ -12795,6 +15531,7 @@ async function dispatch(
     const task = [...context.reindexTasks.values()].find((candidate) => candidate.taskId === second);
     if (!task?.running) throw notFound("resource_not_found_exception", `reindex task [${second}] either not found or completed`);
     task.cancelled = true;
+    signalReindexTaskThrottleWaiters(task);
     if (!queryBooleanParameter(url, "wait_for_completion", true)) {
       sendJson(response, 200, { acknowledged: true });
       return;
@@ -12803,14 +15540,33 @@ async function dispatch(
     sendJson(response, 200, reindexTaskResponse(task, Date.now(), queryBooleanParameter(url, "human", false)));
     return;
   }
+  if (first === "_reindex" && second && third === "_rethrottle" && parts.length === 3 && method === "POST") {
+    pruneReindexTasks(context);
+    if (!url.searchParams.has("requests_per_second")) {
+      throw badRequest("required parameter [requests_per_second] is missing");
+    }
+    const requestsPerSecond = reindexRequestsPerSecond(url);
+    const groupBy = url.searchParams.get("group_by") ?? "nodes";
+    if (groupBy !== "nodes" && groupBy !== "parents" && groupBy !== "none") {
+      throw badRequest("[group_by] must be [nodes], [parents], or [none]");
+    }
+    const task = [...context.reindexTasks.values()].find((candidate) => candidate.taskId === second);
+    if (!task?.running) throw notFound("task_not_found_exception", `reindex task [${second}] was not found or has completed`);
+    task.progress.requests_per_second = requestsPerSecond;
+    signalReindexTaskThrottleWaiters(task);
+    sendJson(response, 200, reindexRethrottleResponse(context, task, groupBy));
+    return;
+  }
   if (first === "_reindex" && method === "POST" && parts.length === 1) {
     const body = asObject(await readJson(request, context.maxRequestBytes)) ?? {};
+    const requestsPerSecond = reindexRequestsPerSecond(url);
     const source = asObject(body.source) ?? {};
     const destination = asObject(body.dest) ?? {};
     const sourceIndex = Array.isArray(source.index) ? source.index.map(String).join(",") : String(source.index ?? "");
     const destinationIndex = String(destination.index ?? "");
     if (!sourceIndex || !destinationIndex) throw badRequest("reindex requires source.index and dest.index");
     const opType = destination.op_type === "create" ? "create" : "index";
+    const waitForCompletion = queryBooleanParameter(url, "wait_for_completion", true);
     const documents = context.engine.documentsMatchingQuery(sourceIndex, source.query ?? { match_all: {} });
     if (documents.length > 0 && !context.engine.documentWriteShard(destinationIndex, documents[0]!._id, documents[0]!._routing) && !context.engine.isDataStream(destinationIndex)) {
       await context.engine.createIndex(destinationIndex);
@@ -12821,10 +15577,12 @@ async function dispatch(
       destinationIndex,
       documents,
       opType,
+      requestsPerSecond,
+      !waitForCompletion,
       destination.pipeline === undefined ? undefined : String(destination.pipeline),
     );
     context.reindexTasks.set(task.id, task);
-    if (!queryBooleanParameter(url, "wait_for_completion", true)) {
+    if (!waitForCompletion) {
       void runReindexTask(context, task);
       sendJson(response, 200, { task: task.taskId });
       return;
@@ -12957,6 +15715,16 @@ async function dispatch(
     return;
   }
 
+  if (first && !first.startsWith("_") && second === "_field_usage_stats" && parts.length === 2 && method === "GET") {
+    const indexNames = resolveFieldUsageIndexNames(context, first, url);
+    const result = context.engine.getFieldUsageStats(
+      indexNames,
+      context.cluster.localNode.id,
+      url.searchParams.get("fields") ?? undefined,
+    );
+    sendJson(response, 200, { _shards: result._shards, ...result.indices });
+    return;
+  }
   if ((first === "_mapping" || second === "_mapping") && (method === "GET" || method === "PUT" || method === "POST")) {
     const indexPattern = first === "_mapping" ? second : first;
     if (method === "GET") sendJson(response, 200, context.engine.getMappings(indexPattern));
@@ -13005,11 +15773,46 @@ async function dispatch(
     const indexPattern = first === "_stats" ? undefined : first;
     const indices = context.engine.indexStats(indexPattern);
     const shards = context.engine.shardCount(indexPattern);
-    const indexStats = Object.fromEntries(indices.map(({ metadata, documentCount, storeBytes }) => [metadata.name, {
-      uuid: metadata.createdAt,
-      primaries: { docs: { count: documentCount, deleted: 0 }, store: { size_in_bytes: storeBytes } },
-      total: { docs: { count: documentCount, deleted: 0 }, store: { size_in_bytes: storeBytes } },
-    }]));
+    const statsLevel = url.searchParams.get("level") ?? "indices";
+    if (!["cluster", "indices", "shards"].includes(statsLevel)) throw badRequest("[level] must be [cluster], [indices], or [shards]");
+    const indexStats = Object.fromEntries(indices.map(({ metadata, documentCount, storeBytes }) => {
+      const retentionLeaseShards = context.engine.getRetentionLeaseStats(metadata.name);
+      const checkpoints = context.engine.getGlobalCheckpoints(metadata.name);
+      const shardStats = statsLevel === "shards"
+        ? Object.fromEntries(retentionLeaseShards.map((shard) => [shard.shardId, [{
+          routing: { state: metadata.state === "closed" ? "CLOSED" : "STARTED", primary: true, node: context.cluster.localNode.id },
+          docs: { count: documentCount, deleted: 0 },
+          store: { size_in_bytes: storeBytes },
+          seq_no: {
+            max_seq_no: checkpoints[shard.shardId] ?? -1,
+            local_checkpoint: checkpoints[shard.shardId] ?? -1,
+            global_checkpoint: checkpoints[shard.shardId] ?? -1,
+          },
+          retention_leases: {
+            primary_term: shard.primaryTerm,
+            version: shard.version,
+            leases: shard.leases.map((lease) => ({
+              id: lease.id,
+              retaining_seq_no: lease.retainingSequenceNumber,
+              timestamp: lease.timestamp,
+              source: lease.source,
+            })),
+          },
+        }]]))
+        : undefined;
+      return [metadata.name, {
+        uuid: metadata.uuid ?? metadata.name,
+        primaries: {
+          docs: { count: documentCount, deleted: 0 },
+          store: { size_in_bytes: storeBytes },
+        },
+        total: {
+          docs: { count: documentCount, deleted: 0 },
+          store: { size_in_bytes: storeBytes },
+        },
+        ...(shardStats === undefined ? {} : { shards: shardStats }),
+      }];
+    }));
     sendJson(response, 200, {
       _shards: { total: shards, successful: shards, failed: 0 },
       _all: { primaries: { docs: { count: indices.reduce((sum, item) => sum + item.documentCount, 0) } }, total: { docs: { count: indices.reduce((sum, item) => sum + item.documentCount, 0) } } },
@@ -13096,27 +15899,48 @@ async function dispatch(
   if ((first === "_recovery" || second === "_recovery") && method === "GET") {
     const indexPattern = first === "_recovery" ? undefined : first;
     const indices = context.engine.listIndices(indexPattern);
+    const statuses = shardRecoveryStatuses(context, indexPattern);
     const recoveryStats = Object.fromEntries(indices.map((metadata) => [metadata.name, {
-      shards: Array.from({ length: context.engine.shardCount(metadata.name) }, (_, id) => ({
-        id,
-        type: "EXISTING_STORE",
-        stage: "DONE",
-        primary: true,
-        start_time_in_millis: Date.parse(metadata.createdAt),
-        stop_time_in_millis: Date.now(),
-        total_time_in_millis: 0,
-        source: {},
-        target: {},
-        index: {
-          size: { total_in_bytes: 0, reused_in_bytes: 0, recovered_in_bytes: 0 },
-          files: { total: 0, reused: 0, recovered: 0, percent: "100.0%" },
-          translog: { recovered: 0, total: 0 },
-          verify_index: { check_index_time_in_millis: 0, total_time_in_millis: 0 },
-        },
-      })),
+      shards: statuses.filter((status) => status.index === metadata.name).map((status) => {
+        const totalTime = Math.max(0, (status.stopTimeInMillis ?? Date.now()) - status.startTimeInMillis);
+        const totalFiles = status.totalBytes > 0 ? 1 : 0;
+        const recoveredFiles = status.stage === "DONE" ? totalFiles : 0;
+        const filesPercent = totalFiles === 0 ? "100.0%" : `${(100 * recoveredFiles / totalFiles).toFixed(1)}%`;
+        return {
+          id: status.shard,
+          type: status.type,
+          stage: status.stage,
+          primary: status.primary,
+          start_time_in_millis: status.startTimeInMillis,
+          ...(status.stopTimeInMillis === undefined ? {} : { stop_time_in_millis: status.stopTimeInMillis }),
+          total_time_in_millis: totalTime,
+          source: {
+            id: status.source.id,
+            name: status.source.name,
+            host: status.source.host,
+            transport_address: status.source.transportAddress,
+          },
+          target: {
+            id: status.target.id,
+            name: status.target.name,
+            host: status.target.host,
+            transport_address: status.target.transportAddress,
+          },
+          index: {
+            size: { total_in_bytes: status.totalBytes, reused_in_bytes: 0, recovered_in_bytes: status.recoveredBytes },
+            files: { total: totalFiles, reused: 0, recovered: recoveredFiles, percent: filesPercent },
+            translog: { recovered: status.translogOperations, total: status.translogOperations },
+            verify_index: { check_index_time_in_millis: 0, total_time_in_millis: 0 },
+            total_documents: status.totalDocuments,
+            recovered_documents: status.recoveredDocuments,
+          },
+          ...(status.failureReason ? { failure: status.failureReason } : {}),
+        };
+      }),
     }]));
+    const failed = statuses.filter((status) => status.stage === "FAILURE").length;
     sendJson(response, 200, {
-      _shards: { total: context.engine.shardCount(indexPattern), successful: context.engine.shardCount(indexPattern), failed: 0 },
+      _shards: { total: statuses.length, successful: statuses.length - failed, failed },
       indices: recoveryStats,
     });
     return;
@@ -13412,7 +16236,7 @@ async function dispatch(
     const rendered = context.engine.renderSearchTemplate(body);
     const searchRequest = parseSearchRequest(rendered.template_output, url);
     authorizeGeoShapeReferences(context, principal, searchRequest);
-    sendJson(response, 200, context.engine.search(first === "_search" ? undefined : first, searchRequest));
+    sendJson(response, 200, redactWatcherHistorySearch(context.engine.search(first === "_search" ? undefined : first, searchRequest)));
     return;
   }
 
@@ -13421,15 +16245,15 @@ async function dispatch(
     return;
   }
   if (first === "_async_search" && second === "status" && third && parts.length === 3 && method === "GET") {
-    sendJson(response, 200, context.engine.getAsyncSearchStatus(third, url.searchParams.get("keep_alive") ?? "5d"));
+    sendJson(response, 200, redactWatcherHistoryPayload(context.engine.getAsyncSearchStatus(third, url.searchParams.get("keep_alive") ?? "5d")));
     return;
   }
   if (first === "_async_search" && second && parts.length === 2 && method === "GET") {
-    sendJson(response, 200, await context.engine.getAsyncSearch(second, {
+    sendJson(response, 200, redactWatcherHistoryPayload(await context.engine.getAsyncSearch(second, {
       ...(url.searchParams.has("keep_alive") ? { keepAlive: url.searchParams.get("keep_alive")! } : {}),
       ...(url.searchParams.has("wait_for_completion_timeout") ? { waitForCompletionTimeout: url.searchParams.get("wait_for_completion_timeout")! } : {}),
       ...(url.searchParams.has("return_intermediate_results") ? { returnIntermediateResults: url.searchParams.get("return_intermediate_results") === "true" } : {}),
-    }));
+    })));
     return;
   }
   if (first === "_async_search" && second && parts.length === 2 && method === "DELETE") {
@@ -13498,6 +16322,12 @@ async function dispatch(
     return;
   }
 
+  if (await dispatchMvtRequest(context.engine, request, response, method, url, parts, {
+    maxRequestBytes: context.maxRequestBytes,
+    readJson,
+    sendJson,
+  })) return;
+
   if ((method === "GET" || method === "POST") && ((second === "_search" && parts.length <= 2) || (first === "_search" && parts.length === 1))) {
     const body = method === "GET" && Number(request.headers["content-length"] ?? 0) === 0
       ? {}
@@ -13507,7 +16337,9 @@ async function dispatch(
       throw badRequest("search requests with a point in time must not specify an index, routing, or preference");
     }
     authorizeGeoShapeReferences(context, principal, searchRequest);
-    const result = context.engine.search(first === "_search" ? undefined : first, searchRequest);
+    const searchPattern = first === "_search" ? undefined : first;
+    const distributedResult = await searchWithShardFanOut(context, searchPattern, searchRequest);
+    const result = redactWatcherHistorySearch(distributedResult ?? context.engine.search(searchPattern, searchRequest));
     sendJson(response, 200, result);
     return;
   }
@@ -13544,7 +16376,7 @@ async function dispatch(
   }
   if (first && second === "_doc" && (method === "GET" || method === "HEAD") && third) {
     try {
-      const result = context.engine.getDocument(first, third, url.searchParams.get("routing") ?? undefined);
+      const result = await getDocumentFromAssignedShardCopies(context, first, third, url.searchParams.get("routing") ?? undefined);
       if (method === "HEAD") {
         response.statusCode = 200;
         response.setHeader("x-elastic-product", "Elasticsearch");
@@ -13557,7 +16389,7 @@ async function dispatch(
           _seq_no: result._seq_no,
           _primary_term: result._primary_term,
           found: true,
-          _source: result._source,
+          _source: redactWatcherHistoryDocument(result._index, result._source),
         });
       }
     } catch (error) {
@@ -13570,8 +16402,8 @@ async function dispatch(
     return;
   }
   if (first && second === "_source" && method === "GET" && third) {
-    const result = context.engine.getDocument(first, third, url.searchParams.get("routing") ?? undefined);
-    sendJson(response, 200, result._source);
+    const result = await getDocumentFromAssignedShardCopies(context, first, third, url.searchParams.get("routing") ?? undefined);
+    sendJson(response, 200, redactWatcherHistoryDocument(result._index, result._source));
     return;
   }
   if (first && (second === "_doc" || second === "_create") && (method === "PUT" || method === "POST")) {
@@ -13579,6 +16411,7 @@ async function dispatch(
     if (second === "_create" && !id) throw badRequest("document ID is required for a create operation");
     const source = await readJson(request, context.maxRequestBytes);
     const result = await context.engine.indexDocument(first, id, source, {
+      ...writeOptionsFromQuery(url),
       opType: second === "_create" || url.searchParams.get("op_type") === "create" ? "create" : "index",
       ...(url.searchParams.has("routing") ? { routing: url.searchParams.get("routing")! } : {}),
       ...(url.searchParams.has("pipeline") ? { pipeline: url.searchParams.get("pipeline")! } : {}),
@@ -13587,19 +16420,37 @@ async function dispatch(
     return;
   }
   if (first && second === "_doc" && method === "DELETE" && third) {
-    const result = await context.engine.deleteDocument(first, third, url.searchParams.get("routing") ?? undefined);
+    const result = await context.engine.deleteDocument(first, third,
+      url.searchParams.get("routing") ?? undefined, writeOptionsFromQuery(url));
     sendJson(response, 200, { ...result, _shards: context.engine.writeShardStats(result._index, context.cluster.dataNodeCount) });
     return;
   }
   if (first && second === "_update" && method === "POST" && third) {
     const body = asObject(await readJson(request, context.maxRequestBytes)) ?? {};
+    if (body.script !== undefined && body.doc !== undefined) throw badRequest("update request cannot specify both [script] and [doc]");
+    const routing = url.searchParams.get("routing") ?? undefined;
+    if (body.script !== undefined) {
+      const script = resolvePainlessUpdateScript(context.engine, body.script);
+      const result = await context.engine.updateDocumentWithScript(first, third, script.source, script.params,
+        routing, writeOptionsFromQuery(url), !queryBooleanParameter(url, "_update_by_query", false));
+      sendJson(response, 200, {
+        ...result,
+        _shards: context.engine.writeShardStats(result._index, context.cluster.dataNodeCount),
+        ...(url.searchParams.get("refresh") === "wait_for" || url.searchParams.get("refresh") === "true" ? { forced_refresh: true } : {}),
+      });
+      return;
+    }
     const partial = body.doc ?? {};
     let result;
     try {
-      result = await context.engine.updateDocument(first, third, partial, url.searchParams.get("routing") ?? undefined);
+      result = await context.engine.updateDocument(first, third,
+        partial, routing, writeOptionsFromQuery(url));
     } catch (error) {
       if (!(error instanceof ApiError) || error.statusCode !== 404 || (body.doc_as_upsert !== true && body.upsert === undefined)) throw error;
-      result = await context.engine.indexDocument(first, third, body.upsert ?? partial, url.searchParams.has("routing") ? { routing: url.searchParams.get("routing")! } : {});
+      result = await context.engine.indexDocument(first, third, body.upsert ?? partial, {
+        ...writeOptionsFromQuery(url),
+        ...(url.searchParams.has("routing") ? { routing: url.searchParams.get("routing")! } : {}),
+      });
     }
     sendJson(response, 200, writeResponse(context, result, url.searchParams.get("refresh")));
     return;
@@ -13618,6 +16469,7 @@ async function dispatch(
 
 export async function createElasticsearchServer(options: ElasticsearchServerOptions = {}): Promise<ElasticsearchHttpServer> {
   const dataPath = options.dataPath ?? "./data";
+  const configPath = resolve(options.configPath ?? process.env.ES_PATH_CONF ?? "config");
   const securityEnabled = options.securityEnabled ?? true;
   const hasOperatorCertificate = options.httpTlsCertificate !== undefined || options.httpTlsPrivateKey !== undefined;
   const tls = await loadTlsMaterial({
@@ -13635,6 +16487,9 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
   const hasTransportCa = options.transportTlsCa !== undefined;
   const hasTransportTlsFiles = hasTransportCertificate || hasTransportPrivateKey || hasTransportCa;
   const transportTlsEnabled = options.transportTls ?? (securityEnabled || hasTransportTlsFiles);
+  if (securityEnabled && !transportTlsEnabled) {
+    throw new Error("transport TLS cannot be disabled while security is enabled");
+  }
   if (transportTlsEnabled && hasTransportTlsFiles && !(hasTransportCertificate && hasTransportPrivateKey && hasTransportCa)) {
     throw new Error("transport TLS requires a certificate, private key, and shared CA");
   }
@@ -13667,6 +16522,7 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
     dataPath,
     options.clusterName ?? "elasticsearch-ts",
     options.inferenceEncryptionKey ?? process.env.ELASTICSEARCH_TS_INFERENCE_ENCRYPTION_KEY,
+    configPath,
   );
   const cluster = await ClusterMembership.open({
     dataPath,
@@ -13685,6 +16541,11 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
       transportTls: { key: transportTls.key!, cert: transportTls.cert!, ca: transportTls.ca! },
     } : {}),
     ...(options.discoverySeedHosts ? { discoverySeedHosts: options.discoverySeedHosts } : {}),
+    nativeTransportMetadataProvider: () => engine.listIndices().map((metadata) => ({
+      metadata,
+      primaryTerms: engine.getGlobalCheckpoints(metadata.name)
+        .map((_, shardId) => engine.getShardPrimaryTerm(metadata.name, shardId)),
+    })),
   });
   cluster.setReplicationLog({
     position: () => engine.eventLogPosition,
@@ -13747,25 +16608,39 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
   engine.setEventAbortPublisher((position) => cluster.abortReplicatedEvents(position));
   try {
     await cluster.start();
+    if (cluster.masterNodeId === cluster.localNode.id) await engine.initializeSecurityInternalToken();
     await engine.reconcileLocalShardCopies(localShardCopies(engine, cluster));
   } catch (error) {
     await Promise.all([engine.close(), cluster.close()]);
     throw error;
   }
+  const remoteClusters = new RemoteClusterConnections(() => engine.getClusterSettings(), transportTls);
+  const ccrFollowers = new CcrFollowerService(
+    engine,
+    remoteClusters,
+    () => cluster.masterNodeId === cluster.localNode.id,
+  );
   const context: RequestContext = {
     engine,
     cluster,
-    remoteClusters: new RemoteClusterConnections(() => engine.getClusterSettings(), transportTls),
+    configPath,
+    interNodeTlsEnabled: transportTls.enabled,
+    secureSettings: new Map(),
+    remoteClusters,
+    ccrFollowers,
     securityEnabled,
     tlsCertificates,
     maxRequestBytes: options.maxRequestBytes ?? 100 * 1024 * 1024,
     httpConnections: { currentOpen: 0, totalOpened: 0 },
+    nodeUsage: { since: Date.now(), restActions: new Map() },
+    shardRecoveries: new Map(),
     sqlCursors: new Map(),
     sqlAsyncSearches: new Map(),
     eqlAsyncSearches: new Map(),
     esqlAsyncQueries: new Map(),
     knnEvalTasks: new Map(),
     reindexTasks: new Map(),
+    byQueryTasks: new Map(),
     migrationReindexStatuses: new Map(),
     enrichTasks: new Map(),
     snapshots: new SnapshotRepositoryService(engine, options.pathRepo ?? [resolve(options.dataPath ?? "./data", "repositories")]),
@@ -13776,16 +16651,31 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
     await Promise.all([engine.close(), cluster.close()]);
     throw new Error("ELASTICSEARCH_PASSWORD must be at least 6 characters long");
   }
+  const secureSettingsPassword = options.secureSettingsPassword
+    ?? process.env.ELASTICSEARCH_TS_KEYSTORE_PASSWORD
+    ?? process.env.ES_KEYSTORE_PASSPHRASE
+    ?? "";
+  const initialSecureSettings = await reloadSecureSettingsOnLocalNode(context, secureSettingsPassword);
+  const initialSecureSettingsError = asObject(initialSecureSettings.reload_exception);
+  if (initialSecureSettingsError) {
+    const reason = typeof initialSecureSettingsError.reason === "string" ? initialSecureSettingsError.reason : "secure settings could not be loaded";
+    if (reason !== "secure settings keystore was not found in the configured directory") {
+      context.remoteClusters.close();
+      await Promise.all([engine.close(), cluster.close()]);
+      throw new Error(reason);
+    }
+  }
   await context.remoteClusters.start();
+  context.ccrFollowers.start();
   const bootstrapElasticPassword = configuredElasticPassword ?? randomBytes(24).toString("base64url");
   let securityBootstrapRunning = false;
   let lastSecurityBootstrapErrorAt = 0;
   const initializeSecurity = async (): Promise<void> => {
-    if (!context.securityEnabled || securityBootstrapRunning
-      || context.cluster.masterNodeId !== context.cluster.localNode.id) return;
+    if (securityBootstrapRunning || context.cluster.masterNodeId !== context.cluster.localNode.id) return;
     securityBootstrapRunning = true;
     try {
       await context.engine.initializeSecurityInternalToken();
+      if (!context.securityEnabled) return;
       if (!context.engine.hasSecurityRole("superuser")) {
         await context.engine.putSecurityRole("superuser", {
           cluster: ["all"],
@@ -13811,11 +16701,19 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
     await initializeSecurity();
   } catch (error) {
     lastSecurityBootstrapErrorAt = Date.now();
-    console.error("Security bootstrap is waiting for a cluster coordinator", error);
+    console.error(context.securityEnabled
+      ? "Security bootstrap is waiting for a cluster coordinator"
+      : "Internal cluster authentication is waiting for a cluster coordinator", error);
   }
   const handleRequest = (request: IncomingMessage, response: ServerResponse): void => {
     void (async () => {
       try {
+        const method = (request.method ?? "GET").toUpperCase();
+        const pathname = new URL(request.url ?? "/", "http://localhost").pathname;
+        if (request.headers[FORWARDED_HEADER] !== "1") {
+          const action = `${method} ${pathname}`;
+          context.nodeUsage.restActions.set(action, (context.nodeUsage.restActions.get(action) ?? 0) + 1);
+        }
         const masterNodeId = context.cluster.masterNodeId;
         if (request.headers[FORWARDED_HEADER] !== "1"
           && !isNodeLocalRequest(request)
@@ -13823,13 +16721,15 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
           && masterNodeId !== context.cluster.localNode.id) {
           const master = context.cluster.nodeById(masterNodeId);
           if (master) {
+            if (method === "POST" && /^\/_nodes(?:\/[^/]+)?\/reload_secure_settings$/.test(pathname) && !master.httpTls) {
+              throw badRequest("secure settings password forwarding requires HTTP TLS on the cluster coordinator");
+            }
             forwardRequest(master, request, response);
             return;
           }
         }
         const principal = await authenticateRequest(context, request, response);
         await authorizeRequest(context, request, principal);
-        const method = (request.method ?? "GET").toUpperCase();
         if (method !== "GET" && method !== "HEAD") await reconcileClusterShardAllocations(context);
         if (await forwardDocumentWriteToPrimary(context, request, response)) return;
         if (request.headers[PRIMARY_FORWARDED_HEADER] === "1") {
@@ -13888,7 +16788,9 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
       const now = Date.now();
       if (now - lastSecurityBootstrapErrorAt >= 10_000) {
         lastSecurityBootstrapErrorAt = now;
-        console.error("Security bootstrap is waiting for a cluster coordinator", error);
+        console.error(context.securityEnabled
+          ? "Security bootstrap is waiting for a cluster coordinator"
+          : "Internal cluster authentication is waiting for a cluster coordinator", error);
       }
     });
   }, 1_000);
@@ -14022,6 +16924,35 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
       });
   }, 1_000);
   ilmRunnerTimer.unref();
+  let dataStreamLifecycleRunnerRunning = false;
+  let lastDataStreamLifecycleRunnerErrorAt = 0;
+  let dataStreamLifecyclePollInterval = 0;
+  let nextDataStreamLifecycleRunAt = 0;
+  const dataStreamLifecycleRunnerTimer = setInterval(() => {
+    if (dataStreamLifecycleRunnerRunning || cluster.masterNodeId !== cluster.localNode.id) return;
+    const configuredInterval = ilmDurationMilliseconds(engine.getEffectiveClusterSetting("data_streams.lifecycle.poll_interval"));
+    const pollInterval = configuredInterval !== undefined && configuredInterval >= 1_000 ? configuredInterval : 5 * 60_000;
+    if (pollInterval !== dataStreamLifecyclePollInterval) {
+      dataStreamLifecyclePollInterval = pollInterval;
+      nextDataStreamLifecycleRunAt = 0;
+    }
+    const now = Date.now();
+    if (now < nextDataStreamLifecycleRunAt) return;
+    nextDataStreamLifecycleRunAt = now + pollInterval;
+    dataStreamLifecycleRunnerRunning = true;
+    void engine.runDataStreamLifecycleIteration()
+      .catch((error: unknown) => {
+        const failedAt = Date.now();
+        if (failedAt - lastDataStreamLifecycleRunnerErrorAt >= 10_000) {
+          lastDataStreamLifecycleRunnerErrorAt = failedAt;
+          console.error("Data stream lifecycle iteration failed", error);
+        }
+      })
+      .finally(() => {
+        dataStreamLifecycleRunnerRunning = false;
+      });
+  }, 1_000);
+  dataStreamLifecycleRunnerTimer.unref();
   let slmRunnerRunning = false;
   let lastSlmRunnerErrorAt = 0;
   let slmRetentionSchedule = "";
@@ -14078,8 +17009,9 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
     clearInterval(rollupRunnerTimer);
     clearInterval(mlDatafeedRunnerTimer);
     clearInterval(ilmRunnerTimer);
+    clearInterval(dataStreamLifecycleRunnerTimer);
     clearInterval(slmRunnerTimer);
-    cleanup ??= Promise.all([context.remoteClusters.close(), engine.close(), cluster.close()]).then(() => undefined);
+    cleanup ??= Promise.all([context.ccrFollowers.close(), context.remoteClusters.close(), engine.close(), cluster.close()]).then(() => undefined);
     return cleanup;
   };
   server.on("close", () => {

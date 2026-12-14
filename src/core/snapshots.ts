@@ -25,6 +25,23 @@ export interface SnapshotInfo {
   shards: { total: number; successful: number; failed: number };
 }
 
+export interface RepositoryMeteringInfo {
+  repository_name: string;
+  repository_type: string;
+  repository_location: { base_path: string };
+  repository_ephemeral_id: string;
+  repository_started_at: number;
+  repository_stopped_at?: number;
+  archived: boolean;
+  cluster_version?: number;
+  request_counts: Record<string, number>;
+}
+
+interface ActiveRepositoryMetering {
+  fingerprint: string;
+  info: RepositoryMeteringInfo;
+}
+
 interface SnapshotFile {
   schema_version: 1;
   info: SnapshotInfo;
@@ -76,10 +93,96 @@ export class SnapshotRepositoryService {
   readonly #engine: ElasticsearchEngine;
   readonly #pathRepo: string[];
   readonly #writeMutex = new AsyncMutex();
+  readonly #activeRepositoryMetering = new Map<string, ActiveRepositoryMetering>();
+  readonly #archivedRepositoryMetering = new Map<string, RepositoryMeteringInfo>();
+  #nextRepositoryEventPosition: number;
 
   constructor(engine: ElasticsearchEngine, pathRepo: string[]) {
     this.#engine = engine;
     this.#pathRepo = pathRepo.map((path) => resolve(path));
+    this.#nextRepositoryEventPosition = engine.eventLogPosition;
+    const startedAt = Date.now();
+    for (const [name, repository] of Object.entries(engine.getSnapshotRepositories())) {
+      this.#startRepositoryMetering(name, repository, startedAt);
+    }
+  }
+
+  getRepositoryMetering(nodeId: string): Record<string, RepositoryMeteringInfo> {
+    this.#syncRepositoryMetering();
+    const entries = [
+      ...[...this.#activeRepositoryMetering.values()].map(({ info }) => info),
+      ...this.#archivedRepositoryMetering.values(),
+    ].sort((left, right) => left.repository_name.localeCompare(right.repository_name)
+      || left.repository_started_at - right.repository_started_at);
+    return Object.fromEntries(entries.map((info) => [`${nodeId}:${info.repository_ephemeral_id}`, structuredClone(info)]));
+  }
+
+  clearArchivedRepositoryMetering(nodeId: string, maxArchiveVersion: number): Record<string, RepositoryMeteringInfo> {
+    this.#syncRepositoryMetering();
+    for (const [ephemeralId, info] of this.#archivedRepositoryMetering) {
+      if ((info.cluster_version ?? Number.POSITIVE_INFINITY) <= maxArchiveVersion) {
+        this.#archivedRepositoryMetering.delete(ephemeralId);
+      }
+    }
+    return this.getRepositoryMetering(nodeId);
+  }
+
+  #startRepositoryMetering(name: string, repository: SnapshotRepositoryDefinition, startedAt: number): void {
+    const fingerprint = JSON.stringify([repository.type, repository.uuid, repository.settings]);
+    this.#activeRepositoryMetering.set(name, {
+      fingerprint,
+      info: {
+        repository_name: name,
+        repository_type: repository.type,
+        repository_location: { base_path: String(repository.settings.location ?? "") },
+        repository_ephemeral_id: randomUUID(),
+        repository_started_at: startedAt,
+        archived: false,
+        request_counts: {},
+      },
+    });
+  }
+
+  #archiveRepositoryMetering(name: string, archiveVersion: number, stoppedAt: number): void {
+    const active = this.#activeRepositoryMetering.get(name);
+    if (!active) return;
+    this.#activeRepositoryMetering.delete(name);
+    const archived: RepositoryMeteringInfo = {
+      ...active.info,
+      repository_stopped_at: stoppedAt,
+      archived: true,
+      cluster_version: archiveVersion,
+    };
+    this.#archivedRepositoryMetering.set(archived.repository_ephemeral_id, archived);
+  }
+
+  #syncRepositoryMetering(): void {
+    const eventPosition = this.#engine.eventLogPosition;
+    for (let sequence = this.#nextRepositoryEventPosition; sequence < eventPosition; sequence += 1) {
+      const event = this.#engine.readEventLog(sequence)?.event;
+      if (event?.type === "put-snapshot-repository") {
+        const now = Date.now();
+        this.#archiveRepositoryMetering(event.name, sequence + 1, now);
+        this.#startRepositoryMetering(event.name, event.repository, now);
+      } else if (event?.type === "delete-snapshot-repository") {
+        this.#archiveRepositoryMetering(event.name, sequence + 1, Date.now());
+      }
+    }
+    this.#nextRepositoryEventPosition = eventPosition;
+
+    const currentRepositories = this.#engine.getSnapshotRepositories();
+    for (const name of this.#activeRepositoryMetering.keys()) {
+      if (!Object.hasOwn(currentRepositories, name)) this.#archiveRepositoryMetering(name, eventPosition, Date.now());
+    }
+    for (const [name, repository] of Object.entries(currentRepositories)) {
+      const active = this.#activeRepositoryMetering.get(name);
+      const fingerprint = JSON.stringify([repository.type, repository.uuid, repository.settings]);
+      if (!active) this.#startRepositoryMetering(name, repository, Date.now());
+      else if (active.fingerprint !== fingerprint) {
+        this.#archiveRepositoryMetering(name, eventPosition, Date.now());
+        this.#startRepositoryMetering(name, repository, Date.now());
+      }
+    }
   }
 
   async register(name: string, value: unknown): Promise<{ acknowledged: true }> {

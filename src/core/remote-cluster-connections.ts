@@ -4,6 +4,43 @@ import { connect as connectTls } from "node:tls";
 import type { ClusterSettings } from "./types.js";
 import { configuredRemoteClusters, type RemoteClusterConnectionConfig } from "./remote-clusters.js";
 import {
+  decodeLeaderShardStatsResponse,
+  encodeIndicesStatsRequestPayload,
+  INDICES_STATS_ACTION,
+  type RemoteLeaderShardStats,
+} from "./ccr-stats-transport.js";
+import {
+  CCR_CLEAR_RESTORE_SESSION_ACTION,
+  CCR_RESTORE_FILE_CHUNK_ACTION,
+  CCR_RESTORE_SESSION_ACTION,
+  decodeCcrClearRestoreSessionResponse,
+  decodeCcrRestoreFileChunkResponse,
+  decodeCcrRestoreSessionResponse,
+  encodeCcrClearRestoreSessionRequest,
+  encodeCcrRestoreFileChunkRequest,
+  encodeCcrRestoreSessionRequest,
+  type CcrRestoreFileChunk,
+  type CcrRestoreSessionMetadata,
+  type CcrShardId,
+} from "./ccr-restore-transport.js";
+import {
+  CCR_SHARD_CHANGES_ACTION,
+  decodeCcrShardChangesResponse,
+  encodeCcrShardChangesRequest,
+  type CcrShardChangesRequest,
+  type CcrShardChangesResponse,
+} from "./ccr-transport.js";
+import {
+  CCR_RETENTION_LEASE_ADD_ACTION,
+  CCR_RETENTION_LEASE_RENEW_ACTION,
+  CCR_RETENTION_LEASE_REMOVE_ACTION,
+  decodeCcrRetentionLeaseActionResponse,
+  encodeCcrRetentionLeaseAddRequest,
+  encodeCcrRetentionLeaseRemoveRequest,
+  encodeCcrRetentionLeaseRenewRequest,
+  type CcrRetentionLeaseShard,
+} from "./ccr-retention-transport.js";
+import {
   decodeV9HandshakeResponse,
   ElasticsearchTransportFrameDecoder,
   encodeTransportActionRequest,
@@ -14,13 +51,19 @@ import {
 import {
   decodeTransportActionResponsePacket,
   decodeRemoteClusterStateResponse,
+  decodeRemoteIndexMetadataResponse,
   decodeTransportHandshakeDetailsResponse,
+  encodeTransportProxyRequestPayload,
   encodeRemoteClusterStateRequest,
+  encodeRemoteClusterStateRequestPayload,
+  REMOTE_CLUSTER_STATE_ACTION,
+  transportProxyAction,
+  type RemoteIndexMetadata,
   type RemoteTransportNode,
 } from "./transport-cluster-state.js";
 import type { TlsMaterial } from "../http/tls.js";
 
-const TRANSPORT_VERSION_9_6_0 = 9_610_000;
+const TRANSPORT_VERSION_9_6_0 = 9_610_006;
 const RELEASE_VERSION_9_6_0 = "9.6.0";
 const CONNECT_TIMEOUT_MS = 5_000;
 const DISCOVERY_TIMEOUT_MS = 30_000;
@@ -39,6 +82,11 @@ interface RemoteSocketInfo {
   transportVersion: number;
 }
 
+interface ConnectedRemoteSocket {
+  socket: Socket;
+  info: RemoteSocketInfo;
+}
+
 interface PendingRemoteSocketInfo {
   address: string;
   expectedNodeId?: string;
@@ -48,6 +96,7 @@ interface RemoteClusterRuntime {
   config: RemoteClusterConnectionConfig;
   signature: string;
   connectedSockets: Map<Socket, RemoteSocketInfo>;
+  targetConnectPromises: Map<string, Promise<ConnectedRemoteSocket>>;
   pendingSockets: Map<Socket, PendingRemoteSocketInfo>;
   discoveredNodes: Map<string, RemoteTransportNode>;
   pendingRequests: Map<Socket, Map<bigint, PendingTransportRequest>>;
@@ -265,7 +314,7 @@ export class RemoteClusterConnections {
   request(
     alias: string,
     action: string,
-    payload: Buffer,
+    payload: Buffer | ((transportVersion: number) => Buffer),
     timeoutMs = 30_000,
   ): Promise<ElasticsearchTransportPacket> {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
@@ -277,9 +326,174 @@ export class RemoteClusterConnections {
     if (connections.length === 0) return Promise.reject(new Error(`remote cluster [${alias}] has no open transport connections`));
     const [socket, connection] = connections[runtime.requestCursor % connections.length]!;
     runtime.requestCursor += 1;
+    return this.#requestOnSocket(alias, runtime, socket, connection, action, payload, timeoutMs);
+  }
+
+  async openCcrRestoreSession(alias: string, shard: CcrShardId): Promise<CcrRestoreSessionMetadata & {
+    readFileChunk(fileName: string, size?: number): Promise<CcrRestoreFileChunk>;
+    close(): Promise<void>;
+  }> {
+    const sessionUuid = randomBytes(16).toString("base64url");
+    const packet = await this.request(alias, CCR_RESTORE_SESSION_ACTION, encodeCcrRestoreSessionRequest(sessionUuid, shard));
+    const session = decodeCcrRestoreSessionResponse(packet, packet.requestId, packet.transportVersion, sessionUuid);
+    const knownFiles = new Map(session.files.map((file) => [file.name, file]));
+    const nextOffsets = new Map<string, number>();
+    let closed = false;
+    return {
+      ...session,
+      readFileChunk: async (fileName, size = 1024 * 1024) => {
+        if (closed) throw new Error("CCR restore session is closed");
+        const file = knownFiles.get(fileName);
+        if (!file) throw new Error(`CCR restore session does not contain file [${fileName}]`);
+        const expectedOffset = nextOffsets.get(fileName) ?? 0;
+        if (expectedOffset >= file.length) return { offset: expectedOffset, bytes: Buffer.alloc(0) };
+        const response = await this.#requestToNode(
+          alias,
+          session.node,
+          CCR_RESTORE_FILE_CHUNK_ACTION,
+          encodeCcrRestoreFileChunkRequest(sessionUuid, fileName, size, shard),
+          Math.max(30_000, Math.ceil(size / (1024 * 1024)) * 5_000),
+        );
+        const chunk = decodeCcrRestoreFileChunkResponse(response, response.requestId, response.transportVersion, size);
+        if (chunk.offset !== expectedOffset) {
+          throw new Error(`leader CCR restore file [${fileName}] returned offset [${chunk.offset}], expected [${expectedOffset}]`);
+        }
+        if (chunk.bytes.length === 0 && chunk.offset < file.length) {
+          throw new Error(`leader CCR restore file [${fileName}] ended before byte [${file.length}]`);
+        }
+        nextOffsets.set(fileName, expectedOffset + chunk.bytes.length);
+        return chunk;
+      },
+      close: async () => {
+        if (closed) return;
+        const response = await this.#requestToNode(
+          alias,
+          session.node,
+          CCR_CLEAR_RESTORE_SESSION_ACTION,
+          encodeCcrClearRestoreSessionRequest(sessionUuid, shard),
+        );
+        decodeCcrClearRestoreSessionResponse(response, response.requestId, response.transportVersion);
+        closed = true;
+      },
+    };
+  }
+
+  async #requestToNode(
+    alias: string,
+    node: RemoteTransportNode,
+    action: string,
+    payload: Buffer | ((transportVersion: number) => Buffer),
+    timeoutMs = 30_000,
+  ): Promise<ElasticsearchTransportPacket> {
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
+      throw new RangeError("remote transport request timeout must be a positive integer");
+    }
+    const runtime = this.#clusters.get(alias);
+    if (!runtime) throw new Error(`remote cluster [${alias}] is not configured`);
+    if (runtime.config.mode === "sniff") {
+      let directConnection: ConnectedRemoteSocket | undefined;
+      try {
+        directConnection = await this.#connectTargetNode(alias, runtime, node);
+      } catch (error) {
+        if (this.#closed || this.#clusters.get(alias) !== runtime) throw error;
+      }
+      if (directConnection) {
+        return this.#requestOnSocket(alias, runtime, directConnection.socket, directConnection.info, action, payload, timeoutMs);
+      }
+    }
+
+    const connections = [...runtime.connectedSockets].filter(([socket]) => socket.readyState === "open" && !socket.destroyed);
+    if (connections.length === 0) {
+      throw new Error(`remote cluster [${alias}] has no open transport connections for node [${node.id}]`);
+    }
+    const [socket, info] = connections[runtime.requestCursor % connections.length]!;
+    runtime.requestCursor += 1;
+    return this.#requestOnSocket(
+      alias,
+      runtime,
+      socket,
+      info,
+      transportProxyAction(action),
+      (transportVersion) => encodeTransportProxyRequestPayload(
+        node,
+        typeof payload === "function" ? payload(transportVersion) : payload,
+      ),
+      timeoutMs,
+    );
+  }
+
+  async #connectTargetNode(
+    alias: string,
+    runtime: RemoteClusterRuntime,
+    node: RemoteTransportNode,
+  ): Promise<ConnectedRemoteSocket> {
+    const existing = [...runtime.connectedSockets].find(([socket, info]) =>
+      socket.readyState === "open" && !socket.destroyed && info.nodeId === node.id);
+    if (existing) return { socket: existing[0], info: existing[1] };
+    if (runtime.config.mode === "proxy") {
+      throw new Error(`CCR restore file access to node [${node.id}] requires a sniff-mode remote cluster connection`);
+    }
+    const pending = runtime.targetConnectPromises.get(node.id);
+    if (pending) return pending;
+
+    const connectionPromise = openTransportSocket(node.address, this.#tls, runtime.config.serverName, false, (socket) => {
+      runtime.pendingSockets.set(socket, { address: node.address, expectedNodeId: node.id });
+      socket.once("close", () => {
+        runtime.pendingSockets.delete(socket);
+        this.#rejectSocketRequests(runtime, socket, new Error(`remote transport connection to [${node.address}] closed`));
+        const wasConnected = runtime.connectedSockets.delete(socket);
+        if (wasConnected) runtime.retryAfter = Date.now();
+        if (wasConnected && !this.#closed && this.#clusters.get(alias) === runtime) {
+          void this.refresh().catch(() => undefined);
+        }
+      });
+    }, (socket, frame) => {
+      this.#handleTransportFrame(runtime, socket, frame);
+    }).then((opened): ConnectedRemoteSocket => {
+      if (opened.node.id !== node.id) {
+        opened.socket.destroy();
+        throw new Error(`remote node address [${node.address}] returned node [${opened.node.id}], expected [${node.id}]`);
+      }
+      if (this.#closed || this.#clusters.get(alias) !== runtime || opened.socket.destroyed) {
+        opened.socket.destroy();
+        throw new Error(`remote cluster [${alias}] changed while connecting to node [${node.id}]`);
+      }
+      runtime.pendingSockets.delete(opened.socket);
+      runtime.discoveredNodes.set(opened.node.id, opened.node);
+      const info: RemoteSocketInfo = {
+        address: node.address,
+        nodeId: opened.node.id,
+        transportVersion: opened.transportVersion,
+      };
+      const raced = [...runtime.connectedSockets].find(([socket, current]) =>
+        socket.readyState === "open" && !socket.destroyed && current.nodeId === node.id);
+      if (raced) {
+        opened.socket.destroy();
+        return { socket: raced[0], info: raced[1] };
+      }
+      runtime.connectedSockets.set(opened.socket, info);
+      return { socket: opened.socket, info };
+    }).finally(() => {
+      runtime.targetConnectPromises.delete(node.id);
+    });
+    runtime.targetConnectPromises.set(node.id, connectionPromise);
+    return connectionPromise;
+  }
+
+  #requestOnSocket(
+    alias: string,
+    runtime: RemoteClusterRuntime,
+    socket: Socket,
+    connection: RemoteSocketInfo,
+    action: string,
+    payload: Buffer | ((transportVersion: number) => Buffer),
+    timeoutMs: number,
+  ): Promise<ElasticsearchTransportPacket> {
     const requestId = randomBytes(8).readBigUInt64BE(0) & 0x7fff_ffff_ffff_ffffn;
-    const requests = runtime.pendingRequests.get(socket) ?? new Map<bigint, PendingTransportRequest>();
-    if (requests.has(requestId)) return this.request(alias, action, payload, timeoutMs);
+    const currentRequests = runtime.pendingRequests.get(socket);
+    if (currentRequests?.has(requestId)) {
+      return this.#requestOnSocket(alias, runtime, socket, connection, action, payload, timeoutMs);
+    }
 
     return new Promise<ElasticsearchTransportPacket>((resolve, reject) => {
       const timeout = setTimeout(() => {
@@ -287,17 +501,93 @@ export class RemoteClusterConnections {
           new Error(`remote transport action [${action}] timed out for cluster [${alias}]`));
       }, timeoutMs);
       timeout.unref();
+      const requests = currentRequests ?? new Map<bigint, PendingTransportRequest>();
       requests.set(requestId, { transportVersion: connection.transportVersion, resolve, reject, timeout });
       runtime.pendingRequests.set(socket, requests);
       socket.write(encodeTransportActionRequest({
         requestId,
         transportVersion: connection.transportVersion,
         action,
-        payload,
+        payload: typeof payload === "function" ? payload(connection.transportVersion) : payload,
       }), (error) => {
         if (error) this.#settleTransportRequest(runtime, socket, requestId, undefined, error);
       });
     });
+  }
+
+  async readCcrShardChanges(alias: string, request: CcrShardChangesRequest): Promise<CcrShardChangesResponse> {
+    const pollTimeoutMs = request.pollTimeoutMs ?? 60_000;
+    const transportTimeoutMs = Math.min(2_147_483_647, pollTimeoutMs + 5_000);
+    const response = await this.request(
+      alias,
+      CCR_SHARD_CHANGES_ACTION,
+      encodeCcrShardChangesRequest(request),
+      transportTimeoutMs,
+    );
+    return decodeCcrShardChangesResponse(response);
+  }
+
+  async readIndexMetadata(alias: string, indexName: string): Promise<RemoteIndexMetadata> {
+    if (indexName.length === 0) throw new TypeError("remote index metadata requires a non-empty index name");
+    const response = await this.request(alias, REMOTE_CLUSTER_STATE_ACTION, (transportVersion) =>
+      encodeRemoteClusterStateRequestPayload({
+        transportVersion,
+        indices: [indexName],
+        includeMetadata: true,
+        includeNodes: false,
+      }));
+    return decodeRemoteIndexMetadataResponse(response, response.requestId, response.transportVersion, indexName);
+  }
+
+  async readLeaderShardStats(
+    alias: string,
+    indexName: string,
+    indexUuid: string,
+    expectedShardCount: number,
+  ): Promise<RemoteLeaderShardStats[]> {
+    const response = await this.request(alias, INDICES_STATS_ACTION, (transportVersion) =>
+      encodeIndicesStatsRequestPayload(transportVersion, indexName));
+    return decodeLeaderShardStatsResponse(
+      response,
+      response.requestId,
+      response.transportVersion,
+      indexName,
+      indexUuid,
+      expectedShardCount,
+    );
+  }
+
+  async addCcrRetentionLease(
+    alias: string,
+    shard: CcrRetentionLeaseShard,
+    id: string,
+    retainingSequenceNumber: number,
+  ): Promise<void> {
+    const response = await this.request(
+      alias,
+      CCR_RETENTION_LEASE_ADD_ACTION,
+      encodeCcrRetentionLeaseAddRequest(shard, id, retainingSequenceNumber),
+    );
+    decodeCcrRetentionLeaseActionResponse(response, response.requestId, response.transportVersion, CCR_RETENTION_LEASE_ADD_ACTION);
+  }
+
+  async renewCcrRetentionLease(
+    alias: string,
+    shard: CcrRetentionLeaseShard,
+    id: string,
+    retainingSequenceNumber: number,
+  ): Promise<void> {
+    const response = await this.request(
+      alias,
+      CCR_RETENTION_LEASE_RENEW_ACTION,
+      encodeCcrRetentionLeaseRenewRequest(shard, id, retainingSequenceNumber),
+    );
+    decodeCcrRetentionLeaseActionResponse(response, response.requestId, response.transportVersion, CCR_RETENTION_LEASE_RENEW_ACTION);
+  }
+
+  async removeCcrRetentionLease(alias: string, shard: CcrRetentionLeaseShard, id: string): Promise<void> {
+    const response = await this.request(alias, CCR_RETENTION_LEASE_REMOVE_ACTION, encodeCcrRetentionLeaseRemoveRequest(shard, id));
+    decodeCcrRetentionLeaseActionResponse(response, response.requestId, response.transportVersion, CCR_RETENTION_LEASE_REMOVE_ACTION);
   }
 
   close(): void {
@@ -324,6 +614,7 @@ export class RemoteClusterConnections {
           config,
           signature: JSON.stringify(config),
           connectedSockets: new Map(),
+          targetConnectPromises: new Map(),
           pendingSockets: new Map(),
           discoveredNodes: new Map(),
           pendingRequests: new Map(),
@@ -524,6 +815,7 @@ export class RemoteClusterConnections {
     }
     for (const socket of runtime.pendingSockets.keys()) socket.destroy();
     for (const socket of runtime.connectedSockets.keys()) socket.destroy();
+    runtime.targetConnectPromises.clear();
     runtime.pendingSockets.clear();
     runtime.connectedSockets.clear();
     runtime.discoveredNodes.clear();

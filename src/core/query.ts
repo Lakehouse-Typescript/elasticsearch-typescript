@@ -2,6 +2,7 @@ import type { DocumentSource, SearchIndexState, SearchHit, SearchRequest, Search
 import { badRequest } from "./errors.js";
 import { indexedTokenVariants, queryTokenVariants, type SynonymAnalysisContext } from "./analysis.js";
 import { executePainlessScript, validatePainlessScript, type PainlessExecutionContext } from "./painless.js";
+import { safePathSegments, setSafePathValue } from "./safe-path.js";
 import { runSuggesters } from "./suggest.js";
 import { geoDistanceMeters, parseDistanceMeters, parseGeoPoints, pointInPolygon, type GeoPoint } from "./geo.js";
 import { geoShapeFromPoints, matchesGeoShapeRelation, parseGeoShape, type GeoShapeGeometry, type GeoShapeRelation } from "./geo-shape.js";
@@ -42,10 +43,10 @@ function fieldValue(source: DocumentSource, path: string): unknown {
   for (const segment of path.split(".")) {
     if (Array.isArray(current)) return current.flatMap((entry) => {
       const child = asObject(entry);
-      return child && segment in child ? [child[segment]] : [];
+      return child && Object.hasOwn(child, segment) ? [child[segment]] : [];
     });
     const object = asObject(current);
-    if (!object || !(segment in object)) return undefined;
+    if (!object || !Object.hasOwn(object, segment)) return undefined;
     current = object[segment];
   }
   return current;
@@ -84,6 +85,15 @@ function compareValues(left: unknown, right: unknown): number {
   const rightDate = Date.parse(String(right));
   if (Number.isFinite(leftDate) && Number.isFinite(rightDate)) return leftDate - rightDate;
   return String(left).localeCompare(String(right));
+}
+
+function compareMappedValues(left: unknown, right: unknown, mapping: Record<string, unknown> | undefined): number {
+  if (["byte", "short", "integer", "long", "unsigned_long", "half_float", "float", "double", "scaled_float"].includes(String(mapping?.type))) {
+    const leftNumber = Number(left);
+    const rightNumber = Number(right);
+    if (Number.isFinite(leftNumber) && Number.isFinite(rightNumber)) return leftNumber - rightNumber;
+  }
+  return compareValues(left, right);
 }
 
 function termScore(field: string, term: string, document: StoredDocument, allDocuments: StoredDocument[], invertedIndex?: SearchIndexState["invertedIndex"]): number {
@@ -250,9 +260,72 @@ function queryFieldEntries(value: unknown): Array<{ field: string; boost: number
   });
 }
 
+function globMatches(pattern: string, value: string, caseInsensitive = false): boolean {
+  if (pattern.length > 512) throw badRequest("wildcard patterns must not exceed [512] characters");
+  if (caseInsensitive) {
+    pattern = pattern.toLocaleLowerCase();
+    value = value.toLocaleLowerCase();
+  }
+  const patternCharacters = Array.from(pattern);
+  const valueCharacters = Array.from(value);
+  if (patternCharacters.length * valueCharacters.length > 10_000_000) {
+    throw badRequest("wildcard pattern and field value exceed the matching complexity limit");
+  }
+  let patternIndex = 0;
+  let valueIndex = 0;
+  let lastStar = -1;
+  let starValueIndex = 0;
+  while (valueIndex < valueCharacters.length) {
+    if (patternIndex < patternCharacters.length
+      && (patternCharacters[patternIndex] === "?" || patternCharacters[patternIndex] === valueCharacters[valueIndex])) {
+      patternIndex += 1;
+      valueIndex += 1;
+    } else if (patternCharacters[patternIndex] === "*") {
+      lastStar = patternIndex;
+      patternIndex += 1;
+      starValueIndex = valueIndex;
+    } else if (lastStar >= 0) {
+      patternIndex = lastStar + 1;
+      valueIndex = ++starValueIndex;
+    } else return false;
+  }
+  while (patternCharacters[patternIndex] === "*") patternIndex += 1;
+  return patternIndex === patternCharacters.length;
+}
+
+function assertSafeRegexPattern(pattern: string): void {
+  if (pattern.length > 512) throw badRequest("regexp query patterns must not exceed [512] characters");
+  let structure = "";
+  let escaped = false;
+  let inCharacterClass = false;
+  for (const character of pattern) {
+    if (escaped) {
+      structure += "x";
+      escaped = false;
+    } else if (character === "\\") {
+      structure += "x";
+      escaped = true;
+    } else if (inCharacterClass) {
+      if (character === "]") inCharacterClass = false;
+      structure += "x";
+    } else if (character === "[") {
+      inCharacterClass = true;
+      structure += "x";
+    } else {
+      structure += character;
+    }
+  }
+  const unboundedQuantifiers = structure.match(/\*|\+|\{\d*,\s*\}/g) ?? [];
+  const repeatedAnyCharacter = structure.match(/\.\*|\.\+/g) ?? [];
+  if (repeatedAnyCharacter.length > 1 || unboundedQuantifiers.length > 4
+    || /\([^)]*(?:\*|\+|\{\d*,\s*\})[^)]*\)(?:\*|\+|\{)/.test(structure)
+    || /\([^)]*\|[^)]*\)(?:\*|\+|\{)/.test(structure)) {
+    throw badRequest("regexp query pattern has excessive backtracking complexity");
+  }
+}
+
 function fieldsMatching(source: DocumentSource, pattern: string): string[] {
-  const expression = new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".")}$`);
-  return sourceFieldNames(source).filter((field) => expression.test(field));
+  return sourceFieldNames(source).filter((field) => globMatches(pattern, field));
 }
 
 function parseQueryString(query: unknown, options: Record<string, unknown>): unknown {
@@ -427,11 +500,38 @@ function fieldMapping(mappings: Record<string, unknown> | undefined, path: strin
   let mapping: Record<string, unknown> = mappings;
   for (const segment of path.split(".")) {
     const properties = asObject(mapping.properties) ?? {};
-    const child = asObject(properties[segment]);
+    const fields = asObject(mapping.fields) ?? {};
+    const child = Object.hasOwn(properties, segment) ? asObject(properties[segment])
+      : Object.hasOwn(fields, segment) ? asObject(fields[segment]) : undefined;
     if (!child) return undefined;
     mapping = child;
   }
   return mapping;
+}
+
+function sourceFieldPath(mappings: Record<string, unknown> | undefined, path: string): string {
+  if (!mappings || Object.hasOwn(asObject(mappings.runtime) ?? {}, path)) return path;
+  let mapping: Record<string, unknown> = mappings;
+  const sourceSegments: string[] = [];
+  let usedMultiField = false;
+  for (const segment of path.split(".")) {
+    const properties = asObject(mapping.properties) ?? {};
+    const fields = asObject(mapping.fields) ?? {};
+    if (Object.hasOwn(properties, segment)) {
+      const child = asObject(properties[segment]);
+      if (!child) return path;
+      sourceSegments.push(segment);
+      mapping = child;
+    } else if (Object.hasOwn(fields, segment)) {
+      const child = asObject(fields[segment]);
+      if (!child) return path;
+      usedMultiField = true;
+      mapping = child;
+    } else {
+      return path;
+    }
+  }
+  return usedMultiField ? sourceSegments.join(".") : path;
 }
 
 function mappedDateFields(mappings: Record<string, unknown> | undefined, prefix = ""): string[] {
@@ -502,15 +602,7 @@ function runtimeScriptContext(type: unknown): PainlessExecutionContext {
 }
 
 function setRuntimeFieldValue(source: DocumentSource, path: string, value: unknown): void {
-  const segments = path.split(".").filter(Boolean);
-  if (segments.length === 0) throw badRequest("runtime field name must not be empty");
-  let current = source;
-  for (const segment of segments.slice(0, -1)) {
-    const next = asObject(current[segment]) ?? {};
-    current[segment] = next;
-    current = next;
-  }
-  current[segments.at(-1)!] = value;
+  setSafePathValue(source, path, value, { emptyPathMessage: "runtime field name must not be empty" });
 }
 
 function runtimeMappingsForIndex(
@@ -921,13 +1013,7 @@ function geoPolygonClause(body: unknown, document: StoredDocument, mappings?: Re
 
 function nestedSource(path: string, value: Record<string, unknown>): DocumentSource {
   const source: DocumentSource = {};
-  let current = source;
-  const segments = path.split(".");
-  for (const segment of segments.slice(0, -1)) {
-    current[segment] = {};
-    current = current[segment] as DocumentSource;
-  }
-  current[segments.at(-1)!] = structuredClone(value);
+  setSafePathValue(source, path, value, { cloneValue: structuredClone });
   return source;
 }
 
@@ -1061,12 +1147,23 @@ function matchClause(
       for (const [field, expected] of Object.entries(fields)) {
         const options = asObject(expected);
         const wanted = options && "value" in options ? options.value : expected;
-        const actualValues = flatten(fieldValue(document.source, field));
+        const mapping = fieldMapping(mappings, field);
+        const sourceField = sourceFieldPath(mappings, field);
+        const actualValues = flatten(fieldValue(document.source, sourceField));
         const wantedValues = name === "terms" && Array.isArray(wanted) ? wanted : [wanted];
         const caseInsensitive = options?.case_insensitive === true;
-        if (!actualValues.some((actual) => wantedValues.some((value) => caseInsensitive && typeof actual === "string" && typeof value === "string"
-          ? actual.toLowerCase() === value.toLowerCase()
-          : valuesEqual(actual, value)))) return { matched: false, score: 0 };
+        const matched = mapping?.type === "text"
+          ? (() => {
+            const indexedTerms = invertedIndex?.fields.get(field)?.documents.get(document.id)?.terms;
+            const actualTerms = indexedTerms ? [...indexedTerms.keys()] : analyzedDocumentTokens(document.source, sourceField, context);
+            return actualTerms.some((actual) => wantedValues.some((value) => caseInsensitive
+              ? actual.toLocaleLowerCase() === String(value ?? "").toLocaleLowerCase()
+              : actual === String(value ?? "")));
+          })()
+          : actualValues.some((actual) => wantedValues.some((value) => caseInsensitive && typeof actual === "string" && typeof value === "string"
+            ? actual.toLowerCase() === value.toLowerCase()
+            : valuesEqual(actual, value)));
+        if (!matched) return { matched: false, score: 0 };
         score += Number(options?.boost ?? 1);
       }
       return { matched: true, score };
@@ -1179,8 +1276,7 @@ function matchClause(
         ? fields
         : (options.default_field ? [{ field: String(options.default_field), boost: 1 }] : sourceFieldNames(document.source).map((field) => ({ field, boost: 1 })));
       const expandedFields = requestedFields.flatMap(({ field, boost }) => {
-        const expression = new RegExp(`^${field.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*")}$`);
-        return sourceFieldNames(document.source).filter((candidate) => expression.test(candidate)).map((candidate) => ({ field: candidate, boost }));
+        return sourceFieldNames(document.source).filter((candidate) => globMatches(field, candidate)).map((candidate) => ({ field: candidate, boost }));
       });
       if (rawQueryTokens.length === 0) return { matched: options.zero_terms_query === "all", score: options.zero_terms_query === "all" ? 1 : 0 };
       if (type === "cross_fields") {
@@ -1255,6 +1351,7 @@ function matchClause(
         const options = asObject(rawValue);
         const pattern = String(options && "value" in options ? options.value : rawValue);
         const flags = options?.case_insensitive === true ? "iu" : "u";
+        assertSafeRegexPattern(pattern);
         let expression: RegExp;
         try { expression = new RegExp(`^(?:${pattern})$`, flags); }
         catch { return { matched: false, score: 0 }; }
@@ -1276,8 +1373,9 @@ function matchClause(
       for (const [field, bounds] of Object.entries(fields)) {
         const options = asObject(bounds);
         if (!options) return { matched: false, score: 0 };
-        const actual = fieldValue(document.source, field);
+        const actual = fieldValue(document.source, sourceFieldPath(mappings, field));
         if (actual === undefined || actual === null) return { matched: false, score: 0 };
+        const mapping = fieldMapping(mappings, field);
         const checks: Array<[string, (comparison: number) => boolean]> = [
           ["gt", (comparison) => comparison > 0],
           ["gte", (comparison) => comparison >= 0],
@@ -1285,7 +1383,7 @@ function matchClause(
           ["lte", (comparison) => comparison <= 0],
         ];
         for (const [bound, accepts] of checks) {
-          if (bound in options && !accepts(compareValues(actual, options[bound]))) return { matched: false, score: 0 };
+          if (Object.hasOwn(options, bound) && !accepts(compareMappedValues(actual, options[bound], mapping))) return { matched: false, score: 0 };
         }
       }
       return { matched: true, score: 1 };
@@ -1302,14 +1400,12 @@ function matchClause(
         const options = asObject(rawPattern);
         const pattern = String(options && "value" in options ? options.value : rawPattern);
         const values = fieldsMatching(document.source, field).flatMap((target) => flatten(fieldValue(document.source, target))).map((value) => String(value ?? ""));
-        const flags = options?.case_insensitive === true ? "i" : "";
         if (name === "prefix") {
           if (!values.some((value) => options?.case_insensitive === true
             ? value.toLowerCase().startsWith(pattern.toLowerCase())
             : value.startsWith(pattern))) return { matched: false, score: 0 };
         } else {
-          const regexp = new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".")}$`, flags);
-          if (!values.some((value) => regexp.test(value))) return { matched: false, score: 0 };
+          if (!values.some((value) => globMatches(pattern, value, options?.case_insensitive === true))) return { matched: false, score: 0 };
         }
       }
       return { matched: true, score: 1 };
@@ -1418,7 +1514,11 @@ function candidateIds(query: unknown, index: SearchIndexState, defaultK = 10): S
       if (options?.case_insensitive === true) return undefined;
       const wanted = options && "value" in options ? options.value : expected;
       const values = name === "terms" && Array.isArray(wanted) ? wanted : [wanted];
-      const current = union(values.map((value) => valueCandidates(index, field, value)));
+      const mapping = fieldMapping(index.metadata.mappings, field);
+      if (sourceFieldPath(index.metadata.mappings, field) !== field && mapping?.type !== "text") return undefined;
+      const current = union(values.map((value) => mapping?.type === "text"
+        ? new Set(postingsForTerm(index.invertedIndex, field, String(value ?? "")) ?? [])
+        : valueCandidates(index, field, value)));
       result = result === undefined ? current : intersect(result, current);
     }
     return result ?? new Set();
@@ -1435,7 +1535,8 @@ function candidateIds(query: unknown, index: SearchIndexState, defaultK = 10): S
     if (minimumShouldMatch(terms.length, options?.minimum_should_match, 1, 1) === 0) return undefined;
     return union(terms.map((term) => valueCandidates(index, field, term)));
   }
-  if (name === "match" || name === "match_phrase") {
+  if (name === "match_phrase") return undefined;
+  if (name === "match") {
     const fields = asObject(body);
     if (!fields) return undefined;
     const fieldResults: Set<string>[] = [];
@@ -1443,7 +1544,7 @@ function candidateIds(query: unknown, index: SearchIndexState, defaultK = 10): S
       const options = asObject(rawQuery);
       const queryText = options && "query" in options ? options.query : rawQuery;
       const queryPaths = queryTokenVariants(queryText, field, options ?? {}, analysisContext(index));
-      const andMode = name === "match_phrase" || String(options?.operator ?? "or").toLowerCase() === "and";
+      const andMode = String(options?.operator ?? "or").toLowerCase() === "and";
       const alternatives = queryPaths.map((queryTokens) => {
         const postings = queryTokens.map((term) => new Set(postingsForTerm(index.invertedIndex, field, term) ?? []));
         if (postings.length === 0) return new Set<string>();
@@ -1472,7 +1573,7 @@ function candidateIds(query: unknown, index: SearchIndexState, defaultK = 10): S
         const text = String(value ?? "");
         const matched = name === "prefix"
           ? text.startsWith(pattern)
-          : new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".")}$`).test(text);
+          : globMatches(pattern, text);
         if (matched) matches.push(new Set(ids));
       }
       const current = union(matches);
@@ -1487,6 +1588,8 @@ function candidateIds(query: unknown, index: SearchIndexState, defaultK = 10): S
     for (const [field, rawBounds] of Object.entries(fields)) {
       const bounds = asObject(rawBounds);
       if (!bounds) return undefined;
+      const mapping = fieldMapping(index.metadata.mappings, field);
+      if (sourceFieldPath(index.metadata.mappings, field) !== field) return undefined;
       const matches: Set<string>[] = [];
       for (const [encoded, ids] of index.invertedIndex.fields.get(field)?.exactPostings ?? []) {
         let value: unknown;
@@ -1497,7 +1600,7 @@ function candidateIds(query: unknown, index: SearchIndexState, defaultK = 10): S
           ["lt", (comparison) => comparison < 0],
           ["lte", (comparison) => comparison <= 0],
         ];
-        if (value !== undefined && value !== null && checks.every(([bound, accepts]) => !(bound in bounds) || accepts(compareValues(value, bounds[bound])))) {
+        if (value !== undefined && value !== null && checks.every(([bound, accepts]) => !Object.hasOwn(bounds, bound) || accepts(compareMappedValues(value, bounds[bound], mapping)))) {
           matches.push(new Set(ids));
         }
       }
@@ -1605,8 +1708,7 @@ function fieldsForHit(
   const available = sourceFieldNames(source);
   const result: Record<string, unknown[]> = {};
   for (const selector of selectors) {
-    const expression = new RegExp(`^${selector.field.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".")}$`);
-    const matchedFields = available.filter((field) => expression.test(field));
+    const matchedFields = available.filter((field) => globMatches(selector.field, field));
     for (const field of matchedFields) {
       const value = fieldValue(source, field);
       if (value === undefined) continue;
@@ -1642,14 +1744,7 @@ export function sourceForHit(
   for (const path of includes) {
     const value = fieldValue(source, path);
     if (value === undefined) continue;
-    const segments = path.split(".");
-    let target = result;
-    for (const segment of segments.slice(0, -1)) {
-      const child = asObject(target[segment]) ?? {};
-      target[segment] = child;
-      target = child as DocumentSource;
-    }
-    target[segments.at(-1)!] = structuredClone(value);
+    setSafePathValue(result, path, value, { cloneValue: structuredClone });
   }
   for (const path of excludes) {
     const segments = path.split(".");
@@ -1686,8 +1781,7 @@ function highlightTerms(query: unknown, field?: string, terms = new Set<string>(
       const options = asObject(body) ?? {};
       const fields = queryFieldEntries(body);
       const fieldMatches = !field || fields.length === 0 || fields.some(({ field: pattern }) => {
-        const expression = new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*")}$`);
-        return expression.test(field);
+        return globMatches(pattern, field);
       });
       if (fieldMatches) for (const term of tokens(options.query)) terms.add(term);
     } else if (name === "bool") {
@@ -1786,12 +1880,22 @@ function uniqueValues(values: unknown[]): unknown[] {
   });
 }
 
-function valuesForField(documents: StoredDocument[], field: string): unknown[] {
-  return documents.flatMap((document) => flatten(fieldValue(document.source, field)));
+type AggregationFieldValueResolver = (document: StoredDocument, field: string) => unknown;
+
+function valuesForField(
+  documents: StoredDocument[],
+  field: string,
+  resolveFieldValue: AggregationFieldValueResolver = (document, name) => fieldValue(document.source, name),
+): unknown[] {
+  return documents.flatMap((document) => flatten(resolveFieldValue(document, field)));
 }
 
-function numericValues(documents: StoredDocument[], field: string): number[] {
-  return valuesForField(documents, field).map(Number).filter(Number.isFinite);
+function numericValues(
+  documents: StoredDocument[],
+  field: string,
+  resolveFieldValue?: AggregationFieldValueResolver,
+): number[] {
+  return valuesForField(documents, field, resolveFieldValue).map(Number).filter(Number.isFinite);
 }
 
 function statsFor(values: number[]): Record<string, number | null> {
@@ -1827,6 +1931,7 @@ function runAggregations(
   documents: StoredDocument[],
   allDocuments: StoredDocument[] = documents,
   context: SynonymAnalysisContext = {},
+  resolveFieldValue: AggregationFieldValueResolver = (document, field) => fieldValue(document.source, field),
 ): Record<string, unknown> {
   const results: Record<string, unknown> = {};
   for (const [name, rawDefinition] of Object.entries(definitions)) {
@@ -1837,13 +1942,13 @@ function runAggregations(
     const children = asObject(definition.aggs ?? definition.aggregations);
     const withChildren = (base: Record<string, unknown>, bucketDocs: StoredDocument[]): Record<string, unknown> => ({
       ...base,
-      ...(children ? runAggregations(children, bucketDocs, allDocuments, context) : {}),
+      ...(children ? runAggregations(children, bucketDocs, allDocuments, context, resolveFieldValue) : {}),
     });
 
     if (type === "terms") {
       const buckets = new Map<string, { key: unknown; documents: StoredDocument[] }>();
       for (const document of documents) {
-        for (const value of uniqueValues(flatten(fieldValue(document.source, field)))) {
+        for (const value of uniqueValues(flatten(resolveFieldValue(document, field)))) {
           if (value === undefined || value === null) continue;
           const key = JSON.stringify(value);
           const bucket = buckets.get(key) ?? { key: value, documents: [] };
@@ -1860,7 +1965,7 @@ function runAggregations(
         .filter((bucket) => bucket.documents.length >= minimum)
         .map((bucket) => ({
           ...bucket,
-          childAggregations: aggregateForSort ? runAggregations(children!, bucket.documents, allDocuments, context) : undefined,
+          childAggregations: aggregateForSort ? runAggregations(children!, bucket.documents, allDocuments, context, resolveFieldValue) : undefined,
         }))
         .sort((left, right) => {
           if (orderField === "_key") return compareValues(left.key, right.key) * direction;
@@ -1880,18 +1985,18 @@ function runAggregations(
         buckets: selected.map((bucket) => ({
           key: bucket.key,
           doc_count: bucket.documents.length,
-          ...(bucket.childAggregations ?? (children ? runAggregations(children, bucket.documents, allDocuments, context) : {})),
+          ...(bucket.childAggregations ?? (children ? runAggregations(children, bucket.documents, allDocuments, context, resolveFieldValue) : {})),
         })),
       };
       continue;
     }
 
     if (type === "value_count") {
-      results[name] = { value: valuesForField(documents, field).filter((value) => value !== undefined && value !== null).length };
+      results[name] = { value: valuesForField(documents, field, resolveFieldValue).filter((value) => value !== undefined && value !== null).length };
       continue;
     }
     if (["sum", "avg", "min", "max", "stats", "extended_stats"].includes(type ?? "")) {
-      const values = numericValues(documents, field);
+      const values = numericValues(documents, field, resolveFieldValue);
       const stats = statsFor(values);
       if (type === "stats") results[name] = stats;
       else if (type === "sum") results[name] = { value: stats.sum };
@@ -1919,11 +2024,11 @@ function runAggregations(
       continue;
     }
     if (type === "cardinality") {
-      results[name] = { value: uniqueValues(valuesForField(documents, field).filter((value) => value !== undefined && value !== null)).length };
+      results[name] = { value: uniqueValues(valuesForField(documents, field, resolveFieldValue).filter((value) => value !== undefined && value !== null)).length };
       continue;
     }
     if (type === "percentiles") {
-      const values = numericValues(documents, field).sort((left, right) => left - right);
+      const values = numericValues(documents, field, resolveFieldValue).sort((left, right) => left - right);
       const percents = Array.isArray(options.percents) ? options.percents.map(Number) : [1, 5, 25, 50, 75, 95, 99];
       const percentileValues = Object.fromEntries(percents.map((percent) => {
         if (values.length === 0) return [String(percent), null];
@@ -1938,7 +2043,7 @@ function runAggregations(
     if (type === "range") {
       const ranges = Array.isArray(options.ranges) ? options.ranges.map(asObject).filter((item): item is Record<string, unknown> => item !== undefined) : [];
       const buckets = ranges.map((range) => {
-        const selected = documents.filter((document) => flatten(fieldValue(document.source, field)).some((value) => {
+        const selected = documents.filter((document) => flatten(resolveFieldValue(document, field)).some((value) => {
           if (value === undefined || value === null) return false;
           const above = range.from === undefined || compareValues(value, range.from) >= 0;
           const below = range.to === undefined || compareValues(value, range.to) < 0;
@@ -1969,7 +2074,7 @@ function runAggregations(
         };
         const from = bound(range.from);
         const to = bound(range.to);
-        const selected = documents.filter((document) => flatten(fieldValue(document.source, field)).some((value) => {
+        const selected = documents.filter((document) => flatten(resolveFieldValue(document, field)).some((value) => {
           if (value === undefined || value === null) return false;
           const epoch = typeof value === "number" ? value : Date.parse(String(value));
           return Number.isFinite(epoch) && (from === undefined || epoch >= from) && (to === undefined || epoch < to);
@@ -2001,7 +2106,7 @@ function runAggregations(
       for (const document of documents) {
         let combinations: Array<Record<string, unknown>> = [{}];
         for (const source of sourceDefinitions) {
-          const values = flatten(fieldValue(document.source, String(source.options.field ?? "")));
+          const values = flatten(resolveFieldValue(document, String(source.options.field ?? "")));
           let keys: unknown[];
           if (source.type === "terms") {
             keys = uniqueValues(values.filter((value) => value !== undefined && value !== null));
@@ -2057,7 +2162,7 @@ function runAggregations(
         buckets: selected.map((bucket) => ({
           key: bucket.key,
           doc_count: bucket.documents.length,
-          ...(children ? runAggregations(children, bucket.documents, allDocuments, context) : {}),
+      ...(children ? runAggregations(children, bucket.documents, allDocuments, context, resolveFieldValue) : {}),
         })),
         ...(selected.length > 0 && remaining.length > selected.length ? { after_key: selected.at(-1)!.key } : {}),
       };
@@ -2072,7 +2177,7 @@ function runAggregations(
       const offset = Number(options.offset ?? 0);
       const buckets = new Map<number, StoredDocument[]>();
       for (const document of documents) {
-        for (const value of numericValues([document], field)) {
+        for (const value of numericValues([document], field, resolveFieldValue)) {
           const key = Math.floor((value - offset) / interval) * interval + offset;
           const bucket = buckets.get(key) ?? [];
           if (!bucket.includes(document)) bucket.push(document);
@@ -2096,7 +2201,7 @@ function runAggregations(
       const calendar = fixed === undefined;
       const buckets = new Map<number, StoredDocument[]>();
       for (const document of documents) {
-        for (const value of flatten(fieldValue(document.source, field))) {
+        for (const value of flatten(resolveFieldValue(document, field))) {
           const epoch = typeof value === "number" ? value : Date.parse(String(value));
           if (!Number.isFinite(epoch)) continue;
           const key = dateBucket(epoch, interval, calendar);
@@ -2134,7 +2239,7 @@ function runAggregations(
       continue;
     }
     if (type === "missing") {
-      const selected = documents.filter((document) => valuesForField([document], field).every((value) => value === undefined || value === null));
+      const selected = documents.filter((document) => valuesForField([document], field, resolveFieldValue).every((value) => value === undefined || value === null));
       results[name] = withChildren({ doc_count: selected.length }, selected);
       continue;
     }
@@ -2153,12 +2258,17 @@ function runAggregations(
   return results;
 }
 
-function sortValue(field: string, candidate: Candidate, shardDocOrder?: Map<string, number>): unknown {
+function sortValue(
+  field: string,
+  candidate: Candidate,
+  shardDocOrder?: Map<string, number>,
+  mappings?: Record<string, unknown>,
+): unknown {
   if (field === "_score") return candidate.score;
   if (field === "_id") return candidate.document.id;
   if (field === "_doc") return candidate.document.seqNo;
   if (field === "_shard_doc") return shardDocOrder?.get(`${candidate.index}\u0000${candidate.shardId}\u0000${candidate.document.id}`) ?? -1;
-  return fieldValue(candidate.runtimeSource ?? candidate.document.source, field);
+  return fieldValue(candidate.runtimeSource ?? candidate.document.source, sourceFieldPath(mappings, field));
 }
 
 function compareSortValues(left: unknown[], right: unknown[], sorting: Array<{ field: string; order: string }>): number {
@@ -2170,6 +2280,23 @@ function compareSortValues(left: unknown[], right: unknown[], sorting: Array<{ f
   return 0;
 }
 
+export function compareSearchSortValues(left: unknown[], right: unknown[], sort: unknown): number {
+  const sorting = normalizeSort(sort);
+  if (sorting.length === 0) sorting.push({ field: "_score", order: "desc" });
+  return compareSortValues(left, right, sorting);
+}
+
+function searchIndexSetting(settings: Record<string, unknown>, name: string): unknown {
+  if (Object.hasOwn(settings, name)) return settings[name];
+  let value: unknown = settings;
+  for (const segment of name.split(".")) {
+    const object = asObject(value);
+    if (!object || !Object.hasOwn(object, segment)) return undefined;
+    value = object[segment];
+  }
+  return value;
+}
+
 export function searchIndices(
   indices: SearchIndexState[],
   request: SearchRequest,
@@ -2178,6 +2305,24 @@ export function searchIndices(
 ): SearchResult {
   const startedAt = performance.now();
   const indicesByName = new Map(indices.map((index) => [index.metadata.name, index]));
+  const fromValue = Number(request.from ?? 0);
+  const sizeValue = Number(request.size ?? 10);
+  if (!Number.isSafeInteger(fromValue) || fromValue < 0) throw badRequest("[from] must be a non-negative integer");
+  if (!Number.isSafeInteger(sizeValue) || sizeValue < 0) throw badRequest("[size] must be a non-negative integer");
+  const from = fromValue;
+  const size = sizeValue;
+  const resultWindow = indices.reduce((minimum, index) => {
+    const configured = searchIndexSetting(index.metadata.settings, "index.max_result_window");
+    if (configured === undefined) return minimum;
+    const parsed = Number(configured);
+    if (!Number.isSafeInteger(parsed) || parsed < 1) {
+      throw badRequest(`index setting [index.max_result_window] on [${index.metadata.name}] must be a positive integer`);
+    }
+    return Math.min(minimum, parsed);
+  }, 10_000);
+  if (from + size > resultWindow) {
+    throw badRequest(`result window is too large, from + size must be less than or equal to [${resultWindow}] but was [${from + size}]`);
+  }
   const knnSearches = request.knn === undefined ? [] : Array.isArray(request.knn) ? request.knn : [request.knn];
   const query = request.query ?? (knnSearches.length > 0 ? { match_none: {} } : { match_all: {} });
   const queryObject = asObject(query);
@@ -2195,6 +2340,7 @@ export function searchIndices(
   const runtimeDocumentsByIndex = new Map<string, StoredDocument[]>();
   const runtimeMappingsByIndex = new Map<string, Record<string, unknown>>();
   const allDocuments: StoredDocument[] = [];
+  const aggregationMappingsByDocument = new WeakMap<object, Record<string, unknown>>();
   const hasAggregations = request.aggs !== undefined || request.aggregations !== undefined;
   const pureKnnRequest = !hasRuntimeMappings
     && !hasAggregations
@@ -2207,10 +2353,15 @@ export function searchIndices(
     runtimeMappingsByIndex.set(key, mappings);
     if (pureKnnRequest) continue;
     const scriptContext = analysisContext(index, mappings, storedScripts, resolveGeoShape);
-    const documents = [...index.documents.values()].map((document) => ({
-      ...document,
-      source: hasRuntimeMappings ? runtimeSourceForDocument(document, runtimeMappings, mappings, scriptContext) : document.source,
-    }));
+    const documents = [...index.documents.values()].map((document) => {
+      aggregationMappingsByDocument.set(document, index.metadata.mappings);
+      const prepared = {
+        ...document,
+        source: hasRuntimeMappings ? runtimeSourceForDocument(document, runtimeMappings, mappings, scriptContext) : document.source,
+      };
+      aggregationMappingsByDocument.set(prepared, mappings);
+      return prepared;
+    });
     runtimeDocumentsByIndex.set(key, documents);
     allDocuments.push(...documents);
   }
@@ -2294,7 +2445,11 @@ export function searchIndices(
       for (const document of index.documents.values()) shardDocOrder.set(`${index.metadata.name}\u0000${index.shardId}\u0000${document.id}`, nextShardDoc++);
     }
   }
-  for (const candidate of candidates) candidate.sortValues = sorting.map(({ field }) => sortValue(field, candidate, shardDocOrder));
+  for (const candidate of candidates) {
+    const mappings = runtimeMappingsByIndex.get(`${candidate.index}\u0000${candidate.shardId}`)
+      ?? indicesByName.get(candidate.index)?.metadata.mappings;
+    candidate.sortValues = sorting.map(({ field }) => sortValue(field, candidate, shardDocOrder, mappings));
+  }
   candidates.sort((left, right) => {
     return compareSortValues(left.sortValues, right.sortValues, sorting)
       || left.index.localeCompare(right.index)
@@ -2302,10 +2457,6 @@ export function searchIndices(
       || left.document.id.localeCompare(right.document.id);
   });
 
-  const fromValue = Number(request.from ?? 0);
-  const sizeValue = Number(request.size ?? 10);
-  const from = Number.isFinite(fromValue) ? Math.max(0, Math.floor(fromValue)) : 0;
-  const size = Number.isFinite(sizeValue) ? Math.min(10_000, Math.max(0, Math.floor(sizeValue))) : 10;
   if (request.search_after !== undefined && !Array.isArray(request.search_after)) throw badRequest("search_after must be an array of sort values");
   if (request.search_after !== undefined && from > 0) throw badRequest("from must be [0] when using search_after");
   if (Array.isArray(request.search_after) && request.search_after.length !== sorting.length) {
@@ -2361,12 +2512,20 @@ export function searchIndices(
   if (request.suggest !== undefined) result.suggest = runSuggesters(indices, request.suggest, request._source);
   const aggregationDefinitions = request.aggs ?? request.aggregations;
   if (aggregationDefinitions) {
-    const aggregationDocuments = aggregationCandidates.map((candidate) => candidate.runtimeSource
-      ? { ...candidate.document, source: candidate.runtimeSource }
-      : candidate.document);
+    const aggregationDocuments = aggregationCandidates.map((candidate) => {
+      const document = candidate.runtimeSource
+        ? { ...candidate.document, source: candidate.runtimeSource }
+        : candidate.document;
+      const index = indicesByName.get(candidate.index);
+      const mappings = runtimeMappingsByIndex.get(`${candidate.index}\u0000${candidate.shardId}`) ?? index?.metadata.mappings;
+      if (mappings) aggregationMappingsByDocument.set(document, mappings);
+      return document;
+    });
+    const resolveAggregationFieldValue: AggregationFieldValueResolver = (document, field) =>
+      fieldValue(document.source, sourceFieldPath(aggregationMappingsByDocument.get(document), field));
     result.aggregations = runAggregations(aggregationDefinitions, aggregationDocuments, allDocuments, {
       ...(resolveGeoShape ? { resolveGeoShape } : {}),
-    });
+    }, resolveAggregationFieldValue);
   }
   return result;
 }

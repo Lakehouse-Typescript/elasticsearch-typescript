@@ -1765,7 +1765,7 @@ function parseStatsStage(table: EsqlTable, argument: string, params: unknown, st
   });
   if (groups.length === 0 && metrics.length === 0) throw badRequest("ES|QL STATS requires an aggregate or BY field");
   const grouped = new Map<string, { keys: unknown[]; rows: Array<Record<string, unknown>> }>();
-  if (groups.length === 0) grouped.set("[]", { keys: [], rows: table.rows });
+  if (groups.length === 0) grouped.set("[]", { keys: [], rows: [] });
   for (const row of table.rows) {
     const keys = groups.map((group) => evaluate(group.expression, row));
     const key = JSON.stringify(keys.map((value) => value === undefined ? { __undefined: true } : value));

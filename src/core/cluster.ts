@@ -6,8 +6,10 @@ import { dirname, join } from "node:path";
 import { createServer as createNetServer, connect as netConnect, type Server as NetServer, type Socket } from "node:net";
 import { createServer as createTlsServer, connect as tlsConnect, type Server as TlsServer, type TLSSocket } from "node:tls";
 import { getHeapStatistics } from "node:v8";
+import { StringDecoder } from "node:string_decoder";
 import { ApiError } from "./errors.js";
 import { AsyncMutex } from "./mutex.js";
+import { handleElasticsearchTransportConnection, type InboundTransportIndexMetadata } from "./inbound-transport.js";
 import { EMPTY_EVENT_LOG_HASH, type EventLogEntry } from "./storage.js";
 import type { ShardAllocationAssignment, ShardPrimaryTermUpdate, StoreEvent } from "./types.js";
 
@@ -100,6 +102,7 @@ export interface ClusterMembershipOptions {
   httpTls?: boolean;
   httpCa?: string;
   discoverySeedHosts?: string[];
+  nativeTransportMetadataProvider?: () => InboundTransportIndexMetadata[];
 }
 
 export interface ClusterTransportTlsMaterial {
@@ -118,7 +121,9 @@ interface ElectionState {
   term: number;
   votedFor?: string;
   leaderId?: string;
+  /** The last accepted voting configuration. `voters` remains the legacy on-disk field. */
   voters: string[];
+  lastCommittedVoters?: string[];
   votingConfigExclusions?: VotingConfigExclusion[];
 }
 
@@ -132,7 +137,10 @@ interface MembershipRequest {
   cluster_uuid?: string;
   term: number;
   leader_id?: string;
+  /** Last accepted voting configuration. */
   voters: string[];
+  /** Last committed voting configuration. Older peers omit this and use `voters` for both. */
+  committed_voters?: string[];
   voting_config_exclusions: VotingConfigExclusion[];
   sender: ClusterNodeInfo;
   known_nodes: ClusterNodeInfo[];
@@ -144,6 +152,7 @@ interface MembershipResponse {
   term: number;
   leader_id?: string;
   voters: string[];
+  committed_voters?: string[];
   voting_config_exclusions: VotingConfigExclusion[];
   sender: ClusterNodeInfo;
   nodes: ClusterNodeInfo[];
@@ -163,6 +172,7 @@ interface VoteRequest {
   candidate: ClusterNodeInfo;
   last_log_position: number;
   last_log_hash: string;
+  committed_voters?: string[];
   voters: string[];
 }
 
@@ -382,16 +392,130 @@ function isStoreEvent(value: unknown): value is StoreEvent {
     const token = (value as { token?: unknown }).token;
     return typeof token === "string" && /^[A-Za-z0-9_-]{40,}$/.test(token);
   }
+  if (type === "put-ccr-auto-follow-pattern") {
+    const pattern = (value as { pattern?: unknown }).pattern;
+    if (pattern === null || typeof pattern !== "object" || Array.isArray(pattern)) return false;
+    const record = pattern as Record<string, unknown>;
+    return typeof record.name === "string"
+      && typeof record.active === "boolean"
+      && record.config !== null && typeof record.config === "object" && !Array.isArray(record.config)
+      && Array.isArray(record.followed_leader_indices) && record.followed_leader_indices.every((index) => typeof index === "string")
+      && Array.isArray(record.failed_leader_indices) && record.failed_leader_indices.every((failure) => {
+        if (failure === null || typeof failure !== "object" || Array.isArray(failure)) return false;
+        const item = failure as Record<string, unknown>;
+        return typeof item.leader_index === "string"
+          && (item.follower_index === undefined || typeof item.follower_index === "string")
+          && typeof item.error === "string";
+      });
+  }
+  if (type === "delete-ccr-auto-follow-pattern") {
+    const record = value as { name?: unknown };
+    return typeof record.name === "string";
+  }
+  if (type === "set-ccr-auto-follow-pattern-active") {
+    const record = value as { name?: unknown; active?: unknown };
+    return typeof record.name === "string" && typeof record.active === "boolean";
+  }
+  if (type === "create-ccr-follower-index" || type === "put-ccr-follower") {
+    const record = value as { metadata?: unknown; follower?: unknown };
+    const metadata = record.metadata;
+    const follower = record.follower;
+    if (follower === null || typeof follower !== "object" || Array.isArray(follower)) return false;
+    const item = follower as Record<string, unknown>;
+    const validShards = Array.isArray(item.shards) && item.shards.every((shard) => {
+      if (shard === null || typeof shard !== "object" || Array.isArray(shard)) return false;
+      const value = shard as Record<string, unknown>;
+      return Number.isSafeInteger(value.shardId) && (value.shardId as number) >= 0
+        && typeof value.initialized === "boolean"
+        && Number.isSafeInteger(value.leaderGlobalCheckpoint)
+        && Number.isSafeInteger(value.leaderMaxSeqNo)
+        && Number.isSafeInteger(value.totalReadOperations) && (value.totalReadOperations as number) >= 0
+        && Number.isSafeInteger(value.totalWrittenOperations) && (value.totalWrittenOperations as number) >= 0
+        && (value.historyUuid === undefined || typeof value.historyUuid === "string")
+        && (value.lastReadAt === undefined || Number.isSafeInteger(value.lastReadAt))
+        && (value.lastError === undefined || typeof value.lastError === "string");
+    });
+    const validMetadata = type === "put-ccr-follower"
+      || metadata !== null && typeof metadata === "object" && !Array.isArray(metadata)
+        && typeof (metadata as Record<string, unknown>).name === "string"
+        && item.followerIndex === (metadata as Record<string, unknown>).name;
+    return validMetadata
+      && typeof item.followerIndex === "string"
+      && typeof item.remoteCluster === "string"
+      && typeof item.leaderIndex === "string"
+      && typeof item.leaderIndexUuid === "string"
+      && ["active", "paused", "failed"].includes(String(item.status))
+      && item.options !== null && typeof item.options === "object" && !Array.isArray(item.options)
+      && item.settingsOverrides !== null && typeof item.settingsOverrides === "object" && !Array.isArray(item.settingsOverrides)
+      && Number.isSafeInteger(item.mappingVersion) && (item.mappingVersion as number) >= 0
+      && Number.isSafeInteger(item.settingsVersion) && (item.settingsVersion as number) >= 0
+      && Number.isSafeInteger(item.aliasesVersion) && (item.aliasesVersion as number) >= 0
+      && Number.isSafeInteger(item.createdAt)
+      && validShards
+      && (item.lastReadAt === undefined || Number.isSafeInteger(item.lastReadAt))
+      && (item.lastError === undefined || typeof item.lastError === "string");
+  }
+  if (type === "delete-ccr-follower") {
+    const record = value as { index?: unknown };
+    return typeof record.index === "string";
+  }
+  if (type === "put-ccr-retention-lease") {
+    const record = value as { index?: unknown; shardId?: unknown; lease?: unknown };
+    const lease = record.lease;
+    if (typeof record.index !== "string" || !Number.isSafeInteger(record.shardId) || (record.shardId as number) < 0
+      || lease === null || typeof lease !== "object" || Array.isArray(lease)) return false;
+    const item = lease as Record<string, unknown>;
+    return typeof item.id === "string" && item.id.length > 0
+      && Number.isSafeInteger(item.retainingSequenceNumber) && (item.retainingSequenceNumber as number) >= 0
+      && Number.isSafeInteger(item.timestamp) && (item.timestamp as number) >= 0
+      && typeof item.source === "string" && item.source.length > 0;
+  }
+  if (type === "delete-ccr-retention-lease") {
+    const record = value as { index?: unknown; shardId?: unknown; id?: unknown };
+    return typeof record.index === "string"
+      && Number.isSafeInteger(record.shardId) && (record.shardId as number) >= 0
+      && typeof record.id === "string" && record.id.length > 0;
+  }
+  if (type === "set-inference-region-policy") {
+    const policy = (value as { policy?: unknown }).policy;
+    if (policy === null || typeof policy !== "object" || Array.isArray(policy)) return false;
+    const record = policy as Record<string, unknown>;
+    const allowedFields = new Set(["allowed_geos", "allowed_regions", "created_at", "created_by", "updated_at", "updated_by"]);
+    if (Object.keys(record).some((field) => !allowedFields.has(field))) return false;
+    const hasGeos = Object.hasOwn(record, "allowed_geos");
+    const hasRegions = Object.hasOwn(record, "allowed_regions");
+    const validGeos = Array.isArray(record.allowed_geos)
+      && record.allowed_geos.every((geo) => typeof geo === "string" && geo.trim().length > 0);
+    const validRegions = Array.isArray(record.allowed_regions)
+      && record.allowed_regions.every((region) => {
+        if (region === null || typeof region !== "object" || Array.isArray(region)) return false;
+        const regionRecord = region as Record<string, unknown>;
+        return Object.keys(regionRecord).every((field) => field === "csp" || field === "region")
+          && typeof regionRecord.csp === "string" && regionRecord.csp.trim().length > 0
+          && typeof regionRecord.region === "string" && regionRecord.region.trim().length > 0;
+      });
+    return hasGeos !== hasRegions
+      && (!hasGeos || validGeos)
+      && (!hasRegions || validRegions)
+      && Number.isSafeInteger(record.created_at)
+      && (record.created_at as number) >= 0
+      && (record.created_by === undefined || typeof record.created_by === "string")
+      && (record.updated_at === undefined || Number.isSafeInteger(record.updated_at) && (record.updated_at as number) >= 0)
+      && (record.updated_by === undefined || typeof record.updated_by === "string");
+  }
   return typeof type === "string" && new Set([
-    "create-index", "update-index-metadata", "update-aliases", "modify-data-streams", "delete-index", "put-index-template", "delete-index-template",
+    "create-index", "import-dangling-index", "update-index-metadata", "update-aliases", "modify-data-streams", "delete-index", "put-index-template", "delete-index-template",
     "put-legacy-index-template", "delete-legacy-index-template",
     "put-component-template", "delete-component-template", "put-data-stream", "delete-data-stream", "update-shard-allocations",
     "rollover-alias", "put-ingest-pipeline", "delete-ingest-pipeline", "put-stored-script",
-    "delete-stored-script", "update-cluster-settings", "put-document", "delete-document",
+    "delete-stored-script", "update-cluster-settings", "put-document", "delete-document", "advance-shard-sequence",
     "put-security-user", "delete-security-user", "put-security-role", "delete-security-role",
     "put-security-api-key", "invalidate-security-api-keys", "set-security-internal-token",
     "put-inference-endpoint", "delete-inference-endpoint",
     "put-ml-trained-model", "delete-ml-trained-model", "put-ml-trained-model-alias", "delete-ml-trained-model-alias",
+    "clear-ml-trained-model-cache", "put-ccr-auto-follow-pattern", "delete-ccr-auto-follow-pattern",
+    "set-ccr-auto-follow-pattern-active", "create-ccr-follower-index", "put-ccr-follower", "delete-ccr-follower",
+    "delete-inference-region-policy",
   ]).has(type);
 }
 
@@ -443,6 +567,17 @@ function isVoteResponse(value: unknown): value is VoteResponse {
 function wildcardMatch(pattern: string, value: string): boolean {
   const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".");
   return new RegExp(`^${escaped}$`).test(value);
+}
+
+function sameStringSet(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
+  return left.size === right.size && [...left].every((value) => right.has(value));
+}
+
+function votingConfigurationHasQuorum(votes: ReadonlySet<string>, voters: ReadonlySet<string>): boolean {
+  if (voters.size === 0) return false;
+  let count = 0;
+  for (const voter of voters) if (votes.has(voter)) count += 1;
+  return count >= Math.floor(voters.size / 2) + 1;
 }
 
 function isVotingConfigExclusion(value: unknown): value is VotingConfigExclusion {
@@ -516,6 +651,8 @@ async function readElectionState(path: string, nodeId: string, joiningCluster: b
     const state = parsed as Partial<ElectionState>;
     if (!Number.isSafeInteger(state.term) || (state.term ?? -1) < 0
       || !Array.isArray(state.voters) || state.voters.some((voter) => typeof voter !== "string")
+      || state.lastCommittedVoters !== undefined
+        && (!Array.isArray(state.lastCommittedVoters) || state.lastCommittedVoters.some((voter) => typeof voter !== "string"))
       || state.votingConfigExclusions !== undefined
         && (!Array.isArray(state.votingConfigExclusions) || state.votingConfigExclusions.some((exclusion) => !isVotingConfigExclusion(exclusion)))) {
       throw new Error(`invalid cluster election state file [${path}]`);
@@ -525,6 +662,7 @@ async function readElectionState(path: string, nodeId: string, joiningCluster: b
       ...(typeof state.votedFor === "string" ? { votedFor: state.votedFor } : {}),
       ...(typeof state.leaderId === "string" ? { leaderId: state.leaderId } : {}),
       voters: [...new Set(state.voters)],
+      lastCommittedVoters: [...new Set(state.lastCommittedVoters ?? state.voters)],
       votingConfigExclusions: (state.votingConfigExclusions ?? []).map((exclusion) => ({ ...exclusion })),
     };
   } catch (error) {
@@ -551,6 +689,7 @@ function sendJsonLine(
       })
       : netConnect(address);
     let buffer = "";
+    const decoder = new StringDecoder("utf8");
     let settled = false;
     let timer: NodeJS.Timeout | undefined;
     const finish = (error?: Error, response?: MembershipResponse): void => {
@@ -574,7 +713,7 @@ function sendJsonLine(
     if (transportTls) (socket as TLSSocket).once("secureConnect", sendRequest);
     else socket.once("connect", sendRequest);
     socket.on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
+      buffer += decoder.write(chunk);
       if (Buffer.byteLength(buffer, "utf8") > MAX_MESSAGE_BYTES) {
         socket.destroy();
         finish(new Error("membership response exceeded the size limit"));
@@ -617,6 +756,8 @@ async function sendMembershipRequest(
     || (value.term ?? -1) < 0
     || !Array.isArray(value.voters)
     || value.voters.some((voter) => typeof voter !== "string")
+    || value.committed_voters !== undefined
+      && (!Array.isArray(value.committed_voters) || value.committed_voters.some((voter) => typeof voter !== "string"))
     || !Array.isArray(value.voting_config_exclusions)
     || value.voting_config_exclusions.some((exclusion) => !isVotingConfigExclusion(exclusion))
     || !isNodeInfo(value.sender)
@@ -642,6 +783,7 @@ export class ClusterMembership {
   readonly #roles: string[];
   readonly #seedAddresses: HostAddress[];
   readonly #stateMutex = new AsyncMutex();
+  readonly #votingConfigurationMutex = new AsyncMutex();
   readonly #candidates = new Map<string, CandidateNode>();
   readonly #activeNodes = new Map<string, ActiveNode>();
   #identity: NodeIdentity;
@@ -649,12 +791,16 @@ export class ClusterMembership {
   #votedFor: string | undefined;
   #leaderId: string | undefined;
   readonly #voters: Set<string>;
+  readonly #committedVoters: Set<string>;
   #votingConfigExclusions: VotingConfigExclusion[];
   #port = 0;
   #httpPort = 0;
   #server: NetServer | TlsServer | undefined;
+  readonly #transportSockets = new Set<Socket>();
+  readonly #ephemeralId = randomUUID();
   #replicationLog: ReplicationLogAdapter | undefined;
   #dataReplicationRequirementProvider: ((event: StoreEvent) => DataReplicationRequirement | undefined) | undefined;
+  #nativeTransportMetadataProvider: (() => InboundTransportIndexMetadata[]) | undefined;
   #heartbeatTimer: NodeJS.Timeout | undefined;
   #heartbeatRunning = false;
   #electionRunning = false;
@@ -673,6 +819,7 @@ export class ClusterMembership {
     this.#votedFor = election.votedFor;
     this.#leaderId = undefined;
     this.#voters = new Set(election.voters);
+    this.#committedVoters = new Set(election.lastCommittedVoters ?? election.voters);
     this.#votingConfigExclusions = (election.votingConfigExclusions ?? []).map((exclusion) => ({ ...exclusion }));
     this.#transportHost = options.transportHost ?? "127.0.0.1";
     this.#advertiseHost = options.transportAdvertiseHost
@@ -685,6 +832,7 @@ export class ClusterMembership {
     this.#requestedHttpPort = options.httpPort ?? 9200;
     this.#httpTls = options.httpTls ?? false;
     this.#httpCa = options.httpCa;
+    this.#nativeTransportMetadataProvider = options.nativeTransportMetadataProvider;
     this.#roles = [...new Set(options.nodeRoles ?? ["master", "data", "ingest"])];
     this.#seedAddresses = (options.discoverySeedHosts ?? []).map(parseHostAddress);
     this.#httpPort = this.#requestedHttpPort;
@@ -730,7 +878,10 @@ export class ClusterMembership {
     }
     const joiningCluster = Boolean(options.discoverySeedHosts?.length) || !identity.clusterUuid;
     const election = await readElectionState(electionPath, identity.id, joiningCluster);
-    if (!election.voters.length && !joiningCluster) election.voters = [identity.id];
+    if (!election.voters.length && !joiningCluster) {
+      election.voters = [identity.id];
+      election.lastCommittedVoters = [identity.id];
+    }
     const membership = new ClusterMembership(options, identityPath, electionPath, identity, election);
     await membership.#persistElectionState();
     return membership;
@@ -748,8 +899,61 @@ export class ClusterMembership {
     return [...this.#voters].sort();
   }
 
+  get committedVoterIds(): string[] {
+    return [...this.#committedVoters].sort();
+  }
+
   get votingConfigExclusions(): VotingConfigExclusion[] {
     return this.#votingConfigExclusions.map((exclusion) => ({ ...exclusion }));
+  }
+
+  async #transitionVotingConfiguration(
+    nextVoters: ReadonlySet<string>,
+    nextExclusions: VotingConfigExclusion[],
+    timeoutMs: number,
+  ): Promise<void> {
+    await this.#votingConfigurationMutex.runExclusive(async () => {
+      const targetVoters = new Set(nextVoters);
+      await this.#stateMutex.runExclusive(async () => {
+        this.#requireLocalCoordinator();
+        if (!sameStringSet(this.#voters, this.#committedVoters)
+          && !sameStringSet(this.#voters, targetVoters)) {
+          throw new ApiError(409, "illegal_state_exception", "a voting configuration transition is already in progress");
+        }
+        const previousVoters = new Set(this.#voters);
+        const previousExclusions = this.#votingConfigExclusions;
+        this.#voters.clear();
+        for (const voter of targetVoters) this.#voters.add(voter);
+        this.#votingConfigExclusions = nextExclusions.map((exclusion) => ({ ...exclusion }));
+        try {
+          await this.#persistElectionState();
+        } catch (error) {
+          this.#voters.clear();
+          for (const voter of previousVoters) this.#voters.add(voter);
+          this.#votingConfigExclusions = previousExclusions;
+          throw error;
+        }
+      });
+
+      await this.#confirmVotingConfiguration(timeoutMs);
+      await this.#stateMutex.runExclusive(async () => {
+        this.#requireLocalCoordinator();
+        if (!sameStringSet(this.#voters, targetVoters)) {
+          throw new ApiError(409, "illegal_state_exception", "the accepted voting configuration changed during publication");
+        }
+        const previousCommittedVoters = new Set(this.#committedVoters);
+        this.#committedVoters.clear();
+        for (const voter of targetVoters) this.#committedVoters.add(voter);
+        try {
+          await this.#persistElectionState();
+        } catch (error) {
+          this.#committedVoters.clear();
+          for (const voter of previousCommittedVoters) this.#committedVoters.add(voter);
+          throw error;
+        }
+      });
+      await this.#announceCoordinator(timeoutMs);
+    });
   }
 
   async addVotingConfigExclusions(selectors: VotingConfigExclusionSelectors, timeoutMs = 30_000): Promise<void> {
@@ -765,7 +969,8 @@ export class ClusterMembership {
     if (patterns.length === 0) {
       throw new ApiError(400, "illegal_argument_exception", "voting configuration exclusion selectors must not be empty");
     }
-    this.#requireLocalCoordinator();
+    let nextVoters = new Set<string>();
+    let nextExclusions: VotingConfigExclusion[] = [];
     await this.#stateMutex.runExclusive(async () => {
       this.#requireLocalCoordinator();
       const nodesById = new Map<string, ClusterNodeInfo>();
@@ -788,13 +993,13 @@ export class ClusterMembership {
         const key = exclusion.node_id !== "_na_" ? `id:${exclusion.node_id}` : `name:${exclusion.node_name}`;
         exclusionsByKey.set(key, exclusion);
       }
-      const nextExclusions = [...exclusionsByKey.values()].sort((left, right) =>
+      nextExclusions = [...exclusionsByKey.values()].sort((left, right) =>
         left.node_id.localeCompare(right.node_id) || left.node_name.localeCompare(right.node_name));
       if (nextExclusions.length > 10) {
         throw new ApiError(400, "illegal_argument_exception", "the cluster cannot have more than 10 voting configuration exclusions");
       }
 
-      const nextVoters = new Set(this.#voters);
+      nextVoters = new Set(this.#voters);
       for (const voterId of nextVoters) {
         const node = nodesById.get(voterId);
         if (nextExclusions.some((exclusion) => this.#matchesExcludedNode(exclusion, node, voterId))) {
@@ -804,25 +1009,12 @@ export class ClusterMembership {
       if (nextVoters.size === 0) {
         throw new ApiError(400, "illegal_argument_exception", "voting exclusions must leave at least one master-eligible voter");
       }
-      if (!this.#canReachQuorum(nextVoters)) {
-        throw new ApiError(503, "master_not_discovered_exception", "the remaining voters do not have a voting majority");
-      }
-
-      const previousVoters = new Set(this.#voters);
-      const previousExclusions = this.#votingConfigExclusions;
-      this.#voters.clear();
-      for (const voter of nextVoters) this.#voters.add(voter);
-      this.#votingConfigExclusions = nextExclusions;
-      try {
-        await this.#persistElectionState();
-      } catch (error) {
-        this.#voters.clear();
-        for (const voter of previousVoters) this.#voters.add(voter);
-        this.#votingConfigExclusions = previousExclusions;
-        throw error;
+      if (!this.#canReachQuorum(nextVoters)
+        || !this.#canReachQuorum(this.#committedVoters)) {
+        throw new ApiError(503, "master_not_discovered_exception", "the voting configuration transition does not have both required majorities");
       }
     });
-    await this.#confirmVotingConfiguration(timeoutMs);
+    await this.#transitionVotingConfiguration(nextVoters, nextExclusions, timeoutMs);
   }
 
   async clearVotingConfigExclusions(waitForRemoval = true, timeoutMs = 30_000): Promise<void> {
@@ -840,32 +1032,20 @@ export class ClusterMembership {
       await new Promise((resolve) => setTimeout(resolve, Math.min(100, Math.max(1, deadline - Date.now()))));
     }
 
+    let nextVoters = new Set<string>();
     await this.#stateMutex.runExclusive(async () => {
       this.#requireLocalCoordinator();
       if (waitForRemoval && this.nodes().some((node) => this.#votingConfigExclusions.some((exclusion) =>
         this.#matchesExcludedNode(exclusion, node, node.id)))) {
         throw new ApiError(408, "timeout_exception", "timed out waiting for excluded nodes to leave the cluster");
       }
-      const previousVoters = new Set(this.#voters);
-      const previousExclusions = this.#votingConfigExclusions;
-      const nextVoters = new Set(this.#voters);
+      nextVoters = new Set(this.#voters);
       if (this.#roles.includes("master")) nextVoters.add(this.#identity.id);
       if (!this.#canReachQuorum(nextVoters)) {
         throw new ApiError(503, "master_not_discovered_exception", "the restored voting configuration does not have a voting majority");
       }
-      this.#voters.clear();
-      for (const voter of nextVoters) this.#voters.add(voter);
-      this.#votingConfigExclusions = [];
-      try {
-        await this.#persistElectionState();
-      } catch (error) {
-        this.#voters.clear();
-        for (const voter of previousVoters) this.#voters.add(voter);
-        this.#votingConfigExclusions = previousExclusions;
-        throw error;
-      }
     });
-    await this.#confirmVotingConfiguration(timeoutMs);
+    await this.#transitionVotingConfiguration(nextVoters, [], timeoutMs);
   }
 
   get localNode(): ClusterNodeInfo {
@@ -952,7 +1132,8 @@ export class ClusterMembership {
   async proposeEvent(event: StoreEvent, expectedPosition: number, expectedHash: string): Promise<number | undefined> {
     if (this.#leaderId === this.#identity.id) return undefined;
     const requirement = this.#dataReplicationRequirementProvider?.(event);
-    if (!requirement?.primaryAssigned || requirement.primaryNodeId !== this.#identity.id) {
+    if (event.type !== "import-dangling-index"
+      && (!requirement?.primaryAssigned || requirement.primaryNodeId !== this.#identity.id)) {
       throw new ApiError(503, "cluster_block_exception", "document writes must be admitted by their assigned primary shard");
     }
     const leader = this.masterNodeId;
@@ -997,7 +1178,8 @@ export class ClusterMembership {
     const peers = this.nodes().filter((node) => node.id !== this.localNode.id);
     const preparedVoters = new Set<string>();
     const preparedNodes = new Set<string>([this.localNode.id]);
-    if (this.#voters.has(this.localNode.id) && this.#roles.includes("master")) preparedVoters.add(this.localNode.id);
+    if ((this.#voters.has(this.localNode.id) || this.#committedVoters.has(this.localNode.id))
+      && this.#roles.includes("master")) preparedVoters.add(this.localNode.id);
     await Promise.all(peers.map(async (node) => {
       const address = { host: node.host, port: node.port };
       const request: ReplicationRequest = {
@@ -1025,14 +1207,16 @@ export class ClusterMembership {
           lastSeenAt: Date.now(),
         });
         preparedNodes.add(node.id);
-        if (this.#voters.has(node.id) && node.roles.includes("master")) preparedVoters.add(node.id);
+        if ((this.#voters.has(node.id) || this.#committedVoters.has(node.id)) && node.roles.includes("master")) {
+          preparedVoters.add(node.id);
+        }
       } catch {
         this.#activeNodes.delete(node.id);
       }
     }));
-    const quorum = Math.floor(this.#voters.size / 2) + 1;
-    if (preparedVoters.size < quorum) {
-      throw new ApiError(503, "master_not_discovered_exception", "the write could not be prepared on a voting majority");
+    if (!votingConfigurationHasQuorum(preparedVoters, this.#voters)
+      || !votingConfigurationHasQuorum(preparedVoters, this.#committedVoters)) {
+      throw new ApiError(503, "master_not_discovered_exception", "the write could not be prepared on majorities of both voting configurations");
     }
     if (dataRequirement) {
       if (!dataRequirement.primaryAssigned) {
@@ -1115,7 +1299,11 @@ export class ClusterMembership {
   }
 
   async start(): Promise<void> {
-    const onConnection = (socket: Socket): void => this.#handleConnection(socket);
+    const onConnection = (socket: Socket): void => {
+      this.#transportSockets.add(socket);
+      socket.once("close", () => this.#transportSockets.delete(socket));
+      this.#handleConnection(socket);
+    };
     const server = this.#transportTls
       ? createTlsServer({
         key: this.#transportTls.key,
@@ -1138,7 +1326,9 @@ export class ClusterMembership {
     if (this.#seedAddresses.length === 0
       && this.#roles.includes("master")
       && this.#voters.size === 1
-      && this.#voters.has(this.#identity.id)) {
+      && this.#voters.has(this.#identity.id)
+      && this.#committedVoters.size === 1
+      && this.#committedVoters.has(this.#identity.id)) {
       this.#term += 1;
       this.#votedFor = this.#identity.id;
       this.#leaderId = this.#identity.id;
@@ -1161,6 +1351,8 @@ export class ClusterMembership {
     if (this.#heartbeatTimer) clearInterval(this.#heartbeatTimer);
     const server = this.#server;
     this.#server = undefined;
+    for (const socket of this.#transportSockets) socket.destroy();
+    this.#transportSockets.clear();
     if (server?.listening) {
       await new Promise<void>((resolve, reject) => {
         server.close((error) => error ? reject(error) : resolve());
@@ -1177,22 +1369,24 @@ export class ClusterMembership {
   }
 
   #hasQuorum(): boolean {
-    if (this.#voters.size === 0 || !this.#leaderId) return false;
+    if (!this.#leaderId) return false;
     const nodes = this.nodes();
     const coordinator = nodes.find((node) => node.id === this.#leaderId);
     if (!coordinator) return false;
-    const activeVoters = nodes.filter((node) => {
-      if (!this.#voters.has(node.id) || !node.roles.includes("master")) return false;
+    const activeVoters = new Set(nodes.filter((node) => {
+      if (!this.#voters.has(node.id) && !this.#committedVoters.has(node.id)) return false;
+      if (!node.roles.includes("master")) return false;
       if (node.logPosition !== coordinator.logPosition || node.logHash !== coordinator.logHash) return false;
       if (node.id === this.#identity.id) return true;
       const active = this.#activeNodes.get(node.id);
       return active?.term === this.#term && active.leaderId === this.#leaderId;
-    }).length;
-    return activeVoters >= Math.floor(this.#voters.size / 2) + 1;
+    }).map((node) => node.id));
+    return votingConfigurationHasQuorum(activeVoters, this.#committedVoters)
+      && votingConfigurationHasQuorum(activeVoters, this.#voters);
   }
 
   #hasReachableQuorum(): boolean {
-    return this.#canReachQuorum(this.#voters);
+    return this.#canReachQuorum(this.#committedVoters) && this.#canReachQuorum(this.#voters);
   }
 
   #canReachQuorum(voters: ReadonlySet<string>): boolean {
@@ -1228,6 +1422,7 @@ export class ClusterMembership {
       ...(this.#votedFor ? { votedFor: this.#votedFor } : {}),
       ...(this.#leaderId ? { leaderId: this.#leaderId } : {}),
       voters: [...this.#voters].sort(),
+      lastCommittedVoters: [...this.#committedVoters].sort(),
       votingConfigExclusions: this.#votingConfigExclusions.map((exclusion) => ({ ...exclusion })),
     });
   }
@@ -1239,6 +1434,7 @@ export class ClusterMembership {
       term: this.#term,
       ...(this.#leaderId ? { leader_id: this.#leaderId } : {}),
       voters: [...this.#voters].sort(),
+      committed_voters: [...this.#committedVoters].sort(),
       voting_config_exclusions: this.votingConfigExclusions,
       sender: this.localNode,
       nodes: this.nodes(),
@@ -1250,6 +1446,7 @@ export class ClusterMembership {
     term: number,
     leaderId: string | undefined,
     voters: string[],
+    committedVoters: string[],
     exclusions: VotingConfigExclusion[],
     senderId: string,
   ): Promise<void> {
@@ -1279,9 +1476,15 @@ export class ClusterMembership {
       && this.nodes().some((node) => node.id === senderId && node.roles.includes("master"));
     if (authoritativeLeader) {
       const nextVoters = new Set(voters);
-      if (nextVoters.size !== this.#voters.size || [...nextVoters].some((voter) => !this.#voters.has(voter))) {
+      const nextCommittedVoters = new Set(committedVoters);
+      if (!sameStringSet(nextVoters, this.#voters)) {
         this.#voters.clear();
         for (const voter of nextVoters) this.#voters.add(voter);
+        changed = true;
+      }
+      if (!sameStringSet(nextCommittedVoters, this.#committedVoters)) {
+        this.#committedVoters.clear();
+        for (const voter of nextCommittedVoters) this.#committedVoters.add(voter);
         changed = true;
       }
       const nextExclusions = exclusions.map((exclusion) => ({ ...exclusion }));
@@ -1313,14 +1516,15 @@ export class ClusterMembership {
         this.#nextElectionAt = this.#lastLeaderContactAt + this.#electionTimeout();
         await this.#persistElectionState();
       }
-      const candidateIsVoter = this.#voters.has(request.candidate.id);
+      const candidateIsVoter = this.#voters.has(request.candidate.id) || this.#committedVoters.has(request.candidate.id);
       const candidateIsMasterEligible = request.candidate.roles.includes("master");
       const localLogPosition = this.#replicationLog?.position() ?? 0;
       const candidateLogMatches = request.last_log_position === localLogPosition
         && request.last_log_hash === (this.#replicationLog?.hash() ?? EMPTY_EVENT_LOG_HASH);
       const requestVoters = new Set(request.voters);
-      const votingConfigurationMatches = requestVoters.size === this.#voters.size
-        && [...requestVoters].every((voter) => this.#voters.has(voter));
+      const requestCommittedVoters = new Set(request.committed_voters ?? request.voters);
+      const votingConfigurationMatches = sameStringSet(requestVoters, this.#voters)
+        && sameStringSet(requestCommittedVoters, this.#committedVoters);
       const canVote = this.#roles.includes("master")
         && request.term === this.#term
         && candidateIsVoter
@@ -1353,7 +1557,7 @@ export class ClusterMembership {
       const election = await this.#stateMutex.runExclusive(async () => {
         if (this.#closed
           || !this.#roles.includes("master")
-          || !this.#voters.has(this.#identity.id)
+          || (!this.#voters.has(this.#identity.id) && !this.#committedVoters.has(this.#identity.id))
           || !this.#hasReachableQuorum()) return undefined;
         this.#term += 1;
         this.#votedFor = this.#identity.id;
@@ -1361,13 +1565,17 @@ export class ClusterMembership {
         this.#lastLeaderContactAt = Date.now();
         this.#nextElectionAt = this.#lastLeaderContactAt + this.#electionTimeout();
         await this.#persistElectionState();
-        return { term: this.#term, voters: new Set(this.#voters) };
+        return {
+          term: this.#term,
+          voters: new Set(this.#voters),
+          committedVoters: new Set(this.#committedVoters),
+        };
       });
       if (!election) return;
 
       const votes = new Set<string>([this.#identity.id]);
       const peers = this.nodes().filter((node) => node.id !== this.#identity.id
-        && election.voters.has(node.id)
+        && (election.voters.has(node.id) || election.committedVoters.has(node.id))
         && node.roles.includes("master"));
       await Promise.all(peers.map(async (node) => {
         const request: VoteRequest = {
@@ -1378,6 +1586,7 @@ export class ClusterMembership {
           candidate: this.localNode,
           last_log_position: this.#replicationLog?.position() ?? 0,
           last_log_hash: this.#replicationLog?.hash() ?? EMPTY_EVENT_LOG_HASH,
+          committed_voters: [...election.committedVoters].sort(),
           voters: [...election.voters].sort(),
         };
         try {
@@ -1401,11 +1610,12 @@ export class ClusterMembership {
       }));
 
       const hasElectionQuorum = await this.#stateMutex.runExclusive(async () => {
-        const configurationMatches = election.voters.size === this.#voters.size
-          && [...election.voters].every((voter) => this.#voters.has(voter));
-        const votesInConfiguration = [...votes].filter((voter) => this.#voters.has(voter)).length;
-        const quorum = Math.floor(this.#voters.size / 2) + 1;
-        return this.#term === election.term && configurationMatches && votesInConfiguration >= quorum;
+        const configurationsMatch = sameStringSet(election.voters, this.#voters)
+          && sameStringSet(election.committedVoters, this.#committedVoters);
+        return this.#term === election.term
+          && configurationsMatch
+          && votingConfigurationHasQuorum(votes, this.#voters)
+          && votingConfigurationHasQuorum(votes, this.#committedVoters);
       });
       if (!hasElectionQuorum) return;
 
@@ -1414,11 +1624,11 @@ export class ClusterMembership {
       if (log) await log.commit(committedPosition);
 
       const becameLeader = await this.#stateMutex.runExclusive(async () => {
-        const configurationMatches = election.voters.size === this.#voters.size
-          && [...election.voters].every((voter) => this.#voters.has(voter));
-        const votesInConfiguration = [...votes].filter((voter) => this.#voters.has(voter)).length;
-        const quorum = Math.floor(this.#voters.size / 2) + 1;
-        if (this.#term !== election.term || !configurationMatches || votesInConfiguration < quorum) return false;
+        const configurationsMatch = sameStringSet(election.voters, this.#voters)
+          && sameStringSet(election.committedVoters, this.#committedVoters);
+        const hasQuorum = votingConfigurationHasQuorum(votes, this.#voters)
+          && votingConfigurationHasQuorum(votes, this.#committedVoters);
+        if (this.#term !== election.term || !configurationsMatch || !hasQuorum) return false;
         this.#leaderId = this.#identity.id;
         this.#votedFor = this.#identity.id;
         this.#lastLeaderContactAt = Date.now();
@@ -1447,6 +1657,7 @@ export class ClusterMembership {
       term: this.#term,
       leader_id: this.#identity.id,
       voters: [...this.#voters].sort(),
+      committed_voters: [...this.#committedVoters].sort(),
       voting_config_exclusions: this.votingConfigExclusions,
       sender: this.localNode,
       known_nodes: this.nodes(),
@@ -1457,14 +1668,20 @@ export class ClusterMembership {
         const response = await sendMembershipRequest({ host: node.host, port: node.port }, request, timeoutMs, this.#transportTls);
         const sameVoters = response.voters.length === request.voters.length
           && request.voters.every((voter) => response.voters.includes(voter));
+        const responseCommittedVoters = response.committed_voters ?? response.voters;
+        const requestCommittedVoters = request.committed_voters ?? request.voters;
+        const sameCommittedVoters = responseCommittedVoters.length === requestCommittedVoters.length
+          && requestCommittedVoters.every((voter) => responseCommittedVoters.includes(voter));
         const sameExclusions = JSON.stringify(response.voting_config_exclusions) === JSON.stringify(request.voting_config_exclusions);
         if (response.error
           || response.sender.id !== node.id
           || response.term !== request.term
           || response.leader_id !== request.leader_id
           || !sameVoters
+          || !sameCommittedVoters
           || !sameExclusions) return undefined;
-        return response.sender.roles.includes("master") && this.#voters.has(node.id) ? node.id : undefined;
+        return response.sender.roles.includes("master")
+          && (this.#voters.has(node.id) || this.#committedVoters.has(node.id)) ? node.id : undefined;
       } catch {
         // Peers that cannot be reached receive the coordinator on a later heartbeat.
         return undefined;
@@ -1475,16 +1692,18 @@ export class ClusterMembership {
 
   async #confirmVotingConfiguration(timeoutMs = REQUEST_TIMEOUT_MS): Promise<void> {
     const acknowledgements = await this.#announceCoordinator(timeoutMs);
-    if (this.#voters.has(this.#identity.id)) acknowledgements.add(this.#identity.id);
-    const quorum = Math.floor(this.#voters.size / 2) + 1;
-    if (acknowledgements.size < quorum) {
-      throw new ApiError(503, "master_not_discovered_exception", "the voting configuration was not acknowledged by a voting majority");
+    if (this.#voters.has(this.#identity.id) || this.#committedVoters.has(this.#identity.id)) acknowledgements.add(this.#identity.id);
+    if (!votingConfigurationHasQuorum(acknowledgements, this.#committedVoters)
+      || !votingConfigurationHasQuorum(acknowledgements, this.#voters)) {
+      throw new ApiError(503, "master_not_discovered_exception", "the voting configuration was not acknowledged by majorities of both configurations");
     }
   }
 
   async #maybeStartElection(): Promise<void> {
     if (this.#closed || this.#electionRunning || Date.now() < this.#nextElectionAt) return;
-    if (!this.#roles.includes("master") || !this.#voters.has(this.#identity.id) || !this.#hasReachableQuorum()) return;
+    if (!this.#roles.includes("master")
+      || (!this.#voters.has(this.#identity.id) && !this.#committedVoters.has(this.#identity.id))
+      || !this.#hasReachableQuorum()) return;
     if (this.#leaderId === this.#identity.id && this.#hasQuorum()) return;
     await this.#startElection();
   }
@@ -1552,12 +1771,16 @@ export class ClusterMembership {
   }
 
   async #handleMembershipRequest(request: MembershipRequest): Promise<MembershipResponse> {
-    return this.#stateMutex.runExclusive(async () => {
+    let nextVoters: Set<string> | undefined;
+    let exclusions: VotingConfigExclusion[] = [];
+    await this.#stateMutex.runExclusive(async () => {
       if (request.cluster_name !== this.clusterName) {
-        return this.#membershipResponse(`cluster name mismatch [${request.cluster_name}]`);
+        exclusions = [];
+        return;
       }
       if (request.cluster_uuid && this.clusterUuid && request.cluster_uuid !== this.clusterUuid) {
-        return this.#membershipResponse("cluster UUID mismatch");
+        exclusions = [];
+        return;
       }
       if (!this.clusterUuid && request.cluster_uuid) await this.#adoptClusterUuid(request.cluster_uuid);
       if (isNodeInfo(request.sender) && request.sender.id !== this.#identity.id) {
@@ -1576,6 +1799,7 @@ export class ClusterMembership {
         request.term,
         request.leader_id,
         request.voters,
+        request.committed_voters ?? request.voters,
         request.voting_config_exclusions,
         request.sender.id,
       );
@@ -1584,11 +1808,24 @@ export class ClusterMembership {
         && request.sender.roles.includes("master")
         && !this.#votingConfigExclusions.some((exclusion) => this.#matchesExcludedNode(exclusion, request.sender, request.sender.id))
         && !this.#voters.has(request.sender.id)) {
-        this.#voters.add(request.sender.id);
-        await this.#persistElectionState();
+        nextVoters = new Set(this.#voters);
+        nextVoters.add(request.sender.id);
+        exclusions = this.votingConfigExclusions;
       }
-      return this.#membershipResponse();
     });
+    if (request.cluster_name !== this.clusterName) return this.#membershipResponse(`cluster name mismatch [${request.cluster_name}]`);
+    if (request.cluster_uuid && this.clusterUuid && request.cluster_uuid !== this.clusterUuid) {
+      return this.#membershipResponse("cluster UUID mismatch");
+    }
+    if (nextVoters) {
+      try {
+        await this.#transitionVotingConfiguration(nextVoters, exclusions, REQUEST_TIMEOUT_MS);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return this.#membershipResponse(message);
+      }
+    }
+    return this.#stateMutex.runExclusive(async () => this.#membershipResponse());
   }
 
   async #handleReplicationRequest(request: ReplicationRequest): Promise<ReplicationResponse> {
@@ -1636,7 +1873,8 @@ export class ClusterMembership {
         return response(false, { error: "event proposal is based on a stale committed log position", error_type: "version_conflict_engine_exception", status_code: 409 });
       }
       const requirement = this.#dataReplicationRequirementProvider?.(request.event);
-      if (!requirement?.primaryAssigned || requirement.primaryNodeId !== sender.id) {
+      if (request.event.type !== "import-dangling-index"
+        && (!requirement?.primaryAssigned || requirement.primaryNodeId !== sender.id)) {
         return response(false, { error: "event proposal sender does not own the primary shard", error_type: "cluster_block_exception", status_code: 403 });
       }
       try {
@@ -1718,9 +1956,38 @@ export class ClusterMembership {
 
   #handleConnection(socket: Socket): void {
     socket.setTimeout(SOCKET_TIMEOUT_MS, () => socket.destroy());
-    let buffer = "";
-    socket.on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
+    let initialBytes = Buffer.alloc(0);
+    const inspectProtocol = (chunk: Buffer): void => {
+      initialBytes = initialBytes.length === 0 ? Buffer.from(chunk) : Buffer.concat([initialBytes, chunk]);
+      if (initialBytes[0] === 0x45 && initialBytes.length < 2) return;
+      socket.off("data", inspectProtocol);
+      if (initialBytes[0] === 0x45) {
+        if (initialBytes[1] !== 0x53) {
+          socket.destroy();
+          return;
+        }
+        handleElasticsearchTransportConnection(socket, initialBytes, {
+          clusterName: this.clusterName,
+          ...(this.clusterUuid ? { clusterUuid: this.clusterUuid } : {}),
+          coordinationTerm: this.#term,
+          ...(this.masterNodeId ? { masterNodeId: this.masterNodeId } : {}),
+          localNode: this.localNode,
+          ephemeralId: this.#ephemeralId,
+          ...(this.#nativeTransportMetadataProvider ? { metadataProvider: this.#nativeTransportMetadataProvider } : {}),
+        });
+        return;
+      }
+      this.#handleJsonLineConnection(socket, initialBytes);
+    };
+    socket.on("data", inspectProtocol);
+  }
+
+  #handleJsonLineConnection(socket: Socket, initialBytes: Buffer): void {
+    socket.setTimeout(SOCKET_TIMEOUT_MS, () => socket.destroy());
+    const decoder = new StringDecoder("utf8");
+    let buffer = decoder.write(initialBytes);
+    const handleChunk = (chunk: Buffer): void => {
+      buffer += decoder.write(chunk);
       if (Buffer.byteLength(buffer, "utf8") > MAX_MESSAGE_BYTES) {
         socket.destroy();
         return;
@@ -1739,6 +2006,8 @@ export class ClusterMembership {
           && Number.isSafeInteger(request.last_log_position)
           && typeof request.last_log_hash === "string"
           && /^[a-f0-9]{64}$/.test(request.last_log_hash)
+          && (request.committed_voters === undefined
+            || Array.isArray(request.committed_voters) && request.committed_voters.every((voter) => typeof voter === "string"))
           && Array.isArray(request.voters)
           && request.voters.every((voter) => typeof voter === "string")) {
           void this.#handleVoteRequest(request as unknown as VoteRequest)
@@ -1775,6 +2044,8 @@ export class ClusterMembership {
           || !Number.isSafeInteger(membership.term)
           || !Array.isArray(membership.voters)
           || membership.voters.some((voter) => typeof voter !== "string")
+          || membership.committed_voters !== undefined
+            && (!Array.isArray(membership.committed_voters) || membership.committed_voters.some((voter) => typeof voter !== "string"))
           || !Array.isArray(membership.voting_config_exclusions)
           || membership.voting_config_exclusions.some((exclusion) => !isVotingConfigExclusion(exclusion))
           || (membership.leader_id !== undefined && typeof membership.leader_id !== "string")
@@ -1788,7 +2059,9 @@ export class ClusterMembership {
       } catch {
         socket.destroy();
       }
-    });
+    };
+    socket.on("data", handleChunk);
+    handleChunk(Buffer.alloc(0));
   }
 
   async #heartbeat(): Promise<void> {
@@ -1810,6 +2083,7 @@ export class ClusterMembership {
         term: this.#term,
         ...(this.#leaderId ? { leader_id: this.#leaderId } : {}),
         voters: [...this.#voters].sort(),
+        committed_voters: [...this.#committedVoters].sort(),
         voting_config_exclusions: this.votingConfigExclusions,
         sender: this.localNode,
         known_nodes: this.nodes(),
@@ -1838,6 +2112,7 @@ export class ClusterMembership {
               response.term,
               response.leader_id,
               response.voters,
+              response.committed_voters ?? response.voters,
               response.voting_config_exclusions,
               response.sender.id,
             );
@@ -1849,6 +2124,13 @@ export class ClusterMembership {
           // A failed heartbeat leaves the candidate available for a later retry.
         }
       }));
+      if (this.#leaderId === this.#identity.id && !sameStringSet(this.#voters, this.#committedVoters)) {
+        try {
+          await this.#transitionVotingConfiguration(new Set(this.#voters), this.votingConfigExclusions, REQUEST_TIMEOUT_MS);
+        } catch {
+          // Keep the accepted configuration durable and retry publication on the next heartbeat.
+        }
+      }
       await this.#maybeStartElection();
     } finally {
       this.#heartbeatRunning = false;

@@ -7,6 +7,7 @@ export interface IndexDefinition {
   settings?: Record<string, unknown>;
   mappings?: Record<string, unknown>;
   aliases?: Record<string, unknown>;
+  lifecycle?: Record<string, unknown>;
 }
 
 export interface IndexTemplateDefinition {
@@ -37,6 +38,20 @@ export interface IngestPipelineDefinition {
   on_failure?: Array<Record<string, unknown>>;
   version?: number;
   _meta?: Record<string, unknown>;
+}
+
+export type GeoIpDatabaseProvider =
+  | { maxmind: { account_id: string } }
+  | { ipinfo: Record<string, never> }
+  | { local: { type: string } }
+  | { web: Record<string, never> };
+
+export interface GeoIpDatabaseConfigurationRecord {
+  id: string;
+  name: string;
+  provider: GeoIpDatabaseProvider;
+  version: number;
+  modifiedDateMillis: number;
 }
 
 export interface LogstashPipelineDefinition {
@@ -135,7 +150,16 @@ export interface IndexMetadata {
   settings: Record<string, unknown>;
   mappings: Record<string, unknown>;
   aliases: Record<string, unknown>;
+  metadataVersion?: number;
+  mappingVersion?: number;
+  settingsVersion?: number;
+  aliasesVersion?: number;
   ilm?: IlmIndexLifecycleState;
+  downsample?: {
+    fixed_interval: string;
+    interval_milliseconds: number;
+    sampling_method: "aggregate" | "last_value";
+  };
 }
 
 export interface IlmPolicyDefinition {
@@ -374,6 +398,7 @@ export interface DataStreamMetadata {
   mappingsOverride?: Record<string, unknown>;
   options?: Record<string, unknown>;
   lifecycle?: Record<string, unknown>;
+  replicated?: boolean;
 }
 
 export interface DataStreamConfigurationUpdate {
@@ -405,12 +430,21 @@ export interface IndexShardState {
   invertedIndex: InvertedIndex;
   nextSeqNo: number;
   primaryTerm: number;
+  retentionLeases: Map<string, CcrRetentionLeaseRecord>;
+  retentionLeasesVersion: number;
+}
+
+export interface CcrRetentionLeaseRecord {
+  id: string;
+  retainingSequenceNumber: number;
+  timestamp: number;
+  source: string;
 }
 
 export interface SearchIndexState {
   metadata: IndexMetadata;
   shardId: number;
-  documents: Map<string, StoredDocument>;
+  documents: ReadonlyMap<string, StoredDocument>;
   invertedIndex: InvertedIndex;
   synonymSets?: ReadonlyMap<string, SynonymRuleDefinition[]>;
 }
@@ -514,6 +548,17 @@ export interface InferenceEndpointRecord {
   chunking_settings?: Record<string, unknown>;
   created_at: number;
 }
+
+export type InferenceRegionPolicy =
+  | { allowed_geos: string[] }
+  | { allowed_regions: Array<{ csp: string; region: string }> };
+
+export type InferenceRegionPolicyRecord = InferenceRegionPolicy & {
+  created_at: number;
+  created_by?: string;
+  updated_at?: number;
+  updated_by?: string;
+};
 
 export interface ConnectorSyncJobRecord {
   id: string;
@@ -683,6 +728,44 @@ export interface MlCalendarRecord {
   events: MlCalendarEvent[];
 }
 
+export interface CcrAutoFollowPatternRecord {
+  name: string;
+  active: boolean;
+  config: Record<string, unknown>;
+  followed_leader_indices: string[];
+  failed_leader_indices: Array<{ leader_index: string; follower_index?: string; error: string }>;
+}
+
+export interface CcrFollowerShardRecord {
+  shardId: number;
+  historyUuid?: string;
+  initialized: boolean;
+  leaderGlobalCheckpoint: number;
+  leaderMaxSeqNo: number;
+  totalReadOperations: number;
+  totalWrittenOperations: number;
+  lastReadAt?: number;
+  lastError?: string;
+}
+
+export interface CcrFollowerRecord {
+  followerIndex: string;
+  dataStreamName?: string;
+  remoteCluster: string;
+  leaderIndex: string;
+  leaderIndexUuid: string;
+  status: "active" | "paused" | "failed";
+  options: Record<string, unknown>;
+  settingsOverrides: Record<string, unknown>;
+  mappingVersion: number;
+  settingsVersion: number;
+  aliasesVersion: number;
+  shards: CcrFollowerShardRecord[];
+  createdAt: number;
+  lastReadAt?: number;
+  lastError?: string;
+}
+
 export interface SnapshotGlobalState {
   clusterSettings: ClusterSettings;
   indexTemplates: Record<string, IndexTemplateDefinition>;
@@ -713,12 +796,15 @@ export interface SnapshotGlobalState {
   connectors?: Record<string, ConnectorRecord>;
   connectorSyncJobs?: Record<string, ConnectorSyncJobRecord>;
   inferenceEndpoints?: Record<string, InferenceEndpointRecord>;
+  inferenceRegionPolicy?: InferenceRegionPolicyRecord;
   mlTrainedModels?: Record<string, MlTrainedModelRecord>;
   mlAnomalyJobs?: Record<string, MlAnomalyJobRecord>;
   mlDataFrameAnalytics?: Record<string, MlDataFrameAnalyticsJobRecord>;
   mlDatafeeds?: Record<string, MlDatafeedRecord>;
   mlFilters?: Record<string, MlFilterRecord>;
   mlCalendars?: Record<string, MlCalendarRecord>;
+  ccrAutoFollowPatterns?: Record<string, CcrAutoFollowPatternRecord>;
+  ccrFollowers?: Record<string, CcrFollowerRecord>;
 }
 
 export interface SnapshotContents {
@@ -914,6 +1000,8 @@ export interface SecurityIndexSettings {
 
 export type StoreEvent =
   | { type: "create-index"; metadata: IndexMetadata }
+  | { type: "import-dangling-index"; metadata: IndexMetadata }
+  | { type: "create-ccr-follower-index"; metadata: IndexMetadata; follower: CcrFollowerRecord; dataStream?: DataStreamMetadata }
   | { type: "update-index-metadata"; metadata: IndexMetadata; documentShardId?: number }
   | { type: "update-aliases"; updatedIndices: IndexMetadata[]; updatedDataStreams?: DataStreamMetadata[]; deletedIndices: IndexMetadata[] }
   | { type: "modify-data-streams"; updatedIndices: IndexMetadata[]; updatedDataStreams: DataStreamMetadata[]; deletedIndices: IndexMetadata[] }
@@ -925,10 +1013,14 @@ export type StoreEvent =
   | { type: "put-component-template"; name: string; template: ComponentTemplateDefinition }
   | { type: "delete-component-template"; name: string }
   | { type: "put-data-stream"; dataStream: DataStreamMetadata; backingIndex?: IndexMetadata }
+  | { type: "promote-data-stream"; dataStream: DataStreamMetadata }
+  | { type: "migrate-index-alias-to-data-stream"; dataStream: DataStreamMetadata; backingIndices: IndexMetadata[] }
   | { type: "delete-data-stream"; name: string }
   | { type: "rollover-alias"; oldMetadata: IndexMetadata; newMetadata: IndexMetadata }
   | { type: "put-ingest-pipeline"; name: string; pipeline: IngestPipelineDefinition }
   | { type: "delete-ingest-pipeline"; name: string }
+  | { type: "put-geoip-database-configuration"; configuration: GeoIpDatabaseConfigurationRecord }
+  | { type: "delete-geoip-database-configuration"; id: string }
   | { type: "put-logstash-pipeline"; name: string; pipeline: LogstashPipelineDefinition }
   | { type: "delete-logstash-pipeline"; name: string }
   | { type: "set-license-state"; state: LicenseState }
@@ -983,10 +1075,20 @@ export type StoreEvent =
   | { type: "delete-connector-sync-job"; id: string }
   | { type: "put-inference-endpoint"; endpoint: InferenceEndpointRecord }
   | { type: "delete-inference-endpoint"; inferenceId: string }
+  | { type: "set-inference-region-policy"; policy: InferenceRegionPolicyRecord }
+  | { type: "delete-inference-region-policy" }
   | { type: "put-ml-trained-model"; model: MlTrainedModelRecord }
   | { type: "delete-ml-trained-model"; modelId: string }
   | { type: "put-ml-trained-model-alias"; modelId: string; alias: string }
   | { type: "delete-ml-trained-model-alias"; modelId: string; alias: string }
+  | { type: "clear-ml-trained-model-cache"; modelId: string }
+  | { type: "put-ccr-auto-follow-pattern"; pattern: CcrAutoFollowPatternRecord }
+  | { type: "delete-ccr-auto-follow-pattern"; name: string }
+  | { type: "set-ccr-auto-follow-pattern-active"; name: string; active: boolean }
+  | { type: "put-ccr-follower"; follower: CcrFollowerRecord }
+  | { type: "delete-ccr-follower"; index: string }
+  | { type: "put-ccr-retention-lease"; index: string; shardId: number; lease: CcrRetentionLeaseRecord }
+  | { type: "delete-ccr-retention-lease"; index: string; shardId: number; id: string }
   | { type: "set-watcher-service-state"; state: WatcherServiceState }
   | { type: "set-watcher-settings"; settings: WatcherSettings }
   | { type: "put-synonym-set"; id: string; rules: SynonymRuleDefinition[]; refresh?: boolean }
@@ -1022,7 +1124,8 @@ export type StoreEvent =
   | { type: "restore-feature-state"; name: SnapshotFeatureStateName; state: Record<string, unknown> }
   | { type: "reset-feature-states" }
   | { type: "put-document"; index: string; document: StoredDocument }
-  | { type: "delete-document"; index: string; id: string; seqNo: number; shardId?: number };
+  | { type: "delete-document"; index: string; id: string; seqNo: number; shardId?: number; primaryTerm?: number }
+  | { type: "advance-shard-sequence"; index: string; shardId: number; seqNo: number; primaryTerm: number };
 
 export interface SearchRequest {
   query?: unknown;
@@ -1044,6 +1147,7 @@ export interface SearchRequest {
   _source?: boolean | string | string[] | { includes?: string[]; excludes?: string[]; exclude_vectors?: boolean };
   highlight?: unknown;
   track_total_hits?: boolean | number;
+  allow_partial_search_results?: boolean;
   timeout?: string;
 }
 
@@ -1065,7 +1169,19 @@ export interface SearchResult {
   timed_out: boolean;
   pit_id?: string;
   _scroll_id?: string;
-  _shards: { total: number; successful: number; skipped: number; failed: number };
+  _shards: {
+    total: number;
+    successful: number;
+    skipped: number;
+    failed: number;
+    failures?: Array<{
+      shard: number;
+      index: string;
+      node?: string;
+      reason: { type: string; reason: string };
+      status: number;
+    }>;
+  };
   hits: {
     total: { value: number; relation: "eq" | "gte" };
     max_score: number | null;

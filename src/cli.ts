@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 
 function readOptions(args: string[]): {
   dataPath: string;
+  configPath: string;
   host: string;
   port: number;
   httpAdvertiseHost?: string;
@@ -27,6 +28,7 @@ function readOptions(args: string[]): {
 } {
   const options = {
     dataPath: "./data",
+    configPath: process.env.ES_PATH_CONF ?? "./config",
     host: "127.0.0.1",
     port: 9200,
     httpAdvertiseHost: undefined as string | undefined,
@@ -53,6 +55,7 @@ function readOptions(args: string[]): {
     const value = args[index + 1];
     if (!name?.startsWith("--") || value === undefined) continue;
     if (name === "--data") options.dataPath = value;
+    else if (name === "--config") options.configPath = value;
     else if (name === "--host") options.host = value;
     else if (name === "--port") options.port = Number(value);
     else if (name === "--http-advertise-host") options.httpAdvertiseHost = value;
@@ -90,6 +93,7 @@ function readOptions(args: string[]): {
   }
   return {
     dataPath: options.dataPath,
+    configPath: options.configPath,
     host: options.host,
     port: options.port,
     ...(options.httpAdvertiseHost ? { httpAdvertiseHost: options.httpAdvertiseHost } : {}),

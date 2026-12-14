@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { open, mkdir, readFile, rename, truncate, unlink } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { chmod, open, mkdir, readFile, rename, stat, truncate, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type { StoreEvent } from "./types.js";
 
 export interface EventLogEntry {
@@ -36,24 +38,22 @@ export class EventLog {
 
   async load(): Promise<StoreEvent[]> {
     await mkdir(dirname(this.path), { recursive: true });
-    let contents: string;
     let logExists = true;
     try {
-      contents = await readFile(this.path, "utf8");
+      await stat(this.path);
+      await chmod(this.path, 0o600);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      contents = "";
       logExists = false;
     }
-
-    const lines = contents.split("\n");
-    const hasPartialTail = contents.length > 0 && !contents.endsWith("\n");
-    const completeLines = hasPartialTail ? lines.slice(0, -1) : lines;
     const events: StoreEvent[] = [];
     const hashes: string[] = [];
-    for (let index = 0; index < completeLines.length; index += 1) {
-      const line = completeLines[index];
-      if (!line) continue;
+    let buffer = "";
+    let lineNumber = 0;
+    let completeBytes = 0;
+    const processLine = (line: string): void => {
+      lineNumber += 1;
+      if (!line) return;
       try {
         const event = JSON.parse(line) as StoreEvent;
         const sequence = events.length;
@@ -61,19 +61,33 @@ export class EventLog {
         hashes.push(hashEvent(sequence, previousHash, event));
         events.push(event);
       } catch (error) {
-        throw new Error(`Invalid event log entry at line ${index + 1}`, { cause: error });
+        throw new Error(`Invalid event log entry at line ${lineNumber}`, { cause: error });
       }
+    };
+    if (logExists) {
+      const decoder = new StringDecoder("utf8");
+      for await (const chunk of createReadStream(this.path)) {
+        buffer += decoder.write(chunk);
+        let lineEnd = buffer.indexOf("\n");
+        while (lineEnd >= 0) {
+          const line = buffer.slice(0, lineEnd);
+          buffer = buffer.slice(lineEnd + 1);
+          completeBytes += Buffer.byteLength(`${line}\n`, "utf8");
+          processLine(line);
+          lineEnd = buffer.indexOf("\n");
+        }
+      }
+      buffer += decoder.end();
     }
     this.#events = events;
     this.#hashes = hashes;
-    if (hasPartialTail && logExists) {
-      const lastNewline = contents.lastIndexOf("\n");
-      const completeBytes = Buffer.byteLength(contents.slice(0, lastNewline + 1), "utf8");
+    if (buffer.length > 0 && logExists) {
       await truncate(this.path, completeBytes);
     }
     const commitPath = this.#commitPath;
     try {
       const commitState = JSON.parse(await readFile(commitPath, "utf8")) as { position?: unknown; hash?: unknown };
+      await chmod(commitPath, 0o600);
       if (!Number.isSafeInteger(commitState.position)
         || (commitState.position as number) < 0
         || (commitState.position as number) > events.length
@@ -105,6 +119,11 @@ export class EventLog {
 
   get committedHash(): string {
     return this.#hashes[this.#committedPosition - 1] ?? EMPTY_EVENT_LOG_HASH;
+  }
+
+  hashAt(position: number): string | undefined {
+    if (!Number.isSafeInteger(position) || position < 0 || position > this.#events.length) return undefined;
+    return this.#hashes[position - 1] ?? EMPTY_EVENT_LOG_HASH;
   }
 
   setPublisher(publisher: ((entry: EventLogEntry) => Promise<void>) | undefined): void {
@@ -248,7 +267,7 @@ export class EventLog {
     if (position >= this.#events.length) return;
     const retained = `${this.#events.slice(0, position).map((event) => JSON.stringify(event)).join("\n")}${position > 0 ? "\n" : ""}`;
     const temporaryPath = `${this.path}.${randomUUID()}.tmp`;
-    const file = await open(temporaryPath, "wx");
+    const file = await open(temporaryPath, "wx", 0o600);
     try {
       await file.writeFile(retained, "utf8");
       await file.sync();
@@ -278,7 +297,7 @@ export class EventLog {
 
   async #write(event: StoreEvent): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true });
-    const file = await open(this.path, "a");
+    const file = await open(this.path, "a", 0o600);
     try {
       await file.writeFile(`${JSON.stringify(event)}\n`, "utf8");
       await file.sync();
@@ -294,7 +313,7 @@ export class EventLog {
   async #persistCommitState(position: number): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true });
     const temporaryPath = `${this.#commitPath}.${randomUUID()}.tmp`;
-    const file = await open(temporaryPath, "wx");
+    const file = await open(temporaryPath, "wx", 0o600);
     try {
       const hash = this.#hashes[position - 1] ?? EMPTY_EVENT_LOG_HASH;
       await file.writeFile(`${JSON.stringify({ position, hash })}\n`, "utf8");

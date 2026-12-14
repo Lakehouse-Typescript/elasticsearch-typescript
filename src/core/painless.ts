@@ -1,8 +1,10 @@
 import { isIP } from "node:net";
 import { ApiError } from "./errors.js";
+import { isSafePathSegment } from "./safe-path.js";
 
 export const PAINLESS_EXECUTION_CONTEXTS = [
   "painless_test",
+  "update",
   "filter",
   "score",
   "boolean_field",
@@ -317,7 +319,9 @@ class Parser {
         }
         this.#expect("]");
         const object: Record<string, unknown> = {};
-        for (const [key, value] of entries) object[String(this.#literalExpression(key))] = this.#literalExpression(value);
+        for (const [key, value] of entries) {
+          setPainlessProperty(object, String(this.#literalExpression(key)), this.#literalExpression(value));
+        }
         return { kind: "literal", value: object };
       }
       const values = [first];
@@ -442,6 +446,14 @@ interface PainlessDateValue {
   readonly value: Date;
 }
 
+interface UpdateScriptMetadata {
+  index: string;
+  id: string;
+  version: number;
+  routing?: string;
+  now?: number;
+}
+
 interface ExecutionOptions {
   context?: PainlessRuntimeContext;
   params?: Record<string, unknown>;
@@ -449,6 +461,7 @@ interface ExecutionOptions {
   dateFields?: string[];
   score?: number;
   source?: Record<string, unknown>;
+  updateMetadata?: UpdateScriptMetadata;
 }
 
 class ReturnFlow { constructor(readonly value: unknown) {} }
@@ -504,6 +517,8 @@ class Interpreter {
   readonly #docFields: Record<string, unknown[]>;
   readonly #context: PainlessRuntimeContext;
   readonly #dateFields: Set<string>;
+  readonly #updateContext?: Record<string, unknown>;
+  readonly #updateMetadata?: Record<string, unknown>;
   readonly #emitted: unknown[] = [];
   readonly #composite: Record<string, unknown[]> = {};
   #steps = 0;
@@ -519,7 +534,21 @@ class Interpreter {
       values: values.map((value) => this.#dateFields.has(name) ? wrapDate(value) : value),
     } satisfies DocFieldValue]));
     this.#variables = { params };
-    if (this.#context === "ingest") Object.assign(this.#variables, { ctx: options.document ?? source });
+    if (this.#context === "update") {
+      const metadata = options.updateMetadata ?? { index: "", id: "", version: 0 };
+      const updateContext: Record<string, unknown> = {
+        _index: metadata.index,
+        _id: metadata.id,
+        _version: metadata.version,
+        _now: metadata.now ?? Date.now(),
+        _source: options.document ?? source,
+        op: "index",
+      };
+      if (metadata.routing !== undefined) updateContext._routing = metadata.routing;
+      this.#updateContext = updateContext;
+      this.#updateMetadata = Object.fromEntries(Object.entries(updateContext).filter(([key]) => key !== "_source" && key !== "op"));
+      Object.assign(this.#variables, { ctx: updateContext });
+    } else if (this.#context === "ingest") Object.assign(this.#variables, { ctx: options.document ?? source });
     else if (this.#context !== "painless_test") Object.assign(this.#variables, { doc, _source: options.document ?? source });
     if (this.#context === "filter" || this.#context === "score") {
       Object.assign(this.#variables, { _score: options.score ?? 1, score: options.score ?? 1 });
@@ -540,6 +569,23 @@ class Interpreter {
   #finish(value: unknown): unknown {
     if (this.#context === "painless_test") return javaString(value);
     if (this.#context === "terms_set" || this.#context === "ingest") return value;
+    if (this.#context === "update") {
+      const updateContext = this.#updateContext;
+      if (!updateContext || !this.#updateMetadata) throw scriptError("update context is not available");
+      for (const key of Object.keys(updateContext)) {
+        if (!Object.hasOwn(this.#updateMetadata, key) && key !== "_source" && key !== "op") {
+          throw scriptError(`update context field [${key}] is not available`);
+        }
+      }
+      for (const [key, originalValue] of Object.entries(this.#updateMetadata)) {
+        if (!Object.is(updateContext[key], originalValue)) throw scriptError(`update context field [${key}] is read-only`);
+      }
+      if (!isRecord(updateContext._source)) throw scriptError("update context [ctx._source] must be an object");
+      if (typeof updateContext.op !== "string" || !["index", "delete", "noop", "none"].includes(updateContext.op)) {
+        throw scriptError(`update context operation [${String(updateContext.op)}] is not supported`);
+      }
+      return { source: serializeValue(updateContext._source), op: updateContext.op };
+    }
     if (this.#context === "filter") {
       if (typeof value !== "boolean") throw scriptError(`filter context script must return a boolean, found [${value === undefined ? "void" : typeof value}]`);
       return value;
@@ -917,14 +963,25 @@ class Interpreter {
     switch (method) {
       case "getKey": if (receiver.__painlessMapEntry === true) return receiver.key; break;
       case "getValue": if (receiver.__painlessMapEntry === true) return receiver.value; break;
-      case "get": return receiver[String(args[0])];
-      case "put": { const key = String(args[0]); const old = receiver[key]; receiver[key] = args[1]; return old; }
+      case "get": { const key = String(args[0]); return Object.hasOwn(receiver, key) ? receiver[key] : undefined; }
+      case "put": {
+        const key = String(args[0]);
+        const old = Object.hasOwn(receiver, key) ? receiver[key] : undefined;
+        setPainlessProperty(receiver, key, args[1]);
+        return old;
+      }
       case "containsKey": return Object.hasOwn(receiver, String(args[0]));
       case "containsValue": return Object.values(receiver).some((value) => equals(value, args[0]));
       case "keySet": return Object.keys(receiver);
       case "values": return Object.values(receiver);
       case "entrySet": return Object.entries(receiver).map(([key, value]) => ({ __painlessMapEntry: true, key, value }));
-      case "remove": { const key = String(args[0]); const old = receiver[key]; delete receiver[key]; return old; }
+      case "remove": {
+        const key = String(args[0]);
+        const old = Object.hasOwn(receiver, key) ? receiver[key] : undefined;
+        if (!isSafePathSegment(key)) throw scriptError("map keys must not be [__proto__], [constructor], or [prototype]");
+        delete receiver[key];
+        return old;
+      }
       case "clear": for (const key of Object.keys(receiver)) delete receiver[key]; return undefined;
       case "isEmpty": return Object.keys(receiver).length === 0;
       case "size": return Object.keys(receiver).length;
@@ -1042,7 +1099,7 @@ class Interpreter {
     if (expression.kind === "member") {
       const target = this.#evaluate(expression.target);
       if (!isRecord(target)) throw scriptError("property assignment requires a map or object");
-      target[expression.property] = value;
+      setPainlessProperty(target, expression.property, value);
       return;
     }
     if (expression.kind === "index") {
@@ -1050,7 +1107,7 @@ class Interpreter {
       const index = this.#evaluate(expression.index);
       if (Array.isArray(target)) target[Number(index)] = value;
       else if (target instanceof Map) target.set(index, value);
-      else if (isRecord(target)) target[String(index)] = value;
+      else if (isRecord(target)) setPainlessProperty(target, String(index), value);
       else throw scriptError("index assignment requires a list, map, or object");
       return;
     }
@@ -1068,6 +1125,16 @@ class Interpreter {
     this.#steps += 1;
     if (this.#steps > 100_000) throw scriptError("script execution exceeded the instruction limit");
   }
+}
+
+function setPainlessProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  if (!isSafePathSegment(key)) throw scriptError("map keys must not be [__proto__], [constructor], or [prototype]");
+  Object.defineProperty(target, key, {
+    configurable: true,
+    enumerable: true,
+    value,
+    writable: true,
+  });
 }
 
 function truthy(value: unknown): boolean {
@@ -1125,6 +1192,24 @@ export function executePainlessScript(source: string, options: ExecutionOptions 
   validatePainlessScript(source);
   const program = new Parser(source).parse();
   return new Interpreter({}, options).run(program);
+}
+
+export function executePainlessUpdateScript(
+  source: string,
+  options: { document: Record<string, unknown>; params?: Record<string, unknown> } & UpdateScriptMetadata,
+): { source: Record<string, unknown>; op: "index" | "delete" | "noop" | "none" } {
+  return executePainlessScript(source, {
+    context: "update",
+    document: options.document,
+    ...(options.params === undefined ? {} : { params: options.params }),
+    updateMetadata: {
+      index: options.index,
+      id: options.id,
+      version: options.version,
+      ...(options.routing === undefined ? {} : { routing: options.routing }),
+      ...(options.now === undefined ? {} : { now: options.now }),
+    },
+  }) as { source: Record<string, unknown>; op: "index" | "delete" | "noop" | "none" };
 }
 
 export function scriptContextResponse(): Record<string, unknown> {

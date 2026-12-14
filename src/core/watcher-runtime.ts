@@ -1,6 +1,8 @@
 import { badRequest } from "./errors.js";
 import type { ElasticsearchEngine } from "./engine.js";
 import { evaluateWatcherCondition, nextWatcherExecution, normalizeWatcherDefinition, watcherPathValue } from "./watcher.js";
+import { setSafePathValue } from "./safe-path.js";
+import { safeHttpRequest } from "./safe-http.js";
 import type { WatcherRecord } from "./types.js";
 
 type ObjectValue = Record<string, unknown>;
@@ -176,8 +178,9 @@ export async function executeWatcher(
     ...(options.user ? { user: options.user } : {}),
     ...(inputError ? { exception: { type: "watcher_input_exception", reason: inputError } } : {}),
   };
-  if (options.recordExecution && persisted) await persistWatcherHistory(engine, recordId, watchRecord, now);
-  return { id: recordId, watch_record: watchRecord, actionOutcomes, ...(nextRunAt === undefined ? {} : { nextRunAt }) };
+  const publicWatchRecord = redactWatcherSecrets(watchRecord) as ObjectValue;
+  if (options.recordExecution && persisted) await persistWatcherHistory(engine, recordId, publicWatchRecord, now);
+  return { id: recordId, watch_record: publicWatchRecord, actionOutcomes, ...(nextRunAt === undefined ? {} : { nextRunAt }) };
 }
 
 export function watcherRecordResponse(watcher: WatcherRecord): ObjectValue {
@@ -188,14 +191,14 @@ export function watcherRecordResponse(watcher: WatcherRecord): ObjectValue {
     _primary_term: watcher.primary_term,
     _version: watcher.version,
     status: watcher.status,
-    watch: watcher.watch,
+    watch: redactWatcherSecrets(watcher.watch),
   };
 }
 
 export function watcherQueryRecord(watcher: WatcherRecord): ObjectValue {
   return {
     _id: watcher.id,
-    watch: watcher.watch,
+    watch: redactWatcherSecrets(watcher.watch),
     status: watcher.status,
     _seq_no: watcher.seq_no,
     _primary_term: watcher.primary_term,
@@ -424,7 +427,7 @@ async function requestWatcherHttp(request: ObjectValue, responseContentType?: st
   const method = String(request.method ?? "GET").toUpperCase();
   const body = request.body === undefined ? undefined : String(request.body);
   const timeout = watcherDurationMilliseconds(request.read_timeout ?? request.connection_timeout) ?? 30_000;
-  const response = await fetch(url, {
+  const response = await safeHttpRequest(url, {
     method,
     headers,
     ...(body === undefined || method === "GET" || method === "HEAD" ? {} : { body }),
@@ -547,15 +550,7 @@ function watcherDurationMilliseconds(value: unknown): number | undefined {
 }
 
 function setNestedValue(target: ObjectValue, path: string, value: unknown): void {
-  const segments = path.split(".").filter(Boolean);
-  let current = target;
-  for (const segment of segments.slice(0, -1)) {
-    const next = asObject(current[segment]) ?? {};
-    current[segment] = next;
-    current = next;
-  }
-  const last = segments.at(-1);
-  if (last) current[last] = value;
+  setSafePathValue(target, path, value);
 }
 
 async function persistWatcherHistory(engine: ElasticsearchEngine, id: string, record: ObjectValue, now: number): Promise<void> {
@@ -584,4 +579,30 @@ const ACTION_TYPES = new Set(["index", "logging", "email", "slack", "pagerduty",
 
 function asObject(value: unknown): ObjectValue | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as ObjectValue : undefined;
+}
+
+const WATCHER_SECRET_KEY = /(?:authorization|password|secret|token|credential|api[_-]?key|access[_-]?key|client[_-]?secret|integration[_-]?key|private[_-]?key)/i;
+
+export function redactWatcherSecrets(value: unknown, key = ""): unknown {
+  if (WATCHER_SECRET_KEY.test(key)) return "[REDACTED]";
+  if (Array.isArray(value)) return value.map((entry) => redactWatcherSecrets(entry, key));
+  const object = asObject(value);
+  if (object) {
+    return Object.fromEntries(Object.entries(object).map(([childKey, child]) =>
+      [childKey, redactWatcherSecrets(child, childKey)]));
+  }
+  if (typeof value === "string" && (key === "url" || key === "uri")) {
+    try {
+      const url = new URL(value);
+      if (url.username) url.username = "[REDACTED]";
+      if (url.password) url.password = "[REDACTED]";
+      for (const param of [...url.searchParams.keys()]) {
+        if (WATCHER_SECRET_KEY.test(param)) url.searchParams.set(param, "[REDACTED]");
+      }
+      return url.toString();
+    } catch {
+      return value;
+    }
+  }
+  return value;
 }

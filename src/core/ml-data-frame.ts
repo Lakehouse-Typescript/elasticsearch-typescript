@@ -1,4 +1,5 @@
 import { badRequest } from "./errors.js";
+import { safePathSegments, setSafePathValue } from "./safe-path.js";
 
 export interface MlDataFrameInputDocument {
   _index: string;
@@ -41,27 +42,22 @@ function readField(source: Record<string, unknown>, path: string): unknown {
   let value: unknown = source;
   for (const segment of path.split(".")) {
     if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
-    value = (value as Record<string, unknown>)[segment];
+    const object = value as Record<string, unknown>;
+    if (!Object.hasOwn(object, segment)) return undefined;
+    value = object[segment];
   }
   return value;
 }
 
 function writeField(source: Record<string, unknown>, path: string, value: unknown): void {
-  const segments = path.split(".").filter(Boolean);
-  if (segments.length === 0) return;
-  let target = source;
-  for (const segment of segments.slice(0, -1)) {
-    const existing = target[segment];
-    if (existing === null || typeof existing !== "object" || Array.isArray(existing)) target[segment] = {};
-    target = target[segment] as Record<string, unknown>;
-  }
-  target[segments.at(-1)!] = clone(value);
+  setSafePathValue(source, path, value, { cloneValue: clone });
 }
 
 function deleteField(source: Record<string, unknown>, path: string): void {
-  const segments = path.split(".").filter(Boolean);
+  const segments = safePathSegments(path, { allowEmpty: true });
   let target: Record<string, unknown> = source;
   for (const segment of segments.slice(0, -1)) {
+    if (!Object.hasOwn(target, segment)) return;
     const next = target[segment];
     if (next === null || typeof next !== "object" || Array.isArray(next)) return;
     target = next as Record<string, unknown>;

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, readdir, rename, rm, stat, truncate, unlink } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, readdir, rename, rm, stat, truncate, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { primaryShardCount } from "./routing.js";
 import type { IndexMetadata, StoredDocument, StoreEvent } from "./types.js";
@@ -20,6 +20,11 @@ export interface RecoveredShardData {
   events: StoreEvent[];
 }
 
+export interface ShardDocumentView {
+  documents: ReadonlyMap<string, StoredDocument>;
+  nextSequenceNumber: number;
+}
+
 interface ShardLogState {
   snapshotPath: string;
   translogPath: string;
@@ -29,6 +34,7 @@ interface ShardLogState {
   snapshot?: ShardSnapshot;
   snapshotPending: boolean;
   pendingEvents: StoreEvent[];
+  documents: Map<string, StoredDocument>;
 }
 
 function indexStorageKey(metadata: IndexMetadata): string {
@@ -37,12 +43,12 @@ function indexStorageKey(metadata: IndexMetadata): string {
 
 function eventSequenceNumber(event: StoreEvent): number {
   if (event.type === "put-document") return event.document.seqNo;
-  if (event.type === "delete-document") return event.seqNo;
+  if (event.type === "delete-document" || event.type === "advance-shard-sequence") return event.seqNo;
   throw new Error(`event [${event.type}] cannot be stored in a shard translog`);
 }
 
 function assertShardEvent(event: StoreEvent, metadata: IndexMetadata, shardId: number): void {
-  if (event.type !== "put-document" && event.type !== "delete-document") {
+  if (event.type !== "put-document" && event.type !== "delete-document" && event.type !== "advance-shard-sequence") {
     throw new Error(`event [${event.type}] cannot be stored in a shard translog`);
   }
   if (event.index !== metadata.name) {
@@ -54,16 +60,29 @@ function assertShardEvent(event: StoreEvent, metadata: IndexMetadata, shardId: n
   if (event.type === "delete-document" && event.shardId !== shardId) {
     throw new Error(`delete for document [${event.id}] belongs to shard [${event.shardId}], not shard [${shardId}]`);
   }
+  if (event.type === "advance-shard-sequence"
+    && (event.shardId !== shardId || !Number.isSafeInteger(event.primaryTerm) || event.primaryTerm < 1)) {
+    throw new Error(`shard sequence event has invalid shard or primary term`);
+  }
+  if (event.type === "delete-document" && event.primaryTerm !== undefined
+    && (!Number.isSafeInteger(event.primaryTerm) || event.primaryTerm < 1)) {
+    throw new Error(`delete event has an invalid primary term`);
+  }
   if (!Number.isSafeInteger(eventSequenceNumber(event)) || eventSequenceNumber(event) < 0) {
     throw new Error(`shard translog event has an invalid sequence number`);
   }
+}
+
+function applyDocumentEvent(documents: Map<string, StoredDocument>, event: StoreEvent): void {
+  if (event.type === "put-document") documents.set(event.document.id, structuredClone(event.document));
+  else if (event.type === "delete-document") documents.delete(event.id);
 }
 
 function snapshotChecksum(snapshot: ShardSnapshot): string {
   return createHash("sha256").update(JSON.stringify(snapshot)).digest("hex");
 }
 
-function isStoredDocument(value: unknown, shardId: number, nextSequenceNumber: number): value is StoredDocument {
+function isStoredDocument(value: unknown, shardId: number): value is StoredDocument {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const document = value as Partial<StoredDocument>;
   return typeof document.id === "string"
@@ -75,7 +94,6 @@ function isStoredDocument(value: unknown, shardId: number, nextSequenceNumber: n
     && (document.version ?? 0) > 0
     && Number.isSafeInteger(document.seqNo)
     && (document.seqNo ?? -1) >= 0
-    && (document.seqNo ?? Number.MAX_SAFE_INTEGER) < nextSequenceNumber
     && Number.isSafeInteger(document.primaryTerm)
     && (document.primaryTerm ?? 0) > 0
     && typeof document.indexedAt === "string"
@@ -100,7 +118,7 @@ function parseSnapshot(value: unknown, metadata: IndexMetadata, shardId: number)
     || !Number.isSafeInteger(snapshot.primaryTerm)
     || (snapshot.primaryTerm ?? 0) < 1
     || !Array.isArray(snapshot.documents)
-    || !snapshot.documents.every((document) => isStoredDocument(document, shardId, snapshot.nextSequenceNumber as number))
+    || !snapshot.documents.every((document) => isStoredDocument(document, shardId))
     || typeof wrapper.checksum !== "string"
     || wrapper.checksum !== snapshotChecksum(snapshot as ShardSnapshot)) {
     throw new Error(`Invalid shard snapshot contents for index [${metadata.name}] shard [${shardId}]`);
@@ -120,7 +138,7 @@ async function syncDirectory(path: string): Promise<void> {
 async function replaceFileAtomically(path: string, contents: string): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   const temporaryPath = `${path}.${randomUUID()}.tmp`;
-  const file = await open(temporaryPath, "wx");
+  const file = await open(temporaryPath, "wx", 0o600);
   try {
     await file.writeFile(contents, "utf8");
     await file.sync();
@@ -163,6 +181,14 @@ export class ShardDataStore {
     return recovered;
   }
 
+  async readDocuments(metadata: IndexMetadata, shardId: number): Promise<ShardDocumentView> {
+    const state = await this.#loadShard(metadata, shardId);
+    return {
+      documents: state.documents,
+      nextSequenceNumber: state.lastSequenceNumber + 1,
+    };
+  }
+
   async appendIfNew(metadata: IndexMetadata, shardId: number, event: StoreEvent): Promise<boolean> {
     assertShardEvent(event, metadata, shardId);
     const state = await this.#loadShard(metadata, shardId);
@@ -172,7 +198,7 @@ export class ShardDataStore {
       throw new Error(`shard [${metadata.name}][${shardId}] expected sequence number [${state.lastSequenceNumber + 1}] but received [${sequenceNumber}]`);
     }
     await mkdir(dirname(state.translogPath), { recursive: true });
-    const file = await open(state.translogPath, "a");
+    const file = await open(state.translogPath, "a", 0o600);
     try {
       await file.writeFile(`${JSON.stringify(event)}\n`, "utf8");
       await file.sync();
@@ -180,6 +206,7 @@ export class ShardDataStore {
       await file.close();
     }
     state.lastSequenceNumber = sequenceNumber;
+    applyDocumentEvent(state.documents, event);
     return true;
   }
 
@@ -211,7 +238,7 @@ export class ShardDataStore {
         .map((document) => structuredClone(document))
         .sort((left, right) => left.id.localeCompare(right.id)),
     };
-    if (!snapshot.documents.every((document) => isStoredDocument(document, shardId, nextSequenceNumber))) {
+    if (!snapshot.documents.every((document) => isStoredDocument(document, shardId))) {
       throw new Error(`shard [${metadata.name}][${shardId}] contains an invalid document snapshot`);
     }
     await replaceFileAtomically(state.snapshotPath, JSON.stringify({ snapshot, checksum: snapshotChecksum(snapshot) }) + "\n");
@@ -220,7 +247,8 @@ export class ShardDataStore {
     state.snapshot = snapshot;
     state.snapshotPending = false;
     state.pendingEvents = [];
-    const translog = await open(state.translogPath, "w");
+    state.documents = new Map(snapshot.documents.map((document) => [document.id, structuredClone(document)]));
+    const translog = await open(state.translogPath, "w", 0o600);
     try {
       await translog.sync();
     } finally {
@@ -240,27 +268,49 @@ export class ShardDataStore {
     }
   }
 
-  async retainIndexUuids(indexUuids: Iterable<string>): Promise<void> {
-    const keep = new Set([...indexUuids].map((uuid) => Buffer.from(uuid).toString("hex")));
+  async storedIndexUuids(): Promise<string[]> {
     let entries;
     try {
       entries = await readdir(this.root, { withFileTypes: true });
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw error;
     }
+    const uuids: string[] = [];
     for (const entry of entries) {
-      if (!entry.isDirectory() || keep.has(entry.name)) continue;
-      await rm(join(this.root, entry.name), { recursive: true, force: true });
-      for (const [key, state] of this.#shards) {
-        if (state.translogPath.startsWith(join(this.root, entry.name) + "/")) this.#shards.delete(key);
+      if (!entry.isDirectory() || !/^(?:[0-9a-f]{2})+$/.test(entry.name)) continue;
+      const uuid = Buffer.from(entry.name, "hex").toString("utf8");
+      if (Buffer.from(uuid, "utf8").toString("hex") !== entry.name) continue;
+      const shardDirectories = await readdir(join(this.root, entry.name), { withFileTypes: true });
+      let containsShardData = false;
+      for (const shardDirectory of shardDirectories) {
+        if (!shardDirectory.isDirectory() || !/^\d+$/.test(shardDirectory.name)) continue;
+        const files = await readdir(join(this.root, entry.name, shardDirectory.name), { withFileTypes: true });
+        if (files.some((file) => file.isFile() && ["snapshot.json", "translog.jsonl"].includes(file.name))) {
+          containsShardData = true;
+          break;
+        }
       }
+      if (containsShardData) uuids.push(uuid);
     }
+    return uuids.sort();
+  }
+
+  async validateIndexData(metadata: IndexMetadata): Promise<void> {
+    const validationStore = new ShardDataStore(this.root);
+    await validationStore.loadIndex(metadata);
   }
 
   async deleteIndex(metadata: IndexMetadata): Promise<void> {
     const storageKey = indexStorageKey(metadata);
     await rm(join(this.root, storageKey), { recursive: true, force: true });
+    for (const [key, state] of this.#shards) {
+      if (key.startsWith(`${storageKey}:`)) this.#shards.delete(key);
+    }
+  }
+
+  forgetIndex(metadata: IndexMetadata): void {
+    const storageKey = indexStorageKey(metadata);
     for (const [key, state] of this.#shards) {
       if (key.startsWith(`${storageKey}:`)) this.#shards.delete(key);
     }
@@ -285,11 +335,14 @@ export class ShardDataStore {
       lastSequenceNumber: -1,
       snapshotPending: false,
       pendingEvents: [],
+      documents: new Map(),
     };
     this.#shards.set(key, state);
     try {
       const snapshotContents = await readFile(state.snapshotPath, "utf8");
+      await chmod(state.snapshotPath, 0o600);
       state.snapshot = parseSnapshot(JSON.parse(snapshotContents) as unknown, metadata, shardId);
+      state.documents = new Map(state.snapshot.documents.map((document) => [document.id, structuredClone(document)]));
       state.snapshotSequenceNumber = state.snapshot.nextSequenceNumber;
       state.lastSequenceNumber = state.snapshot.nextSequenceNumber - 1;
       state.snapshotPending = true;
@@ -299,6 +352,7 @@ export class ShardDataStore {
     let contents: string;
     try {
       contents = await readFile(state.translogPath, "utf8");
+      await chmod(state.translogPath, 0o600);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       state.loaded = true;
@@ -323,6 +377,7 @@ export class ShardDataStore {
         throw new Error(`Invalid shard translog sequence [${sequenceNumber}] in [${state.translogPath}]`);
       }
       state.lastSequenceNumber = sequenceNumber;
+      applyDocumentEvent(state.documents, event);
       state.pendingEvents.push(event);
     }
     if (hasPartialTail) {

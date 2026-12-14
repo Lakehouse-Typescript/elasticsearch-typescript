@@ -9,7 +9,11 @@ import { decryptInferenceSettings, encryptInferenceSettings, loadInferenceEncryp
 import { createInvertedIndex, indexDocument, removeDocument } from "./inverted-index.js";
 import { buildTermVectors, type TermVectorOptions } from "./termvectors.js";
 import { aggregateDocuments, matchesQuery, searchIndices, shouldExcludeVectorSource, sourceForHit, vectorSimilarity } from "./query.js";
+import { emptyFieldUsageCounter, incrementFieldUsageCounter, searchFieldUsage, sumFieldUsageCounters, type FieldUsageCounter } from "./field-usage.js";
+import { aggregationUsageResponse, recordAggregationUsage, type AggregationUsage } from "./aggregation-usage.js";
 import { matchesEnrichValue, type EnrichShapeRelation } from "./enrich.js";
+import { geoIpData, GeoIpDatabaseService } from "./geoip.js";
+import { GeoIpDatabaseDownloader, type GeoIpDownloaderStats } from "./geoip-downloader.js";
 import { parseGeoPoints } from "./geo.js";
 import { parseGeoShape, type GeoShapeGeometry } from "./geo-shape.js";
 import { renderSearchTemplateSource } from "./templates.js";
@@ -25,6 +29,31 @@ import { normalizeSecurityRoleMapping, resolveSecurityRoleMappingRoles } from ".
 import { BUILT_IN_SERVICE_ACCOUNTS, encodeServiceAccountToken, isBuiltInServiceAccount, parseServiceAccountToken, qualifiedServiceTokenName } from "./security-service-accounts.js";
 import { crossClusterRoleDescriptors, normalizeSecurityCrossClusterAccess } from "./cross-cluster-api-keys.js";
 import { normalizeRemoteClusterSetting, validateRemoteClusterSettings } from "./remote-clusters.js";
+import { normalizeCcrAutoFollowPattern } from "./ccr.js";
+import {
+  DEFAULT_DATA_STREAM_LIFECYCLE_ROLLOVER,
+  effectiveDataStreamRetention,
+  parseDataStreamRolloverConditions,
+  resolvedDataStreamRolloverConditions,
+  rolloverConditionsMet,
+  retentionMilliseconds,
+  validateDataStreamLifecycle,
+  validGlobalRetention,
+} from "./data-stream-lifecycle.js";
+import { safePathSegments, setSafePathValue } from "./safe-path.js";
+import { downsampleTimeSeriesDocuments, type DownsampleConfiguration } from "./downsampling.js";
+import { executePainlessUpdateScript } from "./painless.js";
+import {
+  CcrRestoreFileStore,
+  type CcrRestoreChunkReader,
+  type CcrRestoredShardCommit,
+} from "./ccr-restore-store.js";
+import type { CcrRestoreSessionMetadata, CcrShardId } from "./ccr-restore-transport.js";
+import type { CcrShardChangesResponse } from "./ccr-transport.js";
+import {
+  assertLuceneCcrRestoreSupported,
+  readLuceneCommittedDocuments,
+} from "./lucene-committed-documents.js";
 import { dataTransformDuration, dataTransformRecord, initialDataTransformStats, normalizeDataTransformConfig, transformDocumentId, transformGroupValues, transformMetricValue, transformSourceIndices } from "./transforms.js";
 import { buildRollupDocuments, normalizeRollupJobConfig, rollupFieldCapabilities, type RollupSourceDocument } from "./rollup.js";
 import { createWatcherRecord, nextWatcherExecution, normalizeWatcherDefinition } from "./watcher.js";
@@ -48,11 +77,15 @@ import {
 import {
   completeMlTrainedModelDefinition,
   inferMlTrainedModel,
+  mlTrainedModelUncompressedDefinitionLength,
   normalizeMlTrainedModelConfig,
   trainedModelIsFullyDefined,
   tryDecodeMlTrainedModelDefinition,
 } from "./ml-trained-model.js";
 import type {
+  CcrAutoFollowPatternRecord,
+  CcrFollowerRecord,
+  CcrRetentionLeaseRecord,
   DataStreamMetadata,
   DataStreamConfigurationUpdate,
   DataTransformConfig,
@@ -66,6 +99,8 @@ import type {
   IndexState,
   IndexTemplateDefinition,
   LegacyIndexTemplateDefinition,
+  GeoIpDatabaseConfigurationRecord,
+  GeoIpDatabaseProvider,
   IngestPipelineDefinition,
   LogstashPipelineDefinition,
   LicenseDefinition,
@@ -113,6 +148,8 @@ import type {
   ConnectorRecord,
   ConnectorSyncJobRecord,
   InferenceEndpointRecord,
+  InferenceRegionPolicy,
+  InferenceRegionPolicyRecord,
   MlAnomalyJobRecord,
   MlAnomalyForecastRecord,
   MlAnomalyModelSnapshot,
@@ -131,6 +168,10 @@ export interface WriteOptions {
   opType?: "index" | "create";
   routing?: string;
   pipeline?: string;
+  ifSeqNo?: number;
+  ifPrimaryTerm?: number;
+  version?: number;
+  versionType?: "internal" | "external" | "external_gte" | "force";
 }
 
 export type IndexTransform = "clone" | "shrink" | "split";
@@ -150,6 +191,41 @@ export interface RestoreSnapshotOptions {
 export interface LocalShardCopy {
   index: string;
   shardId: number;
+}
+
+export interface ShardRecoveryDescriptor {
+  recoveryId: string;
+  index: string;
+  indexUuid: string;
+  shardId: number;
+  nextSequenceNumber: number;
+  primaryTerm: number;
+  eventLogPosition: number;
+  eventLogHash: string;
+  documentCount: number;
+  totalBytes: number;
+  sourceNodeId: string;
+  targetNodeId: string;
+  type: "PEER" | "LOCAL_SHARDS";
+}
+
+export interface ShardRecoveryPage {
+  offset: number;
+  nextOffset: number;
+  done: boolean;
+  byteLength: number;
+  chunkBase64: string;
+}
+
+interface IncomingShardRecoveryData {
+  chunks: Buffer[];
+  receivedBytes: number;
+}
+
+interface ShardRecoverySession<T> {
+  descriptor: ShardRecoveryDescriptor;
+  value: T;
+  expiresAt: number;
 }
 
 export interface WriteResult {
@@ -174,6 +250,8 @@ export interface QueryDocumentSnapshot {
   _index: string;
   _id: string;
   _source: DocumentSource;
+  _seq_no: number;
+  _primary_term: number;
   _routing?: string;
 }
 
@@ -208,6 +286,24 @@ export interface ClusterHealth {
 
 function clone<T>(value: T): T {
   return structuredClone(value);
+}
+
+function isRecoveryStoredDocument(value: unknown, shardId: number): value is StoredDocument {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const document = value as Partial<StoredDocument>;
+  return typeof document.id === "string"
+    && document.shardId === shardId
+    && document.source !== null
+    && typeof document.source === "object"
+    && !Array.isArray(document.source)
+    && Number.isSafeInteger(document.version)
+    && (document.version ?? 0) > 0
+    && Number.isSafeInteger(document.seqNo)
+    && (document.seqNo ?? -1) >= 0
+    && Number.isSafeInteger(document.primaryTerm)
+    && (document.primaryTerm ?? 0) > 0
+    && typeof document.indexedAt === "string"
+    && (document.routing === undefined || typeof document.routing === "string");
 }
 
 type SecurityTokenPrincipal = Pick<SecurityAccessTokenRecord,
@@ -287,15 +383,54 @@ async function retryStalePrimaryProposal<T>(operation: () => Promise<T>): Promis
 }
 
 function createIndexState(metadata: IndexMetadata): IndexState {
+  const versionedMetadata: IndexMetadata = {
+    ...metadata,
+    metadataVersion: metadata.metadataVersion ?? 1,
+    mappingVersion: metadata.mappingVersion ?? 1,
+    settingsVersion: metadata.settingsVersion ?? 1,
+    aliasesVersion: metadata.aliasesVersion ?? 1,
+  };
   return {
-    metadata,
-    shards: Array.from({ length: primaryShardCount(metadata) }, (_, id): IndexShardState => ({
+    metadata: versionedMetadata,
+    shards: Array.from({ length: primaryShardCount(versionedMetadata) }, (_, id): IndexShardState => ({
       id,
       documents: new Map(),
       invertedIndex: createInvertedIndex(),
       nextSeqNo: 0,
       primaryTerm: 1,
+      retentionLeases: new Map(),
+      retentionLeasesVersion: 0,
     })),
+  };
+}
+
+function updateIndexMetadataVersions(previous: IndexMetadata, next: IndexMetadata): IndexMetadata {
+  const previousContent = { ...previous };
+  const nextContent = { ...next };
+  delete previousContent.metadataVersion;
+  delete previousContent.mappingVersion;
+  delete previousContent.settingsVersion;
+  delete previousContent.aliasesVersion;
+  delete nextContent.metadataVersion;
+  delete nextContent.mappingVersion;
+  delete nextContent.settingsVersion;
+  delete nextContent.aliasesVersion;
+  const metadataChanged = JSON.stringify(previousContent) !== JSON.stringify(nextContent);
+  const mappingChanged = JSON.stringify(previous.mappings) !== JSON.stringify(next.mappings);
+  const settingsChanged = JSON.stringify(previous.settings) !== JSON.stringify(next.settings);
+  const aliasesChanged = JSON.stringify(previous.aliases) !== JSON.stringify(next.aliases);
+  const nextVersion = (previousVersion: number | undefined, incomingVersion: number | undefined, changed: boolean): number => {
+    const current = Math.max(previousVersion ?? 1, incomingVersion ?? 1);
+    const result = current + (changed ? 1 : 0);
+    if (!Number.isSafeInteger(result)) throw new RangeError("index metadata version exceeds the safe integer range");
+    return result;
+  };
+  return {
+    ...next,
+    metadataVersion: nextVersion(previous.metadataVersion, next.metadataVersion, metadataChanged),
+    mappingVersion: nextVersion(previous.mappingVersion, next.mappingVersion, mappingChanged),
+    settingsVersion: nextVersion(previous.settingsVersion, next.settingsVersion, settingsChanged),
+    aliasesVersion: nextVersion(previous.aliasesVersion, next.aliasesVersion, aliasesChanged),
   };
 }
 
@@ -368,6 +503,53 @@ function assertSource(source: unknown): asserts source is DocumentSource {
   if (!source || typeof source !== "object" || Array.isArray(source)) {
     throw badRequest("Document source must be a JSON object.");
   }
+}
+
+function validateWriteOptions(options: WriteOptions): void {
+  const hasSeqNo = options.ifSeqNo !== undefined;
+  const hasPrimaryTerm = options.ifPrimaryTerm !== undefined;
+  if (hasSeqNo !== hasPrimaryTerm) {
+    throw badRequest("[if_seq_no] and [if_primary_term] must be specified together");
+  }
+  if (hasSeqNo && options.version !== undefined) {
+    throw badRequest("[version] cannot be used with [if_seq_no] and [if_primary_term]");
+  }
+  if (hasSeqNo && (!Number.isSafeInteger(options.ifSeqNo) || options.ifSeqNo! < 0
+    || !Number.isSafeInteger(options.ifPrimaryTerm) || options.ifPrimaryTerm! < 1)) {
+    throw badRequest("[if_seq_no] must be a non-negative integer and [if_primary_term] must be a positive integer");
+  }
+  if (options.version !== undefined && (!Number.isSafeInteger(options.version) || options.version < 0)) {
+    throw badRequest("[version] must be a non-negative integer");
+  }
+  if (options.versionType !== undefined && !["internal", "external", "external_gte", "force"].includes(options.versionType)) {
+    throw badRequest("[version_type] must be [internal], [external], [external_gte], or [force]");
+  }
+  if (options.versionType !== undefined && options.version === undefined) {
+    throw badRequest("[version_type] requires [version]");
+  }
+}
+
+function assertWriteConditions(previous: StoredDocument | undefined, options: WriteOptions): void {
+  if (options.ifSeqNo !== undefined
+    && (!previous || previous.seqNo !== options.ifSeqNo || previous.primaryTerm !== options.ifPrimaryTerm)) {
+    throw conflict("version_conflict_engine_exception", "document has changed since it was last read");
+  }
+  if (options.version === undefined) return;
+  const currentVersion = previous?.version ?? 0;
+  const versionType = options.versionType ?? "internal";
+  const valid = versionType === "internal" ? options.version === currentVersion
+    : versionType === "external" ? options.version > currentVersion
+      : versionType === "external_gte" ? options.version >= currentVersion
+        : true;
+  if (!valid) {
+    throw conflict("version_conflict_engine_exception", `version conflict, current version [${currentVersion}] is not compatible with requested version [${options.version}]`);
+  }
+}
+
+function nextDocumentVersion(previous: StoredDocument | undefined, options: WriteOptions): number {
+  if (options.version === undefined) return (previous?.version ?? 0) + 1;
+  if (options.versionType === undefined || options.versionType === "internal") return (previous?.version ?? 0) + 1;
+  return options.version;
 }
 
 function mergeObjects(target: DocumentSource, source: DocumentSource): DocumentSource {
@@ -445,6 +627,12 @@ const CLUSTER_SETTING_VALIDATORS: Record<string, (value: unknown) => boolean> = 
   "streams.logs.otel.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
   "streams.logs.ecs.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
   "search.knn_eval.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
+  "ingest.geoip.downloader.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
+  "ingest.geoip.downloader.eager.download": (value) => typeof value === "boolean" || value === "true" || value === "false",
+  "ingest.geoip.downloader.poll.interval": (value) => {
+    const duration = durationMilliseconds(value);
+    return duration !== undefined && duration >= 86_400_000;
+  },
   "slm.retention_schedule": (value) => {
     if (typeof value !== "string") return false;
     try {
@@ -458,6 +646,21 @@ const CLUSTER_SETTING_VALIDATORS: Record<string, (value: unknown) => boolean> = 
     const duration = ilmDurationMilliseconds(value);
     return duration !== undefined && (duration === -1 || duration >= 0);
   },
+  "data_streams.lifecycle.retention.default": validGlobalRetention,
+  "data_streams.lifecycle.retention.max": validGlobalRetention,
+  "data_streams.lifecycle.poll_interval": (value) => {
+    const duration = ilmDurationMilliseconds(value);
+    return duration !== undefined && duration >= 1_000;
+  },
+  "data_streams.lifecycle.minimum.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
+  "cluster.lifecycle.default.rollover": (value) => {
+    try {
+      parseDataStreamRolloverConditions(value);
+      return true;
+    } catch {
+      return false;
+    }
+  },
 };
 
 const CLUSTER_SETTING_DEFAULTS: Record<string, unknown> = {
@@ -467,8 +670,16 @@ const CLUSTER_SETTING_DEFAULTS: Record<string, unknown> = {
   "streams.logs.otel.enabled": false,
   "streams.logs.ecs.enabled": false,
   "search.knn_eval.enabled": true,
+  "ingest.geoip.downloader.enabled": true,
+  "ingest.geoip.downloader.eager.download": false,
+  "ingest.geoip.downloader.poll.interval": "3d",
   "slm.retention_schedule": "0 30 1 * * ?",
   "slm.retention_duration": "1h",
+  "data_streams.lifecycle.retention.default": -1,
+  "data_streams.lifecycle.retention.max": -1,
+  "data_streams.lifecycle.poll_interval": "5m",
+  "data_streams.lifecycle.minimum.enabled": true,
+  "cluster.lifecycle.default.rollover": DEFAULT_DATA_STREAM_LIFECYCLE_ROLLOVER,
 };
 
 function normalizeClusterSettingValue(name: string, value: unknown): unknown {
@@ -512,7 +723,7 @@ function mappingAtPath(mappings: Record<string, unknown>, path: string): { mappi
     const fields = current.fields !== null && typeof current.fields === "object" && !Array.isArray(current.fields)
       ? current.fields as Record<string, unknown>
       : {};
-    const isProperty = segment in properties;
+    const isProperty = Object.hasOwn(properties, segment);
     const child = isProperty ? properties[segment] : fields[segment];
     if (child === null || typeof child !== "object" || Array.isArray(child)) return { multiField, mapping: undefined };
     if (!isProperty) multiField = true;
@@ -522,19 +733,14 @@ function mappingAtPath(mappings: Record<string, unknown>, path: string): { mappi
 }
 
 function setFieldValue(source: DocumentSource, path: string, value: unknown): void {
-  const segments = path.split(".").filter(Boolean);
-  if (segments.length === 0) throw badRequest("processor field name must not be empty");
-  let current = source;
-  for (const segment of segments.slice(0, -1)) {
-    const existing = current[segment];
-    if (existing === null || typeof existing !== "object" || Array.isArray(existing)) current[segment] = {};
-    current = current[segment] as DocumentSource;
-  }
-  current[segments.at(-1)!] = clone(value);
+  setSafePathValue(source, path, value, {
+    cloneValue: clone,
+    emptyPathMessage: "processor field name must not be empty",
+  });
 }
 
 function removeFieldValue(source: DocumentSource, path: string): boolean {
-  const segments = path.split(".").filter(Boolean);
+  const segments = safePathSegments(path, { allowEmpty: true });
   if (segments.length === 0) return false;
   let current: DocumentSource = source;
   for (const segment of segments.slice(0, -1)) {
@@ -543,7 +749,7 @@ function removeFieldValue(source: DocumentSource, path: string): boolean {
     current = next as DocumentSource;
   }
   const leaf = segments.at(-1)!;
-  if (!(leaf in current)) return false;
+  if (!Object.hasOwn(current, leaf)) return false;
   delete current[leaf];
   return true;
 }
@@ -557,6 +763,14 @@ function getSetting(settings: Record<string, unknown>, name: string): unknown {
     value = (value as Record<string, unknown>)[segment];
   }
   return value;
+}
+
+function timestampSettingMilliseconds(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value !== "string") return undefined;
+  const numeric = /^\d+$/.test(value) ? Number(value) : Number.NaN;
+  const timestamp = Number.isFinite(numeric) ? numeric : Date.parse(value);
+  return Number.isFinite(timestamp) ? timestamp : undefined;
 }
 
 function deleteNestedSetting(settings: Record<string, unknown>, name: string): void {
@@ -1305,10 +1519,10 @@ function emptySearchResult(): SearchResult {
 function byteSize(value: unknown): number | undefined {
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value !== "string") return undefined;
-  const match = /^(\d+(?:\.\d+)?)\s*(b|kb|mb|gb|tb)$/i.exec(value.trim());
+  const match = /^(\d+(?:\.\d+)?)\s*(b|kb|mb|gb|tb|pb)$/i.exec(value.trim());
   if (!match) return undefined;
   const amount = Number(match[1]);
-  const power = { b: 0, kb: 1, mb: 2, gb: 3, tb: 4 }[match[2]!.toLowerCase() as "b" | "kb" | "mb" | "gb" | "tb"];
+  const power = { b: 0, kb: 1, mb: 2, gb: 3, tb: 4, pb: 5 }[match[2]!.toLowerCase() as "b" | "kb" | "mb" | "gb" | "tb" | "pb"];
   return amount * 1_000 ** power;
 }
 
@@ -1324,14 +1538,16 @@ function rolloverConditions(state: IndexState, conditions: Record<string, unknow
     const threshold = Number(rawValue);
     let met = false;
     if (key === "max_docs" || key === "min_docs") met = Number.isFinite(threshold) && documentCount >= threshold;
-    else if (key === "max_primary_shard_docs") met = Number.isFinite(threshold) && primaryShardDocumentCount >= threshold;
+    else if (key === "max_primary_shard_docs" || key === "min_primary_shard_docs") {
+      met = Number.isFinite(threshold) && primaryShardDocumentCount >= threshold;
+    }
     else if (key === "max_age" || key === "min_age") {
       const duration = durationMilliseconds(rawValue);
       met = duration !== undefined && ageMilliseconds >= duration;
-    } else if (key === "max_size") {
+    } else if (key === "max_size" || key === "min_size") {
       const bytes = byteSize(rawValue);
       met = bytes !== undefined && storeBytes >= bytes;
-    } else if (key === "max_primary_shard_size") {
+    } else if (key === "max_primary_shard_size" || key === "min_primary_shard_size") {
       const bytes = byteSize(rawValue);
       met = bytes !== undefined && primaryShardStoreBytes >= bytes;
     }
@@ -1339,15 +1555,44 @@ function rolloverConditions(state: IndexState, conditions: Record<string, unknow
   }));
 }
 
+function indexMetadataFromEvent(event: StoreEvent): IndexMetadata[] {
+  switch (event.type) {
+    case "create-index":
+    case "import-dangling-index":
+    case "create-ccr-follower-index":
+    case "update-index-metadata":
+      return [event.metadata];
+    case "update-aliases":
+    case "modify-data-streams":
+      return [...event.updatedIndices, ...event.deletedIndices];
+    case "put-data-stream":
+      return event.backingIndex ? [event.backingIndex] : [];
+    case "migrate-index-alias-to-data-stream":
+      return event.backingIndices;
+    case "rollover-alias":
+      return [event.oldMetadata, event.newMetadata];
+    default:
+      return [];
+  }
+}
+
 export class ElasticsearchEngine {
   readonly dataPath: string;
   readonly clusterName: string;
   readonly #eventLog: EventLog;
   readonly #shardDataStore: ShardDataStore;
+  readonly #ccrRestoreFileStore: CcrRestoreFileStore;
   readonly #mutex = new AsyncMutex();
   readonly #indices = new Map<string, IndexState>();
+  readonly #indexMetadataHistory = new Map<string, IndexMetadata>();
+  readonly #fieldUsageByShard = new Map<string, { trackingId: string; trackingStartedAtMillis: number; fields: Map<string, FieldUsageCounter> }>();
+  readonly #aggregationUsage: AggregationUsage = new Map();
   readonly #dataStreams = new Map<string, DataStreamMetadata>();
+  readonly #dataStreamLifecycleErrors = new Map<string, string>();
   readonly #ingestPipelines = new Map<string, IngestPipelineDefinition>();
+  readonly #geoIpDatabaseConfigurations = new Map<string, GeoIpDatabaseConfigurationRecord>();
+  readonly #geoIpDatabases: GeoIpDatabaseService;
+  readonly #geoIpDownloader: GeoIpDatabaseDownloader;
   readonly #logstashPipelines = new Map<string, LogstashPipelineDefinition>();
   #licenseState: LicenseState = createInitialLicenseState();
   readonly #ingestPipelineStats = new Map<string, IngestPipelineRuntimeStats>();
@@ -1366,13 +1611,17 @@ export class ElasticsearchEngine {
   readonly #connectors = new Map<string, ConnectorRecord>();
   readonly #connectorSyncJobs = new Map<string, ConnectorSyncJobRecord>();
   readonly #inferenceEndpoints = new Map<string, InferenceEndpointRecord>();
+  #inferenceRegionPolicy: InferenceRegionPolicyRecord | undefined;
   readonly #inferenceEncryptionKey: Buffer;
   readonly #mlAnomalyJobs = new Map<string, MlAnomalyJobRecord>();
   readonly #mlDataFrameAnalytics = new Map<string, MlDataFrameAnalyticsJobRecord>();
   readonly #mlTrainedModels = new Map<string, MlTrainedModelRecord>();
+  readonly #mlTrainedModelInferenceCache = new Map<string, Map<string, ReturnType<typeof inferMlTrainedModel>>>();
   readonly #mlDatafeeds = new Map<string, MlDatafeedRecord>();
   readonly #mlFilters = new Map<string, MlFilterRecord>();
   readonly #mlCalendars = new Map<string, MlCalendarRecord>();
+  readonly #ccrAutoFollowPatterns = new Map<string, CcrAutoFollowPatternRecord>();
+  readonly #ccrFollowers = new Map<string, CcrFollowerRecord>();
   #mlUpgradeMode = false;
   readonly #watches = new Map<string, WatcherRecord>();
   #watcherServiceState: WatcherServiceState = "started";
@@ -1419,29 +1668,63 @@ export class ElasticsearchEngine {
   readonly #pointInTimes = new Map<string, { indices: IndexState[]; routing?: string; expiresAt: number }>();
   readonly #scrolls = new Map<string, ScrollContext>();
   readonly #asyncSearches = new Map<string, AsyncSearchContext>();
+  readonly #outgoingShardRecoveries = new Map<string, ShardRecoverySession<Buffer>>();
+  readonly #incomingShardRecoveries = new Map<string, ShardRecoverySession<IncomingShardRecoveryData>>();
+  readonly #reservedLocalShardCopies = new Map<string, number>();
   #localShardCopies: Set<string> | undefined;
 
-  private constructor(dataPath: string, clusterName: string, inferenceEncryptionKey: Buffer) {
+  private constructor(
+    dataPath: string,
+    clusterName: string,
+    inferenceEncryptionKey: Buffer,
+    geoIpDatabases: GeoIpDatabaseService,
+    geoIpDownloader: GeoIpDatabaseDownloader,
+  ) {
     this.dataPath = dataPath;
     this.clusterName = clusterName;
     this.#inferenceEncryptionKey = inferenceEncryptionKey;
+    this.#geoIpDatabases = geoIpDatabases;
+    this.#geoIpDownloader = geoIpDownloader;
     this.#eventLog = new EventLog(join(dataPath, "translog", "events.jsonl"));
     this.#shardDataStore = new ShardDataStore(join(dataPath, "shards"));
+    this.#ccrRestoreFileStore = new CcrRestoreFileStore(join(dataPath, "shards"));
   }
 
-  static async open(dataPath: string, clusterName = "elasticsearch-ts", inferenceEncryptionKey?: string): Promise<ElasticsearchEngine> {
+  static async open(
+    dataPath: string,
+    clusterName = "elasticsearch-ts",
+    inferenceEncryptionKey?: string,
+    configPath = "config",
+  ): Promise<ElasticsearchEngine> {
     const key = await loadInferenceEncryptionKey(dataPath, inferenceEncryptionKey);
-    const engine = new ElasticsearchEngine(dataPath, clusterName, key);
+    const geoIpDatabases = await GeoIpDatabaseService.open(join(configPath, "ingest-geoip"), join(dataPath, "geoip-databases"));
+    const geoIpDownloader = new GeoIpDatabaseDownloader(join(dataPath, "geoip-databases"), geoIpDatabases);
+    const engine = new ElasticsearchEngine(dataPath, clusterName, key, geoIpDatabases, geoIpDownloader);
     for (const event of await engine.#eventLog.load()) {
       engine.#applyEvent(event);
-      if (event.type === "create-index") await engine.#loadShardData(event.metadata);
+      if (event.type === "create-index" || event.type === "import-dangling-index" || event.type === "create-ccr-follower-index") {
+        await engine.#loadShardData(event.metadata);
+      }
       else if (event.type === "put-data-stream" && event.backingIndex) await engine.#loadShardData(event.backingIndex);
       else if (event.type === "rollover-alias") await engine.#loadShardData(event.newMetadata);
-      else if (event.type === "put-document" || event.type === "delete-document") await engine.#persistShardEvent(event);
+      else if (event.type === "put-document" || event.type === "delete-document" || event.type === "advance-shard-sequence") {
+        await engine.#persistShardEvent(event);
+      }
     }
     engine.#reloadAllSynonymSets();
-    await engine.#shardDataStore.retainIndexUuids([...engine.#indices.values()].map((state) => state.metadata.uuid ?? state.metadata.name));
+    engine.#geoIpDownloader.setSettings(engine.#geoIpDownloaderSettings());
+    engine.#geoIpDownloader.setConfigurations([...engine.#geoIpDatabaseConfigurations.values()]);
+    engine.#geoIpDownloader.setPipelines(Object.fromEntries(engine.#ingestPipelines));
+    engine.#geoIpDownloader.start();
     return engine;
+  }
+
+  #geoIpDownloaderSettings(): Record<string, unknown> {
+    return {
+      "ingest.geoip.downloader.enabled": this.getEffectiveClusterSetting("ingest.geoip.downloader.enabled"),
+      "ingest.geoip.downloader.eager.download": this.getEffectiveClusterSetting("ingest.geoip.downloader.eager.download"),
+      "ingest.geoip.downloader.poll.interval": this.getEffectiveClusterSetting("ingest.geoip.downloader.poll.interval"),
+    };
   }
 
   get eventLogPosition(): number {
@@ -1466,6 +1749,10 @@ export class ElasticsearchEngine {
 
   readEventLog(sequence: number): EventLogEntry | undefined {
     return this.#eventLog.read(sequence);
+  }
+
+  eventLogHashAt(position: number): string | undefined {
+    return this.#eventLog.hashAt(position);
   }
 
   setEventPublisher(publisher: ((entry: EventLogEntry) => Promise<void>) | undefined): void {
@@ -1521,6 +1808,275 @@ export class ElasticsearchEngine {
     });
   }
 
+  async beginShardRecovery(
+    index: string,
+    shardId: number,
+    sourceNodeId: string,
+    targetNodeId: string,
+    allowUnassignedSource = false,
+  ): Promise<ShardRecoveryDescriptor> {
+    return this.#mutex.runExclusive(async () => {
+      this.#pruneShardRecoverySessions();
+      const state = this.#indices.get(index);
+      const shard = state?.shards[shardId];
+      if (!state || !shard) throw notFound("index_not_found_exception", `shard [${index}][${shardId}] not found`);
+      if (!allowUnassignedSource && !this.#localShardCopies?.has(shardCopyKey(state.metadata, shardId))) {
+        throw conflict("shard_not_found_exception", `node does not hold an allocated copy of shard [${index}][${shardId}]`);
+      }
+      const localView = allowUnassignedSource
+        ? undefined
+        : await this.#shardDataStore.readDocuments(state.metadata, shardId);
+      if (localView && localView.nextSequenceNumber !== shard.nextSeqNo) {
+        throw conflict("shard_recovery_exception", `source shard copy [${index}][${shardId}] is at sequence number [${localView.nextSequenceNumber}] while the engine is at [${shard.nextSeqNo}]`);
+      }
+      const documents = [...(localView?.documents ?? shard.documents).values()]
+        .map((document) => clone(document))
+        .sort((left, right) => left.id.localeCompare(right.id));
+      const snapshotBytes = Buffer.from(JSON.stringify(documents), "utf8");
+      const eventLogPosition = this.#eventLog.committedPosition;
+      const eventLogHash = this.#eventLog.hashAt(eventLogPosition);
+      if (eventLogHash === undefined) throw new Error("committed event log position is unavailable for shard recovery");
+      const descriptor: ShardRecoveryDescriptor = {
+        recoveryId: randomUUID(),
+        index,
+        indexUuid: state.metadata.uuid ?? state.metadata.name,
+        shardId,
+        nextSequenceNumber: shard.nextSeqNo,
+        primaryTerm: shard.primaryTerm,
+        eventLogPosition,
+        eventLogHash,
+        documentCount: documents.length,
+        totalBytes: snapshotBytes.byteLength,
+        sourceNodeId,
+        targetNodeId,
+        type: allowUnassignedSource ? "LOCAL_SHARDS" : "PEER",
+      };
+      this.#outgoingShardRecoveries.set(descriptor.recoveryId, {
+        descriptor,
+        value: snapshotBytes,
+        expiresAt: Date.now() + 10 * 60_000,
+      });
+      return clone(descriptor);
+    });
+  }
+
+  getShardRecoveryPage(recoveryId: string, offset: number, maxBytes = 2 * 1024 * 1024): ShardRecoveryPage {
+    this.#pruneShardRecoverySessions();
+    const session = this.#outgoingShardRecoveries.get(recoveryId);
+    if (!session) throw notFound("resource_not_found_exception", `shard recovery session [${recoveryId}] not found`);
+    const snapshotBytes = session.value;
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > snapshotBytes.byteLength) {
+      throw badRequest("shard recovery page offset is invalid");
+    }
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 3 * 1024 * 1024) {
+      throw badRequest("shard recovery page size must be between 1 and 3145728 bytes");
+    }
+    const nextOffset = Math.min(snapshotBytes.byteLength, offset + maxBytes);
+    const chunk = snapshotBytes.subarray(offset, nextOffset);
+    return {
+      offset,
+      nextOffset,
+      done: nextOffset === snapshotBytes.byteLength,
+      byteLength: chunk.byteLength,
+      chunkBase64: chunk.toString("base64"),
+    };
+  }
+
+  async beginShardRecoveryTarget(descriptor: ShardRecoveryDescriptor): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      this.#pruneShardRecoverySessions();
+      if (!descriptor || typeof descriptor !== "object"
+        || typeof descriptor.recoveryId !== "string" || !descriptor.recoveryId
+        || typeof descriptor.index !== "string" || !descriptor.index
+        || typeof descriptor.indexUuid !== "string" || !descriptor.indexUuid
+        || !Number.isSafeInteger(descriptor.shardId) || descriptor.shardId < 0
+        || !Number.isSafeInteger(descriptor.nextSequenceNumber) || descriptor.nextSequenceNumber < 0
+        || !Number.isSafeInteger(descriptor.primaryTerm) || descriptor.primaryTerm < 1
+        || !Number.isSafeInteger(descriptor.eventLogPosition) || descriptor.eventLogPosition < 0
+        || !/^[a-f0-9]{64}$/.test(descriptor.eventLogHash)
+        || !Number.isSafeInteger(descriptor.documentCount) || descriptor.documentCount < 0
+        || !Number.isSafeInteger(descriptor.totalBytes) || descriptor.totalBytes < 0
+        || typeof descriptor.sourceNodeId !== "string" || !descriptor.sourceNodeId
+        || typeof descriptor.targetNodeId !== "string" || !descriptor.targetNodeId
+        || (descriptor.type !== "PEER" && descriptor.type !== "LOCAL_SHARDS")) {
+        throw badRequest("shard recovery descriptor is invalid");
+      }
+      const metadata = this.#indices.get(descriptor.index)?.metadata;
+      if (!metadata || (metadata.uuid ?? metadata.name) !== descriptor.indexUuid
+        || !this.#indices.get(descriptor.index)?.shards[descriptor.shardId]) {
+        throw conflict("shard_recovery_exception", `shard [${descriptor.index}][${descriptor.shardId}] changed before recovery started`);
+      }
+      if (descriptor.targetNodeId === descriptor.sourceNodeId) {
+        throw badRequest("shard recovery source and target nodes must differ");
+      }
+      this.#incomingShardRecoveries.set(descriptor.recoveryId, {
+        descriptor: clone(descriptor),
+        value: { chunks: [], receivedBytes: 0 },
+        expiresAt: Date.now() + 10 * 60_000,
+      });
+    });
+  }
+
+  async appendShardRecoveryPage(recoveryId: string, offset: number, chunkBase64: string): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      this.#pruneShardRecoverySessions();
+      const session = this.#incomingShardRecoveries.get(recoveryId);
+      if (!session) throw notFound("resource_not_found_exception", `shard recovery session [${recoveryId}] not found`);
+      if (!Number.isSafeInteger(offset) || offset !== session.value.receivedBytes
+        || typeof chunkBase64 !== "string" || chunkBase64.length === 0) {
+        throw badRequest("shard recovery chunk is out of sequence or empty");
+      }
+      const metadata = this.#indices.get(session.descriptor.index)?.metadata;
+      if (!metadata || (metadata.uuid ?? metadata.name) !== session.descriptor.indexUuid) {
+        throw conflict("shard_recovery_exception", `index [${session.descriptor.index}] changed during recovery`);
+      }
+      const chunk = Buffer.from(chunkBase64, "base64");
+      if (chunk.byteLength === 0 || chunk.toString("base64") !== chunkBase64
+        || session.value.receivedBytes + chunk.byteLength > session.descriptor.totalBytes) {
+        throw badRequest("shard recovery chunk contains invalid or excess bytes");
+      }
+      session.value.chunks.push(chunk);
+      session.value.receivedBytes += chunk.byteLength;
+      session.expiresAt = Date.now() + 10 * 60_000;
+    });
+  }
+
+  async completeShardRecovery(recoveryId: string): Promise<{ recoveredDocuments: number; recoveredBytes: number; translogOperations: number }> {
+    return this.#mutex.runExclusive(async () => {
+      this.#pruneShardRecoverySessions();
+      const session = this.#incomingShardRecoveries.get(recoveryId);
+      if (!session) throw notFound("resource_not_found_exception", `shard recovery session [${recoveryId}] not found`);
+      const { descriptor } = session;
+      if (session.value.receivedBytes !== descriptor.totalBytes) {
+        throw conflict("shard_recovery_exception", `shard recovery received [${session.value.receivedBytes}] of [${descriptor.totalBytes}] bytes`);
+      }
+      let snapshotDocuments: unknown;
+      try {
+        snapshotDocuments = JSON.parse(Buffer.concat(session.value.chunks, session.value.receivedBytes).toString("utf8")) as unknown;
+      } catch {
+        throw badRequest("shard recovery snapshot does not contain valid JSON");
+      }
+      if (!Array.isArray(snapshotDocuments) || snapshotDocuments.length !== descriptor.documentCount
+        || !snapshotDocuments.every((document) => isRecoveryStoredDocument(document, descriptor.shardId)
+          && document.seqNo < descriptor.nextSequenceNumber)) {
+        throw badRequest(`shard recovery snapshot contains invalid documents for [${descriptor.index}][${descriptor.shardId}]`);
+      }
+      const validatedDocuments = snapshotDocuments as StoredDocument[];
+      for (let position = 1; position < validatedDocuments.length; position += 1) {
+        if (validatedDocuments[position - 1]!.id.localeCompare(validatedDocuments[position]!.id) >= 0) {
+          throw badRequest("shard recovery snapshot documents must be uniquely sorted by ID");
+        }
+      }
+      const state = this.#indices.get(descriptor.index);
+      const shard = state?.shards[descriptor.shardId];
+      if (!state || !shard || (state.metadata.uuid ?? state.metadata.name) !== descriptor.indexUuid) {
+        throw conflict("shard_recovery_exception", `shard [${descriptor.index}][${descriptor.shardId}] changed during recovery`);
+      }
+      if (this.#eventLog.committedPosition < descriptor.eventLogPosition
+        || this.#eventLog.hashAt(descriptor.eventLogPosition) !== descriptor.eventLogHash) {
+        throw conflict("shard_recovery_exception", "target event log has not reached the source recovery snapshot");
+      }
+      const documents = new Map(validatedDocuments.map((document) => [document.id, clone(document)]));
+      let nextSequenceNumber = descriptor.nextSequenceNumber;
+      let primaryTerm = descriptor.primaryTerm;
+      let translogOperations = 0;
+      for (let sequence = descriptor.eventLogPosition; sequence < this.#eventLog.committedPosition; sequence += 1) {
+        const entry = this.#eventLog.read(sequence);
+        if (!entry) throw new Error(`committed event log is missing sequence [${sequence}] during shard recovery`);
+        const event = entry.event;
+        if (event.type === "update-shard-allocations") {
+          for (const update of event.primaryTerms ?? []) {
+            if (update.index === descriptor.index && update.shard === descriptor.shardId) {
+              primaryTerm = Math.max(primaryTerm, update.primaryTerm);
+            }
+          }
+          continue;
+        }
+        let eventShardId: number | undefined;
+        if (event.type === "put-document" && event.index === descriptor.index) {
+          eventShardId = event.document.shardId ?? shardForDocument(state.metadata, event.document.id, event.document.routing);
+        } else if (event.type === "delete-document" && event.index === descriptor.index) {
+          eventShardId = event.shardId ?? shardForDocument(state.metadata, event.id);
+        } else if (event.type === "advance-shard-sequence" && event.index === descriptor.index) {
+          eventShardId = event.shardId;
+        }
+        if (eventShardId !== descriptor.shardId) continue;
+        if (event.type === "put-document") {
+          if (event.document.seqNo >= nextSequenceNumber) {
+            if (event.document.seqNo !== nextSequenceNumber) throw new Error(`shard recovery skipped sequence number [${nextSequenceNumber}]`);
+            const document = { ...clone(event.document), shardId: descriptor.shardId };
+            documents.set(document.id, document);
+            nextSequenceNumber = document.seqNo + 1;
+            primaryTerm = Math.max(primaryTerm, document.primaryTerm);
+            translogOperations += 1;
+          }
+        } else if (event.type === "delete-document") {
+          if (event.seqNo >= nextSequenceNumber) {
+            if (event.seqNo !== nextSequenceNumber) throw new Error(`shard recovery skipped sequence number [${nextSequenceNumber}]`);
+            documents.delete(event.id);
+            nextSequenceNumber = event.seqNo + 1;
+            primaryTerm = Math.max(primaryTerm, event.primaryTerm ?? primaryTerm);
+            translogOperations += 1;
+          }
+        } else if (event.type === "advance-shard-sequence") {
+          if (event.seqNo >= nextSequenceNumber) {
+            if (event.seqNo !== nextSequenceNumber) throw new Error(`shard recovery skipped sequence number [${nextSequenceNumber}]`);
+            nextSequenceNumber = event.seqNo + 1;
+            primaryTerm = Math.max(primaryTerm, event.primaryTerm);
+            translogOperations += 1;
+          }
+        }
+      }
+      if (nextSequenceNumber !== shard.nextSeqNo || primaryTerm !== shard.primaryTerm) {
+        throw conflict("shard_recovery_exception", `shard [${descriptor.index}][${descriptor.shardId}] changed while recovery was in progress`);
+      }
+      const recoveredDocuments = [...documents.values()].sort((left, right) => left.id.localeCompare(right.id));
+      await this.#shardDataStore.flushShard(
+        state.metadata,
+        descriptor.shardId,
+        nextSequenceNumber,
+        primaryTerm,
+        recoveredDocuments,
+        true,
+        true,
+      );
+      shard.documents.clear();
+      shard.invertedIndex = createInvertedIndex();
+      for (const document of recoveredDocuments) {
+        shard.documents.set(document.id, clone(document));
+        indexDocument(shard.invertedIndex, document.id, document.source, state.metadata.mappings, state.metadata.settings);
+      }
+      shard.nextSeqNo = nextSequenceNumber;
+      shard.primaryTerm = primaryTerm;
+      const localShardCopies = this.#localShardCopies ?? new Set<string>();
+      const key = shardCopyKey(state.metadata, descriptor.shardId);
+      localShardCopies.add(key);
+      this.#localShardCopies = localShardCopies;
+      this.#reservedLocalShardCopies.set(key, Date.now() + 60_000);
+      this.#incomingShardRecoveries.delete(recoveryId);
+      return {
+        recoveredDocuments: recoveredDocuments.length,
+        recoveredBytes: Buffer.byteLength(JSON.stringify(recoveredDocuments), "utf8"),
+        translogOperations,
+      };
+    });
+  }
+
+  abortShardRecovery(recoveryId: string): void {
+    this.#outgoingShardRecoveries.delete(recoveryId);
+    this.#incomingShardRecoveries.delete(recoveryId);
+  }
+
+  #pruneShardRecoverySessions(): void {
+    const now = Date.now();
+    for (const [id, session] of this.#outgoingShardRecoveries) {
+      if (session.expiresAt <= now) this.#outgoingShardRecoveries.delete(id);
+    }
+    for (const [id, session] of this.#incomingShardRecoveries) {
+      if (session.expiresAt <= now) this.#incomingShardRecoveries.delete(id);
+    }
+  }
+
   getShardPrimaryTerm(index: string, shardId: number): number {
     const shard = this.#indices.get(index)?.shards[shardId];
     if (!shard) throw notFound("resource_not_found_exception", `shard [${index}][${shardId}] not found`);
@@ -1555,6 +2111,12 @@ export class ElasticsearchEngine {
       desired.add(shardCopyKey(state.metadata, copy.shardId));
     }
     await this.#mutex.runExclusive(async () => {
+      const assigned = new Set(desired);
+      const now = Date.now();
+      for (const [key, expiresAt] of this.#reservedLocalShardCopies) {
+        if (expiresAt <= now || assigned.has(key)) this.#reservedLocalShardCopies.delete(key);
+        else desired.add(key);
+      }
       const current = this.#localShardCopies ?? new Set<string>();
       const initialReconciliation = this.#localShardCopies === undefined;
       for (const state of this.#indices.values()) {
@@ -1578,6 +2140,30 @@ export class ElasticsearchEngine {
         }
       }
       this.#localShardCopies = desired;
+    });
+  }
+
+  async initializeLocalShardCopy(index: string, shardId: number): Promise<{ documentCount: number; totalBytes: number }> {
+    return this.#mutex.runExclusive(async () => {
+      const state = this.#indices.get(index);
+      const shard = state?.shards[shardId];
+      if (!state || !shard) throw notFound("index_not_found_exception", `shard [${index}][${shardId}] not found`);
+      const documents = [...shard.documents.values()].map((document) => clone(document));
+      await this.#shardDataStore.flushShard(
+        state.metadata,
+        shardId,
+        shard.nextSeqNo,
+        shard.primaryTerm,
+        documents,
+        true,
+        true,
+      );
+      const localShardCopies = this.#localShardCopies ?? new Set<string>();
+      const key = shardCopyKey(state.metadata, shardId);
+      localShardCopies.add(key);
+      this.#localShardCopies = localShardCopies;
+      this.#reservedLocalShardCopies.set(key, Date.now() + 60_000);
+      return { documentCount: documents.length, totalBytes: Buffer.byteLength(JSON.stringify(documents), "utf8") };
     });
   }
 
@@ -1748,12 +2334,15 @@ export class ElasticsearchEngine {
         connectors: Object.fromEntries([...this.#connectors].map(([id, connector]) => [id, clone(connector)])),
         connectorSyncJobs: Object.fromEntries([...this.#connectorSyncJobs].map(([id, job]) => [id, clone(job)])),
         inferenceEndpoints: Object.fromEntries([...this.#inferenceEndpoints].map(([id, endpoint]) => [id, clone(endpoint)])),
+        ...(this.#inferenceRegionPolicy === undefined ? {} : { inferenceRegionPolicy: clone(this.#inferenceRegionPolicy) }),
         mlTrainedModels: Object.fromEntries([...this.#mlTrainedModels].map(([id, model]) => [id, clone(model)])),
         mlAnomalyJobs: Object.fromEntries([...this.#mlAnomalyJobs].map(([id, job]) => [id, clone(job)])),
         mlDataFrameAnalytics: Object.fromEntries([...this.#mlDataFrameAnalytics].map(([id, job]) => [id, clone(job)])),
         mlDatafeeds: Object.fromEntries([...this.#mlDatafeeds].map(([id, datafeed]) => [id, clone(datafeed)])),
         mlFilters: Object.fromEntries([...this.#mlFilters].map(([id, filter]) => [id, clone(filter)])),
         mlCalendars: Object.fromEntries([...this.#mlCalendars].map(([id, calendar]) => [id, clone(calendar)])),
+        ccrAutoFollowPatterns: Object.fromEntries([...this.#ccrAutoFollowPatterns].map(([name, pattern]) => [name, clone(pattern)])),
+        ccrFollowers: Object.fromEntries([...this.#ccrFollowers].map(([name, follower]) => [name, clone(follower)])),
       };
     }
     return contents;
@@ -1905,6 +2494,13 @@ export class ElasticsearchEngine {
         }
         settings[scope] = mergeClusterSettingsScope(settings[scope], normalized);
       }
+      const effectiveSetting = (name: string): unknown =>
+        settings.transient[name] ?? settings.persistent[name] ?? CLUSTER_SETTING_DEFAULTS[name];
+      const defaultRetention = retentionMilliseconds(effectiveSetting("data_streams.lifecycle.retention.default"));
+      const maxRetention = retentionMilliseconds(effectiveSetting("data_streams.lifecycle.retention.max"));
+      if (defaultRetention !== undefined && maxRetention !== undefined && defaultRetention > maxRetention) {
+        throw badRequest("[data_streams.lifecycle.retention.default] must be less than or equal to [data_streams.lifecycle.retention.max]");
+      }
       validateRemoteClusterSettings(settings);
       const event: StoreEvent = { type: "update-cluster-settings", settings };
       await this.#eventLog.append(event);
@@ -1961,7 +2557,10 @@ export class ElasticsearchEngine {
       }
       const sequence = await this.#eventLog.append(event);
       this.#applyEvent(event);
-      if (event.type === "put-document" || event.type === "delete-document") await this.#persistShardEvent(event);
+      if (event.type === "import-dangling-index") await this.#loadShardData(event.metadata);
+      else if (event.type === "put-document" || event.type === "delete-document" || event.type === "advance-shard-sequence") {
+        await this.#persistShardEvent(event);
+      }
       return sequence;
     });
   }
@@ -1980,7 +2579,10 @@ export class ElasticsearchEngine {
         })
         : [];
     this.#applyEvent(event);
-    if (event.type === "put-document" || event.type === "delete-document") await this.#persistShardEvent(event);
+    if (event.type === "import-dangling-index") await this.#loadShardData(event.metadata);
+    else if (event.type === "put-document" || event.type === "delete-document" || event.type === "advance-shard-sequence") {
+      await this.#persistShardEvent(event);
+    }
     for (const metadata of removedIndices) await this.#shardDataStore.deleteIndex(metadata);
   }
 
@@ -2133,19 +2735,35 @@ export class ElasticsearchEngine {
   }
 
   #applyEvent(event: StoreEvent): void {
-    if (event.type !== "put-document" && event.type !== "delete-document") this.#allocationGeneration += 1;
+    for (const metadata of indexMetadataFromEvent(event)) {
+      this.#indexMetadataHistory.set(metadata.uuid ?? metadata.name, clone(metadata));
+    }
+    if (event.type !== "put-document" && event.type !== "delete-document" && event.type !== "advance-shard-sequence"
+      && event.type !== "put-ccr-retention-lease" && event.type !== "delete-ccr-retention-lease") {
+      this.#allocationGeneration += 1;
+    }
     switch (event.type) {
-      case "create-index": {
+      case "create-index":
+      case "import-dangling-index": {
         const state = createIndexState({ ...event.metadata, state: event.metadata.state ?? "open" });
         this.#shardAllocationAssignments = this.#shardAllocationAssignments.filter((assignment) => assignment.index !== event.metadata.name);
         this.#indices.set(event.metadata.name, state);
         this.#loadSynonymSetsForIndex(state);
         break;
       }
+      case "create-ccr-follower-index": {
+        const state = createIndexState({ ...event.metadata, state: event.metadata.state ?? "open" });
+        this.#shardAllocationAssignments = this.#shardAllocationAssignments.filter((assignment) => assignment.index !== event.metadata.name);
+        this.#indices.set(event.metadata.name, state);
+        this.#ccrFollowers.set(event.follower.followerIndex, clone(event.follower));
+        if (event.dataStream) this.#dataStreams.set(event.dataStream.name, clone(event.dataStream));
+        this.#loadSynonymSetsForIndex(state);
+        break;
+      }
       case "update-index-metadata": {
         const state = this.#indices.get(event.metadata.name);
         if (!state) throw new Error(`Event log updates missing index [${event.metadata.name}]`);
-        const metadata = { ...event.metadata, state: event.metadata.state ?? "open" };
+        const metadata = updateIndexMetadataVersions(state.metadata, { ...event.metadata, state: event.metadata.state ?? "open" });
         if (primaryShardCount(metadata) !== state.shards.length) {
           throw new Error(`Index [${metadata.name}] changed its primary shard count after creation`);
         }
@@ -2164,6 +2782,7 @@ export class ElasticsearchEngine {
       }
       case "update-aliases": {
         for (const metadata of event.deletedIndices) {
+          this.#shardDataStore.forgetIndex(metadata);
           this.#indices.delete(metadata.name);
           this.#shardAllocationAssignments = this.#shardAllocationAssignments.filter((assignment) => assignment.index !== metadata.name);
           this.#loadedSynonymSetsByIndex.delete(metadata.name);
@@ -2171,7 +2790,7 @@ export class ElasticsearchEngine {
         for (const metadata of event.updatedIndices) {
           const state = this.#indices.get(metadata.name);
           if (!state) throw new Error(`Event log updates aliases on missing index [${metadata.name}]`);
-          state.metadata = metadata;
+          state.metadata = updateIndexMetadataVersions(state.metadata, metadata);
           this.#loadSynonymSetsForIndex(state);
         }
         for (const dataStream of event.updatedDataStreams ?? []) {
@@ -2184,6 +2803,7 @@ export class ElasticsearchEngine {
       }
       case "modify-data-streams": {
         for (const metadata of event.deletedIndices) {
+          this.#shardDataStore.forgetIndex(metadata);
           this.#indices.delete(metadata.name);
           this.#shardAllocationAssignments = this.#shardAllocationAssignments.filter((assignment) => assignment.index !== metadata.name);
           this.#loadedSynonymSetsByIndex.delete(metadata.name);
@@ -2191,7 +2811,7 @@ export class ElasticsearchEngine {
         for (const metadata of event.updatedIndices) {
           const state = this.#indices.get(metadata.name);
           if (!state) throw new Error(`Event log updates backing metadata on missing index [${metadata.name}]`);
-          state.metadata = metadata;
+          state.metadata = updateIndexMetadataVersions(state.metadata, metadata);
           this.#loadSynonymSetsForIndex(state);
         }
         for (const dataStream of event.updatedDataStreams) {
@@ -2202,11 +2822,15 @@ export class ElasticsearchEngine {
         }
         break;
       }
-      case "delete-index":
+      case "delete-index": {
+        const metadata = this.#indices.get(event.index)?.metadata;
+        if (metadata) this.#shardDataStore.forgetIndex(metadata);
         this.#indices.delete(event.index);
+        this.#ccrFollowers.delete(event.index);
         this.#shardAllocationAssignments = this.#shardAllocationAssignments.filter((assignment) => assignment.index !== event.index);
         this.#loadedSynonymSetsByIndex.delete(event.index);
         break;
+      }
       case "put-index-template":
         this.#indexTemplates.set(event.name, event.template);
         break;
@@ -2233,10 +2857,29 @@ export class ElasticsearchEngine {
         }
         this.#dataStreams.set(event.dataStream.name, { ...event.dataStream, aliases: event.dataStream.aliases ?? {} });
         break;
+      case "promote-data-stream": {
+        if (!this.#dataStreams.has(event.dataStream.name)) {
+          throw new Error(`Event log promotes a missing data stream [${event.dataStream.name}]`);
+        }
+        this.#dataStreams.set(event.dataStream.name, { ...event.dataStream, aliases: event.dataStream.aliases ?? {} });
+        break;
+      }
+      case "migrate-index-alias-to-data-stream":
+        for (const metadata of event.backingIndices) {
+          const state = this.#indices.get(metadata.name);
+          if (!state) throw new Error(`Event log migrates missing index [${metadata.name}]`);
+          state.metadata = updateIndexMetadataVersions(state.metadata, metadata);
+          this.#loadSynonymSetsForIndex(state);
+        }
+        this.#dataStreams.set(event.dataStream.name, { ...event.dataStream, aliases: event.dataStream.aliases ?? {} });
+        break;
       case "delete-data-stream": {
         const stream = this.#dataStreams.get(event.name);
         if (stream) for (const index of stream.indices) {
+          const metadata = this.#indices.get(index)?.metadata;
+          if (metadata) this.#shardDataStore.forgetIndex(metadata);
           this.#indices.delete(index);
+          this.#ccrFollowers.delete(index);
           this.#shardAllocationAssignments = this.#shardAllocationAssignments.filter((assignment) => assignment.index !== index);
           this.#loadedSynonymSetsByIndex.delete(index);
         }
@@ -2246,7 +2889,7 @@ export class ElasticsearchEngine {
       case "rollover-alias": {
         const previous = this.#indices.get(event.oldMetadata.name);
         if (!previous) throw new Error(`Event log rolls over missing index [${event.oldMetadata.name}]`);
-        previous.metadata = event.oldMetadata;
+        previous.metadata = updateIndexMetadataVersions(previous.metadata, event.oldMetadata);
         this.#loadSynonymSetsForIndex(previous);
         const state = createIndexState(event.newMetadata);
         this.#indices.set(event.newMetadata.name, state);
@@ -2255,9 +2898,19 @@ export class ElasticsearchEngine {
       }
       case "put-ingest-pipeline":
         this.#ingestPipelines.set(event.name, event.pipeline);
+        this.#geoIpDownloader.setPipelines(Object.fromEntries(this.#ingestPipelines));
         break;
       case "delete-ingest-pipeline":
         this.#ingestPipelines.delete(event.name);
+        this.#geoIpDownloader.setPipelines(Object.fromEntries(this.#ingestPipelines));
+        break;
+      case "put-geoip-database-configuration":
+        this.#geoIpDatabaseConfigurations.set(event.configuration.id, clone(event.configuration));
+        this.#geoIpDownloader.setConfigurations([...this.#geoIpDatabaseConfigurations.values()]);
+        break;
+      case "delete-geoip-database-configuration":
+        this.#geoIpDatabaseConfigurations.delete(event.id);
+        this.#geoIpDownloader.setConfigurations([...this.#geoIpDatabaseConfigurations.values()]);
         break;
       case "put-logstash-pipeline":
         this.#logstashPipelines.set(event.name, event.pipeline);
@@ -2457,22 +3110,81 @@ export class ElasticsearchEngine {
       case "delete-inference-endpoint":
         this.#inferenceEndpoints.delete(event.inferenceId);
         break;
+      case "set-inference-region-policy":
+        this.#inferenceRegionPolicy = clone(event.policy);
+        break;
+      case "delete-inference-region-policy":
+        this.#inferenceRegionPolicy = undefined;
+        break;
       case "put-ml-trained-model":
-        this.#mlTrainedModels.set(event.model.model_id, clone(event.model));
+        {
+          const current = this.#mlTrainedModels.get(event.model.model_id);
+          if (current && (event.model.deployment?.state !== "started"
+            || JSON.stringify(current.config) !== JSON.stringify(event.model.config))) {
+            this.#mlTrainedModelInferenceCache.delete(event.model.model_id);
+          }
+          this.#mlTrainedModels.set(event.model.model_id, clone(event.model));
+        }
         break;
       case "delete-ml-trained-model":
         this.#mlTrainedModels.delete(event.modelId);
+        this.#mlTrainedModelInferenceCache.delete(event.modelId);
         break;
       case "put-ml-trained-model-alias":
         for (const [id, model] of this.#mlTrainedModels) {
           const aliases = model.aliases.filter((alias) => alias !== event.alias);
           if (id === event.modelId) aliases.push(event.alias);
-          this.#mlTrainedModels.set(id, { ...model, aliases: [...new Set(aliases)].sort() });
+          const sortedAliases = [...new Set(aliases)].sort();
+          const config = clone(model.config);
+          const metadata = objectRecord(config.metadata) ?? {};
+          config.metadata = { ...metadata, model_aliases: sortedAliases };
+          this.#mlTrainedModels.set(id, { ...model, config, aliases: sortedAliases });
         }
         break;
       case "delete-ml-trained-model-alias": {
         const model = this.#mlTrainedModels.get(event.modelId);
-        if (model) this.#mlTrainedModels.set(event.modelId, { ...model, aliases: model.aliases.filter((alias) => alias !== event.alias) });
+        if (model) {
+          const aliases = model.aliases.filter((alias) => alias !== event.alias);
+          const config = clone(model.config);
+          const metadata = objectRecord(config.metadata) ?? {};
+          config.metadata = { ...metadata, model_aliases: aliases };
+          this.#mlTrainedModels.set(event.modelId, { ...model, config, aliases });
+        }
+        break;
+      }
+      case "clear-ml-trained-model-cache":
+        this.#mlTrainedModelInferenceCache.delete(event.modelId);
+        break;
+      case "put-ccr-auto-follow-pattern":
+        this.#ccrAutoFollowPatterns.set(event.pattern.name, clone(event.pattern));
+        break;
+      case "delete-ccr-auto-follow-pattern":
+        this.#ccrAutoFollowPatterns.delete(event.name);
+        break;
+      case "set-ccr-auto-follow-pattern-active": {
+        const pattern = this.#ccrAutoFollowPatterns.get(event.name);
+        if (pattern) this.#ccrAutoFollowPatterns.set(event.name, { ...pattern, active: event.active });
+        break;
+      }
+      case "put-ccr-follower":
+        this.#ccrFollowers.set(event.follower.followerIndex, clone(event.follower));
+        break;
+      case "delete-ccr-follower":
+        this.#ccrFollowers.delete(event.index);
+        break;
+      case "put-ccr-retention-lease": {
+        const state = this.#indices.get(event.index);
+        const shard = state?.shards[event.shardId];
+        if (!state || !shard) throw new Error(`Event log references missing shard [${event.index}][${event.shardId}]`);
+        shard.retentionLeases.set(event.lease.id, clone(event.lease));
+        shard.retentionLeasesVersion += 1;
+        break;
+      }
+      case "delete-ccr-retention-lease": {
+        const state = this.#indices.get(event.index);
+        const shard = state?.shards[event.shardId];
+        if (!state || !shard) throw new Error(`Event log references missing shard [${event.index}][${event.shardId}]`);
+        if (shard.retentionLeases.delete(event.id)) shard.retentionLeasesVersion += 1;
         break;
       }
       case "set-watcher-service-state":
@@ -2509,12 +3221,25 @@ export class ElasticsearchEngine {
         break;
       case "update-cluster-settings":
         this.#clusterSettings = clone(event.settings);
+        this.#geoIpDownloader.setSettings(this.#geoIpDownloaderSettings());
         break;
       case "update-shard-allocations":
         this.#shardAllocationAssignments = clone(event.assignments);
+        const primaryTermUpdatedIndices = new Set<string>();
         for (const update of event.primaryTerms ?? []) {
-          const shard = this.#indices.get(update.index)?.shards[update.shard];
-          if (shard) shard.primaryTerm = Math.max(shard.primaryTerm, update.primaryTerm);
+          const state = this.#indices.get(update.index);
+          const shard = state?.shards[update.shard];
+          if (state && shard && update.primaryTerm > shard.primaryTerm) {
+            shard.primaryTerm = update.primaryTerm;
+            primaryTermUpdatedIndices.add(update.index);
+          }
+        }
+        for (const indexName of primaryTermUpdatedIndices) {
+          const state = this.#indices.get(indexName);
+          if (!state) continue;
+          const metadataVersion = (state.metadata.metadataVersion ?? 1) + 1;
+          if (!Number.isSafeInteger(metadataVersion)) throw new RangeError("index metadata version exceeds the safe integer range");
+          state.metadata = { ...state.metadata, metadataVersion };
         }
         break;
       case "put-security-user":
@@ -2624,6 +3349,14 @@ export class ElasticsearchEngine {
       case "restore-global-state":
         this.#clusterSettings = clone(event.state.clusterSettings);
         this.#mlUpgradeMode = event.state.mlUpgradeMode === true;
+        this.#ccrAutoFollowPatterns.clear();
+        for (const [name, pattern] of Object.entries(event.state.ccrAutoFollowPatterns ?? {})) {
+          this.#ccrAutoFollowPatterns.set(name, clone(pattern));
+        }
+        this.#ccrFollowers.clear();
+        for (const [name, follower] of Object.entries(event.state.ccrFollowers ?? {})) {
+          if (this.#indices.has(name)) this.#ccrFollowers.set(name, clone(follower));
+        }
         this.#indexTemplates.clear();
         for (const [name, template] of Object.entries(event.state.indexTemplates)) this.#indexTemplates.set(name, clone(template));
         this.#legacyIndexTemplates.clear();
@@ -2696,9 +3429,15 @@ export class ElasticsearchEngine {
           this.#inferenceEndpoints.clear();
           for (const [id, endpoint] of Object.entries(event.state.inferenceEndpoints ?? {})) this.#inferenceEndpoints.set(id, clone(endpoint));
         }
+        if (Object.hasOwn(event.state, "inferenceRegionPolicy")) {
+          this.#inferenceRegionPolicy = event.state.inferenceRegionPolicy === undefined
+            ? undefined
+            : clone(event.state.inferenceRegionPolicy);
+        }
         if (Object.hasOwn(event.state, "mlTrainedModels")) {
           this.#mlTrainedModels.clear();
           for (const [id, model] of Object.entries(event.state.mlTrainedModels ?? {})) this.#mlTrainedModels.set(id, clone(model));
+          this.#mlTrainedModelInferenceCache.clear();
         }
         if (Object.hasOwn(event.state, "mlAnomalyJobs")) {
           this.#mlAnomalyJobs.clear();
@@ -2741,6 +3480,12 @@ export class ElasticsearchEngine {
         if (document.seqNo > shard.nextSeqNo) {
           throw new Error(`Event log skipped sequence number [${shard.nextSeqNo}] for shard [${event.index}][${shardId}]`);
         }
+        const currentDocument = shard.documents.get(document.id);
+        if (currentDocument && currentDocument.seqNo > document.seqNo) {
+          shard.nextSeqNo = document.seqNo + 1;
+          shard.primaryTerm = Math.max(shard.primaryTerm, document.primaryTerm);
+          break;
+        }
         shard.documents.set(document.id, document);
         indexDocument(shard.invertedIndex, document.id, document.source, state.metadata.mappings, state.metadata.settings);
         shard.nextSeqNo = Math.max(shard.nextSeqNo, document.seqNo + 1);
@@ -2758,11 +3503,27 @@ export class ElasticsearchEngine {
             if (event.seqNo > shard.nextSeqNo) {
               throw new Error(`Event log skipped sequence number [${shard.nextSeqNo}] for shard [${event.index}][${shard.id}]`);
             }
-            shard.documents.delete(event.id);
-            removeDocument(shard.invertedIndex, event.id);
+            const currentDocument = shard.documents.get(event.id);
+            if (!currentDocument || currentDocument.seqNo <= event.seqNo) {
+              shard.documents.delete(event.id);
+              removeDocument(shard.invertedIndex, event.id);
+            }
             shard.nextSeqNo = Math.max(shard.nextSeqNo, event.seqNo + 1);
+            shard.primaryTerm = Math.max(shard.primaryTerm, event.primaryTerm ?? shard.primaryTerm);
           }
         }
+        break;
+      }
+      case "advance-shard-sequence": {
+        const state = this.#indices.get(event.index);
+        const shard = state?.shards[event.shardId];
+        if (!state || !shard) throw new Error(`Event log references missing primary shard [${event.shardId}] for index [${event.index}]`);
+        if (event.seqNo < shard.nextSeqNo) break;
+        if (event.seqNo > shard.nextSeqNo) {
+          throw new Error(`Event log skipped sequence number [${shard.nextSeqNo}] for shard [${event.index}][${event.shardId}]`);
+        }
+        shard.nextSeqNo = event.seqNo + 1;
+        shard.primaryTerm = Math.max(shard.primaryTerm, event.primaryTerm);
         break;
       }
     }
@@ -2788,12 +3549,13 @@ export class ElasticsearchEngine {
     }
   }
 
-  async #persistShardEvent(event: Extract<StoreEvent, { type: "put-document" | "delete-document" }>): Promise<void> {
+  async #persistShardEvent(event: Extract<StoreEvent, { type: "put-document" | "delete-document" | "advance-shard-sequence" }>): Promise<void> {
     const state = this.#indices.get(event.index);
     if (!state) return;
     const shardId = event.type === "put-document"
       ? event.document.shardId ?? shardForDocument(state.metadata, event.document.id, event.document.routing)
-      : event.shardId ?? shardForDocument(state.metadata, event.id);
+      : event.shardId ?? (event.type === "delete-document" ? shardForDocument(state.metadata, event.id) : undefined);
+    if (shardId === undefined) throw new Error(`shard event for index [${event.index}] has no shard ID`);
     if (this.#localShardCopies !== undefined && !this.#localShardCopies.has(shardCopyKey(state.metadata, shardId))) return;
     const normalized = event.type === "put-document"
       ? { ...event, document: { ...event.document, shardId } }
@@ -2820,6 +3582,7 @@ export class ElasticsearchEngine {
     if (left.settings || right.settings) merged.settings = mergeRecords(left.settings ?? {}, right.settings ?? {});
     if (left.mappings || right.mappings) merged.mappings = mergeRecords(left.mappings ?? {}, right.mappings ?? {});
     if (left.aliases || right.aliases) merged.aliases = mergeRecords(left.aliases ?? {}, right.aliases ?? {});
+    if (left.lifecycle || right.lifecycle) merged.lifecycle = mergeRecords(left.lifecycle ?? {}, right.lifecycle ?? {});
     return merged;
   }
 
@@ -2889,6 +3652,124 @@ export class ElasticsearchEngine {
     });
   }
 
+  async createCcrFollowerIndex(
+    name: string,
+    definition: IndexDefinition,
+    follower: CcrFollowerRecord,
+  ): Promise<IndexMetadata> {
+    assertIndexName(name);
+    return this.#mutex.runExclusive(async () => {
+      if (this.#resourceNameExists(name)) throw conflict("resource_already_exists_exception", `index [${name}] already exists`);
+      let dataStream: DataStreamMetadata | undefined;
+      if (follower.dataStreamName) {
+        const dataStreamName = follower.dataStreamName;
+        assertDataStreamName(dataStreamName);
+        const existing = this.#dataStreams.get(dataStreamName);
+        const owner = [...this.#dataStreams.values()].find((stream) => stream.indices.includes(name));
+        if (owner) throw badRequest(`index [${name}] is already a backing index of data stream [${owner.name}]`);
+        if (existing && existing.replicated !== true) {
+          throw badRequest(`data stream [${dataStreamName}] is no longer marked as replicated`);
+        }
+        if (existing?.indices.includes(name)) {
+          throw badRequest(`index [${name}] is already a backing index of data stream [${dataStreamName}]`);
+        }
+
+        const generationSuffix = /-(\d+)$/.exec(name);
+        const requestedGeneration = generationSuffix ? Number(generationSuffix[1]) : undefined;
+        const validGeneration = requestedGeneration !== undefined && Number.isSafeInteger(requestedGeneration) && requestedGeneration > 0
+          ? requestedGeneration
+          : undefined;
+        if (existing) {
+          const indices = [...existing.indices, name];
+          const currentGenerationPrefix = `.ds-${dataStreamName}`;
+          indices.sort((left, right) => {
+            const leftPartition = left.includes(currentGenerationPrefix) ? 1 : -1;
+            const rightPartition = right.includes(currentGenerationPrefix) ? 1 : -1;
+            if (leftPartition !== rightPartition) return leftPartition - rightPartition;
+            const leftPosition = left.indexOf(".ds-");
+            const rightPosition = right.indexOf(".ds-");
+            const leftKey = leftPosition >= 0 ? left.slice(leftPosition) : left;
+            const rightKey = rightPosition >= 0 ? right.slice(rightPosition) : right;
+            return leftKey.localeCompare(rightKey);
+          });
+          dataStream = {
+            ...clone(existing),
+            generation: Math.max(existing.generation, validGeneration ?? existing.generation + 1),
+            indices,
+            replicated: true,
+          };
+        } else {
+          if (this.#resourceNameExists(dataStreamName)) {
+            throw conflict("resource_already_exists_exception", `[${dataStreamName}] already exists`);
+          }
+          const match = this.#matchingIndexTemplate(dataStreamName);
+          const template = match?.[1];
+          const streamConfig = template?.data_stream;
+          const streamDefinition = streamConfig ? this.#templateDefinition(dataStreamName, {}) : {};
+          if (streamDefinition.lifecycle) validateDataStreamLifecycle(streamDefinition.lifecycle);
+          const configuredTimestamp = streamConfig?.timestamp_field;
+          const timestampField = typeof configuredTimestamp === "string"
+            ? configuredTimestamp
+            : configuredTimestamp && typeof configuredTimestamp === "object" && "name" in configuredTimestamp
+              ? String((configuredTimestamp as { name: unknown }).name)
+              : "@timestamp";
+          const aliases = clone(streamDefinition.aliases ?? {});
+          this.#assertDataStreamAliasesAvailable(dataStreamName, aliases, name);
+          dataStream = {
+            name: dataStreamName,
+            aliases,
+            timestampField,
+            generation: validGeneration ?? 1,
+            indices: [name],
+            createdAt: new Date().toISOString(),
+            templateName: match?.[0] ?? "",
+            hidden: streamConfig?.hidden === true,
+            allowCustomRouting: streamConfig?.allow_custom_routing === true,
+            settingsOverride: {},
+            mappingsOverride: {},
+            options: {},
+            replicated: true,
+            ...(streamDefinition.lifecycle ? { lifecycle: clone(streamDefinition.lifecycle) } : {}),
+          };
+        }
+      }
+      const resolved = this.#templateDefinition(name, definition);
+      const aliases = clone(resolved.aliases ?? {});
+      this.#assertIndexAliasesAvailable(name, aliases);
+      const settings = {
+        ...(resolved.settings ?? {}),
+        ...(dataStream ? { "index.hidden": true } : {}),
+        "index.blocks.write": true,
+      };
+      const metadata: IndexMetadata = {
+        name,
+        uuid: randomUUID(),
+        createdAt: new Date().toISOString(),
+        state: "open",
+        settings: indexSettingsWithDefaults(settings),
+        mappings: clone(resolved.mappings ?? { dynamic: true, properties: {} }),
+        aliases,
+      };
+      if (dataStream) {
+        const timestampMapping = mappingAtPath(metadata.mappings, dataStream.timestampField).mapping;
+        if (timestampMapping?.type !== "date" && timestampMapping?.type !== "date_nanos") {
+          throw badRequest(`index [${name}] must map [${dataStream.timestampField}] as [date] or [date_nanos]`);
+        }
+      }
+      primaryShardCount(metadata);
+      const followerRecord = { ...clone(follower), followerIndex: name };
+      const event: StoreEvent = {
+        type: "create-ccr-follower-index",
+        metadata,
+        follower: followerRecord,
+        ...(dataStream ? { dataStream } : {}),
+      };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(metadata);
+    });
+  }
+
   async deleteIndex(name: string): Promise<void> {
     return this.#mutex.runExclusive(async () => {
       const state = this.#indices.get(name);
@@ -2941,6 +3822,9 @@ export class ElasticsearchEngine {
 
   #assertIndexWritable(state: IndexState): void {
     this.#assertIndexOpen(state);
+    if (this.#ccrFollowers.has(state.metadata.name)) {
+      throw new ApiError(403, "index_not_following_exception", `cannot write to follower index [${state.metadata.name}]`);
+    }
     if (settingEnabled(state.metadata.settings, "index.blocks.write")
       || settingEnabled(state.metadata.settings, "index.blocks.read_only")) {
       this.#throwIndexBlock(state.metadata, 8, "write");
@@ -3091,6 +3975,115 @@ export class ElasticsearchEngine {
     return clone(state.metadata);
   }
 
+  async listDanglingIndexMetadata(): Promise<IndexMetadata[]> {
+    const activeUuids = new Set([...this.#indices.values()].map((state) => state.metadata.uuid ?? state.metadata.name));
+    const storedUuids = await this.#shardDataStore.storedIndexUuids();
+    return storedUuids.flatMap((uuid) => {
+      if (activeUuids.has(uuid)) return [];
+      const metadata = this.#indexMetadataHistory.get(uuid);
+      return metadata ? [clone(metadata)] : [];
+    }).sort((left, right) => left.name.localeCompare(right.name) || (left.uuid ?? left.name).localeCompare(right.uuid ?? right.name));
+  }
+
+  async importDanglingIndex(indexUuid: string): Promise<IndexMetadata> {
+    return this.#mutex.runExclusive(async () => {
+      const metadata = (await this.listDanglingIndexMetadata())
+        .find((candidate) => (candidate.uuid ?? candidate.name) === indexUuid);
+      if (!metadata) throw notFound("dangling_index_not_found_exception", `dangling index [${indexUuid}] not found`);
+      if (this.#resourceNameExists(metadata.name)) {
+        throw conflict("resource_already_exists_exception", `index [${metadata.name}] already exists`);
+      }
+      this.#assertIndexAliasesAvailable(metadata.name, metadata.aliases);
+      await this.#shardDataStore.validateIndexData(metadata);
+      const event: StoreEvent = { type: "import-dangling-index", metadata };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      await this.#loadShardData(metadata);
+      return clone(metadata);
+    });
+  }
+
+  async deleteDanglingIndex(indexUuid: string): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const metadata = (await this.listDanglingIndexMetadata())
+        .find((candidate) => (candidate.uuid ?? candidate.name) === indexUuid);
+      if (!metadata) throw notFound("dangling_index_not_found_exception", `dangling index [${indexUuid}] not found`);
+      await this.#shardDataStore.deleteIndex(metadata);
+    });
+  }
+
+  #fieldUsageTracker(metadata: IndexMetadata, shardId: number) {
+    const key = `${metadata.uuid ?? metadata.name}\u0000${shardId}`;
+    let tracker = this.#fieldUsageByShard.get(key);
+    if (!tracker) {
+      tracker = { trackingId: randomUUID(), trackingStartedAtMillis: Date.now(), fields: new Map() };
+      this.#fieldUsageByShard.set(key, tracker);
+    }
+    return tracker;
+  }
+
+  #recordSearchFieldUsage(indices: SearchIndexState[], request: SearchRequest): void {
+    for (const index of indices) {
+      const accesses = searchFieldUsage(index, request);
+      if (accesses.size === 0) continue;
+      const tracker = this.#fieldUsageTracker(index.metadata, index.shardId);
+      for (const [field, structures] of accesses) {
+        let counter = tracker.fields.get(field);
+        if (!counter) {
+          counter = emptyFieldUsageCounter();
+          tracker.fields.set(field, counter);
+        }
+        incrementFieldUsageCounter(counter, structures);
+      }
+    }
+  }
+
+  #recordSearchAggregationUsage(indices: SearchIndexState[], request: SearchRequest): void {
+    recordAggregationUsage(this.#aggregationUsage, indices, request);
+  }
+
+  getAggregationUsageStats(): Record<string, Record<string, number>> {
+    return aggregationUsageResponse(this.#aggregationUsage);
+  }
+
+  getFieldUsageStats(indexNames: string[], nodeId: string, fieldSelector?: string): {
+    _shards: { total: number; successful: number; failed: number };
+    indices: Record<string, { shards: Array<{
+      tracking_id: string;
+      tracking_started_at_millis: number;
+      routing: { state: string; primary: boolean; node: string; relocating_node: null };
+      stats: { all_fields: ReturnType<typeof sumFieldUsageCounters>; fields: Record<string, FieldUsageCounter> };
+    }> }>;
+  } {
+    const selectedFields = fieldSelector?.split(",").map((field) => field.trim()).filter(Boolean);
+    const indices: Record<string, { shards: Array<{
+      tracking_id: string;
+      tracking_started_at_millis: number;
+      routing: { state: string; primary: boolean; node: string; relocating_node: null };
+      stats: { all_fields: ReturnType<typeof sumFieldUsageCounters>; fields: Record<string, FieldUsageCounter> };
+    }> }> = {};
+    let shardCount = 0;
+    for (const name of [...new Set(indexNames)]) {
+      const state = this.#indices.get(name);
+      if (!state) continue;
+      const shards = state.shards.map((shard) => {
+        const tracker = this.#fieldUsageTracker(state.metadata, shard.id);
+        const fields = Object.fromEntries([...tracker.fields.entries()]
+          .filter(([field]) => !selectedFields?.length || selectedFields.some((pattern) => wildcardMatch(pattern, field)))
+          .sort(([left], [right]) => left.localeCompare(right)));
+        shardCount += 1;
+        return {
+          tracking_id: tracker.trackingId,
+          tracking_started_at_millis: tracker.trackingStartedAtMillis,
+          routing: { state: "STARTED", primary: true, node: nodeId, relocating_node: null },
+          stats: { all_fields: sumFieldUsageCounters(Object.values(fields)), fields },
+        };
+      });
+      indices[name] = { shards };
+    }
+    return { _shards: { total: shardCount, successful: shardCount, failed: 0 }, indices };
+  }
+
   getGlobalCheckpoints(indexName: string): number[] {
     const targets = this.#readIndexNames(indexName);
     if (targets.length !== 1) {
@@ -3099,6 +4092,139 @@ export class ElasticsearchEngine {
     const state = this.#indices.get(targets[0]!);
     if (!state) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
     return state.shards.map((shard) => shard.nextSeqNo - 1);
+  }
+
+  getRetentionLeaseStats(indexName: string): Array<{
+    shardId: number;
+    primaryTerm: number;
+    version: number;
+    leases: CcrRetentionLeaseRecord[];
+  }> {
+    const state = this.#indices.get(indexName);
+    if (!state) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
+    return state.shards.map((shard) => ({
+      shardId: shard.id,
+      primaryTerm: shard.primaryTerm,
+      version: shard.retentionLeasesVersion,
+      leases: [...shard.retentionLeases.values()].map(clone).sort((left, right) => left.id.localeCompare(right.id)),
+    }));
+  }
+
+  async addCcrRetentionLease(
+    indexName: string,
+    shardId: number,
+    id: string,
+    retainingSequenceNumber: number,
+    source = "ccr",
+  ): Promise<void> {
+    await this.#writeCcrRetentionLease(indexName, shardId, id, retainingSequenceNumber, source, "add");
+  }
+
+  async renewCcrRetentionLease(
+    indexName: string,
+    shardId: number,
+    id: string,
+    retainingSequenceNumber: number,
+    source = "ccr",
+  ): Promise<void> {
+    await this.#writeCcrRetentionLease(indexName, shardId, id, retainingSequenceNumber, source, "renew");
+  }
+
+  async removeCcrRetentionLease(indexName: string, shardId: number, id: string): Promise<boolean> {
+    return this.#mutex.runExclusive(async () => {
+      const state = this.#indices.get(indexName);
+      if (!state) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
+      const shard = state.shards[shardId];
+      if (!shard) throw badRequest(`index [${indexName}] has no primary shard [${shardId}]`);
+      if (!shard.retentionLeases.has(id)) return false;
+      const event: StoreEvent = { type: "delete-ccr-retention-lease", index: indexName, shardId, id };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return true;
+    });
+  }
+
+  async forgetCcrFollowerRetentionLeases(indexName: string, id: string): Promise<{
+    total: number;
+    successful: number;
+    failed: number;
+    failures: Array<{ shard: number; reason: { type: string; reason: string } }>;
+  }> {
+    return this.#mutex.runExclusive(async () => {
+      const state = this.#indices.get(indexName);
+      if (!state) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
+      this.#assertIndexOpen(state);
+      let successful = 0;
+      const failures: Array<{ shard: number; reason: { type: string; reason: string } }> = [];
+      for (const shard of state.shards) {
+        if (!shard.retentionLeases.has(id)) {
+          failures.push({
+            shard: shard.id,
+            reason: {
+              type: "retention_lease_not_found_exception",
+              reason: `retention lease with ID [${id}] not found on shard [${indexName}][${shard.id}]`,
+            },
+          });
+          continue;
+        }
+        const event: StoreEvent = { type: "delete-ccr-retention-lease", index: indexName, shardId: shard.id, id };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+        successful += 1;
+      }
+      return { total: state.shards.length, successful, failed: failures.length, failures };
+    });
+  }
+
+  async #writeCcrRetentionLease(
+    indexName: string,
+    shardId: number,
+    id: string,
+    retainingSequenceNumber: number,
+    source: string,
+    operation: "add" | "renew",
+  ): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const state = this.#indices.get(indexName);
+      if (!state) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
+      this.#assertIndexOpen(state);
+      const shard = state.shards[shardId];
+      if (!shard) throw badRequest(`index [${indexName}] has no primary shard [${shardId}]`);
+      if (id.length === 0) throw badRequest("retention lease ID must not be empty");
+      if (source.length === 0) throw badRequest("retention lease source must not be empty");
+      if (!Number.isSafeInteger(retainingSequenceNumber) || retainingSequenceNumber < -1) {
+        throw badRequest("retention lease retaining sequence number must be -1 or a non-negative safe integer");
+      }
+      const existing = shard.retentionLeases.get(id);
+      if (operation === "add" && existing) {
+        throw conflict("retention_lease_already_exists_exception", `retention lease with ID [${id}] already exists`);
+      }
+      if (operation === "renew" && !existing) {
+        throw notFound("retention_lease_not_found_exception", `retention lease with ID [${id}] not found`);
+      }
+      const nextSequenceNumber = retainingSequenceNumber === -1 ? 0 : retainingSequenceNumber;
+      if (existing && nextSequenceNumber < existing.retainingSequenceNumber) {
+        throw conflict(
+          "retention_lease_invalid_retaining_seq_no_exception",
+          `retention lease [${id}] cannot move backwards from [${existing.retainingSequenceNumber}] to [${nextSequenceNumber}]`,
+        );
+      }
+      if (nextSequenceNumber > shard.nextSeqNo) {
+        throw conflict(
+          "retention_lease_invalid_retaining_seq_no_exception",
+          `retention lease [${id}] retaining sequence number [${nextSequenceNumber}] is ahead of shard checkpoint [${shard.nextSeqNo - 1}]`,
+        );
+      }
+      const lease: CcrRetentionLeaseRecord = {
+        id,
+        retainingSequenceNumber: nextSequenceNumber,
+        timestamp: Date.now(),
+        source,
+      };
+      const event: StoreEvent = { type: "put-ccr-retention-lease", index: indexName, shardId, lease };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
   }
 
   assertIndexMetadataReadable(name: string): void {
@@ -3123,6 +4249,15 @@ export class ElasticsearchEngine {
     const state = this.#indices.get(target);
     if (!state) return undefined;
     return { index: target, shardId: shardFor(state, id, routing).id };
+  }
+
+  documentReadShards(indexName: string, id: string, routing?: string): Array<{ index: string; shardId: number }> {
+    return this.#readIndexNames(indexName).map((target) => {
+      const state = this.#indices.get(target);
+      if (!state) throw notFound("index_not_found_exception", `no such index [${target}]`);
+      this.#assertIndexReadable(state);
+      return { index: target, shardId: shardFor(state, id, routing).id };
+    });
   }
 
   getMappings(patterns?: string): Record<string, unknown> {
@@ -4143,6 +5278,295 @@ export class ElasticsearchEngine {
     });
   }
 
+  getCcrAutoFollowPatterns(name?: string): CcrAutoFollowPatternRecord[] {
+    if (name !== undefined) {
+      const pattern = this.#ccrAutoFollowPatterns.get(name);
+      if (!pattern) throw notFound("resource_not_found_exception", `auto-follow pattern [${name}] not found`);
+      return [clone(pattern)];
+    }
+    return [...this.#ccrAutoFollowPatterns.values()]
+      .sort((left, right) => left.name.localeCompare(right.name))
+      .map(clone);
+  }
+
+  async putCcrAutoFollowPattern(name: string, rawConfig: unknown): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const config = normalizeCcrAutoFollowPattern(name, rawConfig);
+      const current = this.#ccrAutoFollowPatterns.get(name);
+      const pattern: CcrAutoFollowPatternRecord = {
+        name,
+        active: current?.active ?? true,
+        config,
+        followed_leader_indices: current?.followed_leader_indices ?? [],
+        failed_leader_indices: current?.failed_leader_indices ?? [],
+      };
+      const event: StoreEvent = { type: "put-ccr-auto-follow-pattern", pattern };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async deleteCcrAutoFollowPattern(name: string): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      if (!this.#ccrAutoFollowPatterns.has(name)) {
+        throw notFound("resource_not_found_exception", `auto-follow pattern [${name}] not found`);
+      }
+      const event: StoreEvent = { type: "delete-ccr-auto-follow-pattern", name };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async setCcrAutoFollowPatternActive(name: string, active: boolean): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      if (!this.#ccrAutoFollowPatterns.has(name)) {
+        throw notFound("resource_not_found_exception", `auto-follow pattern [${name}] not found`);
+      }
+      const event: StoreEvent = { type: "set-ccr-auto-follow-pattern-active", name, active };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  getCcrFollowerRecords(): CcrFollowerRecord[] {
+    return [...this.#ccrFollowers.values()]
+      .sort((left, right) => left.followerIndex.localeCompare(right.followerIndex))
+      .map(clone);
+  }
+
+  getCcrFollowerRecord(index: string): CcrFollowerRecord {
+    const follower = this.#ccrFollowers.get(index);
+    if (!follower) throw notFound("resource_not_found_exception", `index [${index}] is not a cross-cluster replication follower`);
+    return clone(follower);
+  }
+
+  async putCcrFollowerRecord(follower: CcrFollowerRecord): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const current = this.#ccrFollowers.get(follower.followerIndex);
+      if (!current) throw notFound("resource_not_found_exception", `index [${follower.followerIndex}] is not a cross-cluster replication follower`);
+      const index = this.#indices.get(follower.followerIndex);
+      if (!index || (index.metadata.uuid ?? index.metadata.name) === "") {
+        throw notFound("index_not_found_exception", `no such index [${follower.followerIndex}]`);
+      }
+      const event: StoreEvent = { type: "put-ccr-follower", follower: clone(follower) };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async unfollowCcrIndex(indexName: string): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const follower = this.#ccrFollowers.get(indexName);
+      if (!follower) throw notFound("resource_not_found_exception", `index [${indexName}] is not a cross-cluster replication follower`);
+      const index = this.#indices.get(indexName);
+      if (!index) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
+      if (follower.status !== "paused") {
+        throw conflict("illegal_state_exception", `follower index [${indexName}] must be paused before it can be unfollowed`);
+      }
+      if (index.metadata.state !== "closed") {
+        throw conflict("illegal_state_exception", `follower index [${indexName}] must be closed before it can be unfollowed`);
+      }
+      const event: StoreEvent = { type: "delete-ccr-follower", index: indexName };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async applyCcrLeaderMetadata(
+    indexName: string,
+    settings: Record<string, unknown>,
+    mappings: Record<string, unknown>,
+    aliases: Record<string, unknown>,
+    settingOverrides: Record<string, unknown>,
+  ): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const state = this.#indices.get(indexName);
+      if (!state) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
+      if (!this.#ccrFollowers.has(indexName)) {
+        throw conflict("ccr_follower_index_changed_exception", `index [${indexName}] is no longer a cross-cluster replication follower`);
+      }
+      this.#assertIndexOpen(state);
+      const nextSettings = {
+        ...clone(settings),
+        ...clone(settingOverrides),
+        "index.number_of_shards": primaryShardCount(state.metadata),
+        "index.blocks.write": true,
+      };
+      const nextAliases = clone(aliases);
+      this.#assertIndexAliasesAvailable(indexName, nextAliases);
+      const metadata: IndexMetadata = {
+        ...state.metadata,
+        settings: indexSettingsWithDefaults(nextSettings),
+        mappings: mergeRecords(state.metadata.mappings, mappings),
+        aliases: nextAliases,
+      };
+      const event: StoreEvent = { type: "update-index-metadata", metadata };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async restoreCcrShardCommit(
+    indexName: string,
+    shardId: number,
+    leaderShard: CcrShardId,
+    session: CcrRestoreSessionMetadata,
+    readFileChunk: CcrRestoreChunkReader,
+  ): Promise<CcrRestoredShardCommit> {
+    const initialState = this.#indices.get(indexName);
+    if (!initialState) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
+    this.#assertIndexOpen(initialState);
+    if (!initialState.shards[shardId]) throw badRequest(`index [${indexName}] has no primary shard [${shardId}]`);
+    assertLuceneCcrRestoreSupported(initialState.metadata);
+    const indexUuid = initialState.metadata.uuid ?? initialState.metadata.name;
+
+    return this.#ccrRestoreFileStore.restore(
+      indexUuid,
+      shardId,
+      leaderShard,
+      session,
+      readFileChunk,
+      async (candidateCommit, publish) => {
+        const imported = await readLuceneCommittedDocuments(candidateCommit, initialState.metadata, shardId);
+        await this.#mutex.runExclusive(async () => {
+          const currentState = this.#indices.get(indexName);
+          if (!currentState || (currentState.metadata.uuid ?? currentState.metadata.name) !== indexUuid) {
+            throw conflict("ccr_follower_index_changed_exception", `follower index [${indexName}] changed during shard restore`);
+          }
+          this.#assertIndexOpen(currentState);
+          const shard = currentState.shards[shardId];
+          if (!shard) throw badRequest(`index [${indexName}] has no primary shard [${shardId}]`);
+          if (shard.nextSeqNo > imported.nextSequenceNumber) {
+            throw conflict(
+              "ccr_restore_checkpoint_conflict_exception",
+              `follower shard [${indexName}][${shardId}] has advanced to sequence number [${shard.nextSeqNo}] beyond restore checkpoint [${imported.nextSequenceNumber}]`,
+            );
+          }
+
+          const importedIndex = createInvertedIndex();
+          for (const document of imported.documents) {
+            const routedShard = shardForDocument(currentState.metadata, document.id, document.routing);
+            if (routedShard !== shardId) {
+              throw new Error(`CCR restored document [${document.id}] routes to shard [${routedShard}], expected [${shardId}]`);
+            }
+            indexDocument(importedIndex, document.id, document.source, currentState.metadata.mappings, currentState.metadata.settings);
+          }
+          const primaryTerm = Math.max(shard.primaryTerm, imported.primaryTerm);
+
+          await publish();
+          await this.#shardDataStore.flushShard(
+            currentState.metadata,
+            shardId,
+            imported.nextSequenceNumber,
+            primaryTerm,
+            imported.documents,
+            true,
+            true,
+          );
+          shard.documents.clear();
+          for (const document of imported.documents) shard.documents.set(document.id, clone(document));
+          shard.invertedIndex = importedIndex;
+          shard.nextSeqNo = imported.nextSequenceNumber;
+          shard.primaryTerm = primaryTerm;
+        });
+      },
+    );
+  }
+
+  async getCcrRestoredShardCommit(indexName: string, shardId: number): Promise<CcrRestoredShardCommit | undefined> {
+    const indexUuid = await this.#mutex.runExclusive(async (): Promise<string> => {
+      const state = this.#indices.get(indexName);
+      if (!state) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
+      if (!state.shards[shardId]) throw badRequest(`index [${indexName}] has no primary shard [${shardId}]`);
+      return state.metadata.uuid ?? state.metadata.name;
+    });
+    return this.#ccrRestoreFileStore.getCurrent(indexUuid, shardId);
+  }
+
+  async applyCcrShardChanges(
+    indexName: string,
+    shardId: number,
+    response: CcrShardChangesResponse,
+  ): Promise<{ applied: number; nextSeqNo: number }> {
+    return this.#mutex.runExclusive(async () => {
+      let state = this.#indices.get(indexName);
+      if (!state) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
+      this.#assertIndexOpen(state);
+      const shard = state.shards[shardId];
+      if (!shard) throw badRequest(`index [${indexName}] has no primary shard [${shardId}]`);
+
+      let applied = 0;
+      for (const operation of response.operations) {
+        if (operation.seqNo < shard.nextSeqNo) continue;
+        if (operation.seqNo > shard.nextSeqNo) {
+          throw new Error(`CCR follower [${indexName}][${shardId}] expected sequence number [${shard.nextSeqNo}] but received [${operation.seqNo}]`);
+        }
+
+        let event: StoreEvent;
+        if (operation.type === "noop") {
+          event = {
+            type: "advance-shard-sequence",
+            index: indexName,
+            shardId,
+            seqNo: operation.seqNo,
+            primaryTerm: operation.primaryTerm,
+          };
+        } else if (operation.type === "delete") {
+          event = {
+            type: "delete-document",
+            index: indexName,
+            id: operation.id,
+            shardId,
+            seqNo: operation.seqNo,
+            primaryTerm: operation.primaryTerm,
+          };
+        } else {
+          assertSource(operation.source);
+          if (!Number.isSafeInteger(operation.version) || operation.version < 1
+            || !Number.isSafeInteger(operation.primaryTerm) || operation.primaryTerm < 1) {
+            throw new Error(`CCR follower [${indexName}][${shardId}] received invalid version metadata for document [${operation.id}]`);
+          }
+          const source = clone(operation.source);
+          const inferred = inferMappings(state.metadata.mappings, source);
+          const normalizedVectors = normalizeDenseVectorMappings(inferred.mappings, source);
+          validateGeoPointMappings(normalizedVectors.mappings, source);
+          validateGeoShapeMappings(normalizedVectors.mappings, source);
+          validateCompletionMappings(normalizedVectors.mappings, source);
+          if (inferred.changed || normalizedVectors.changed) {
+            const metadata: IndexMetadata = { ...state.metadata, mappings: normalizedVectors.mappings };
+            const mappingEvent: StoreEvent = { type: "update-index-metadata", metadata, documentShardId: shardId };
+            await this.#eventLog.append(mappingEvent);
+            this.#applyEvent(mappingEvent);
+            state = this.#indices.get(indexName)!;
+          }
+          const routedShard = shardForDocument(state.metadata, operation.id, operation.routing);
+          if (routedShard !== shardId) {
+            throw new Error(`CCR follower [${indexName}] routes document [${operation.id}] to shard [${routedShard}], expected [${shardId}]`);
+          }
+          const document: StoredDocument = {
+            id: operation.id,
+            shardId,
+            source,
+            version: operation.version,
+            seqNo: operation.seqNo,
+            primaryTerm: operation.primaryTerm,
+            indexedAt: new Date().toISOString(),
+            ...(operation.routing === undefined ? {} : { routing: operation.routing }),
+          };
+          event = { type: "put-document", index: indexName, document };
+        }
+
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+        await this.#persistShardEvent(event as Extract<StoreEvent, {
+          type: "put-document" | "delete-document" | "advance-shard-sequence"
+        }>);
+        applied += 1;
+      }
+      return { applied, nextSeqNo: shard.nextSeqNo };
+    });
+  }
+
   getMlTrainedModels(patterns = "_all"): MlTrainedModelRecord[] {
     const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
     return [...this.#mlTrainedModels.values()]
@@ -4163,23 +5587,32 @@ export class ElasticsearchEngine {
     return this.#mutex.runExclusive(async () => {
       if (this.#mlTrainedModels.has(modelId)) throw conflict("resource_already_exists_exception", `trained model [${modelId}] already exists`);
       const config = normalizeMlTrainedModelConfig(modelId, rawConfig);
+      if (config.metadata !== undefined && !objectRecord(config.metadata)) throw badRequest("trained model [metadata] must be an object");
       const metadata = objectRecord(config.metadata) ?? {};
       const rawAliases = metadata.model_aliases ?? [];
       if (!Array.isArray(rawAliases) || rawAliases.some((alias) => typeof alias !== "string" || alias.length === 0)) {
         throw badRequest("trained model metadata [model_aliases] must be an array of non-empty strings");
       }
       const aliases = [...new Set(rawAliases as string[])];
+      if ([...this.#mlTrainedModels.values()].some((candidate) => candidate.aliases.includes(modelId))) {
+        throw conflict("resource_already_exists_exception", `trained model ID [${modelId}] is already assigned as an alias`);
+      }
       for (const alias of aliases) {
         if (alias === modelId || /\d+$/.test(alias)) throw badRequest(`trained model alias [${alias}] cannot end in a number or match its model ID`);
+        if (this.#mlTrainedModels.has(alias)) throw conflict("resource_already_exists_exception", `trained model alias [${alias}] matches an existing model ID`);
         if ([...this.#mlTrainedModels.values()].some((candidate) => candidate.aliases.includes(alias))) {
           throw conflict("resource_already_exists_exception", `trained model alias [${alias}] is already assigned`);
         }
       }
-      const size = Number(config.model_size_bytes ?? (typeof config.compressed_definition === "string"
+      config.metadata = { ...metadata, model_aliases: aliases };
+      const inferredSize = typeof config.compressed_definition === "string"
         ? Buffer.byteLength(config.compressed_definition, "base64")
-        : config.definition === undefined ? 0 : Buffer.byteLength(JSON.stringify(config.definition), "utf8")));
-      if (!Number.isFinite(size) || size < 0) throw badRequest("trained model [model_size_bytes] must be non-negative");
-      config.model_size_bytes ??= size;
+        : config.definition === undefined ? 0 : Buffer.byteLength(JSON.stringify(config.definition), "utf8");
+      const requestedSize = config.model_size_bytes;
+      const size = requestedSize === undefined ? inferredSize
+        : byteSize(requestedSize) ?? (typeof requestedSize === "string" && /^\d+(?:\.\d+)?$/.test(requestedSize.trim()) ? Number(requestedSize) : undefined);
+      if (size === undefined || !Number.isFinite(size) || size < 0) throw badRequest("trained model [model_size_bytes] must be a non-negative byte size");
+      config.model_size_bytes = Math.floor(size);
       const model: MlTrainedModelRecord = {
         model_id: modelId,
         config,
@@ -4222,6 +5655,9 @@ export class ElasticsearchEngine {
       let config = clone(current.config);
       const complete = completeMlTrainedModelDefinition(parts, totalParts);
       if (complete !== undefined) {
+        if (mlTrainedModelUncompressedDefinitionLength(complete) !== totalLength) {
+          throw badRequest("trained model definition length does not match [total_definition_length]");
+        }
         config.compressed_definition = complete;
         const decoded = tryDecodeMlTrainedModelDefinition(complete);
         if (decoded) config = normalizeMlTrainedModelConfig(modelId, { ...config, definition: decoded });
@@ -4268,7 +5704,9 @@ export class ElasticsearchEngine {
       const current = this.getMlTrainedModel(modelId);
       if (current.deployment?.state === "started") throw conflict("resource_in_use_exception", `trained model [${current.model_id}] has an active deployment`);
       const serialized = JSON.stringify({ pipelines: [...this.#ingestPipelines], endpoints: [...this.#inferenceEndpoints] });
-      if (serialized.includes(current.model_id)) throw conflict("resource_in_use_exception", `trained model [${current.model_id}] is referenced by an inference endpoint or ingest pipeline`);
+      if ([current.model_id, ...current.aliases].some((identifier) => serialized.includes(identifier))) {
+        throw conflict("resource_in_use_exception", `trained model [${current.model_id}] is referenced by an inference endpoint or ingest pipeline`);
+      }
       const event: StoreEvent = { type: "delete-ml-trained-model", modelId: current.model_id };
       await this.#eventLog.append(event);
       this.#applyEvent(event);
@@ -4284,6 +5722,17 @@ export class ElasticsearchEngine {
       const owner = [...this.#mlTrainedModels.values()].find((candidate) => candidate.aliases.includes(alias));
       if (owner && owner.model_id !== model.model_id && !reassign) {
         throw conflict("resource_already_exists_exception", `trained model alias [${alias}] is already assigned to [${owner.model_id}]`);
+      }
+      if (owner && owner.model_id !== model.model_id) {
+        const modelTarget = (candidate: MlTrainedModelRecord): unknown => {
+          const definition = objectRecord(candidate.config.definition);
+          const trainedModel = objectRecord(definition?.trained_model);
+          const target = objectRecord(trainedModel?.tree) ?? objectRecord(trainedModel?.ensemble);
+          return target?.target_type ?? candidate.config.model_type;
+        };
+        if (modelTarget(owner) !== modelTarget(model)) {
+          throw conflict("resource_already_exists_exception", `trained model alias [${alias}] cannot be reassigned to a different model type`);
+        }
       }
       const event: StoreEvent = { type: "put-ml-trained-model-alias", modelId: model.model_id, alias };
       await this.#eventLog.append(event);
@@ -4308,6 +5757,7 @@ export class ElasticsearchEngine {
       if (current.config.model_type !== "tree_ensemble") {
         throw badRequest(`trained model deployment runtime [${String(current.config.model_type ?? "unknown")}] is not available in this TypeScript server`);
       }
+      if (current.deployment?.state === "started") throw conflict("deployment_already_exists_exception", `trained model deployment [${current.model_id}] is already started`);
       const options = objectRecord(rawOptions) ?? {};
       const allocations = Number(options.number_of_allocations ?? 1);
       const threads = Number(options.threads_per_allocation ?? 1);
@@ -4315,13 +5765,30 @@ export class ElasticsearchEngine {
       if (!Number.isSafeInteger(allocations) || allocations < 1) throw badRequest("deployment [number_of_allocations] must be a positive integer");
       if (!Number.isSafeInteger(threads) || threads < 1) throw badRequest("deployment [threads_per_allocation] must be a positive integer");
       if (!Number.isSafeInteger(queueCapacity) || queueCapacity < 0) throw badRequest("deployment [queue_capacity] must be a non-negative integer");
+      if (options.priority !== undefined && options.priority !== "normal" && options.priority !== "low") {
+        throw badRequest("deployment [priority] must be [normal] or [low]");
+      }
       const priority: "low" | "normal" = options.priority === "low" ? "low" : "normal";
       const adaptive = objectRecord(options.adaptive_allocations);
+      if (adaptive) {
+        if (typeof adaptive.enabled !== "boolean") throw badRequest("deployment [adaptive_allocations.enabled] must be a boolean");
+        const minimum = adaptive.min_number_of_allocations === undefined ? 0 : Number(adaptive.min_number_of_allocations);
+        const maximum = adaptive.max_number_of_allocations === undefined ? undefined : Number(adaptive.max_number_of_allocations);
+        if (!Number.isSafeInteger(minimum) || minimum < 0
+          || maximum !== undefined && (!Number.isSafeInteger(maximum) || maximum < minimum)) {
+          throw badRequest("deployment [adaptive_allocations] allocation bounds are invalid");
+        }
+        if (adaptive.enabled && options.number_of_allocations !== undefined) {
+          throw badRequest("deployment [number_of_allocations] cannot be specified when adaptive allocations are enabled");
+        }
+      }
       const deployment = {
         deployment_id: typeof options.deployment_id === "string" && options.deployment_id ? options.deployment_id : current.model_id,
         state: "started" as const,
         start_time: Date.now(),
-        number_of_allocations: adaptive?.enabled === true ? Number(adaptive.max_number_of_allocations ?? adaptive.min_number_of_allocations ?? 1) : allocations,
+        number_of_allocations: adaptive?.enabled === true
+          ? Number(adaptive.max_number_of_allocations ?? Math.max(1, Number(adaptive.min_number_of_allocations ?? 0)))
+          : allocations,
         threads_per_allocation: threads,
         queue_capacity: queueCapacity,
         cache_size: typeof options.cache_size === "string" || typeof options.cache_size === "number"
@@ -4389,6 +5856,23 @@ export class ElasticsearchEngine {
       }
       if (patch.priority === "normal" || patch.priority === "low") deployment.priority = patch.priority;
       if (typeof patch.cache_size === "string" || typeof patch.cache_size === "number") deployment.cache_size = patch.cache_size;
+      const adaptive = objectRecord(patch.adaptive_allocations);
+      if (adaptive) {
+        if (typeof adaptive.enabled !== "boolean") throw badRequest("deployment [adaptive_allocations.enabled] must be a boolean");
+        const minimum = adaptive.min_number_of_allocations === undefined ? 0 : Number(adaptive.min_number_of_allocations);
+        const maximum = adaptive.max_number_of_allocations === undefined ? undefined : Number(adaptive.max_number_of_allocations);
+        if (!Number.isSafeInteger(minimum) || minimum < 0
+          || maximum !== undefined && (!Number.isSafeInteger(maximum) || maximum < minimum)) {
+          throw badRequest("deployment [adaptive_allocations] allocation bounds are invalid");
+        }
+        if (adaptive.enabled && patch.number_of_allocations !== undefined) {
+          throw badRequest("deployment [number_of_allocations] cannot be specified when adaptive allocations are enabled");
+        }
+        deployment.adaptive_allocations = clone(adaptive);
+        deployment.number_of_allocations = adaptive.enabled
+          ? Number(adaptive.max_number_of_allocations ?? adaptive.min_number_of_allocations ?? 1)
+          : Number(patch.number_of_allocations ?? deployment.number_of_allocations);
+      }
       const model = { ...clone(current), deployment };
       const event: StoreEvent = { type: "put-ml-trained-model", model };
       await this.#eventLog.append(event);
@@ -4401,23 +5885,47 @@ export class ElasticsearchEngine {
     return this.getMlTrainedModels(modelId);
   }
 
+  async clearMlTrainedModelInferenceCache(modelId: string): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const model = this.getMlTrainedModel(modelId);
+      const event: StoreEvent = { type: "clear-ml-trained-model-cache", modelId: model.model_id };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
   async inferMlTrainedModel(modelId: string, docs: unknown[], inferenceConfig?: unknown): Promise<Record<string, unknown>> {
     return this.#mutex.runExclusive(async () => {
       const current = this.getMlTrainedModel(modelId);
-      const inferred = inferMlTrainedModel(current, docs, inferenceConfig);
+      const cacheEnabled = current.deployment?.state === "started"
+        && !/^0(?:\.0+)?(?:b|kb|mb|gb|tb)?$/i.test(String(current.deployment.cache_size).trim());
+      const cacheKey = createHash("sha256").update(JSON.stringify({ docs, inferenceConfig })).digest("hex");
+      const modelCache = this.#mlTrainedModelInferenceCache.get(current.model_id);
+      const cached = cacheEnabled ? modelCache?.get(cacheKey) : undefined;
+      const inferred = cached ?? inferMlTrainedModel(current, docs, inferenceConfig);
+      if (cached && modelCache) {
+        modelCache.delete(cacheKey);
+        modelCache.set(cacheKey, cached);
+      } else if (cacheEnabled) {
+        const cache = modelCache ?? new Map<string, ReturnType<typeof inferMlTrainedModel>>();
+        cache.set(cacheKey, clone(inferred));
+        while (cache.size > 1024) cache.delete(cache.keys().next().value!);
+        this.#mlTrainedModelInferenceCache.set(current.model_id, cache);
+      }
       const updated: MlTrainedModelRecord = {
         ...clone(current),
         stats: {
           ...current.stats,
           inference_count: current.stats.inference_count + 1,
           missing_all_fields_count: current.stats.missing_all_fields_count + inferred.missing_all_fields_count,
-          cache_miss_count: current.stats.cache_miss_count + 1,
+          cache_hit_count: current.stats.cache_hit_count + (cached ? 1 : 0),
+          cache_miss_count: current.stats.cache_miss_count + (cacheEnabled && !cached ? 1 : 0),
         },
       };
       const event: StoreEvent = { type: "put-ml-trained-model", model: updated };
       await this.#eventLog.append(event);
       this.#applyEvent(event);
-      return { model_id: current.model_id, inference_results: inferred.inference_results };
+      return { inference_results: inferred.inference_results };
     });
   }
 
@@ -5965,6 +7473,39 @@ export class ElasticsearchEngine {
       .filter((connector) => includeDeleted || connector.deleted !== true)
       .sort((left, right) => String(left.index_name ?? "").localeCompare(String(right.index_name ?? "")))
       .map(clone);
+  }
+
+  getInferenceRegionPolicy(): InferenceRegionPolicyRecord | undefined {
+    return this.#inferenceRegionPolicy === undefined ? undefined : clone(this.#inferenceRegionPolicy);
+  }
+
+  async putInferenceRegionPolicy(policy: InferenceRegionPolicy): Promise<InferenceRegionPolicyRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#inferenceRegionPolicy;
+      const now = Date.now();
+      const record: InferenceRegionPolicyRecord = {
+        ...clone(policy),
+        created_at: current?.created_at ?? now,
+        ...(current === undefined ? {} : {
+          updated_at: now,
+          ...(current.created_by === undefined ? {} : { created_by: current.created_by }),
+          ...(current.updated_by === undefined ? {} : { updated_by: current.updated_by }),
+        }),
+      };
+      const event: StoreEvent = { type: "set-inference-region-policy", policy: record };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(record);
+    });
+  }
+
+  async deleteInferenceRegionPolicy(): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      if (this.#inferenceRegionPolicy === undefined) return;
+      const event: StoreEvent = { type: "delete-inference-region-policy" };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
   }
 
   getInferenceEndpoints(taskType?: string): InferenceEndpointRecord[] {
@@ -8551,6 +10092,139 @@ export class ElasticsearchEngine {
     });
   }
 
+  async putGeoIpDatabaseConfiguration(id: string, value: unknown): Promise<void> {
+    if (!id || Buffer.byteLength(id, "utf8") > 127 || !/^[\p{L}\p{N}][\p{L}\p{N}_-]{0,126}$/u.test(id)) {
+      throw badRequest(`invalid database configuration id [${id}]: id must contain 1-127 alphanumeric characters, dashes, or underscores and start with a letter or number`);
+    }
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw badRequest("database configuration must be an object");
+    }
+    const body = value as Record<string, unknown>;
+    const unknownFields = Object.keys(body).filter((field) => !["name", "maxmind", "ipinfo", "web", "local"].includes(field));
+    if (unknownFields.length > 0) throw badRequest(`unknown database configuration field [${unknownFields[0]}]`);
+    const name = body.name;
+    if (typeof name !== "string" || name.trim().length === 0) {
+      throw badRequest(`invalid name [${String(name)}]: cannot be empty`);
+    }
+    const providerFields = ["maxmind", "ipinfo", "web", "local"].filter((field) => Object.hasOwn(body, field));
+    if (providerFields.length !== 1) {
+      throw badRequest(`Exactly one provider object must be specified, but [${providerFields.length}] were found`);
+    }
+    const providerName = providerFields[0]!;
+    if (providerName === "web" || providerName === "local") throw badRequest(`Database ${id} is read only`);
+
+    let provider: GeoIpDatabaseProvider;
+    if (providerName === "maxmind") {
+      if (!body.maxmind || typeof body.maxmind !== "object" || Array.isArray(body.maxmind)) {
+        throw badRequest("[maxmind] must be an object containing [account_id]");
+      }
+      const maxmind = body.maxmind as Record<string, unknown>;
+      if (typeof maxmind.account_id !== "string") throw badRequest("[maxmind.account_id] must be a string");
+      const unknownProviderFields = Object.keys(maxmind).filter((field) => field !== "account_id");
+      if (unknownProviderFields.length > 0) throw badRequest(`unknown [maxmind] field [${unknownProviderFields[0]}]`);
+      provider = { maxmind: { account_id: maxmind.account_id } };
+      const supportedNames = new Set([
+        "GeoIP2-Anonymous-IP", "GeoIP2-City", "GeoIP2-Connection-Type", "GeoIP2-Country",
+        "GeoIP2-Domain", "GeoIP2-Enterprise", "GeoIP2-ISP",
+      ]);
+      if (!supportedNames.has(name)) {
+        throw badRequest(`invalid name [${name}]: must be a supported MaxMind database name`);
+      }
+    } else {
+      if (!body.ipinfo || typeof body.ipinfo !== "object" || Array.isArray(body.ipinfo)) {
+        throw badRequest("[ipinfo] must be an object");
+      }
+      const ipinfo = body.ipinfo as Record<string, unknown>;
+      const unknownProviderFields = Object.keys(ipinfo);
+      if (unknownProviderFields.length > 0) throw badRequest(`unknown [ipinfo] field [${unknownProviderFields[0]}]`);
+      provider = { ipinfo: {} };
+      const supportedNames = new Set(["asn", "country", "standard_asn", "standard_location", "standard_privacy"]);
+      if (!supportedNames.has(name)) {
+        throw badRequest(`invalid name [${name}]: must be a supported IPinfo database name`);
+      }
+    }
+
+    await this.#mutex.runExclusive(async () => {
+      for (const existing of this.#geoIpDatabaseConfigurations.values()) {
+        if (existing.id !== id && existing.name === name && Object.keys(existing.provider)[0] === providerName) {
+          throw conflict("resource_already_exists_exception", `database [${name}] is already configured for provider [${providerName}]`);
+        }
+      }
+      const previous = this.#geoIpDatabaseConfigurations.get(id);
+      if (previous && previous.name === name && JSON.stringify(previous.provider) === JSON.stringify(provider)) return;
+      const configuration: GeoIpDatabaseConfigurationRecord = {
+        id,
+        name,
+        provider,
+        version: (previous?.version ?? 0) + 1,
+        modifiedDateMillis: Date.now(),
+      };
+      const event: StoreEvent = { type: "put-geoip-database-configuration", configuration };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  getGeoIpDatabaseConfigurations(ids?: string): GeoIpDatabaseConfigurationRecord[] {
+    const requested = ids?.split(",").map((id) => id.trim()).filter(Boolean);
+    if (requested && requested.length > 1 && requested.some((id) => id.includes("*") || id.includes("?"))) {
+      throw badRequest("wildcard only supports a single value, please use comma-separated values or a single wildcard value");
+    }
+    const localConfigurations: GeoIpDatabaseConfigurationRecord[] = this.#geoIpDatabases.databaseDetails().map((database) => ({
+      id: `_local_${Buffer.from(database.fileName, "utf8").toString("base64")}`,
+      name: database.fileName.replace(/\.mmdb$/u, ""),
+      provider: { local: { type: database.databaseType } },
+      version: -1,
+      modifiedDateMillis: database.buildDateMillis,
+    }));
+    return [...this.#geoIpDatabaseConfigurations.values(), ...localConfigurations]
+      .filter((configuration) => !requested?.length || requested.some((pattern) => wildcardMatch(pattern, configuration.id)))
+      .sort((left, right) => left.id.localeCompare(right.id))
+      .map((configuration) => clone(configuration));
+  }
+
+  getGeoIpDatabaseNodeStats(): {
+    databases?: Array<{ name: string }>;
+    files_in_temp?: string[];
+    config_databases?: string[];
+    cache_stats: ReturnType<GeoIpDatabaseService["cacheStats"]>;
+  } | undefined {
+    const configDatabases = this.#geoIpDatabases.databaseFiles();
+    const downloadedDatabases = this.#geoIpDatabases.downloadedDatabaseFiles();
+    const filesInTemp = this.#geoIpDownloader.filesInTemp();
+    if (configDatabases.length === 0 && downloadedDatabases.length === 0 && filesInTemp.length === 0) return undefined;
+    return {
+      ...(downloadedDatabases.length > 0 ? { databases: downloadedDatabases.map((name) => ({ name })) } : {}),
+      ...(filesInTemp.length > 0 ? { files_in_temp: filesInTemp } : {}),
+      ...(configDatabases.length > 0 ? { config_databases: configDatabases } : {}),
+      cache_stats: this.#geoIpDatabases.cacheStats(),
+    };
+  }
+
+  getGeoIpDownloaderStats(): GeoIpDownloaderStats {
+    return this.#geoIpDownloader.stats();
+  }
+
+  reloadGeoIpSecureSettings(settings: ReadonlyMap<string, Buffer>): void {
+    this.#geoIpDownloader.setSecureSettings(settings);
+  }
+
+  async deleteGeoIpDatabaseConfigurations(ids: string): Promise<void> {
+    const requested = [...new Set(ids.split(",").map((id) => id.trim()).filter(Boolean))];
+    if (requested.length === 0 || requested.some((id) => id.includes("*") || id.includes("?"))) {
+      throw badRequest("database configuration IDs must be explicit");
+    }
+    await this.#mutex.runExclusive(async () => {
+      const missingId = requested.find((id) => !this.#geoIpDatabaseConfigurations.has(id));
+      if (missingId !== undefined) throw notFound("resource_not_found_exception", `Database configuration not found: ${missingId}`);
+      for (const id of requested) {
+        const event: StoreEvent = { type: "delete-geoip-database-configuration", id };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+      }
+    });
+  }
+
   getIngestPipelines(patterns?: string): Record<string, IngestPipelineDefinition> {
     const requested = patterns?.split(",").map((part) => part.trim()).filter(Boolean);
     const entries = [...this.#ingestPipelines.entries()].filter(([name]) =>
@@ -8822,6 +10496,108 @@ export class ElasticsearchEngine {
     return { source, params: asAliasOptions(definition.params) ?? {} };
   }
 
+  #runGeoIpProcessor(source: DocumentSource, processorType: "geoip" | "ip_location", config: Record<string, unknown>): void {
+    const fail = (reason: string): never => { throw new ApiError(400, "ingest_processor_exception", reason); };
+    const field = typeof config.field === "string" ? config.field : "";
+    if (!field) return fail(`processor [${processorType}] requires field`);
+    const databaseFile = typeof config.database_file === "string" && config.database_file.length > 0
+      ? config.database_file
+      : "GeoLite2-City.mmdb";
+    if (databaseFile !== databaseFile.split(/[\\/]/u).at(-1) || !databaseFile.endsWith(".mmdb")) {
+      return fail("[database_file] must be an MMDB filename");
+    }
+    if (config.ignore_missing !== undefined && typeof config.ignore_missing !== "boolean") {
+      return fail("[ignore_missing] must be a boolean");
+    }
+    if (config.first_only !== undefined && typeof config.first_only !== "boolean") return fail("[first_only] must be a boolean");
+    if (config.download_database_on_pipeline_creation !== undefined
+      && typeof config.download_database_on_pipeline_creation !== "boolean") {
+      return fail("[download_database_on_pipeline_creation] must be a boolean");
+    }
+    if (config.properties !== undefined
+      && (!Array.isArray(config.properties) || !config.properties.every((property) => typeof property === "string"))) {
+      return fail("[properties] must be an array of strings");
+    }
+    const targetField = typeof config.target_field === "string" && config.target_field.length > 0
+      ? config.target_field
+      : processorType;
+    const ignoreMissing = config.ignore_missing === true;
+    const firstOnly = config.first_only !== false;
+    const properties = config.properties as string[] | undefined;
+    const appendTag = (tag: string): void => {
+      const tags = getFieldValue(source, "tags");
+      if (tags === undefined || tags === null) setFieldValue(source, "tags", [tag]);
+      else if (Array.isArray(tags)) {
+        if (!tags.includes(tag)) setFieldValue(source, "tags", [...tags, tag]);
+      } else if (tags === tag) return;
+      else setFieldValue(source, "tags", [tags, tag]);
+    };
+    const databaseType = this.#geoIpDatabases.databaseType(databaseFile);
+    if (databaseType === undefined) {
+      this.#geoIpDownloader.requestDatabase(databaseFile);
+      appendTag(`_${processorType}_database_unavailable_${databaseFile}`);
+      return;
+    }
+    try {
+      geoIpData(processorType, databaseType, {}, "0.0.0.0", properties);
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : String(error));
+    }
+    const input = getFieldValue(source, field);
+    if (input === undefined || input === null) {
+      if (ignoreMissing) return;
+      return fail(`field [${field}] is null, cannot extract geoip information.`);
+    }
+    const lookup = (ip: string): Record<string, unknown> | null => {
+      try {
+        const result = this.#geoIpDatabases.lookup(databaseFile, ip);
+        if (!result) {
+          this.#geoIpDownloader.requestDatabase(databaseFile);
+          appendTag(`_${processorType}_database_unavailable_${databaseFile}`);
+          return null;
+        }
+        if (!result.record) return null;
+        return geoIpData(processorType, result.databaseType, result.record, ip, properties);
+      } catch (error) {
+        return fail(error instanceof Error ? error.message : String(error));
+      }
+    };
+    const writeData = (data: Record<string, unknown>): void => {
+      if (Object.keys(data).length > 0) setFieldValue(source, targetField, data);
+    };
+    const tagMissingAddress = (): void => {
+      if (!ignoreMissing) appendTag(`_${processorType}_database_unavailable_${databaseFile}`);
+    };
+    if (typeof input === "string") {
+      const data = lookup(input);
+      if (!data) tagMissingAddress();
+      else writeData(data);
+      return;
+    }
+    if (!Array.isArray(input)) return fail(`field [${field}] should contain only string or array of strings`);
+    const dataList: Array<Record<string, unknown> | null> = [];
+    let matched = false;
+    for (const address of input) {
+      if (typeof address !== "string") return fail(`array in field [${field}] should only contain strings`);
+      const data = lookup(address);
+      if (!data) {
+        tagMissingAddress();
+        return;
+      }
+      if (Object.keys(data).length === 0) {
+        dataList.push(null);
+        continue;
+      }
+      if (firstOnly) {
+        writeData(data);
+        return;
+      }
+      matched = true;
+      dataList.push(data);
+    }
+    if (matched) setFieldValue(source, targetField, dataList);
+  }
+
   #runIngestProcessor(source: DocumentSource, name: string, config: Record<string, unknown>): void {
     const field = typeof config.field === "string" ? config.field : undefined;
     const value = field ? getFieldValue(source, field) : undefined;
@@ -8830,7 +10606,9 @@ export class ElasticsearchEngine {
       return field;
     };
     const fail = (reason: string): never => { throw new ApiError(400, "ingest_processor_exception", reason); };
-    if (name === "script") {
+    if (name === "geoip" || name === "ip_location") {
+      this.#runGeoIpProcessor(source, name, config);
+    } else if (name === "script") {
       const script = this.#resolvePainlessScript(config.script ?? config);
       executePainlessScript(script.source, { context: "ingest", params: script.params, document: source, source });
     } else if (name === "enrich") {
@@ -9006,6 +10784,7 @@ export class ElasticsearchEngine {
       const [templateName, template] = match;
       const streamConfig = template.data_stream!;
       const definition = this.#templateDefinition(name, {});
+      if (definition.lifecycle) validateDataStreamLifecycle(definition.lifecycle);
       const timestamp = streamConfig.timestamp_field;
       const timestampField = typeof timestamp === "string"
         ? timestamp
@@ -9031,8 +10810,102 @@ export class ElasticsearchEngine {
         settingsOverride: {},
         mappingsOverride: {},
         options: {},
+        ...(definition.lifecycle ? { lifecycle: clone(definition.lifecycle) } : {}),
       };
       const event: StoreEvent = { type: "put-data-stream", dataStream, backingIndex };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(dataStream);
+    });
+  }
+
+  async migrateIndexAliasToDataStream(name: string): Promise<DataStreamMetadata> {
+    assertDataStreamName(name);
+    return this.#mutex.runExclusive(async () => {
+      const aliasIndices = this.#aliasTargets(name);
+      if (aliasIndices.length === 0) {
+        if (this.#dataStreams.has(name) || this.#dataStreamAliasTargets(name).length > 0) {
+          throw badRequest(`[${name}] is not an index alias`);
+        }
+        throw notFound("alias_not_found_exception", `alias [${name}] not found`);
+      }
+      if (this.#dataStreams.has(name)) throw conflict("resource_already_exists_exception", `[${name}] already exists`);
+      const writeIndices = aliasIndices.filter((state) => asAliasOptions(state.metadata.aliases[name])?.is_write_index === true);
+      const writeIndex = writeIndices.length === 1
+        ? writeIndices[0]
+        : writeIndices.length === 0 && aliasIndices.length === 1
+          && asAliasOptions(aliasIndices[0]!.metadata.aliases[name])?.is_write_index !== false
+          ? aliasIndices[0]
+          : undefined;
+      if (!writeIndex || writeIndices.length > 1) {
+        throw badRequest(`index alias [${name}] must have exactly one write index`);
+      }
+
+      const match = this.#matchingIndexTemplate(name);
+      if (!match || !match[1].data_stream) {
+        throw badRequest(`a matching index template with data_stream enabled is required for [${name}]`);
+      }
+      const [templateName, template] = match;
+      const streamConfig = template.data_stream!;
+      const definition = this.#templateDefinition(name, {});
+      if (definition.lifecycle) validateDataStreamLifecycle(definition.lifecycle);
+      const timestampSetting = streamConfig.timestamp_field;
+      const timestampField = typeof timestampSetting === "string"
+        ? timestampSetting
+        : timestampSetting && typeof timestampSetting === "object" && "name" in timestampSetting
+          ? String((timestampSetting as { name: unknown }).name)
+          : "@timestamp";
+
+      for (const state of aliasIndices) {
+        const options = asAliasOptions(state.metadata.aliases[name]) ?? {};
+        const unsupported = ["filter", "routing", "index_routing", "search_routing"].find((field) => Object.hasOwn(options, field));
+        if (unsupported) throw badRequest(`index alias [${name}] cannot use [${unsupported}] when migrating to a data stream`);
+        const timestampMapping = mappingAtPath(state.metadata.mappings, "@timestamp").mapping;
+        if (timestampMapping?.type !== "date" && timestampMapping?.type !== "date_nanos") {
+          throw badRequest(`index [${state.metadata.name}] must map [@timestamp] as [date] or [date_nanos]`);
+        }
+        if (timestampField !== "@timestamp") {
+          const configuredMapping = mappingAtPath(state.metadata.mappings, timestampField).mapping;
+          if (configuredMapping?.type !== "date" && configuredMapping?.type !== "date_nanos") {
+            throw badRequest(`index [${state.metadata.name}] must map [${timestampField}] as [date] or [date_nanos]`);
+          }
+        }
+      }
+
+      const ordered = aliasIndices
+        .filter((state) => state !== writeIndex)
+        .sort((left, right) => left.metadata.createdAt.localeCompare(right.metadata.createdAt)
+          || left.metadata.name.localeCompare(right.metadata.name));
+      ordered.push(writeIndex);
+      const generationSuffix = /-(\d+)$/.exec(writeIndex.metadata.name);
+      const generation = Math.max(ordered.length, generationSuffix ? Number(generationSuffix[1]) : 1);
+      const streamAliases = clone(definition.aliases ?? {});
+      this.#assertDataStreamAliasesAvailable(name, streamAliases, writeIndex.metadata.name);
+      const dataStream: DataStreamMetadata = {
+        name,
+        aliases: streamAliases,
+        timestampField,
+        generation,
+        indices: ordered.map((state) => state.metadata.name),
+        createdAt: new Date().toISOString(),
+        templateName,
+        hidden: streamConfig.hidden === true,
+        allowCustomRouting: streamConfig.allow_custom_routing === true,
+        settingsOverride: {},
+        mappingsOverride: {},
+        options: {},
+        ...(definition.lifecycle ? { lifecycle: clone(definition.lifecycle) } : {}),
+      };
+      const backingIndices = ordered.map((state) => {
+        const aliases = { ...state.metadata.aliases };
+        delete aliases[name];
+        return {
+          ...state.metadata,
+          aliases,
+          settings: { ...state.metadata.settings, "index.hidden": true },
+        };
+      });
+      const event: StoreEvent = { type: "migrate-index-alias-to-data-stream", dataStream, backingIndices };
       await this.#eventLog.append(event);
       this.#applyEvent(event);
       return clone(dataStream);
@@ -9053,6 +10926,20 @@ export class ElasticsearchEngine {
       throw notFound("resource_not_found_exception", `no such data stream [${requested.join(",")}]`);
     }
     return streams.sort((left, right) => left.name.localeCompare(right.name)).map(clone);
+  }
+
+  async promoteDataStream(name: string): Promise<void> {
+    return this.#mutex.runExclusive(async () => {
+      const stream = this.#dataStreams.get(name);
+      if (!stream) throw notFound("resource_not_found_exception", `data stream [${name}] not found`);
+      const dataStream = { ...clone(stream), replicated: false };
+      const event: StoreEvent = {
+        type: "promote-data-stream",
+        dataStream,
+      };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
   }
 
   async deleteDataStream(name: string): Promise<void> {
@@ -9125,6 +11012,125 @@ export class ElasticsearchEngine {
     });
   }
 
+  async downsampleDataStreamIndex(
+    sourceIndex: string,
+    targetIndex: string,
+    configuration: DownsampleConfiguration,
+  ): Promise<void> {
+    assertIndexName(targetIndex);
+    await this.#mutex.runExclusive(async () => {
+      if (!Number.isSafeInteger(configuration.interval_milliseconds) || configuration.interval_milliseconds <= 0) {
+        throw badRequest("downsample interval must be a positive whole-millisecond duration");
+      }
+      const source = this.#indices.get(sourceIndex);
+      if (!source) throw notFound("index_not_found_exception", `no such index [${sourceIndex}]`);
+      this.#assertIndexMetadataReadable(source.metadata);
+      this.#assertIndexReadable(source);
+
+      const stream = [...this.#dataStreams.values()].find((candidate) => candidate.indices.includes(sourceIndex));
+      if (!stream) throw badRequest(`index [${sourceIndex}] is not a backing index of a data stream`);
+      const position = stream.indices.indexOf(sourceIndex);
+      if (position === stream.indices.length - 1) {
+        throw badRequest(`current write index [${sourceIndex}] of a data stream cannot be downsampled`);
+      }
+      if (getSetting(source.metadata.settings, "index.mode") !== "time_series") {
+        throw badRequest(`index [${sourceIndex}] must be a time series index to be downsampled`);
+      }
+      if (!settingEnabled(source.metadata.settings, "index.blocks.write")) {
+        throw badRequest(`index [${sourceIndex}] must be read-only before it can be downsampled`);
+      }
+      if (source.metadata.downsample) {
+        const previous = source.metadata.downsample;
+        if (configuration.interval_milliseconds <= previous.interval_milliseconds
+          || configuration.interval_milliseconds % previous.interval_milliseconds !== 0) {
+          throw badRequest(`downsample interval [${configuration.fixed_interval}] must be a multiple of the source interval [${previous.fixed_interval}]`);
+        }
+        if (configuration.sampling_method !== previous.sampling_method) {
+          throw badRequest(`downsample sampling method [${configuration.sampling_method}] must match the source method [${previous.sampling_method}]`);
+        }
+      }
+      if (this.#resourceNameExists(targetIndex)) {
+        throw conflict("resource_already_exists_exception", `index [${targetIndex}] already exists`);
+      }
+
+      const result = downsampleTimeSeriesDocuments(
+        documentsForIndex(source).map((document) => ({ id: document.id, source: document.source })),
+        source.metadata.mappings,
+        stream.timestampField,
+        configuration.interval_milliseconds,
+        configuration.sampling_method,
+        typeof getSetting(source.metadata.settings, "index.time_series.temporality_field") === "string"
+          ? String(getSetting(source.metadata.settings, "index.time_series.temporality_field"))
+          : undefined,
+      );
+      const targetSettings = flattenSettings(source.metadata.settings);
+      delete targetSettings["index.blocks.write"];
+      delete targetSettings["index.blocks.read_only"];
+      delete targetSettings["index.blocks.read_only_allow_delete"];
+      targetSettings["index.hidden"] = true;
+      const targetMetadata = this.#makeIndexMetadata(targetIndex, {
+        settings: targetSettings,
+        mappings: result.mappings,
+      });
+      targetMetadata.createdAt = source.metadata.createdAt;
+
+      let targetCreated = false;
+      let replacementAppended = false;
+      try {
+        const createEvent: StoreEvent = { type: "create-index", metadata: targetMetadata };
+        await this.#eventLog.append(createEvent);
+        this.#applyEvent(createEvent);
+        targetCreated = true;
+
+        const indexedAt = new Date().toISOString();
+        for (const document of result.documents) {
+          await this.#putDocumentUnlocked(targetIndex, document.id, document.source, {}, {
+            version: 1,
+            indexedAt,
+          });
+        }
+
+        const targetState = this.#indices.get(targetIndex);
+        if (!targetState) throw new Error(`downsample target index [${targetIndex}] disappeared during creation`);
+        const completedTarget: IndexMetadata = {
+          ...targetState.metadata,
+          createdAt: source.metadata.createdAt,
+          settings: { ...targetState.metadata.settings, "index.blocks.write": true, "index.hidden": true },
+          downsample: {
+            fixed_interval: configuration.fixed_interval,
+            interval_milliseconds: configuration.interval_milliseconds,
+            sampling_method: configuration.sampling_method,
+          },
+        };
+        const updatedStream: DataStreamMetadata = {
+          ...stream,
+          indices: stream.indices.map((index, indexPosition) => indexPosition === position ? targetIndex : index),
+        };
+        const replacementEvent: StoreEvent = {
+          type: "modify-data-streams",
+          updatedIndices: [completedTarget],
+          updatedDataStreams: [updatedStream],
+          deletedIndices: [source.metadata],
+        };
+        await this.#eventLog.append(replacementEvent);
+        replacementAppended = true;
+        await this.#applyCommittedEvent(replacementEvent);
+      } catch (error) {
+        if (targetCreated && !replacementAppended) {
+          try {
+            const deleteEvent: StoreEvent = { type: "delete-index", index: targetIndex };
+            await this.#eventLog.append(deleteEvent);
+            this.#applyEvent(deleteEvent);
+            await this.#shardDataStore.deleteIndex(targetMetadata);
+          } catch {
+            // Preserve the transformation error when target cleanup also fails.
+          }
+        }
+        throw error;
+      }
+    });
+  }
+
   async updateDataStreamConfiguration(
     patterns: string,
     changes: DataStreamConfigurationUpdate,
@@ -9140,7 +11146,10 @@ export class ElasticsearchEngine {
         if (changes.options === null) next.options = {};
         else if (changes.options) next.options = mergeRecords(next.options ?? {}, changes.options);
         if (changes.lifecycle === null) delete next.lifecycle;
-        else if (changes.lifecycle) next.lifecycle = mergeRecords(next.lifecycle ?? {}, changes.lifecycle);
+        else if (changes.lifecycle) {
+          next.lifecycle = mergeRecords(next.lifecycle ?? {}, changes.lifecycle);
+          validateDataStreamLifecycle(next.lifecycle);
+        }
         if (!dryRun) {
           const event: StoreEvent = { type: "put-data-stream", dataStream: next };
           await this.#eventLog.append(event);
@@ -9161,10 +11170,13 @@ export class ElasticsearchEngine {
     return this.#mutex.runExclusive(async () => {
       const stream = this.#dataStreams.get(name);
       if (!stream) throw notFound("resource_not_found_exception", `data stream [${name}] not found`);
+      if (stream.replicated === true) {
+        throw conflict("illegal_state_exception", `replicated data stream [${name}] can only roll over when its leader data stream rolls over`);
+      }
       const oldIndex = stream.indices.at(-1)!;
       const current = this.#indices.get(oldIndex)!;
       const conditionResults = rolloverConditions(current, conditions);
-      const rolledOver = Object.keys(conditionResults).length === 0 || Object.values(conditionResults).some(Boolean);
+      const rolledOver = Object.keys(conditionResults).length === 0 || rolloverConditionsMet(conditionResults);
       const generation = stream.generation + 1;
       const backingName = newIndex ?? this.#dataStreamBackingIndexName(name, generation);
       assertIndexName(backingName);
@@ -9200,7 +11212,7 @@ export class ElasticsearchEngine {
       if (!current) throw badRequest(`alias [${alias}] has multiple indices and requires one write index`);
       const oldIndex = current.metadata.name;
       const conditionResults = rolloverConditions(current, conditions);
-      const rolledOver = Object.keys(conditionResults).length === 0 || Object.values(conditionResults).some(Boolean);
+      const rolledOver = Object.keys(conditionResults).length === 0 || rolloverConditionsMet(conditionResults);
       const suffix = /^(.*?)-(\d+)$/.exec(oldIndex);
       const generatedName = suffix ? `${suffix[1]}-${String(Number(suffix[2]) + 1).padStart(6, "0")}` : `${oldIndex}-000001`;
       const backingName = newIndex ?? generatedName;
@@ -9237,6 +11249,173 @@ export class ElasticsearchEngine {
       }
       return { dataStream: stream.name, backingIndices: stream.indices.length, maximumTimestamp, storeSizeBytes };
     });
+  }
+
+  getDataStreamLifecycleStats(): {
+    data_stream_count: number;
+    backing_indices_in_error: number;
+    data_streams: Array<{ name: string; backing_indices_in_total: number; backing_indices_in_error: number }>;
+  } {
+    const streams = this.getDataStreams().filter((stream) => this.#dataStreamLifecycleEnabled(stream));
+    const dataStreams = streams.map((stream) => {
+      const errors = stream.indices.filter((index) => this.#dataStreamLifecycleErrors.has(index)).length
+        + Number(this.#dataStreamLifecycleErrors.has(stream.name));
+      return {
+        name: stream.name,
+        backing_indices_in_total: stream.indices.length,
+        backing_indices_in_error: errors,
+      };
+    });
+    return {
+      data_stream_count: dataStreams.length,
+      backing_indices_in_error: dataStreams.reduce((sum, stream) => sum + stream.backing_indices_in_error, 0),
+      data_streams: dataStreams,
+    };
+  }
+
+  getDataStreamLifecycleError(indexName: string): string | undefined {
+    return this.#dataStreamLifecycleErrors.get(indexName);
+  }
+
+  async runDataStreamLifecycleIteration(): Promise<void> {
+    const now = Date.now();
+    const defaultRollover = this.getEffectiveClusterSetting("cluster.lifecycle.default.rollover");
+    const configuredRollover = parseDataStreamRolloverConditions(defaultRollover);
+    const minimumLifecycleEnabled = this.getEffectiveClusterSetting("data_streams.lifecycle.minimum.enabled") !== false;
+
+    for (const initialStream of this.getDataStreams()) {
+      const isConfiguredLifecycle = initialStream.lifecycle !== undefined;
+      const lifecycle = initialStream.lifecycle;
+      const enabled = lifecycle ? lifecycle.enabled !== false : minimumLifecycleEnabled;
+      if (!enabled) {
+        this.#dataStreamLifecycleErrors.delete(initialStream.name);
+        for (const index of initialStream.indices) this.#dataStreamLifecycleErrors.delete(index);
+        continue;
+      }
+
+      let currentIndexName = initialStream.indices.at(-1) ?? initialStream.name;
+      try {
+        const retention = isConfiguredLifecycle
+          ? effectiveDataStreamRetention(
+              lifecycle,
+              this.getEffectiveClusterSetting("data_streams.lifecycle.retention.default"),
+              this.getEffectiveClusterSetting("data_streams.lifecycle.retention.max"),
+              initialStream.name.startsWith("."),
+            )
+          : undefined;
+        const conditions = resolvedDataStreamRolloverConditions(
+          configuredRollover,
+          retention?.milliseconds,
+        );
+        const writeIndex = this.#indices.get(currentIndexName);
+        if (writeIndex && this.#dataStreamLifecycleOwnsIndex(writeIndex.metadata)) {
+          const result = rolloverConditions(writeIndex, conditions);
+          if (rolloverConditionsMet(result)) await this.rolloverDataStream(initialStream.name, undefined, false, conditions);
+        }
+
+        if (isConfiguredLifecycle && lifecycle?.enabled !== false && Array.isArray(lifecycle?.downsampling)) {
+          const rounds = lifecycle.downsampling.flatMap((rawRound) => {
+            if (!rawRound || typeof rawRound !== "object" || Array.isArray(rawRound)) return [];
+            const round = rawRound as Record<string, unknown>;
+            const after = ilmDurationMilliseconds(round.after);
+            const interval = typeof round.fixed_interval === "string"
+              ? ilmDurationMilliseconds(round.fixed_interval)
+              : undefined;
+            return after === undefined || interval === undefined ? [] : [{ round, after, interval }];
+          }).sort((left, right) => left.after - right.after || left.interval - right.interval);
+          let stream = this.#dataStreams.get(initialStream.name);
+          for (let position = 0; stream && position < stream.indices.length - 1; position += 1) {
+            let indexName = stream.indices[position]!;
+            let state = this.#indices.get(indexName);
+            if (!state || !this.#dataStreamLifecycleOwnsIndex(state.metadata)) continue;
+            const origination = getSetting(state.metadata.settings, "index.lifecycle.origination_date");
+            const originationDate = typeof origination === "number"
+              ? origination
+              : typeof origination === "string" && /^\d+$/.test(origination) ? Number(origination) : Number.NaN;
+            const nextIndex = this.#indices.get(stream.indices[position + 1]!);
+            const generationDate = Number.isFinite(originationDate)
+              ? originationDate
+              : nextIndex ? Date.parse(nextIndex.metadata.createdAt) : Number.NaN;
+            if (!Number.isFinite(generationDate)) continue;
+            const timeSeriesEndTime = timestampSettingMilliseconds(
+              getSetting(state.metadata.settings, "index.time_series.end_time"),
+            );
+            if (timeSeriesEndTime !== undefined && now <= timeSeriesEndTime) continue;
+
+            for (const { round, after, interval } of rounds) {
+              if (now - generationDate < after) continue;
+              state = this.#indices.get(indexName);
+              if (!state || state.metadata.downsample && interval <= state.metadata.downsample.interval_milliseconds) continue;
+              if (!settingEnabled(state.metadata.settings, "index.blocks.write")) {
+                await this.putSettings(indexName, { "index.blocks.write": true });
+              }
+              const sourceMetadata = this.#indices.get(indexName)?.metadata;
+              if (!sourceMetadata) continue;
+              const configuration: DownsampleConfiguration = {
+                fixed_interval: String(round.fixed_interval),
+                interval_milliseconds: interval,
+                sampling_method: sourceMetadata.downsample?.sampling_method
+                  ?? (lifecycle.downsampling_method === "last_value" ? "last_value" : "aggregate"),
+              };
+              currentIndexName = indexName;
+              const targetName = `downsample-${createHash("sha256").update(`${indexName}:${interval}:${randomUUID()}`).digest("hex").slice(0, 28)}`;
+              await this.downsampleDataStreamIndex(indexName, targetName, configuration);
+              stream = this.#dataStreams.get(initialStream.name);
+              indexName = stream?.indices[position] ?? targetName;
+            }
+          }
+        }
+
+        if (isConfiguredLifecycle && lifecycle?.enabled !== false && retention?.milliseconds !== undefined) {
+          const stream = this.#dataStreams.get(initialStream.name);
+          if (stream) {
+            for (let position = 0; position < stream.indices.length - 1; position += 1) {
+              const indexName = stream.indices[position]!;
+              const state = this.#indices.get(indexName);
+              if (!state || !this.#dataStreamLifecycleOwnsIndex(state.metadata)) continue;
+              const origination = getSetting(state.metadata.settings, "index.lifecycle.origination_date");
+              const originationDate = typeof origination === "number"
+                ? origination
+                : typeof origination === "string" && /^\d+$/.test(origination) ? Number(origination) : Number.NaN;
+              const nextIndex = this.#indices.get(stream.indices[position + 1]!);
+              const generationDate = Number.isFinite(originationDate)
+                ? originationDate
+                : nextIndex ? Date.parse(nextIndex.metadata.createdAt) : Number.NaN;
+              const timeSeriesEndTime = timestampSettingMilliseconds(
+                getSetting(state.metadata.settings, "index.time_series.end_time"),
+              );
+              if (Number.isFinite(generationDate) && now - generationDate > retention.milliseconds
+                && (timeSeriesEndTime === undefined || now > timeSeriesEndTime)) {
+                currentIndexName = indexName;
+                await this.modifyDataStreams([{ action: "delete_backing_index", dataStream: stream.name, index: indexName }]);
+                this.#dataStreamLifecycleErrors.delete(indexName);
+              }
+            }
+          }
+        }
+
+        const updatedStream = this.#dataStreams.get(initialStream.name);
+        this.#dataStreamLifecycleErrors.delete(initialStream.name);
+        for (const index of updatedStream?.indices ?? initialStream.indices) this.#dataStreamLifecycleErrors.delete(index);
+      } catch (error) {
+        this.#dataStreamLifecycleErrors.set(
+          currentIndexName,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
+  }
+
+  #dataStreamLifecycleEnabled(stream: DataStreamMetadata): boolean {
+    if (stream.replicated === true) return false;
+    if (stream.lifecycle !== undefined) return stream.lifecycle.enabled !== false;
+    return this.getEffectiveClusterSetting("data_streams.lifecycle.minimum.enabled") !== false;
+  }
+
+  #dataStreamLifecycleOwnsIndex(metadata: IndexMetadata): boolean {
+    const policy = getSetting(metadata.settings, "index.lifecycle.name");
+    const preferIlm = getSetting(metadata.settings, "index.lifecycle.prefer_ilm");
+    return policy === undefined || preferIlm === false || preferIlm === "false";
   }
 
   #dataStreamBackingIndexName(name: string, generation: number): string {
@@ -9396,6 +11575,7 @@ export class ElasticsearchEngine {
   ): Promise<WriteResult> {
     assertIndexName(indexName);
     assertSource(source);
+    validateWriteOptions(options);
     const documentId = id || randomUUID();
     return this.#mutex.runExclusive(async () => {
       const dataStreamTarget = this.#writeDataStreamName(indexName) !== undefined;
@@ -9572,6 +11752,12 @@ export class ElasticsearchEngine {
       if (options.routing !== undefined && !dataStream.allowCustomRouting) throw badRequest(`data stream [${dataStream.name}] does not allow custom routing`);
     }
     const writeShard = shardFor(state, documentId, options.routing);
+    const shard = state.shards[writeShard.id]!;
+    const previous = shard.documents.get(documentId);
+    assertWriteConditions(previous, options);
+    if (options.opType === "create" && previous) {
+      throw conflict("version_conflict_engine_exception", `document [${documentId}] already exists`);
+    }
     const inferred = inferMappings(state.metadata.mappings, documentSource);
     const normalizedVectors = normalizeDenseVectorMappings(inferred.mappings, documentSource);
     validateGeoPointMappings(normalizedVectors.mappings, documentSource);
@@ -9584,16 +11770,12 @@ export class ElasticsearchEngine {
       this.#applyEvent(mappingEvent);
       state = this.#indices.get(targetName)!;
     }
-    const shard = state.shards[writeShard.id]!;
-    const previous = shard.documents.get(documentId);
-    if (options.opType === "create" && previous) {
-      throw conflict("version_conflict_engine_exception", `document [${documentId}] already exists`);
-    }
+    const nextVersion = nextDocumentVersion(previous, options);
     const document: StoredDocument = {
       id: documentId,
       shardId: shard.id,
       source: documentSource,
-      version: internalCopy?.version ?? (previous?.version ?? 0) + 1,
+      version: internalCopy?.version ?? nextVersion,
       seqNo: shard.nextSeqNo,
       primaryTerm: previous?.primaryTerm ?? shard.primaryTerm,
       indexedAt: internalCopy?.indexedAt ?? new Date().toISOString(),
@@ -9634,6 +11816,40 @@ export class ElasticsearchEngine {
     if (!targetName || !state || !document) throw notFound("document_missing_exception", `document [${id}] not found`);
     return {
       _index: targetName,
+      _id: id,
+      _version: document.version,
+      result: "updated",
+      _seq_no: document.seqNo,
+      _primary_term: document.primaryTerm,
+      _source: sourceForHit(
+        document.source,
+        undefined,
+        state.metadata.mappings,
+        shouldExcludeVectorSource(state.metadata.settings),
+      ) ?? {},
+    };
+  }
+
+  async getShardDocument(indexName: string, shardId: number, id: string): Promise<DocumentResult | undefined> {
+    const state = this.#indices.get(indexName);
+    if (!state) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
+    this.#assertIndexReadable(state);
+    if (!Number.isSafeInteger(shardId) || shardId < 0 || shardId >= state.shards.length) {
+      throw badRequest(`invalid shard [${shardId}] for index [${indexName}]`);
+    }
+    const copyKey = shardCopyKey(state.metadata, shardId);
+    if (this.#localShardCopies !== undefined && !this.#localShardCopies.has(copyKey)) {
+      throw new ApiError(503, "shard_not_found_exception", `node does not hold an allocated copy of shard [${indexName}][${shardId}]`);
+    }
+    const shard = state.shards[shardId]!;
+    const localView = await this.#shardDataStore.readDocuments(state.metadata, shardId);
+    if (localView.nextSequenceNumber !== shard.nextSeqNo) {
+      throw new ApiError(503, "shard_not_ready_exception", `local shard copy [${indexName}][${shardId}] is at sequence number [${localView.nextSequenceNumber}] while the engine is at [${shard.nextSeqNo}]`);
+    }
+    const document = localView.documents.get(id);
+    if (!document) return undefined;
+    return {
+      _index: indexName,
       _id: id,
       _version: document.version,
       result: "updated",
@@ -9717,6 +11933,8 @@ export class ElasticsearchEngine {
           _index: metadata.name,
           _id: document.id,
           _source: clone(document.source),
+          _seq_no: document.seqNo,
+          _primary_term: document.primaryTerm,
           ...(document.routing === undefined ? {} : { _routing: document.routing }),
         });
       }
@@ -9724,7 +11942,8 @@ export class ElasticsearchEngine {
     return result;
   }
 
-  async deleteDocument(indexName: string, id: string, routing?: string): Promise<DeleteResult> {
+  async deleteDocument(indexName: string, id: string, routing?: string, options: WriteOptions = {}): Promise<DeleteResult> {
+    validateWriteOptions(options);
     return this.#mutex.runExclusive(() => retryStalePrimaryProposal(async () => {
       const targets = this.#readIndexNames(indexName);
       for (const target of targets) {
@@ -9739,6 +11958,7 @@ export class ElasticsearchEngine {
       const shard = state ? shardContainingDocument(state, id, routing) : undefined;
       const previous = shard?.documents.get(id);
       if (!targetName || !state || !previous) throw notFound("document_missing_exception", `document [${id}] not found`);
+      assertWriteConditions(previous, options);
       const seqNo = shard!.nextSeqNo;
       const event: StoreEvent = { type: "delete-document", index: targetName, id, seqNo, shardId: shard!.id };
       await this.#eventLog.append(event);
@@ -9747,7 +11967,7 @@ export class ElasticsearchEngine {
       return {
         _index: targetName,
         _id: id,
-        _version: previous.version + 1,
+        _version: nextDocumentVersion(previous, options),
         result: "deleted",
         _seq_no: seqNo,
         _primary_term: previous.primaryTerm,
@@ -9755,8 +11975,9 @@ export class ElasticsearchEngine {
     }));
   }
 
-  async updateDocument(indexName: string, id: string, partial: unknown, routing?: string): Promise<WriteResult> {
+  async updateDocument(indexName: string, id: string, partial: unknown, routing?: string, options: WriteOptions = {}): Promise<WriteResult> {
     assertSource(partial);
+    validateWriteOptions(options);
     return this.#mutex.runExclusive(() => retryStalePrimaryProposal(async () => {
       const targets = this.#readIndexNames(indexName);
       for (const target of targets) {
@@ -9773,7 +11994,89 @@ export class ElasticsearchEngine {
       if (!targetName || !state || !current) {
         throw notFound("document_missing_exception", `document [${id}] not found`);
       }
-      return this.#putDocumentUnlocked(targetName, id, mergeObjects(current.source, partial), routing === undefined ? {} : { routing });
+      return this.#putDocumentUnlocked(targetName, id, mergeObjects(current.source, partial), {
+        ...options,
+        ...(routing === undefined ? {} : { routing }),
+      });
+    }));
+  }
+
+  async updateDocumentWithScript(
+    indexName: string,
+    id: string,
+    script: string,
+    params: Record<string, unknown> = {},
+    routing?: string,
+    options: WriteOptions = {},
+    allowNoneOperation = true,
+  ): Promise<WriteResult | DeleteResult | {
+    _index: string;
+    _id: string;
+    _version: number;
+    result: "noop";
+    _seq_no: number;
+    _primary_term: number;
+  }> {
+    validateWriteOptions(options);
+    return this.#mutex.runExclusive(() => retryStalePrimaryProposal(async () => {
+      const targets = this.#readIndexNames(indexName);
+      for (const target of targets) {
+        const state = this.#indices.get(target);
+        if (state) this.#assertIndexWritable(state);
+      }
+      const targetName = targets.find((target) => {
+        const state = this.#indices.get(target);
+        return state ? shardContainingDocument(state, id, routing)?.documents.has(id) : false;
+      });
+      const state = targetName ? this.#indices.get(targetName) : undefined;
+      const shard = state ? shardContainingDocument(state, id, routing) : undefined;
+      const current = shard?.documents.get(id);
+      if (!targetName || !state || !shard || !current) {
+        throw notFound("document_missing_exception", `document [${id}] not found`);
+      }
+      assertWriteConditions(current, options);
+      const execution = executePainlessUpdateScript(script, {
+        document: clone(current.source),
+        params,
+        index: targetName,
+        id,
+        version: current.version,
+        ...(current.routing === undefined ? {} : { routing: current.routing }),
+      });
+      if (execution.op === "none" && !allowNoneOperation) {
+        throw badRequest("update-by-query scripts must use [noop] instead of [none]");
+      }
+      if (execution.op === "delete") {
+        const seqNo = shard.nextSeqNo;
+        const event: StoreEvent = { type: "delete-document", index: targetName, id, seqNo, shardId: shard.id };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+        await this.#persistShardEvent(event);
+        return {
+          _index: targetName,
+          _id: id,
+          _version: nextDocumentVersion(current, options),
+          result: "deleted",
+          _seq_no: seqNo,
+          _primary_term: current.primaryTerm,
+        };
+      }
+      if (execution.op === "noop" || execution.op === "none"
+        || JSON.stringify(execution.source) === JSON.stringify(current.source)) {
+        return {
+          _index: targetName,
+          _id: id,
+          _version: current.version,
+          result: "noop",
+          _seq_no: current.seqNo,
+          _primary_term: current.primaryTerm,
+        };
+      }
+      if (execution.op !== "index") throw badRequest(`update script operation [${execution.op}] is not supported`);
+      return this.#putDocumentUnlocked(targetName, id, execution.source, {
+        ...options,
+        ...(current.routing === undefined ? routing === undefined ? {} : { routing } : { routing: current.routing }),
+      });
     }));
   }
 
@@ -10169,7 +12472,10 @@ export class ElasticsearchEngine {
         pointInTime.expiresAt = now + searchContextKeepAliveMilliseconds(request.pit.keep_alive);
       }
       const resolveGeoShape = this.#createGeoShapeResolver();
-      const result = searchIndices(searchStatesForIndices(pointInTime.indices, pointInTime.routing, this.#loadedSynonymSetsByIndex), request, this.#storedScripts, resolveGeoShape);
+      const searchStates = searchStatesForIndices(pointInTime.indices, pointInTime.routing, this.#loadedSynonymSetsByIndex);
+      const result = searchIndices(searchStates, request, this.#storedScripts, resolveGeoShape);
+      this.#recordSearchFieldUsage(searchStates, request);
+      this.#recordSearchAggregationUsage(searchStates, request);
       result.pit_id = id;
       return result;
     }
@@ -10180,11 +12486,20 @@ export class ElasticsearchEngine {
     });
     for (const state of states) this.#assertIndexReadable(state);
     const resolveGeoShape = this.#createGeoShapeResolver();
-    if (request.scroll === undefined) return searchIndices(searchStatesForIndices(states, request.routing, this.#loadedSynonymSetsByIndex), request, this.#storedScripts, resolveGeoShape);
+    if (request.scroll === undefined) {
+      const searchStates = searchStatesForIndices(states, request.routing, this.#loadedSynonymSetsByIndex);
+      const result = searchIndices(searchStates, request, this.#storedScripts, resolveGeoShape);
+      this.#recordSearchFieldUsage(searchStates, request);
+      this.#recordSearchAggregationUsage(searchStates, request);
+      return result;
+    }
 
     const ttl = searchContextKeepAliveMilliseconds(request.scroll);
     const snapshot = states.map((state) => clone(state));
-    const result = searchIndices(searchStatesForIndices(snapshot, request.routing, this.#loadedSynonymSetsByIndex), request, this.#storedScripts, resolveGeoShape);
+    const searchStates = searchStatesForIndices(snapshot, request.routing, this.#loadedSynonymSetsByIndex);
+    const result = searchIndices(searchStates, request, this.#storedScripts, resolveGeoShape);
+    this.#recordSearchFieldUsage(searchStates, request);
+    this.#recordSearchAggregationUsage(searchStates, request);
     const fromValue = Number(request.from ?? 0);
     const sizeValue = Number(request.size ?? 10);
     const from = Number.isFinite(fromValue) ? Math.max(0, Math.floor(fromValue)) : 0;
@@ -10201,6 +12516,38 @@ export class ElasticsearchEngine {
       expiresAt: Date.now() + ttl,
     });
     result._scroll_id = id;
+    return result;
+  }
+
+  async searchShard(indexName: string, shardId: number, request: SearchRequest = {}): Promise<SearchResult> {
+    request = this.#prepareSearchRequest(request);
+    if (request.pit !== undefined || request.scroll !== undefined
+      || request.aggs !== undefined || request.aggregations !== undefined || request.suggest !== undefined
+      || request.knn !== undefined || request.retriever !== undefined || request.runtime_mappings !== undefined) {
+      throw badRequest("shard search does not support point in time, scroll, aggregations, suggestions, vector search, retrievers, or runtime mappings");
+    }
+    const state = this.#indices.get(indexName);
+    if (!state) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
+    this.#assertIndexReadable(state);
+    if (!Number.isSafeInteger(shardId) || shardId < 0 || shardId >= state.shards.length) {
+      throw badRequest(`invalid shard [${shardId}] for index [${indexName}]`);
+    }
+    const baseSearchState = searchStatesForIndex(state, request.routing, this.#loadedSynonymSetsByIndex)
+      .find((searchState) => searchState.shardId === shardId);
+    if (!baseSearchState) throw badRequest(`routing does not select shard [${shardId}] for index [${indexName}]`);
+    const copyKey = shardCopyKey(state.metadata, shardId);
+    if (this.#localShardCopies !== undefined && !this.#localShardCopies.has(copyKey)) {
+      throw new ApiError(503, "shard_not_found_exception", `node does not hold an allocated copy of shard [${indexName}][${shardId}]`);
+    }
+    const shard = state.shards[shardId]!;
+    const localView = await this.#shardDataStore.readDocuments(state.metadata, shardId);
+    if (localView.nextSequenceNumber !== shard.nextSeqNo) {
+      throw new ApiError(503, "shard_not_ready_exception", `local shard copy [${indexName}][${shardId}] is at sequence number [${localView.nextSequenceNumber}] while the engine is at [${shard.nextSeqNo}]`);
+    }
+    const searchStates: SearchIndexState[] = [{ ...baseSearchState, documents: localView.documents }];
+    const result = searchIndices(searchStates, request, this.#storedScripts, this.#createGeoShapeResolver());
+    this.#recordSearchFieldUsage(searchStates, request);
+    this.#recordSearchAggregationUsage(searchStates, request);
     return result;
   }
 
@@ -10235,11 +12582,15 @@ export class ElasticsearchEngine {
       this.#assertIndexReadable(this.#indices.get(snapshot.metadata.name) ?? snapshot);
     }
     context.expiresAt = now + searchContextKeepAliveMilliseconds(keepAlive);
-    const result = searchIndices(searchStatesForIndices(context.indices, context.request.routing, this.#loadedSynonymSetsByIndex), {
+    const request: SearchRequest = {
       ...context.request,
       from: context.position,
       size: context.pageSize,
-    }, this.#storedScripts, this.#createGeoShapeResolver());
+    };
+    const searchStates = searchStatesForIndices(context.indices, context.request.routing, this.#loadedSynonymSetsByIndex);
+    const result = searchIndices(searchStates, request, this.#storedScripts, this.#createGeoShapeResolver());
+    this.#recordSearchFieldUsage(searchStates, request);
+    this.#recordSearchAggregationUsage(searchStates, request);
     context.position += result.hits.hits.length;
     result._scroll_id = id;
     return result;
@@ -10852,5 +13203,7 @@ export class ElasticsearchEngine {
 
   async close(): Promise<void> {
     await this.#mutex.runExclusive(async () => undefined);
+    await this.#geoIpDownloader.close();
+    await this.#geoIpDatabases.close();
   }
 }

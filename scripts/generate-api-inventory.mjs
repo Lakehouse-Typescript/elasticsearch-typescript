@@ -12,17 +12,46 @@ const specification = JSON.parse(await readFile(resolve(inputPath), "utf8"));
 const methods = ["get", "put", "post", "delete", "patch", "head"];
 
 function coreRoute(method, path) {
+  if (path === "/_dangling" && method === "GET") return true;
+  if (path === "/_dangling/{index_uuid}" && ["POST", "DELETE"].includes(method)) return true;
+  if (path === "/_ccr/stats" && method === "GET") return true;
+  if (path === "/{index}/_ccr/follow" && method === "PUT") return true;
+  if (path === "/{index}/_ccr/forget_follower" && method === "POST") return true;
+  if (path === "/{index}/_ccr/info" && method === "GET") return true;
+  if (path === "/{index}/_ccr/pause_follow" && method === "POST") return true;
+  if (path === "/{index}/_ccr/resume_follow" && method === "POST") return true;
+  if (path === "/{index}/_ccr/stats" && method === "GET") return true;
+  if (path === "/{index}/_ccr/unfollow" && method === "POST") return true;
+  if (path === "/_ccr/auto_follow" && method === "GET") return true;
+  if (path === "/_ccr/auto_follow/{name}" && ["GET", "PUT", "DELETE"].includes(method)) return true;
+  if (["/_ccr/auto_follow/{name}/pause", "/_ccr/auto_follow/{name}/resume"].includes(path) && method === "POST") return true;
+  if (path === "/_inference/_region_policy" && ["GET", "PUT", "DELETE"].includes(method)) return true;
   if (path === "/_inference" && method === "GET") return true;
   if (path === "/_inference/{inference_id}" && ["GET", "POST", "PUT", "DELETE"].includes(method)) return true;
   if (path === "/_inference/{inference_id}/_update" && method === "PUT") return true;
   if (path === "/_inference/{task_type}/_all" && method === "GET") return true;
   if (path === "/_inference/{task_type}/{custom_inference_id}" && method === "PUT") return true;
+  if (path === "/_inference/{task_type}/{mistral_inference_id}" && method === "PUT") return true;
+  if (path === "/_inference/{task_type}/{llama_inference_id}" && method === "PUT") return true;
+  if (path === "/_inference/{task_type}/{jinaai_inference_id}" && method === "PUT") return true;
+  if (path === "/_inference/{task_type}/{voyageai_inference_id}" && method === "PUT") return true;
   if (path === "/_inference/{task_type}/{openai_inference_id}" && method === "PUT") return true;
+  if (path === "/_inference/{task_type}/{cohere_inference_id}" && method === "PUT") return true;
+  if (path === "/_inference/{task_type}/{anthropic_inference_id}" && method === "PUT") return true;
+  if (path === "/_inference/{task_type}/{amazonbedrock_inference_id}" && method === "PUT") return true;
+  if (path === "/_inference/{task_type}/{azureopenai_inference_id}" && method === "PUT") return true;
+  if (path === "/_inference/{task_type}/{deepseek_inference_id}" && method === "PUT") return true;
+  if (path === "/_inference/{task_type}/{huggingface_inference_id}" && method === "PUT") return true;
+  if (path === "/_inference/{task_type}/{googleaistudio_inference_id}" && method === "PUT") return true;
+  if (["/_inference/{task_type}/{fireworksai_inference_id}", "/_inference/{task_type}/{groq_inference_id}",
+    "/_inference/{task_type}/{nvidia_inference_id}"].includes(path) && method === "PUT") return true;
+  if (path === "/_inference/chat_completion/{inference_id}" && method === "POST") return true;
   if (path === "/_inference/{task_type}/{inference_id}" && ["GET", "POST", "PUT", "DELETE"].includes(method)) return true;
   if (path === "/_inference/{task_type}/{inference_id}/_update" && method === "PUT") return true;
-  if (["completion", "rerank", "sparse_embedding", "text_embedding"].some((taskType) =>
+  if (["completion", "embedding", "rerank", "sparse_embedding", "text_embedding"].some((taskType) =>
     path === `/_inference/${taskType}/{inference_id}`) && method === "POST") return true;
   if (path === "/_inference/chat_completion/{inference_id}/_stream" && method === "POST") return true;
+  if (path === "/_inference/completion/{inference_id}/_stream" && method === "POST") return true;
   if (path === "/_connector" && ["GET", "POST", "PUT"].includes(method)) return true;
   if (path === "/_connector/_sync_job" && ["GET", "POST"].includes(method)) return true;
   if (path === "/_connector/_sync_job/{connector_sync_job_id}" && ["GET", "DELETE"].includes(method)) return true;
@@ -42,6 +71,8 @@ function coreRoute(method, path) {
   if (path === "/_reindex" && ["GET", "POST"].includes(method)) return true;
   if (path === "/_reindex/{task_id}" && method === "GET") return true;
   if (path === "/_reindex/{task_id}/_cancel" && method === "POST") return true;
+  if (path === "/_reindex/{task_id}/_rethrottle" && method === "POST") return true;
+  if (["/_delete_by_query/{task_id}/_rethrottle", "/_update_by_query/{task_id}/_rethrottle"].includes(path) && method === "POST") return true;
   if (path === "/_query_rules" && method === "GET") return true;
   if (path === "/_query_rules/{ruleset_id}" && ["GET", "PUT", "DELETE"].includes(method)) return true;
   if (path === "/_query_rules/{ruleset_id}/_rule/{rule_id}" && ["GET", "PUT", "DELETE"].includes(method)) return true;
@@ -164,6 +195,7 @@ function coreRoute(method, path) {
   if (path === "/_snapshot/{repository}/{snapshot}/_mount" && method === "POST") return true;
   if (path === "/{index}/_searchable_snapshots/cache/clear" && method === "POST") return true;
   if (path === "/{index}/_searchable_snapshots/stats" && method === "GET") return true;
+  if (path === "/{index}/_field_usage_stats" && method === "GET") return true;
   if (path === "/_cluster/reroute" && method === "POST") return true;
   if (path === "/_cluster/voting_config_exclusions" && ["POST", "DELETE"].includes(method)) return true;
   if (["/_cluster/stats", "/_cluster/stats/nodes/{node_id}"].includes(path) && method === "GET") return true;
@@ -187,6 +219,11 @@ function coreRoute(method, path) {
   if (["/_cat/count", "/_cat/count/{index}"].includes(path) && ["GET", "POST"].includes(method)) return true;
   if (path === "/_nodes" && method === "GET") return true;
   if (path === "/_nodes/{node_id}" && method === "GET") return true;
+  if (["/_nodes/hot_threads", "/_nodes/{node_id}/hot_threads"].includes(path) && method === "GET") return true;
+  if (path === "/_nodes/{node_id}/_repositories_metering" && method === "GET") return true;
+  if (path === "/_nodes/{node_id}/_repositories_metering/{max_archive_version}" && method === "DELETE") return true;
+  if (["/_nodes/reload_secure_settings", "/_nodes/{node_id}/reload_secure_settings"].includes(path) && method === "POST") return true;
+  if (["/_nodes/usage", "/_nodes/usage/{metric}", "/_nodes/{node_id}/usage", "/_nodes/{node_id}/usage/{metric}"].includes(path) && method === "GET") return true;
   if (["/_nodes/{metric}", "/_nodes/{node_id}/{metric}"].includes(path) && method === "GET") return true;
   if (["/_nodes/stats", "/_nodes/{node_id}/stats", "/_nodes/stats/{metric}", "/_nodes/{node_id}/stats/{metric}",
     "/_nodes/stats/{metric}/{index_metric}", "/_nodes/{node_id}/stats/{metric}/{index_metric}"].includes(path) && method === "GET") return true;
@@ -206,6 +243,7 @@ function coreRoute(method, path) {
   if (path === "/_synonyms/{set_id}/{rule_id}" && ["GET", "PUT", "DELETE"].includes(method)) return true;
   if (["/_search_shards", "/{index}/_search_shards"].includes(path) && ["GET", "POST"].includes(method)) return true;
   if (path === "/{index}/_knn_eval" && ["GET", "POST"].includes(method)) return true;
+  if (path === "/{index}/_mvt/{field}/{zoom}/{x}/{y}" && ["GET", "POST"].includes(method)) return true;
   if (path === "/_script_context" && method === "GET") return true;
   if (path === "/_script_language" && method === "GET") return true;
   if (path === "/_scripts/painless/_execute" && ["GET", "POST"].includes(method)) return true;
@@ -254,12 +292,17 @@ function coreRoute(method, path) {
   if (path === "/_resolve/index/{name}" && ["GET", "POST"].includes(method)) return true;
   if (["/_resolve/cluster", "/_resolve/cluster/{name}"].includes(path) && method === "GET") return true;
   if (["/_data_stream", "/_data_stream/{name}"].includes(path) && ["GET", "PUT", "DELETE"].includes(method)) return true;
+  if (path === "/_data_stream/_promote/{name}" && method === "POST") return true;
+  if (path === "/_data_stream/_migrate/{name}" && method === "POST") return true;
   if (path === "/_data_stream/_modify" && method === "POST") return true;
   if (["/_data_stream/_stats", "/_data_stream/{name}/_stats"].includes(path) && method === "GET") return true;
   if (path === "/_data_stream/{name}/_mappings" && ["GET", "PUT"].includes(method)) return true;
   if (path === "/_data_stream/{name}/_settings" && ["GET", "PUT"].includes(method)) return true;
   if (path === "/_data_stream/{name}/_options" && ["GET", "PUT", "DELETE"].includes(method)) return true;
   if (path === "/_data_stream/{name}/_lifecycle" && ["GET", "PUT", "DELETE"].includes(method)) return true;
+  if (path === "/_lifecycle/stats" && method === "GET") return true;
+  if (path === "/{index}/_downsample/{target_index}" && method === "POST") return true;
+  if (path === "/{index}/_lifecycle/explain" && method === "GET") return true;
   if (["/{alias}/_rollover", "/{alias}/_rollover/{new_index}"].includes(path) && method === "POST") return true;
   if (["/_index_template", "/_index_template/{name}"].includes(path) && ["GET", "PUT", "POST", "DELETE", "HEAD"].includes(method)) return true;
   if (["/_index_template/_simulate", "/_index_template/_simulate/{name}", "/_index_template/_simulate_index/{name}"].includes(path) && method === "POST") return true;
@@ -332,6 +375,11 @@ function coreRoute(method, path) {
   if (["/_ingest/pipeline", "/_ingest/pipeline/{id}"].includes(path) && ["GET", "PUT", "DELETE"].includes(method)) return true;
   if (["/_ingest/pipeline/_simulate", "/_ingest/pipeline/{id}/_simulate"].includes(path) && ["GET", "POST"].includes(method)) return true;
   if (["/_ingest/_simulate", "/_ingest/{index}/_simulate"].includes(path) && ["GET", "POST"].includes(method)) return true;
+  if (path === "/_ingest/geoip/database" && method === "GET") return true;
+  if (path === "/_ingest/geoip/database/{id}" && ["GET", "PUT", "DELETE"].includes(method)) return true;
+  if (path === "/_ingest/geoip/stats" && method === "GET") return true;
+  if (path === "/_ingest/ip_location/database" && method === "GET") return true;
+  if (path === "/_ingest/ip_location/database/{id}" && ["GET", "PUT", "DELETE"].includes(method)) return true;
   if (path === "/_ingest/processor/grok" && method === "GET") return true;
   if (path === "/_text_structure/find_field_structure" && method === "GET") return true;
   if (path === "/_text_structure/find_message_structure" && ["GET", "POST"].includes(method)) return true;

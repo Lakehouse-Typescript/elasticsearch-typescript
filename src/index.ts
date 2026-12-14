@@ -11,6 +11,8 @@ export type {
   RestoreSnapshotOptions,
 } from "./core/engine.js";
 export { ApiError } from "./core/errors.js";
+export { readSecureSettingsKeystore, writeTypeScriptSecureSettingsKeystore } from "./core/secure-settings.js";
+export type { SecureSettingsKeystore } from "./core/secure-settings.js";
 export { createElasticsearchServer, listenElasticsearchServer } from "./http/server.js";
 export type { ElasticsearchHttpServer, ElasticsearchServerOptions } from "./http/server.js";
 export type {
