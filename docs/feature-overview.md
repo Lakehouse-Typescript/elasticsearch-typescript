@@ -38,6 +38,8 @@ The current foundation provides durable index and document operations, primary-s
 
 Each distributed shard query reads documents from the assigned node's durable shard store and verifies its sequence against the current shard state before executing.
 
+GET/HEAD requests for a document, `/_source`, and `/_mget` resolve indices, single-index aliases, and data streams in their existing order, then read from assigned durable shard copies. Reads try the primary first and retry an available replica when a node cannot answer. Multi-get keeps the requested document order and returns a per-document error when no copy can answer.
+
 Peer recovery snapshots read from the assigned source store after validating its sequence, then install the recovered shard into the target's durable store.
 
 Rollup jobs store durable date and terms summaries on the elected coordinator, with metric values, job controls and statistics, source and destination capability discovery, and aggregation searches over rollup and live indices.

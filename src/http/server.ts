@@ -6324,6 +6324,7 @@ async function handleMultiGet(
   request: IncomingMessage,
   response: ServerResponse,
   defaultIndex: string | undefined,
+  url: URL,
 ): Promise<void> {
   const body = asObject(await readJson(request, context.maxRequestBytes)) ?? {};
   const requested: Array<Record<string, unknown>> = Array.isArray(body.docs)
@@ -6331,26 +6332,44 @@ async function handleMultiGet(
     : Array.isArray(body.ids)
       ? body.ids.map((id) => ({ _id: id }))
       : [];
-  const docs = requested.map((item) => {
-    const index = String(item._index ?? defaultIndex ?? "");
-    const id = String(item._id ?? "");
-    if (!index || !id) return { _index: index, _id: id, found: false, error: { type: "illegal_argument_exception", reason: "_index and _id are required" } };
-    try {
-      const result = context.engine.getDocument(index, id, item.routing === undefined ? undefined : String(item.routing));
-      return {
-        _index: result._index,
-        _id: result._id,
-        _version: result._version,
-        _seq_no: result._seq_no,
-        _primary_term: result._primary_term,
-        found: true,
-        _source: redactWatcherHistoryDocument(result._index, result._source),
-      };
-    } catch (error) {
-      if (!(error instanceof ApiError) || error.statusCode !== 404) throw error;
-      return { _index: index, _id: id, found: false };
+  const defaultRouting = url.searchParams.get("routing") ?? undefined;
+  const docs: unknown[] = new Array(requested.length);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (true) {
+      const position = next++;
+      if (position >= requested.length) return;
+      const item = requested[position]!;
+      const index = String(item._index ?? defaultIndex ?? "");
+      const id = String(item._id ?? "");
+      if (!index || !id) {
+        docs[position] = { _index: index, _id: id, found: false, error: { type: "illegal_argument_exception", reason: "_index and _id are required" } };
+        continue;
+      }
+      try {
+        const routing = item.routing === undefined ? defaultRouting : String(item.routing);
+        const result = await getDocumentFromAssignedShardCopies(context, index, id, routing, true);
+        docs[position] = {
+          _index: result._index,
+          _id: result._id,
+          _version: result._version,
+          _seq_no: result._seq_no,
+          _primary_term: result._primary_term,
+          found: true,
+          _source: redactWatcherHistoryDocument(result._index, result._source),
+        };
+      } catch (error) {
+        if (error instanceof ApiError && error.statusCode === 404) docs[position] = { _index: index, _id: id, found: false };
+        else if (error instanceof ApiError) docs[position] = { _index: index, _id: id, error: error.toResponse().error };
+        else throw error;
+      }
     }
-  });
+  };
+  if (requested.length > 0) {
+    await reconcileClusterShardAllocations(context);
+    await reconcileLocalShardCopiesForRequest(context);
+    await Promise.all(Array.from({ length: Math.min(16, requested.length) }, () => worker()));
+  }
   sendJson(response, 200, { docs });
 }
 
@@ -12750,9 +12769,12 @@ async function getDocumentFromAssignedShardCopies(
   indexName: string,
   id: string,
   routing?: string,
+  shardCopiesReady = false,
 ): Promise<DocumentResult> {
-  await reconcileClusterShardAllocations(context);
-  await reconcileLocalShardCopiesForRequest(context);
+  if (!shardCopiesReady) {
+    await reconcileClusterShardAllocations(context);
+    await reconcileLocalShardCopiesForRequest(context);
+  }
   const targets = context.engine.documentReadShards(indexName, id, routing);
   const indices = [...new Map(targets.map(({ index }) => [index, context.engine.getIndex(index)])).values()];
   const allocationPlan = shardAllocationPlan(context.engine, context.cluster, indices);
@@ -15311,7 +15333,7 @@ async function dispatch(
   }
 
   if ((first === "_mget" || second === "_mget") && (method === "GET" || method === "POST")) {
-    await handleMultiGet(context, request, response, first === "_mget" ? undefined : first);
+    await handleMultiGet(context, request, response, first === "_mget" ? undefined : first, url);
     return;
   }
   if (((first === "_search_shards" && parts.length === 1)
@@ -16349,6 +16371,16 @@ async function dispatch(
       : asObject(await readJson(request, context.maxRequestBytes)) ?? {};
     const indexPattern = first === "_count" ? undefined : first;
     const routing = url.searchParams.get("routing") ?? undefined;
+    const result = await searchWithShardFanOut(context, indexPattern, {
+      query: body.query ?? { match_all: {} },
+      size: 0,
+      track_total_hits: true,
+      ...(routing === undefined ? {} : { routing }),
+    });
+    if (result) {
+      sendJson(response, 200, { count: result.hits.total.value, _shards: result._shards });
+      return;
+    }
     const count = context.engine.count(indexPattern, body.query ?? { match_all: {} }, routing);
     const shardCount = context.engine.shardCount(indexPattern);
     sendJson(response, 200, { count, _shards: { total: shardCount, successful: shardCount, skipped: 0, failed: 0 } });
