@@ -7,20 +7,22 @@ The implementation is organized around the Elasticsearch 9.6 API contract and gr
 - TypeScript HTTP server with index, document, bulk, multi-get, search, multi-search, and count routes
 - Hash-linked durable event log with a persisted commit watermark and committed-event replay during startup
 - Fsynced per-index, per-shard translogs with sequence validation, startup replay, and migration from committed document events
-- Allocation-aware local shard stores with snapshot re-seeding when copies arrive and cleanup when copies move
+- Allocation-aware shard stores with bounded network snapshot transfer, source snapshots read from assigned durable copies, committed event-log hash validation, shard-operation catch-up, durable copy installation, and cleanup when copies move
 - Cluster-wide flush coordination across data nodes holding allocated shard copies
 - Filesystem snapshot repositories with durable checksummed snapshots, status, clone, delete, and index/data-stream restore
 - Searchable snapshot APIs to mount repository data as read-only indices, report index and shared-cache statistics, and clear shared-cache state
 - Primary-shard document stores with Elasticsearch Murmur3 routing, routing-shard scaling, and per-shard sequence numbers
-- Shard-aware search reduction, routed document reads and writes, and search-shard discovery
-- TCP cluster membership with persisted node identities, seed discovery, heartbeat liveness, and live `_nodes`, CAT node/allocation/task/thread-pool/circuit-breaker reports, cluster health/state, subsystem info, shard listings, and search-shard reporting
-- Majority-vote coordinator elections requiring candidates to match voters' hash-linked log positions and hashes, persisted voting membership and exclusions, term and commit watermarks, exclusion-aware voter admission, majority-fsynced event preparation, committed-event replay, catch-up for reconnecting nodes, metric-filtered cluster-state snapshots, and durable cluster settings with read-only blocks
-- Durable shard allocation assignments with manual move, cancel, replica allocation, empty-primary and stale-primary reroute commands, dry-run state, same-shard placement checks, coordinator-driven primary promotion, and replica recovery when eligible data nodes change
+- Shard-aware search reduction, routed document reads and writes, search-shard discovery, and coordinator fan-out for standard search requests with durable local shard reads, sequence checks, primary-first execution, replica fallback, merged hits and totals, and partial-failure reporting
+- TCP cluster membership with persisted node identities, seed discovery, heartbeat liveness, live `_nodes`, per-node REST-action, aggregation, and snapshot repository metering reports, CAT node/allocation/task/thread-pool/circuit-breaker reports, per-node hot-thread CPU and sampled JavaScript heap-allocation profiling through Node's V8 Inspector, cluster health/state, subsystem info, shard listings, and search-shard reporting
+- Secure settings reload for selected nodes and TLS-protected cluster-wide reloads, with readers for Elasticsearch keystores and encrypted TypeScript keystores
+- Dangling index discovery, import, and delete across live nodes, preserving shard data for deliberate recovery
+- Majority-vote coordinator elections requiring candidates to match voters' hash-linked log positions and hashes, persisted last-accepted and last-committed voting configurations, dual-majority elections and event preparation while a configuration transition is pending, exclusion-aware voter admission, term and commit watermarks, committed-event replay, catch-up for reconnecting nodes, metric-filtered cluster-state snapshots, and durable cluster settings with read-only blocks
+- Durable shard allocation assignments with manual move, cancel, replica allocation, empty-primary and stale-primary reroute commands, dry-run state, same-shard placement checks, coordinator-driven primary promotion, and network recovery when eligible data nodes change
 - Document writes require the voting majority plus preparation on the primary and every currently allocated shard-copy node; writes fail when the primary shard is unassigned
-- Single-document, bulk item, query-driven update/delete, and reindex writes route to assigned primaries, which propose their events for coordinator commit; asynchronous reindex tasks expose progress and cancellation
+- Single-document, bulk item, query-driven update/delete, and reindex writes route to assigned primaries, which propose their events for coordinator commit; asynchronous reindex and by-query tasks expose progress, cancellation, initial throttling, live rethrottling, and durable result documents in the hidden `.tasks` index. By-query requests accept search-style `q` expressions, update ingest pipelines, refresh flags, manual slices, and parallel automatic slices with parent-child task progress and controls
 - Inverted postings for terms and exact values, with BM25 text scoring
 - Dynamic field mapping, mapping updates, settings, aliases, legacy templates, and composable/component templates
-- Data stream creation, metadata, statistics, rollover, timestamp validation, searchable and writable aliases, and atomic backing-index add/remove/delete operations
+- Data stream creation, alias migration, metadata, statistics, CCR data stream following and promotion, rollover, timestamp validation, template-inherited lifecycle configuration, minimum lifecycle rollover, effective retention, scheduled downsampling and cleanup, TSDS downsampling with aggregate and last-value sampling, searchable and writable aliases, and atomic backing-index add/remove/delete operations
 - Prometheus remote-write 1.0 protobuf ingestion with Snappy support, routed metrics and exemplar data streams, label-name encoding, metric type mappings, label and series metadata APIs, and PromQL instant and range queries with common functions and aggregations
 - Ingest pipeline CRUD and simulation, including index-level default/final pipeline runs with request-local substitutions, mapping validation, Grok parsing with built-in and custom patterns, Painless script processors and conditions, and common field processors applied to document, bulk, and reindex writes
 - Durable centralized Logstash pipeline configurations with list, read, create, update, and delete APIs
@@ -30,15 +32,16 @@ The implementation is organized around the Elasticsearch 9.6 API contract and gr
 - Dense-vector mappings with array and base64 input, per-shard TypeScript HNSW graphs for indexed float, byte, and bit vectors, filtered kNN with `k` and `num_candidates`, exact scoring for retained candidates, hybrid text/vector ranking, and requested vector fields
 - kNN evaluation with sampled baselines, recall and vector-operation reporting, and completed task result retrieval
 - Machine learning defaults and node memory reporting, durable cluster-wide upgrade mode, snapshotable anomaly-job and datafeed configuration, online anomaly scoring with per-series baselines, normalized log categorization and category result APIs, mean-and-variance time-series forecasts, continuously scheduled raw and aggregated datafeeds, composite aggregation paging, datafeed previews, persisted bucket and record results with influencer and overall-bucket views, durable model snapshots with revert and upgrade controls, retention-aware result and snapshot cleanup, forecast expiry cleanup, pure-TypeScript data frame classification, regression and outlier analysis, data frame analytics job lifecycle, previews, evaluation and statistics, datafeed search statistics, model-memory estimates, job flush/reset controls, durable ML filters and calendar events, trained model definitions with chunked upload and aliases, tree-ensemble regression and classification inference with feature encoders, and deployment lifecycle and statistics
-- Inference endpoint registry with durable, secret-redacted custom HTTP endpoints, AES-GCM encrypted service settings, templated requests, JSONPath response mapping for text and sparse embeddings, reranking and completion, native OpenAI embedding and completion mappings, and secured endpoint lifecycle and inference routes
+- Inference endpoint registry with durable, secret-redacted custom HTTP endpoints, AES-GCM encrypted service settings, templated requests, JSONPath response mapping for text and sparse embeddings, reranking and completion, native OpenAI text and dense embeddings with completion, Hugging Face dense and sparse embeddings, reranking, completion and chat completion with streaming, Google AI Studio dense embeddings and completion with streaming, Anthropic completion and chat completion with tool translation and streaming, Amazon Bedrock completion and chat completion across six providers with AWS Signature Version 4, Titan and Cohere embeddings, tool translation, rate limiting, and Converse streaming, Azure OpenAI deployment-based embeddings and completion with streamed chat completion, API key, Entra bearer, or OAuth client credentials, Mistral and Llama text embeddings with completion, JinaAI text and multimodal embeddings with typed vectors and reranking, VoyageAI text embeddings with typed vectors and reranking, Cohere v2 embedding, reranking, completion and streaming mappings, provider task settings, and secured endpoint lifecycle and inference routes
 - Text structure analysis for indexed fields, message lists, and delimited, NDJSON, XML, and semi-structured text
 - `geo_point` mappings with common coordinate formats, distance, bounding-box, and polygon queries, including query coercion and unmapped-field handling
 - GeoJSON and WKT `geo_shape` mappings for geometry collections and multi-shapes, with inline and indexed-shape `intersects`, `contains`, `within`, and `disjoint` queries on `geo_point` and `geo_shape` fields
+- Binary Mapbox vector tile search with PBF encoding, geotile and geohex aggregation layers, buffered geometry clipping, label points, and search metadata
 - Expiring point-in-time snapshots with open, search, TTL extension, and close operations
 - Scroll search contexts with stable snapshots, page retrieval, and cleanup
 - Asynchronous search with configurable initial waits, retained results, status, and expiry
 - Durable Mustache search templates with rendering and search execution
-- Painless source validation, common expression and statement execution, script context and language discovery, all script execute API contexts, Query DSL script filters and scores, `terms_set` thresholds, ingest script processors and conditions, and search `runtime_mappings` integrated with query, sort, fields, highlighting, and aggregations
+- Painless source validation, common expression and statement execution, script context and language discovery, update scripts that mutate `ctx._source` and select index, delete, or no-op operations across document and query-driven updates, Query DSL script filters and scores, `terms_set` thresholds, ingest script processors and conditions, and search `runtime_mappings` integrated with query, sort, fields, highlighting, and aggregations
 - Search Applications with durable configuration, managed index aliases, JSON Schema template-parameter validation, query rendering, and search execution
 - SQL REST query execution and translation for SELECT projections, predicates, sorting, paging, grouping, and common aggregates
 - ES|QL query routes for local `FROM` and `ROW` pipelines, with filtering, projection, field calculations, sorting, limits, multi-value expansion, grouped aggregates, lookup joins against lookup-mode indices, executed `ENRICH` policies, and `DISSECT`/`GROK` log parsing
@@ -56,7 +59,7 @@ The implementation is organized around the Elasticsearch 9.6 API contract and gr
 - Ranking evaluation for precision, recall, mean reciprocal rank, discounted cumulative gain, and expected reciprocal rank, including template-backed query sets
 - Open and closed index states with enforced read, write, read-only, and metadata blocks; cluster health and statistics; CAT listings for indices, shards, nodes, allocations, active tasks, aliases, counts, templates, repositories, and snapshots; plus node statistics, recovery, and shard-store operations
 - Clone, shrink, and split index APIs copy documents to the target shard layout while preserving mappings and validating the source block and shard-count requirements
-- Field capability, text analysis, index and local-cluster resolution, per-field disk usage estimates, flush, and index cache endpoints
+- Field capability, text analysis, index and local-cluster resolution, per-field disk usage estimates, per-shard field usage statistics, flush, and index cache endpoints
 - Native user and role storage with scrypt password hashes, first-run `elastic` superuser bootstrap, Basic authentication, API-key authentication and rotation, and cluster/index privilege checks
 - Built-in and user-managed service accounts with durable tokens, credential listing, cache controls, bearer authentication, and API-key grants
 - Cross-cluster API keys with search and replication access scopes, durable credentials, certificate identities, and owner-authorized updates
@@ -78,6 +81,10 @@ The implementation is organized around the Elasticsearch 9.6 API contract and gr
 - Graph Explore with query-seeded terms, analyzer-aware multifields, recursive co-occurrence hops, sample diversity, and significance weighting
 - Feature discovery and reset routes with snapshot state for security, completed async searches, transforms, and watches
 - Durable query rulesets with criteria evaluation, pinned and excluded documents, rule testing, and search integration
+- Durable CCR auto-follow pattern configuration with validation, defaults, pause/resume lifecycle, snapshot persistence, and cluster replication
+- CCR follower creation, Lucene commit bootstrap, shard operation polling, durable checkpoints, follower information and stats, data stream followers and promotion, pause/resume/unfollow, and retention lease acquisition, renewal, and removal with per-shard state
+- Elasticsearch 9.6 native transport framing with TCP and transport handshakes, node discovery, cluster-state reads with selected index metadata, and cluster membership traffic
+- GeoIP and IP location processors with local MMDB lookup, checksum-verified Elastic, MaxMind, and IPinfo downloads, secure provider credentials, scheduled refresh and expiry, durable configuration APIs, and node/cache/downloader statistics
 
 ## Core server
 
@@ -100,9 +107,8 @@ The implementation is organized around the Elasticsearch 9.6 API contract and gr
 ## Cluster capabilities
 
 - Elasticsearch 9.x transport framing and handshakes, reconnecting TCP/TLS remote sockets, compressed sniff responses, multiplexed remote action requests, eligible remote-node connection pools, proxy sockets, and live connection information
-- Consensus-committed cluster-state updates and joint voting-configuration changes
-- Primary-owned writes with shard-level network replication, recovery, failover, and rebalancing
-- Shard recovery, primary failover, and rebalancing
+- Primary-owned writes with shard-level network replication, primary failover, and rebalancing
+- Primary failover and shard rebalancing
 - Cross-cluster operations and repository backends beyond the filesystem
 
 ## Operations and extensions

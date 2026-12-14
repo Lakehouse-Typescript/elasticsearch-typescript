@@ -1,6 +1,6 @@
 # Elasticsearch 9.6 API inventory
 
-This inventory is generated from the Elasticsearch API Specification. It contains 877 operations across 45 API groups; 785 operation paths currently have core HTTP routes. The route-status field tracks each API path as implementation grows, while request semantics and response compatibility expand with each feature area.
+This inventory is generated from the Elasticsearch API Specification. It contains 877 operations across 45 API groups; 848 operation paths currently have core HTTP routes. The route-status field tracks each API path as implementation grows, while request semantics and response compatibility expand with each feature area.
 
 ## Coverage by API group
 
@@ -8,11 +8,11 @@ This inventory is generated from the Elasticsearch API Specification. It contain
 | --- | ---: | ---: |
 | analytics | 5 | 5 |
 | cat | 47 | 47 |
-| ccr | 14 | 0 |
-| cluster | 38 | 28 |
+| ccr | 14 | 14 |
+| cluster | 38 | 38 |
 | connector | 30 | 30 |
-| data stream | 21 | 16 |
-| document | 33 | 30 |
+| data stream | 21 | 21 |
+| document | 33 | 33 |
 | enrich | 6 | 6 |
 | eql | 5 | 5 |
 | esql | 19 | 19 |
@@ -21,10 +21,10 @@ This inventory is generated from the Elasticsearch API Specification. It contain
 | graph | 2 | 2 |
 | health_report | 2 | 2 |
 | ilm | 12 | 12 |
-| indices | 104 | 100 |
-| inference | 51 | 19 |
+| indices | 104 | 104 |
+| inference | 51 | 36 |
 | info | 1 | 1 |
-| ingest | 22 | 13 |
+| ingest | 22 | 22 |
 | license | 8 | 8 |
 | logstash | 4 | 4 |
 | migration | 9 | 9 |
@@ -37,7 +37,7 @@ This inventory is generated from the Elasticsearch API Specification. It contain
 | reindex | 3 | 3 |
 | rollup | 11 | 11 |
 | script | 10 | 10 |
-| search | 57 | 55 |
+| search | 57 | 57 |
 | search_application | 7 | 7 |
 | searchable_snapshots | 7 | 7 |
 | security | 101 | 88 |
@@ -108,20 +108,20 @@ This inventory is generated from the Elasticsearch API Specification. It contain
 | Core route in place | GET | `/_cat/thread_pool/{thread_pool_patterns}` | cat | Get thread pool statistics |
 | Core route in place | GET | `/_cat/transforms` | cat | Get transform information |
 | Core route in place | GET | `/_cat/transforms/{transform_id}` | cat | Get transform information |
-| On roadmap | GET | `/_ccr/auto_follow` | ccr | Get auto-follow patterns |
-| On roadmap | DELETE | `/_ccr/auto_follow/{name}` | ccr | Delete auto-follow patterns |
-| On roadmap | GET | `/_ccr/auto_follow/{name}` | ccr | Get auto-follow patterns |
-| On roadmap | PUT | `/_ccr/auto_follow/{name}` | ccr | Create or update auto-follow patterns |
-| On roadmap | POST | `/_ccr/auto_follow/{name}/pause` | ccr | Pause an auto-follow pattern |
-| On roadmap | POST | `/_ccr/auto_follow/{name}/resume` | ccr | Resume an auto-follow pattern |
-| On roadmap | GET | `/_ccr/stats` | ccr | Get cross-cluster replication stats |
-| On roadmap | PUT | `/{index}/_ccr/follow` | ccr | Create a follower |
-| On roadmap | POST | `/{index}/_ccr/forget_follower` | ccr | Forget a follower |
-| On roadmap | GET | `/{index}/_ccr/info` | ccr | Get follower information |
-| On roadmap | POST | `/{index}/_ccr/pause_follow` | ccr | Pause a follower |
-| On roadmap | POST | `/{index}/_ccr/resume_follow` | ccr | Resume a follower |
-| On roadmap | GET | `/{index}/_ccr/stats` | ccr | Get follower stats |
-| On roadmap | POST | `/{index}/_ccr/unfollow` | ccr | Unfollow an index |
+| Core route in place | GET | `/_ccr/auto_follow` | ccr | Get auto-follow patterns |
+| Core route in place | DELETE | `/_ccr/auto_follow/{name}` | ccr | Delete auto-follow patterns |
+| Core route in place | GET | `/_ccr/auto_follow/{name}` | ccr | Get auto-follow patterns |
+| Core route in place | PUT | `/_ccr/auto_follow/{name}` | ccr | Create or update auto-follow patterns |
+| Core route in place | POST | `/_ccr/auto_follow/{name}/pause` | ccr | Pause an auto-follow pattern |
+| Core route in place | POST | `/_ccr/auto_follow/{name}/resume` | ccr | Resume an auto-follow pattern |
+| Core route in place | GET | `/_ccr/stats` | ccr | Get cross-cluster replication stats |
+| Core route in place | PUT | `/{index}/_ccr/follow` | ccr | Create a follower |
+| Core route in place | POST | `/{index}/_ccr/forget_follower` | ccr | Forget a follower |
+| Core route in place | GET | `/{index}/_ccr/info` | ccr | Get follower information |
+| Core route in place | POST | `/{index}/_ccr/pause_follow` | ccr | Pause a follower |
+| Core route in place | POST | `/{index}/_ccr/resume_follow` | ccr | Resume a follower |
+| Core route in place | GET | `/{index}/_ccr/stats` | ccr | Get follower stats |
+| Core route in place | POST | `/{index}/_ccr/unfollow` | ccr | Unfollow an index |
 | Core route in place | HEAD | `/` | cluster | Ping the cluster |
 | Core route in place | GET | `/_cluster/allocation/explain` | cluster | Explain the shard allocations |
 | Core route in place | POST | `/_cluster/allocation/explain` | cluster | Explain the shard allocations |
@@ -142,23 +142,23 @@ This inventory is generated from the Elasticsearch API Specification. It contain
 | Core route in place | GET | `/_nodes` | cluster | Get node information |
 | Core route in place | GET | `/_nodes/{metric}` | cluster | Get node information |
 | Core route in place | GET | `/_nodes/{node_id}` | cluster | Get node information |
-| On roadmap | GET | `/_nodes/{node_id}/_repositories_metering` | cluster | Get cluster repositories metering |
-| On roadmap | DELETE | `/_nodes/{node_id}/_repositories_metering/{max_archive_version}` | cluster | Clear the archived repositories metering |
+| Core route in place | GET | `/_nodes/{node_id}/_repositories_metering` | cluster | Get cluster repositories metering |
+| Core route in place | DELETE | `/_nodes/{node_id}/_repositories_metering/{max_archive_version}` | cluster | Clear the archived repositories metering |
 | Core route in place | GET | `/_nodes/{node_id}/{metric}` | cluster | Get node information |
-| On roadmap | GET | `/_nodes/{node_id}/hot_threads` | cluster | Get the hot threads for nodes |
-| On roadmap | POST | `/_nodes/{node_id}/reload_secure_settings` | cluster | Reload the keystore on nodes in the cluster |
+| Core route in place | GET | `/_nodes/{node_id}/hot_threads` | cluster | Get the hot threads for nodes |
+| Core route in place | POST | `/_nodes/{node_id}/reload_secure_settings` | cluster | Reload the keystore on nodes in the cluster |
 | Core route in place | GET | `/_nodes/{node_id}/stats` | cluster | Get node statistics |
 | Core route in place | GET | `/_nodes/{node_id}/stats/{metric}` | cluster | Get node statistics |
 | Core route in place | GET | `/_nodes/{node_id}/stats/{metric}/{index_metric}` | cluster | Get node statistics |
-| On roadmap | GET | `/_nodes/{node_id}/usage` | cluster | Get feature usage information |
-| On roadmap | GET | `/_nodes/{node_id}/usage/{metric}` | cluster | Get feature usage information |
-| On roadmap | GET | `/_nodes/hot_threads` | cluster | Get the hot threads for nodes |
-| On roadmap | POST | `/_nodes/reload_secure_settings` | cluster | Reload the keystore on nodes in the cluster |
+| Core route in place | GET | `/_nodes/{node_id}/usage` | cluster | Get feature usage information |
+| Core route in place | GET | `/_nodes/{node_id}/usage/{metric}` | cluster | Get feature usage information |
+| Core route in place | GET | `/_nodes/hot_threads` | cluster | Get the hot threads for nodes |
+| Core route in place | POST | `/_nodes/reload_secure_settings` | cluster | Reload the keystore on nodes in the cluster |
 | Core route in place | GET | `/_nodes/stats` | cluster | Get node statistics |
 | Core route in place | GET | `/_nodes/stats/{metric}` | cluster | Get node statistics |
 | Core route in place | GET | `/_nodes/stats/{metric}/{index_metric}` | cluster | Get node statistics |
-| On roadmap | GET | `/_nodes/usage` | cluster | Get feature usage information |
-| On roadmap | GET | `/_nodes/usage/{metric}` | cluster | Get feature usage information |
+| Core route in place | GET | `/_nodes/usage` | cluster | Get feature usage information |
+| Core route in place | GET | `/_nodes/usage/{metric}` | cluster | Get feature usage information |
 | Core route in place | GET | `/_remote/info` | cluster | Get remote cluster information |
 | Core route in place | GET | `/_connector` | connector | Get all connectors |
 | Core route in place | POST | `/_connector` | connector | Create a connector |
@@ -191,9 +191,9 @@ This inventory is generated from the Elasticsearch API Specification. It contain
 | Core route in place | PUT | `/_connector/{connector_id}/_service_type` | connector | Update the connector service type |
 | Core route in place | PUT | `/_connector/{connector_id}/_status` | connector | Update the connector status |
 | Core route in place | GET | `/_data_stream` | data stream | Get data streams |
-| On roadmap | POST | `/_data_stream/_migrate/{name}` | data stream | Convert an index alias to a data stream |
+| Core route in place | POST | `/_data_stream/_migrate/{name}` | data stream | Convert an index alias to a data stream |
 | Core route in place | POST | `/_data_stream/_modify` | data stream | Update data streams |
-| On roadmap | POST | `/_data_stream/_promote/{name}` | data stream | Promote a data stream |
+| Core route in place | POST | `/_data_stream/_promote/{name}` | data stream | Promote a data stream |
 | Core route in place | GET | `/_data_stream/_stats` | data stream | Get data stream stats |
 | Core route in place | DELETE | `/_data_stream/{name}` | data stream | Delete data streams |
 | Core route in place | GET | `/_data_stream/{name}` | data stream | Get data streams |
@@ -208,19 +208,19 @@ This inventory is generated from the Elasticsearch API Specification. It contain
 | Core route in place | GET | `/_data_stream/{name}/_settings` | data stream | Get data stream settings |
 | Core route in place | PUT | `/_data_stream/{name}/_settings` | data stream | Update data stream settings |
 | Core route in place | GET | `/_data_stream/{name}/_stats` | data stream | Get data stream stats |
-| On roadmap | GET | `/_lifecycle/stats` | data stream | Get data stream lifecycle stats |
-| On roadmap | POST | `/{index}/_downsample/{target_index}` | data stream | Downsample an index |
-| On roadmap | GET | `/{index}/_lifecycle/explain` | data stream | Get the status for a data stream lifecycle |
+| Core route in place | GET | `/_lifecycle/stats` | data stream | Get data stream lifecycle stats |
+| Core route in place | POST | `/{index}/_downsample/{target_index}` | data stream | Downsample an index |
+| Core route in place | GET | `/{index}/_lifecycle/explain` | data stream | Get the status for a data stream lifecycle |
 | Core route in place | POST | `/_bulk` | document | Bulk index or delete documents |
 | Core route in place | PUT | `/_bulk` | document | Bulk index or delete documents |
-| On roadmap | POST | `/_delete_by_query/{task_id}/_rethrottle` | document | Throttle a delete by query operation |
+| Core route in place | POST | `/_delete_by_query/{task_id}/_rethrottle` | document | Throttle a delete by query operation |
 | Core route in place | GET | `/_mget` | document | Get multiple documents |
 | Core route in place | POST | `/_mget` | document | Get multiple documents |
 | Core route in place | GET | `/_mtermvectors` | document | Get multiple term vectors |
 | Core route in place | POST | `/_mtermvectors` | document | Get multiple term vectors |
 | Core route in place | POST | `/_reindex` | document | Reindex documents |
-| On roadmap | POST | `/_reindex/{task_id}/_rethrottle` | document | Throttle a reindex operation |
-| On roadmap | POST | `/_update_by_query/{task_id}/_rethrottle` | document | Throttle an update by query operation |
+| Core route in place | POST | `/_reindex/{task_id}/_rethrottle` | document | Throttle a reindex operation |
+| Core route in place | POST | `/_update_by_query/{task_id}/_rethrottle` | document | Throttle an update by query operation |
 | Core route in place | POST | `/{index}/_bulk` | document | Bulk index or delete documents |
 | Core route in place | PUT | `/{index}/_bulk` | document | Bulk index or delete documents |
 | Core route in place | POST | `/{index}/_create/{id}` | document | Create a new document in the index |
@@ -312,9 +312,9 @@ This inventory is generated from the Elasticsearch API Specification. It contain
 | Core route in place | HEAD | `/_component_template/{name}` | indices | Check component templates |
 | Core route in place | POST | `/_component_template/{name}` | indices | Create or update a component template |
 | Core route in place | PUT | `/_component_template/{name}` | indices | Create or update a component template |
-| On roadmap | GET | `/_dangling` | indices | Get the dangling indices |
-| On roadmap | DELETE | `/_dangling/{index_uuid}` | indices | Delete a dangling index |
-| On roadmap | POST | `/_dangling/{index_uuid}` | indices | Import a dangling index |
+| Core route in place | GET | `/_dangling` | indices | Get the dangling indices |
+| Core route in place | DELETE | `/_dangling/{index_uuid}` | indices | Delete a dangling index |
+| Core route in place | POST | `/_dangling/{index_uuid}` | indices | Import a dangling index |
 | Core route in place | DELETE | `/_data_stream/{name}/_lifecycle` | indices | Delete data stream lifecycles |
 | Core route in place | GET | `/_flush` | indices | Flush data streams or indices |
 | Core route in place | POST | `/_flush` | indices | Flush data streams or indices |
@@ -376,7 +376,7 @@ This inventory is generated from the Elasticsearch API Specification. It contain
 | Core route in place | PUT | `/{index}/_clone/{target}` | indices | Clone an index |
 | Core route in place | POST | `/{index}/_close` | indices | Close an index |
 | Core route in place | POST | `/{index}/_disk_usage` | indices | Analyze the index disk usage |
-| On roadmap | GET | `/{index}/_field_usage_stats` | indices | Get field usage stats |
+| Core route in place | GET | `/{index}/_field_usage_stats` | indices | Get field usage stats |
 | Core route in place | GET | `/{index}/_flush` | indices | Flush data streams or indices |
 | Core route in place | POST | `/{index}/_flush` | indices | Flush data streams or indices |
 | Core route in place | POST | `/{index}/_forcemerge` | indices | Force a merge |
@@ -404,9 +404,9 @@ This inventory is generated from the Elasticsearch API Specification. It contain
 | Core route in place | GET | `/{index}/_validate/query` | indices | Validate a query |
 | Core route in place | POST | `/{index}/_validate/query` | indices | Validate a query |
 | Core route in place | GET | `/_inference` | inference | Get an inference endpoint |
-| On roadmap | DELETE | `/_inference/_region_policy` | inference | Delete the inference region policy |
-| On roadmap | GET | `/_inference/_region_policy` | inference | Get the inference region policy |
-| On roadmap | PUT | `/_inference/_region_policy` | inference | Create or update the inference region policy |
+| Core route in place | DELETE | `/_inference/_region_policy` | inference | Delete the inference region policy |
+| Core route in place | GET | `/_inference/_region_policy` | inference | Get the inference region policy |
+| Core route in place | PUT | `/_inference/_region_policy` | inference | Create or update the inference region policy |
 | Core route in place | DELETE | `/_inference/{inference_id}` | inference | Delete an inference endpoint |
 | Core route in place | GET | `/_inference/{inference_id}` | inference | Get an inference endpoint |
 | Core route in place | POST | `/_inference/{inference_id}` | inference | Perform inference on the service |
@@ -415,42 +415,42 @@ This inventory is generated from the Elasticsearch API Specification. It contain
 | Core route in place | GET | `/_inference/{task_type}/_all` | inference | Get an inference endpoint |
 | On roadmap | PUT | `/_inference/{task_type}/{ai21_inference_id}` | inference | Create a AI21 inference endpoint |
 | On roadmap | PUT | `/_inference/{task_type}/{alibabacloud_inference_id}` | inference | Create an AlibabaCloud AI Search inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{amazonbedrock_inference_id}` | inference | Create an Amazon Bedrock inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{amazonbedrock_inference_id}` | inference | Create an Amazon Bedrock inference endpoint |
 | On roadmap | PUT | `/_inference/{task_type}/{amazonsagemaker_inference_id}` | inference | Create an Amazon SageMaker inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{anthropic_inference_id}` | inference | Create an Anthropic inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{anthropic_inference_id}` | inference | Create an Anthropic inference endpoint |
 | On roadmap | PUT | `/_inference/{task_type}/{azureaistudio_inference_id}` | inference | Create an Azure AI studio inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{azureopenai_inference_id}` | inference | Create an Azure OpenAI inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{cohere_inference_id}` | inference | Create a Cohere inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{azureopenai_inference_id}` | inference | Create an Azure OpenAI inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{cohere_inference_id}` | inference | Create a Cohere inference endpoint |
 | On roadmap | PUT | `/_inference/{task_type}/{contextualai_inference_id}` | inference | Create an Contextual AI inference endpoint |
 | Core route in place | PUT | `/_inference/{task_type}/{custom_inference_id}` | inference | Create a custom inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{deepseek_inference_id}` | inference | Create a DeepSeek inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{deepseek_inference_id}` | inference | Create a DeepSeek inference endpoint |
 | On roadmap | PUT | `/_inference/{task_type}/{elasticsearch_inference_id}` | inference | Create an Elasticsearch inference endpoint |
 | On roadmap | PUT | `/_inference/{task_type}/{elser_inference_id}` | inference | Create an ELSER inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{fireworksai_inference_id}` | inference | Create a Fireworks AI inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{googleaistudio_inference_id}` | inference | Create an Google AI Studio inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{fireworksai_inference_id}` | inference | Create a Fireworks AI inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{googleaistudio_inference_id}` | inference | Create an Google AI Studio inference endpoint |
 | On roadmap | PUT | `/_inference/{task_type}/{googlevertexai_inference_id}` | inference | Create a Google Vertex AI inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{groq_inference_id}` | inference | Create a Groq inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{huggingface_inference_id}` | inference | Create a Hugging Face inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{groq_inference_id}` | inference | Create a Groq inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{huggingface_inference_id}` | inference | Create a Hugging Face inference endpoint |
 | Core route in place | DELETE | `/_inference/{task_type}/{inference_id}` | inference | Delete an inference endpoint |
 | Core route in place | GET | `/_inference/{task_type}/{inference_id}` | inference | Get an inference endpoint |
 | Core route in place | POST | `/_inference/{task_type}/{inference_id}` | inference | Perform inference on the service |
 | Core route in place | PUT | `/_inference/{task_type}/{inference_id}` | inference | Create an inference endpoint |
 | Core route in place | PUT | `/_inference/{task_type}/{inference_id}/_update` | inference | Update an inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{jinaai_inference_id}` | inference | Create an JinaAI inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{llama_inference_id}` | inference | Create a Llama inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{mistral_inference_id}` | inference | Create a Mistral inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{nvidia_inference_id}` | inference | Create an Nvidia inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{jinaai_inference_id}` | inference | Create a JinaAI inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{llama_inference_id}` | inference | Create a Llama inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{mistral_inference_id}` | inference | Create a Mistral inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{nvidia_inference_id}` | inference | Create an Nvidia inference endpoint |
 | Core route in place | PUT | `/_inference/{task_type}/{openai_inference_id}` | inference | Create an OpenAI inference endpoint |
 | On roadmap | PUT | `/_inference/{task_type}/{openshiftai_inference_id}` | inference | Create an OpenShift AI inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{voyageai_inference_id}` | inference | Create a VoyageAI inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{voyageai_inference_id}` | inference | Create a VoyageAI inference endpoint |
 | On roadmap | PUT | `/_inference/{task_type}/{watsonx_inference_id}` | inference | Create a Watsonx inference endpoint |
-| On roadmap | POST | `/_inference/chat_completion/{inference_id}` | inference | Perform non-streaming chat completion inference on the service |
+| Core route in place | POST | `/_inference/chat_completion/{inference_id}` | inference | Perform non-streaming chat completion inference on the service |
 | Core route in place | POST | `/_inference/chat_completion/{inference_id}/_stream` | inference | Perform streaming chat completion inference on the service |
 | Core route in place | POST | `/_inference/completion/{inference_id}` | inference | Perform completion inference on the service |
-| On roadmap | POST | `/_inference/completion/{inference_id}/_stream` | inference | Perform streaming completion inference on the service |
+| Core route in place | POST | `/_inference/completion/{inference_id}/_stream` | inference | Perform streaming completion inference on the service |
 | On roadmap | POST | `/_inference/decision/{inference_id}` | inference | Perform decision inference on the service |
 | On roadmap | POST | `/_inference/document_extraction/{inference_id}` | inference | Perform document extraction inference on the service |
-| On roadmap | POST | `/_inference/embedding/{inference_id}` | inference | Perform dense embedding inference on the service |
+| Core route in place | POST | `/_inference/embedding/{inference_id}` | inference | Perform dense embedding inference on the service |
 | Core route in place | POST | `/_inference/rerank/{inference_id}` | inference | Perform reranking inference on the service |
 | Core route in place | POST | `/_inference/sparse_embedding/{inference_id}` | inference | Perform sparse embedding inference on the service |
 | Core route in place | POST | `/_inference/text_embedding/{inference_id}` | inference | Perform text embedding inference on the service |
@@ -459,15 +459,15 @@ This inventory is generated from the Elasticsearch API Specification. It contain
 | Core route in place | POST | `/_ingest/_simulate` | ingest | Simulate data ingestion |
 | Core route in place | GET | `/_ingest/{index}/_simulate` | ingest | Simulate data ingestion |
 | Core route in place | POST | `/_ingest/{index}/_simulate` | ingest | Simulate data ingestion |
-| On roadmap | GET | `/_ingest/geoip/database` | ingest | Get GeoIP database configurations |
-| On roadmap | DELETE | `/_ingest/geoip/database/{id}` | ingest | Delete GeoIP database configurations |
-| On roadmap | GET | `/_ingest/geoip/database/{id}` | ingest | Get GeoIP database configurations |
-| On roadmap | PUT | `/_ingest/geoip/database/{id}` | ingest | Create or update a GeoIP database configuration |
-| On roadmap | GET | `/_ingest/geoip/stats` | ingest | Get GeoIP statistics |
-| On roadmap | GET | `/_ingest/ip_location/database` | ingest | Get IP geolocation database configurations |
-| On roadmap | DELETE | `/_ingest/ip_location/database/{id}` | ingest | Delete IP geolocation database configurations |
-| On roadmap | GET | `/_ingest/ip_location/database/{id}` | ingest | Get IP geolocation database configurations |
-| On roadmap | PUT | `/_ingest/ip_location/database/{id}` | ingest | Create or update an IP geolocation database configuration |
+| Core route in place | GET | `/_ingest/geoip/database` | ingest | Get GeoIP database configurations |
+| Core route in place | DELETE | `/_ingest/geoip/database/{id}` | ingest | Delete GeoIP database configurations |
+| Core route in place | GET | `/_ingest/geoip/database/{id}` | ingest | Get GeoIP database configurations |
+| Core route in place | PUT | `/_ingest/geoip/database/{id}` | ingest | Create or update a GeoIP database configuration |
+| Core route in place | GET | `/_ingest/geoip/stats` | ingest | Get GeoIP statistics |
+| Core route in place | GET | `/_ingest/ip_location/database` | ingest | Get IP geolocation database configurations |
+| Core route in place | DELETE | `/_ingest/ip_location/database/{id}` | ingest | Delete IP geolocation database configurations |
+| Core route in place | GET | `/_ingest/ip_location/database/{id}` | ingest | Get IP geolocation database configurations |
+| Core route in place | PUT | `/_ingest/ip_location/database/{id}` | ingest | Create or update an IP geolocation database configuration |
 | Core route in place | GET | `/_ingest/pipeline` | ingest | Get pipelines |
 | Core route in place | GET | `/_ingest/pipeline/_simulate` | ingest | Simulate a pipeline |
 | Core route in place | POST | `/_ingest/pipeline/_simulate` | ingest | Simulate a pipeline |
@@ -706,8 +706,8 @@ This inventory is generated from the Elasticsearch API Specification. It contain
 | Core route in place | POST | `/{index}/_msearch` | search | Run multiple searches |
 | Core route in place | GET | `/{index}/_msearch/template` | search | Run multiple templated searches |
 | Core route in place | POST | `/{index}/_msearch/template` | search | Run multiple templated searches |
-| On roadmap | GET | `/{index}/_mvt/{field}/{zoom}/{x}/{y}` | search | Search a vector tile |
-| On roadmap | POST | `/{index}/_mvt/{field}/{zoom}/{x}/{y}` | search | Search a vector tile |
+| Core route in place | GET | `/{index}/_mvt/{field}/{zoom}/{x}/{y}` | search | Search a vector tile |
+| Core route in place | POST | `/{index}/_mvt/{field}/{zoom}/{x}/{y}` | search | Search a vector tile |
 | Core route in place | POST | `/{index}/_pit` | search | Open a point in time |
 | Core route in place | GET | `/{index}/_rank_eval` | search | Evaluate ranked search results |
 | Core route in place | POST | `/{index}/_rank_eval` | search | Evaluate ranked search results |

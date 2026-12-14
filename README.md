@@ -33,6 +33,10 @@ Clone the repository, install dependencies, build the server, and choose a passw
     export ELASTICSEARCH_PASSWORD='choose-a-local-password'
     npm start -- --data ./data --host 127.0.0.1 --port 9200
 
+Set --config ./config or ES_PATH_CONF to choose the secure settings directory. See [secure settings](docs/secure-settings.md) for Elasticsearch and TypeScript keystore support.
+
+Recover or remove retained shard data with the [dangling indices API](docs/dangling-indices.md).
+
 A new data directory starts with security and HTTPS enabled. The server creates local certificates under ./data/security/. Trust the HTTP CA certificate when you connect:
 
 Generated certificates use ECDSA P-256 and include subject and authority key identifiers for strict TLS validation. Valid CA certificates are reused, and refreshed node certificates keep the same CA. When upgrading from an earlier source build, the server refreshes generated CA files once; clients that keep a copied CA certificate should load the updated path printed at startup.
@@ -75,7 +79,9 @@ ES|QL is available through the query endpoint:
 
 ## Feature areas
 
-The server includes search and Query DSL, ES|QL and EQL, vector and geo queries, index and data-stream management, snapshots, lifecycle policies, security, cluster operations, analytics integrations, TypeScript tree-ensemble model inference, and provider-backed inference endpoints. See the [feature overview](docs/feature-overview.md) for details.
+The server includes search and Query DSL, ES|QL and EQL, vector and geo queries, index and data-stream management, snapshots, lifecycle policies, security, cluster operations, analytics integrations, GeoIP and IP location enrichment, TypeScript tree-ensemble model inference, and provider-backed inference endpoints. See the [feature overview](docs/feature-overview.md) for details.
+
+GeoIP and IP location processors can use local MMDB files or automatically downloaded databases. Secure provider credentials belong in the [secure settings keystore](docs/secure-settings.md); endpoint overrides are available through `ELASTICSEARCH_TS_GEOIP_DOWNLOADER_ENDPOINT`, `ELASTICSEARCH_TS_MAXMIND_ENDPOINT`, and `ELASTICSEARCH_TS_IPINFO_ENDPOINT`.
 
 ## Run multiple nodes
 
