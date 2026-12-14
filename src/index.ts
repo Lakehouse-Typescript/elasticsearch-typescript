@@ -1,0 +1,27 @@
+export { ElasticsearchEngine } from "./core/engine.js";
+export { ClusterMembership } from "./core/cluster.js";
+export type { ClusterMembershipOptions, ClusterNodeInfo, ClusterTransportTlsMaterial } from "./core/cluster.js";
+export type {
+  ClusterHealth,
+  AliasAction,
+  DeleteResult,
+  DocumentResult,
+  WriteOptions,
+  WriteResult,
+  RestoreSnapshotOptions,
+} from "./core/engine.js";
+export { ApiError } from "./core/errors.js";
+export { createElasticsearchServer, listenElasticsearchServer } from "./http/server.js";
+export type { ElasticsearchHttpServer, ElasticsearchServerOptions } from "./http/server.js";
+export type {
+  DocumentSource,
+  DataStreamMetadata,
+  IngestPipelineDefinition,
+  IndexDefinition,
+  IndexMetadata,
+  SearchHit,
+  SearchRequest,
+  SearchResult,
+  SnapshotContents,
+  SnapshotRepositoryDefinition,
+} from "./core/types.js";

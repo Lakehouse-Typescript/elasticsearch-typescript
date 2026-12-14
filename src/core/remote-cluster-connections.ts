@@ -1,0 +1,531 @@
+import { randomBytes } from "node:crypto";
+import { connect as connectTcp, isIP, type Socket } from "node:net";
+import { connect as connectTls } from "node:tls";
+import type { ClusterSettings } from "./types.js";
+import { configuredRemoteClusters, type RemoteClusterConnectionConfig } from "./remote-clusters.js";
+import {
+  decodeV9HandshakeResponse,
+  ElasticsearchTransportFrameDecoder,
+  encodeTransportActionRequest,
+  encodeTransportHandshakeActionRequest,
+  encodeV9HandshakeRequest,
+  type ElasticsearchTransportPacket,
+} from "./transport-wire.js";
+import {
+  decodeTransportActionResponsePacket,
+  decodeRemoteClusterStateResponse,
+  decodeTransportHandshakeDetailsResponse,
+  encodeRemoteClusterStateRequest,
+  type RemoteTransportNode,
+} from "./transport-cluster-state.js";
+import type { TlsMaterial } from "../http/tls.js";
+
+const TRANSPORT_VERSION_9_6_0 = 9_610_000;
+const RELEASE_VERSION_9_6_0 = "9.6.0";
+const CONNECT_TIMEOUT_MS = 5_000;
+const DISCOVERY_TIMEOUT_MS = 30_000;
+const RECONNECT_DELAY_MS = 5_000;
+const RECONCILE_INTERVAL_MS = 1_000;
+const DISCOVERY_REFRESH_INTERVAL_MS = 30_000;
+
+interface TransportAddress {
+  host: string;
+  port: number;
+}
+
+interface RemoteSocketInfo {
+  address: string;
+  nodeId: string;
+  transportVersion: number;
+}
+
+interface PendingRemoteSocketInfo {
+  address: string;
+  expectedNodeId?: string;
+}
+
+interface RemoteClusterRuntime {
+  config: RemoteClusterConnectionConfig;
+  signature: string;
+  connectedSockets: Map<Socket, RemoteSocketInfo>;
+  pendingSockets: Map<Socket, PendingRemoteSocketInfo>;
+  discoveredNodes: Map<string, RemoteTransportNode>;
+  pendingRequests: Map<Socket, Map<bigint, PendingTransportRequest>>;
+  connecting: number;
+  nextAddress: number;
+  requestCursor: number;
+  retryAfter: number;
+  lastDiscoveryAt: number;
+  lastDiscoveryAttemptAt: number;
+  discoveryInProgress: boolean;
+}
+
+interface PendingTransportRequest {
+  transportVersion: number;
+  resolve: (packet: ElasticsearchTransportPacket) => void;
+  reject: (error: Error) => void;
+  timeout: NodeJS.Timeout;
+}
+
+interface OpenedRemoteSocket {
+  socket: Socket;
+  node: RemoteTransportNode;
+  discoveredNodes: RemoteTransportNode[];
+  transportVersion: number;
+}
+
+function parseTransportAddress(address: string): TransportAddress {
+  if (address.startsWith("[")) {
+    const closeIndex = address.indexOf("]");
+    return {
+      host: address.slice(1, closeIndex),
+      port: Number(address.slice(closeIndex + 2)),
+    };
+  }
+  const separator = address.lastIndexOf(":");
+  return { host: address.slice(0, separator), port: Number(address.slice(separator + 1)) };
+}
+
+function isTransportCompatibleNode(node: RemoteTransportNode): boolean {
+  const major = Math.floor(node.versionId / 1_000_000);
+  const minor = Math.floor(node.versionId / 10_000) % 100;
+  return major === 9 || (major === 8 && minor >= 19);
+}
+
+function isEligibleNode(node: RemoteTransportNode, config: RemoteClusterConnectionConfig): boolean {
+  if (!isTransportCompatibleNode(node)) return false;
+  if (config.nodeAttribute && node.attributes[config.nodeAttribute]?.toLowerCase() !== "true") return false;
+  const isMasterOnly = node.roles.some((role) => role.name === "master")
+    && !node.roles.some((role) => role.canContainData || role.name === "ingest");
+  return !isMasterOnly;
+}
+
+function openTransportSocket(
+  address: string,
+  tls: TlsMaterial,
+  serverName: string | undefined,
+  discoverNodes: boolean,
+  onSocket: (socket: Socket) => void,
+  onTransportFrame: (socket: Socket, frame: ElasticsearchTransportPacket) => void,
+): Promise<OpenedRemoteSocket> {
+  const target = parseTransportAddress(address);
+  const tlsServerName = serverName ?? (isIP(target.host) === 0 ? target.host : undefined);
+  const socket = tls.enabled
+    ? connectTls({
+        ...target,
+        rejectUnauthorized: true,
+        ...(tls.key ? { key: tls.key } : {}),
+        ...(tls.cert ? { cert: tls.cert } : {}),
+        ...(tls.ca ? { ca: tls.ca } : {}),
+        ...(tlsServerName ? { servername: tlsServerName } : {}),
+      })
+    : connectTcp(target);
+  onSocket(socket);
+  socket.setNoDelay(true);
+  socket.setKeepAlive(true, 30_000);
+
+  return new Promise<OpenedRemoteSocket>((resolve, reject) => {
+    const transportRequestId = BigInt(randomBytes(4).readUInt32BE(0));
+    let actionRequestId: bigint | undefined;
+    let stateRequestId: bigint | undefined;
+    let negotiatedTransportVersion = TRANSPORT_VERSION_9_6_0;
+    let handshakeNode: RemoteTransportNode | undefined;
+    let handshakePhase: "transport" | "action" | "state" = "transport";
+    const decoder = new ElasticsearchTransportFrameDecoder();
+    let settled = false;
+    const timeout = setTimeout(() => {
+      finish(new Error(`${discoverNodes ? "remote node discovery" : "transport handshake"} timed out for [${address}]`));
+    }, discoverNodes ? DISCOVERY_TIMEOUT_MS : CONNECT_TIMEOUT_MS);
+    timeout.unref();
+
+    const finish = (error?: Error, discoveredNodes: RemoteTransportNode[] = []): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      if (error) {
+        socket.destroy();
+        reject(error);
+      } else if (!handshakeNode) {
+        socket.destroy();
+        reject(new Error(`transport handshake returned no node identity for [${address}]`));
+      } else {
+        resolve({ socket, node: handshakeNode, discoveredNodes, transportVersion: negotiatedTransportVersion });
+      }
+    };
+
+    socket.on("error", (error) => finish(error));
+    socket.once("close", () => finish(new Error(`transport connection closed during handshake for [${address}]`)));
+    socket.on("data", (chunk) => {
+      try {
+        for (const frame of decoder.push(chunk)) {
+          if ("type" in frame) continue;
+          if (settled) {
+            onTransportFrame(socket, frame);
+            continue;
+          }
+          if (handshakePhase === "transport" && frame.requestId === transportRequestId) {
+            const remoteHandshake = decodeV9HandshakeResponse(frame, transportRequestId);
+            negotiatedTransportVersion = Math.min(TRANSPORT_VERSION_9_6_0, remoteHandshake.transportVersion);
+            handshakePhase = "action";
+            actionRequestId = BigInt(randomBytes(4).readUInt32BE(0));
+            socket.write(encodeTransportHandshakeActionRequest({
+              requestId: actionRequestId,
+              transportVersion: negotiatedTransportVersion,
+            }), (error) => {
+              if (error) finish(error);
+            });
+            continue;
+          }
+          if (handshakePhase === "action" && frame.requestId === actionRequestId) {
+            const handshake = decodeTransportHandshakeDetailsResponse(frame, actionRequestId!, negotiatedTransportVersion);
+            handshakeNode = handshake.node;
+            if (!discoverNodes) {
+              finish();
+              continue;
+            }
+            handshakePhase = "state";
+            stateRequestId = BigInt(randomBytes(4).readUInt32BE(0));
+            socket.write(encodeRemoteClusterStateRequest({
+              requestId: stateRequestId,
+              transportVersion: negotiatedTransportVersion,
+            }), (error) => {
+              if (error) finish(error);
+            });
+            continue;
+          }
+          if (handshakePhase === "state" && frame.requestId === stateRequestId) {
+            const state = decodeRemoteClusterStateResponse(frame, stateRequestId!, negotiatedTransportVersion);
+            finish(undefined, state.nodes);
+          }
+        }
+      } catch (error) {
+        finish(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+
+    const connectEvent = tls.enabled ? "secureConnect" : "connect";
+    socket.once(connectEvent, () => {
+      socket.write(encodeV9HandshakeRequest({
+        requestId: transportRequestId,
+        transportVersion: TRANSPORT_VERSION_9_6_0,
+        releaseVersion: RELEASE_VERSION_9_6_0,
+      }), (error) => {
+        if (error) finish(error);
+      });
+    });
+  });
+}
+
+export class RemoteClusterConnections {
+  readonly #settings: () => ClusterSettings;
+  readonly #tls: TlsMaterial;
+  readonly #clusters = new Map<string, RemoteClusterRuntime>();
+  #timer?: NodeJS.Timeout;
+  #refreshPromise: Promise<void> | undefined;
+  #closed = false;
+
+  constructor(settings: () => ClusterSettings, tls: TlsMaterial) {
+    this.#settings = settings;
+    this.#tls = tls;
+  }
+
+  async start(): Promise<void> {
+    await this.refresh();
+    this.#timer = setInterval(() => {
+      void this.refresh().catch(() => undefined);
+    }, RECONCILE_INTERVAL_MS);
+    this.#timer.unref();
+  }
+
+  async refresh(settings = this.#settings()): Promise<void> {
+    if (this.#closed) return;
+    if (this.#refreshPromise) {
+      await this.#refreshPromise;
+      if (!this.#closed) await this.refresh(settings);
+      return;
+    }
+    this.#refreshPromise = this.#reconcile(settings).finally(() => {
+      this.#refreshPromise = undefined;
+    });
+    await this.#refreshPromise;
+  }
+
+  connectionCounts(): ReadonlyMap<string, number> {
+    return new Map([...this.#clusters].map(([alias, runtime]) => [
+      alias,
+      runtime.config.mode === "proxy"
+        ? [...runtime.connectedSockets.keys()].filter((socket) => socket.readyState === "open" && !socket.destroyed).length
+        : new Set([...runtime.connectedSockets]
+          .filter(([socket]) => socket.readyState === "open" && !socket.destroyed)
+          .map(([, node]) => node.nodeId)).size,
+    ]));
+  }
+
+  /** Sends serialized action fields; the encoder supplies the empty parent-task ID. */
+  request(
+    alias: string,
+    action: string,
+    payload: Buffer,
+    timeoutMs = 30_000,
+  ): Promise<ElasticsearchTransportPacket> {
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
+      return Promise.reject(new RangeError("remote transport request timeout must be a positive integer"));
+    }
+    const runtime = this.#clusters.get(alias);
+    if (!runtime) return Promise.reject(new Error(`remote cluster [${alias}] is not configured`));
+    const connections = [...runtime.connectedSockets].filter(([socket]) => socket.readyState === "open" && !socket.destroyed);
+    if (connections.length === 0) return Promise.reject(new Error(`remote cluster [${alias}] has no open transport connections`));
+    const [socket, connection] = connections[runtime.requestCursor % connections.length]!;
+    runtime.requestCursor += 1;
+    const requestId = randomBytes(8).readBigUInt64BE(0) & 0x7fff_ffff_ffff_ffffn;
+    const requests = runtime.pendingRequests.get(socket) ?? new Map<bigint, PendingTransportRequest>();
+    if (requests.has(requestId)) return this.request(alias, action, payload, timeoutMs);
+
+    return new Promise<ElasticsearchTransportPacket>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        this.#settleTransportRequest(runtime, socket, requestId, undefined,
+          new Error(`remote transport action [${action}] timed out for cluster [${alias}]`));
+      }, timeoutMs);
+      timeout.unref();
+      requests.set(requestId, { transportVersion: connection.transportVersion, resolve, reject, timeout });
+      runtime.pendingRequests.set(socket, requests);
+      socket.write(encodeTransportActionRequest({
+        requestId,
+        transportVersion: connection.transportVersion,
+        action,
+        payload,
+      }), (error) => {
+        if (error) this.#settleTransportRequest(runtime, socket, requestId, undefined, error);
+      });
+    });
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    if (this.#timer) clearInterval(this.#timer);
+    for (const runtime of this.#clusters.values()) this.#closeRuntime(runtime);
+    this.#clusters.clear();
+  }
+
+  async #reconcile(settings: ClusterSettings): Promise<void> {
+    const configured = new Map(configuredRemoteClusters(settings).map((config) => [config.alias, config]));
+    for (const [alias, runtime] of this.#clusters) {
+      const config = configured.get(alias);
+      if (config && JSON.stringify(config) === runtime.signature) continue;
+      this.#closeRuntime(runtime);
+      this.#clusters.delete(alias);
+    }
+
+    for (const [alias, config] of configured) {
+      let runtime = this.#clusters.get(alias);
+      if (!runtime) {
+        runtime = {
+          config,
+          signature: JSON.stringify(config),
+          connectedSockets: new Map(),
+          pendingSockets: new Map(),
+          discoveredNodes: new Map(),
+          pendingRequests: new Map(),
+          connecting: 0,
+          nextAddress: 0,
+          requestCursor: 0,
+          retryAfter: 0,
+          lastDiscoveryAt: 0,
+          lastDiscoveryAttemptAt: 0,
+          discoveryInProgress: false,
+        };
+        this.#clusters.set(alias, runtime);
+      }
+      this.#fillConnections(runtime);
+    }
+  }
+
+  #fillConnections(runtime: RemoteClusterRuntime): void {
+    if (runtime.config.mode === "proxy") {
+      this.#fillProxyConnections(runtime);
+      return;
+    }
+    this.#fillSniffConnections(runtime);
+  }
+
+  #fillProxyConnections(runtime: RemoteClusterRuntime): void {
+    const connected = [...runtime.connectedSockets.keys()]
+      .filter((socket) => socket.readyState === "open" && !socket.destroyed).length;
+    const missing = runtime.config.connectionCount - connected - runtime.connecting;
+    if (missing <= 0 || Date.now() < runtime.retryAfter) return;
+
+    for (let index = 0; index < missing; index += 1) {
+      const address = runtime.config.addresses[runtime.nextAddress % runtime.config.addresses.length];
+      if (!address) break;
+      runtime.nextAddress += 1;
+      this.#connect(runtime, address, false);
+    }
+  }
+
+  #fillSniffConnections(runtime: RemoteClusterRuntime): void {
+    const connectedNodeIds = this.#connectedNodeIds(runtime);
+    const pendingNodeIds = new Set([...runtime.pendingSockets.values()]
+      .flatMap((pending) => pending.expectedNodeId ? [pending.expectedNodeId] : []));
+    const missing = runtime.config.connectionCount - connectedNodeIds.size - runtime.connecting;
+    const occupiedAddresses = new Set([
+      ...[...runtime.connectedSockets.values()].map((node) => node.address),
+      ...[...runtime.pendingSockets.values()].map((node) => node.address),
+    ]);
+    const occupiedNodeIds = new Set([...connectedNodeIds, ...pendingNodeIds]);
+    const candidates = [...runtime.discoveredNodes.values()].filter((node) =>
+      isEligibleNode(node, runtime.config)
+      && !occupiedNodeIds.has(node.id)
+      && !occupiedAddresses.has(node.address));
+
+    if (missing > 0 && Date.now() >= runtime.retryAfter) {
+      for (const candidate of candidates.slice(0, missing)) {
+        this.#connect(runtime, candidate.address, false, candidate.id);
+      }
+    }
+
+    const now = Date.now();
+    const discoveryIsDue = runtime.lastDiscoveryAt === 0
+      || now - runtime.lastDiscoveryAt >= DISCOVERY_REFRESH_INTERVAL_MS
+      || (connectedNodeIds.size === 0 && candidates.length === 0 && runtime.connecting === 0);
+    const discoveryRetryDelay = runtime.lastDiscoveryAttemptAt > runtime.lastDiscoveryAt
+      ? RECONNECT_DELAY_MS
+      : DISCOVERY_REFRESH_INTERVAL_MS;
+    const discoveryRetryIsDue = now - runtime.lastDiscoveryAttemptAt >= discoveryRetryDelay;
+    if (discoveryIsDue && discoveryRetryIsDue && !runtime.discoveryInProgress && now >= runtime.retryAfter) {
+      const seed = runtime.config.addresses[runtime.nextAddress % runtime.config.addresses.length];
+      if (seed) {
+        runtime.nextAddress += 1;
+        runtime.discoveryInProgress = true;
+        runtime.lastDiscoveryAttemptAt = now;
+        this.#connect(runtime, seed, true);
+      }
+    }
+  }
+
+  #connect(runtime: RemoteClusterRuntime, address: string, discoverNodes: boolean, expectedNodeId?: string): void {
+    runtime.connecting += 1;
+    void openTransportSocket(address, this.#tls, runtime.config.serverName, discoverNodes, (socket) => {
+      runtime.pendingSockets.set(socket, {
+        address,
+        ...(expectedNodeId ? { expectedNodeId } : {}),
+      });
+      socket.once("close", () => {
+        runtime.pendingSockets.delete(socket);
+        this.#rejectSocketRequests(runtime, socket, new Error(`remote transport connection to [${address}] closed`));
+        const wasConnected = runtime.connectedSockets.delete(socket);
+        if (wasConnected) runtime.retryAfter = Date.now();
+        if (wasConnected && !this.#closed && this.#clusters.get(runtime.config.alias) === runtime) {
+          void this.refresh().catch(() => undefined);
+        }
+      });
+    }, (socket, frame) => {
+      this.#handleTransportFrame(runtime, socket, frame);
+    }).then((opened) => {
+      const { socket, node, discoveredNodes, transportVersion } = opened;
+      if (this.#closed || this.#clusters.get(runtime.config.alias) !== runtime || socket.destroyed) {
+        socket.destroy();
+        return;
+      }
+      runtime.pendingSockets.delete(socket);
+
+      if (discoverNodes) {
+        runtime.discoveredNodes.clear();
+        for (const discoveredNode of discoveredNodes) runtime.discoveredNodes.set(discoveredNode.id, discoveredNode);
+        runtime.lastDiscoveryAt = Date.now();
+        const currentNodeIds = new Set(runtime.discoveredNodes.keys());
+        for (const [connectedSocket, connectedNode] of runtime.connectedSockets) {
+          if (!currentNodeIds.has(connectedNode.nodeId)) connectedSocket.destroy();
+        }
+      }
+
+      if (runtime.config.mode === "sniff") {
+        if (expectedNodeId && expectedNodeId !== node.id) runtime.discoveredNodes.delete(expectedNodeId);
+        runtime.discoveredNodes.set(node.id, node);
+        if (!isEligibleNode(node, runtime.config)) {
+          socket.destroy();
+          return;
+        }
+        const alreadyConnected = [...runtime.connectedSockets].some(([connectedSocket, connectedNode]) =>
+          connectedSocket !== socket && !connectedSocket.destroyed && connectedNode.nodeId === node.id);
+        if (alreadyConnected || this.#connectedNodeIds(runtime).size >= runtime.config.connectionCount) {
+          socket.destroy();
+          return;
+        }
+      }
+
+      runtime.connectedSockets.set(socket, { address, nodeId: node.id, transportVersion });
+    }).catch(() => {
+      runtime.retryAfter = Date.now() + RECONNECT_DELAY_MS;
+    }).finally(() => {
+      runtime.connecting = Math.max(0, runtime.connecting - 1);
+      if (discoverNodes) runtime.discoveryInProgress = false;
+      if (!this.#closed && this.#clusters.get(runtime.config.alias) === runtime) {
+        void this.refresh().catch(() => undefined);
+      }
+    });
+  }
+
+  #connectedNodeIds(runtime: RemoteClusterRuntime): Set<string> {
+    return new Set([...runtime.connectedSockets]
+      .filter(([socket]) => socket.readyState === "open" && !socket.destroyed)
+      .map(([, node]) => node.nodeId));
+  }
+
+  #handleTransportFrame(
+    runtime: RemoteClusterRuntime,
+    socket: Socket,
+    frame: ElasticsearchTransportPacket,
+  ): void {
+    const requests = runtime.pendingRequests.get(socket);
+    if (!requests?.has(frame.requestId)) return;
+    try {
+      const packet = decodeTransportActionResponsePacket(
+        frame,
+        frame.requestId,
+        requests.get(frame.requestId)!.transportVersion,
+      );
+      this.#settleTransportRequest(runtime, socket, frame.requestId, packet);
+    } catch (error) {
+      this.#settleTransportRequest(runtime, socket, frame.requestId, undefined,
+        error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
+  #settleTransportRequest(
+    runtime: RemoteClusterRuntime,
+    socket: Socket,
+    requestId: bigint,
+    packet?: ElasticsearchTransportPacket,
+    error?: Error,
+  ): void {
+    const requests = runtime.pendingRequests.get(socket);
+    const pending = requests?.get(requestId);
+    if (!requests || !pending) return;
+    requests.delete(requestId);
+    if (requests.size === 0) runtime.pendingRequests.delete(socket);
+    clearTimeout(pending.timeout);
+    if (error) pending.reject(error);
+    else if (packet) pending.resolve(packet);
+    else pending.reject(new Error("remote transport request completed without a response"));
+  }
+
+  #rejectSocketRequests(runtime: RemoteClusterRuntime, socket: Socket, error: Error): void {
+    const requests = runtime.pendingRequests.get(socket);
+    if (!requests) return;
+    for (const requestId of requests.keys()) {
+      this.#settleTransportRequest(runtime, socket, requestId, undefined, error);
+    }
+  }
+
+  #closeRuntime(runtime: RemoteClusterRuntime): void {
+    for (const socket of runtime.pendingRequests.keys()) {
+      this.#rejectSocketRequests(runtime, socket, new Error(`remote cluster [${runtime.config.alias}] connection pool closed`));
+    }
+    for (const socket of runtime.pendingSockets.keys()) socket.destroy();
+    for (const socket of runtime.connectedSockets.keys()) socket.destroy();
+    runtime.pendingSockets.clear();
+    runtime.connectedSockets.clear();
+    runtime.discoveredNodes.clear();
+  }
+}

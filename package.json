@@ -1,0 +1,57 @@
+{
+  "name": "elasticsearch-typescript",
+  "version": "0.1.0",
+  "description": "A self-hosted TypeScript search server with Elasticsearch 9.6 API compatibility.",
+  "license": "Apache-2.0",
+  "keywords": [
+    "elasticsearch",
+    "search",
+    "analytics",
+    "typescript",
+    "nodejs",
+    "self-hosted"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Lakehouse-Typescript/elasticsearch-typescript.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/elasticsearch-typescript#readme",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/elasticsearch-typescript/issues"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "bin": {
+    "elasticsearch-ts": "./dist/cli.js"
+  },
+  "files": [
+    "dist/",
+    "README.md",
+    "ROADMAP.md",
+    "docs/",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/cli.js",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "typescript": "^7.0.2"
+  },
+  "dependencies": {
+    "selfsigned": "^5.5.0"
+  }
+}

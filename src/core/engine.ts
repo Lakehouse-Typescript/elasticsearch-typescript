@@ -1,0 +1,10856 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
+import { join } from "node:path";
+import { ApiError, conflict, notFound, badRequest } from "./errors.js";
+import { AsyncMutex } from "./mutex.js";
+import { EventLog, type EventLogEntry } from "./storage.js";
+import { ShardDataStore } from "./shard-storage.js";
+import { decryptInferenceSettings, encryptInferenceSettings, loadInferenceEncryptionKey, redactInferenceSettings } from "./inference-secrets.js";
+import { createInvertedIndex, indexDocument, removeDocument } from "./inverted-index.js";
+import { buildTermVectors, type TermVectorOptions } from "./termvectors.js";
+import { aggregateDocuments, matchesQuery, searchIndices, shouldExcludeVectorSource, sourceForHit, vectorSimilarity } from "./query.js";
+import { matchesEnrichValue, type EnrichShapeRelation } from "./enrich.js";
+import { parseGeoPoints } from "./geo.js";
+import { parseGeoShape, type GeoShapeGeometry } from "./geo-shape.js";
+import { renderSearchTemplateSource } from "./templates.js";
+import { renderSearchApplicationQuery, validateSearchApplicationDefinition } from "./search-applications.js";
+import { extractGrokFields } from "./grok.js";
+import { validateSolrSynonymRule } from "./synonyms.js";
+import { primaryShardCount, shardForDocument, shardsForRouting } from "./routing.js";
+import { createApiKeySecret, hashApiKeySecret, hashPassword, normalizeSecurityApplicationPrivilege, normalizeSecurityRole, verifyApiKeySecret, verifyPassword } from "./security.js";
+import { formatIlmDuration, ilmDurationMilliseconds, normalizeIlmPolicy, phaseMinAgeMilliseconds } from "./ilm.js";
+import { normalizeSlmPolicy, nextSlmExecution } from "./slm.js";
+import { normalizeQueryRule, normalizeQueryRules, orderQueryRules, queryRuleMatches } from "./query-rules.js";
+import { normalizeSecurityRoleMapping, resolveSecurityRoleMappingRoles } from "./security-role-mappings.js";
+import { BUILT_IN_SERVICE_ACCOUNTS, encodeServiceAccountToken, isBuiltInServiceAccount, parseServiceAccountToken, qualifiedServiceTokenName } from "./security-service-accounts.js";
+import { crossClusterRoleDescriptors, normalizeSecurityCrossClusterAccess } from "./cross-cluster-api-keys.js";
+import { normalizeRemoteClusterSetting, validateRemoteClusterSettings } from "./remote-clusters.js";
+import { dataTransformDuration, dataTransformRecord, initialDataTransformStats, normalizeDataTransformConfig, transformDocumentId, transformGroupValues, transformMetricValue, transformSourceIndices } from "./transforms.js";
+import { buildRollupDocuments, normalizeRollupJobConfig, rollupFieldCapabilities, type RollupSourceDocument } from "./rollup.js";
+import { createWatcherRecord, nextWatcherExecution, normalizeWatcherDefinition } from "./watcher.js";
+import { normalizeSnapshotFeatureStates, SNAPSHOT_FEATURE_STATE_NAMES } from "./feature-states.js";
+import { basicLicense, createInitialLicenseState, licenseInformation, licenseRank, licenseStatus, normalizeAndVerifyLicense, trialLicense, xpackLicenseInformation } from "./license.js";
+import { executePainlessScript, validatePainlessScript } from "./painless.js";
+import {
+  evaluateMlDataFrameAnalytics,
+  explainMlDataFrameAnalytics,
+  normalizeMlDataFrameAnalyticsConfig,
+  previewMlDataFrameAnalytics,
+  runMlDataFrameAnalytics,
+} from "./ml-data-frame.js";
+import {
+  mlDatafeedAggregationRecords,
+  nextMlDatafeedAggregationPage,
+  processMlAnomalyInput,
+  sortMlAnomalyRecords,
+  type MlAnomalyDataResponse,
+} from "./ml-anomaly.js";
+import {
+  completeMlTrainedModelDefinition,
+  inferMlTrainedModel,
+  normalizeMlTrainedModelConfig,
+  trainedModelIsFullyDefined,
+  tryDecodeMlTrainedModelDefinition,
+} from "./ml-trained-model.js";
+import type {
+  DataStreamMetadata,
+  DataStreamConfigurationUpdate,
+  DataTransformConfig,
+  DataTransformRecord,
+  DocumentSource,
+  ComponentTemplateDefinition,
+  ClusterSettings,
+  IndexDefinition,
+  IndexMetadata,
+  IndexShardState,
+  IndexState,
+  IndexTemplateDefinition,
+  LegacyIndexTemplateDefinition,
+  IngestPipelineDefinition,
+  LogstashPipelineDefinition,
+  LicenseDefinition,
+  LicenseState,
+  SearchRequest,
+  SearchApplicationDefinition,
+  SynonymRuleDefinition,
+  SearchIndexState,
+  SearchResult,
+  QueryRuleDefinition,
+  StoreEvent,
+  StoredScriptDefinition,
+  StoredDocument,
+  SnapshotContents,
+  SnapshotFeatureStateName,
+  SnapshotGlobalState,
+  SnapshotRepositoryDefinition,
+  ShardAllocationAssignment,
+  ShardPrimaryTermUpdate,
+  EsqlResourceDefinition,
+  EsqlResourceKind,
+  EnrichPolicyDefinition,
+  EnrichPolicyType,
+  IlmIndexLifecycleState,
+  IlmOperationMode,
+  IlmPolicyDefinition,
+  SlmGlobalStats,
+  SlmOperationMode,
+  SlmPolicyDefinition,
+  SlmSnapshotAttempt,
+  RollupJobConfig,
+  RollupJobRecord,
+  SecurityApiKeyRecord,
+  SecurityAccessTokenRecord,
+  SecurityCrossClusterAccess,
+  SecurityApplicationPrivilegeDefinition,
+  SecurityRoleDefinition,
+  SecurityRoleMappingDefinition,
+  SecurityUserRecord,
+  SecurityUserProfileRecord,
+  SecurityServiceAccountRecord,
+  SecurityServiceAccountTokenRecord,
+  SecurityIndexName,
+  SecurityIndexSettings,
+  ConnectorRecord,
+  ConnectorSyncJobRecord,
+  InferenceEndpointRecord,
+  MlAnomalyJobRecord,
+  MlAnomalyForecastRecord,
+  MlAnomalyModelSnapshot,
+  MlCalendarEvent,
+  MlCalendarRecord,
+  MlDatafeedRecord,
+  MlDataFrameAnalyticsJobRecord,
+  MlTrainedModelRecord,
+  MlFilterRecord,
+  WatcherRecord,
+  WatcherServiceState,
+  WatcherSettings,
+} from "./types.js";
+
+export interface WriteOptions {
+  opType?: "index" | "create";
+  routing?: string;
+  pipeline?: string;
+}
+
+export type IndexTransform = "clone" | "shrink" | "split";
+
+export interface RestoreSnapshotOptions {
+  indices?: string[];
+  ignoreUnavailable?: boolean;
+  renamePattern?: string;
+  renameReplacement?: string;
+  includeAliases?: boolean;
+  indexSettings?: Record<string, unknown>;
+  ignoreIndexSettings?: string[];
+  includeGlobalState?: boolean;
+  featureStates?: string[];
+}
+
+export interface LocalShardCopy {
+  index: string;
+  shardId: number;
+}
+
+export interface WriteResult {
+  _index: string;
+  _id: string;
+  _version: number;
+  result: "created" | "updated";
+  _seq_no: number;
+  _primary_term: number;
+}
+
+export interface DeleteResult {
+  _index: string;
+  _id: string;
+  _version: number;
+  result: "deleted";
+  _seq_no: number;
+  _primary_term: number;
+}
+
+export interface QueryDocumentSnapshot {
+  _index: string;
+  _id: string;
+  _source: DocumentSource;
+  _routing?: string;
+}
+
+export interface DocumentResult extends WriteResult {
+  _source: DocumentSource;
+}
+
+export type AliasAction =
+  | { action: "add" | "remove"; indices: string[]; aliases: string[]; options?: Record<string, unknown>; mustExist?: boolean }
+  | { action: "remove_index"; indices: string[]; mustExist?: boolean };
+
+export type DataStreamModifyAction =
+  | { action: "add_backing_index" | "remove_backing_index" | "delete_backing_index"; dataStream: string; index: string };
+
+export interface ClusterHealth {
+  cluster_name: string;
+  status: "green" | "yellow" | "red";
+  timed_out: false;
+  number_of_nodes: number;
+  number_of_data_nodes: number;
+  active_primary_shards: number;
+  active_shards: number;
+  relocating_shards: 0;
+  initializing_shards: 0;
+  unassigned_shards: number;
+  delayed_unassigned_shards: 0;
+  number_of_pending_tasks: 0;
+  number_of_in_flight_fetch: 0;
+  task_max_waiting_in_queue_millis: 0;
+  active_shards_percent_as_number: number;
+}
+
+function clone<T>(value: T): T {
+  return structuredClone(value);
+}
+
+type SecurityTokenPrincipal = Pick<SecurityAccessTokenRecord,
+  "username" | "roles" | "metadata" | "roleDefinitions" | "authenticationType">
+  & Partial<Pick<SecurityAccessTokenRecord, "full_name" | "email" | "limitedBy" | "apiKey">>;
+
+function hashSecurityToken(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+function createSecurityTokenRecord(
+  principal: SecurityTokenPrincipal,
+  includeRefreshToken: boolean,
+): { token: SecurityAccessTokenRecord; accessToken: string; refreshToken?: string } {
+  const now = Date.now();
+  const accessToken = randomBytes(32).toString("base64");
+  const refreshToken = includeRefreshToken ? randomBytes(32).toString("base64") : undefined;
+  return {
+    token: {
+      accessTokenHash: hashSecurityToken(accessToken),
+      ...(refreshToken === undefined ? {} : { refreshTokenHash: hashSecurityToken(refreshToken) }),
+      username: principal.username,
+      roles: [...principal.roles],
+      ...(principal.full_name === undefined ? {} : { full_name: principal.full_name }),
+      ...(principal.email === undefined ? {} : { email: principal.email }),
+      metadata: clone(principal.metadata),
+      roleDefinitions: clone(principal.roleDefinitions),
+      ...(principal.limitedBy === undefined ? {} : { limitedBy: clone(principal.limitedBy) }),
+      ...(principal.apiKey === undefined ? {} : { apiKey: clone(principal.apiKey) }),
+      authenticationType: principal.authenticationType,
+      createdAt: now,
+      expiresAt: now + 20 * 60 * 1000,
+      ...(refreshToken === undefined ? {} : { refreshExpiresAt: now + 24 * 60 * 60 * 1000 }),
+    },
+    accessToken,
+    ...(refreshToken === undefined ? {} : { refreshToken }),
+  };
+}
+
+function redactEsqlSecrets(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redactEsqlSecrets);
+  if (value === null || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, entry]) => [
+    key,
+    /(?:secret|password|token|access.?key|credential)/i.test(key) ? "::es_redacted::" : redactEsqlSecrets(entry),
+  ]));
+}
+
+function preserveRedactedEsqlSecrets(incoming: unknown, previous: unknown): unknown {
+  if (incoming === "::es_redacted::") return previous === undefined ? incoming : clone(previous);
+  if (Array.isArray(incoming)) return incoming.map((entry, index) => preserveRedactedEsqlSecrets(entry, Array.isArray(previous) ? previous[index] : undefined));
+  if (incoming === null || typeof incoming !== "object") return clone(incoming);
+  const previousRecord = previous !== null && typeof previous === "object" && !Array.isArray(previous)
+    ? previous as Record<string, unknown>
+    : {};
+  return Object.fromEntries(Object.entries(incoming as Record<string, unknown>).map(([key, entry]) => [
+    key,
+    preserveRedactedEsqlSecrets(entry, previousRecord[key]),
+  ]));
+}
+
+const MAX_PRIMARY_PROPOSAL_ATTEMPTS = 4;
+
+async function retryStalePrimaryProposal<T>(operation: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      const retryable = error instanceof ApiError
+        && error.statusCode === 409
+        && error.type === "version_conflict_engine_exception"
+        && (error.message === "event proposal is based on a stale committed log position"
+          || error.message === "the document changed while the primary prepared its write");
+      if (!retryable || attempt >= MAX_PRIMARY_PROPOSAL_ATTEMPTS) throw error;
+    }
+  }
+}
+
+function createIndexState(metadata: IndexMetadata): IndexState {
+  return {
+    metadata,
+    shards: Array.from({ length: primaryShardCount(metadata) }, (_, id): IndexShardState => ({
+      id,
+      documents: new Map(),
+      invertedIndex: createInvertedIndex(),
+      nextSeqNo: 0,
+      primaryTerm: 1,
+    })),
+  };
+}
+
+function shardCopyKey(metadata: IndexMetadata, shardId: number): string {
+  return `${metadata.uuid ?? metadata.name}:${shardId}`;
+}
+
+function documentsForIndex(state: IndexState): StoredDocument[] {
+  return state.shards.flatMap((shard) => [...shard.documents.values()]);
+}
+
+function searchStatesForIndex(
+  state: IndexState,
+  routing?: string,
+  loadedSynonymSets?: ReadonlyMap<string, ReadonlyMap<string, SynonymRuleDefinition[]>>,
+): SearchIndexState[] {
+  const shardIds = routing === undefined
+    ? state.shards.map((shard) => shard.id)
+    : [...new Set(routing.split(",").flatMap((value) => shardsForRouting(state.metadata, value)))];
+  return shardIds.flatMap((shardId) => {
+    const shard = state.shards[shardId];
+    const synonymSets = loadedSynonymSets?.get(state.metadata.name);
+    return shard ? [{
+      metadata: state.metadata,
+      shardId,
+      documents: shard.documents,
+      invertedIndex: shard.invertedIndex,
+      ...(synonymSets ? { synonymSets } : {}),
+    }] : [];
+  });
+}
+
+function searchStatesForIndices(
+  indices: IndexState[],
+  routing?: string,
+  loadedSynonymSets?: ReadonlyMap<string, ReadonlyMap<string, SynonymRuleDefinition[]>>,
+): SearchIndexState[] {
+  return indices.flatMap((state) => searchStatesForIndex(state, routing, loadedSynonymSets));
+}
+
+function shardsForIndex(state: IndexState, routing?: string): IndexShardState[] {
+  return searchStatesForIndex(state, routing).flatMap(({ shardId }) => state.shards[shardId] ? [state.shards[shardId]!] : []);
+}
+
+function shardFor(state: IndexState, id: string, routing?: string): IndexShardState {
+  const shardId = shardForDocument(state.metadata, id, routing);
+  const shard = state.shards[shardId];
+  if (!shard) throw new Error(`Index [${state.metadata.name}] is missing primary shard [${shardId}]`);
+  return shard;
+}
+
+function shardContainingDocument(state: IndexState, id: string, routing?: string): IndexShardState | undefined {
+  return shardFor(state, id, routing);
+}
+
+function assertIndexName(name: string): void {
+  if (!name || name.length > 255 || !/^[a-z0-9.][a-z0-9._-]*$/.test(name) || name === "." || name === "..") {
+    throw badRequest(`Invalid index name [${name}]. Index names must be lowercase and may contain letters, digits, dots, hyphens, and underscores.`);
+  }
+}
+
+function assertDataStreamName(name: string): void {
+  assertIndexName(name);
+  if (!/^[a-z0-9][a-z0-9._-]*$/.test(name) || name.startsWith(".ds-")) {
+    throw badRequest(`Invalid data stream name [${name}]. Data stream names must start with a lowercase letter or digit and cannot use the .ds- prefix.`);
+  }
+}
+
+function assertSource(source: unknown): asserts source is DocumentSource {
+  if (!source || typeof source !== "object" || Array.isArray(source)) {
+    throw badRequest("Document source must be a JSON object.");
+  }
+}
+
+function mergeObjects(target: DocumentSource, source: DocumentSource): DocumentSource {
+  const result = clone(target);
+  for (const [key, value] of Object.entries(source)) {
+    const previous = result[key];
+    if (
+      previous !== null && typeof previous === "object" && !Array.isArray(previous) &&
+      value !== null && typeof value === "object" && !Array.isArray(value)
+    ) {
+      result[key] = mergeObjects(previous as DocumentSource, value as DocumentSource);
+    } else {
+      result[key] = clone(value);
+    }
+  }
+  return result;
+}
+
+function mergeEnrichFields(existing: unknown, incoming: unknown): unknown {
+  if (existing === null || existing === undefined) return clone(incoming);
+  if (!existing || typeof existing !== "object" || Array.isArray(existing)
+    || !incoming || typeof incoming !== "object" || Array.isArray(incoming)) return clone(existing);
+  const result = clone(existing as DocumentSource);
+  for (const [key, value] of Object.entries(incoming as DocumentSource)) {
+    result[key] = key in result ? mergeEnrichFields(result[key], value) : clone(value);
+  }
+  return result;
+}
+
+function mergeRecords(target: Record<string, unknown>, source: Record<string, unknown>): Record<string, unknown> {
+  const result = clone(target);
+  for (const [key, value] of Object.entries(source)) {
+    const previous = result[key];
+    if (
+      previous !== null && typeof previous === "object" && !Array.isArray(previous) &&
+      value !== null && typeof value === "object" && !Array.isArray(value)
+    ) {
+      result[key] = mergeRecords(previous as Record<string, unknown>, value as Record<string, unknown>);
+    } else {
+      result[key] = clone(value);
+    }
+  }
+  return result;
+}
+
+function flattenSettings(value: Record<string, unknown>, prefix = ""): Record<string, unknown> {
+  const flattened: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    const path = prefix ? `${prefix}.${key}` : key;
+    if (entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
+      Object.assign(flattened, flattenSettings(entry as Record<string, unknown>, path));
+    } else {
+      flattened[path] = entry;
+    }
+  }
+  return flattened;
+}
+
+function mergeClusterSettingsScope(
+  current: Record<string, unknown>,
+  update: Record<string, unknown>,
+): Record<string, unknown> {
+  const next = { ...current };
+  for (const [key, value] of Object.entries(flattenSettings(update))) {
+    if (value === null) delete next[key];
+    else next[key] = clone(value);
+  }
+  return next;
+}
+
+const CLUSTER_SETTING_VALIDATORS: Record<string, (value: unknown) => boolean> = {
+  "cluster.blocks.read_only": (value) => typeof value === "boolean" || value === "true" || value === "false",
+  "cluster.blocks.read_only_allow_delete": (value) => typeof value === "boolean" || value === "true" || value === "false",
+  "streams.logs.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
+  "streams.logs.otel.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
+  "streams.logs.ecs.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
+  "search.knn_eval.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
+  "slm.retention_schedule": (value) => {
+    if (typeof value !== "string") return false;
+    try {
+      nextSlmExecution(value);
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  "slm.retention_duration": (value) => {
+    const duration = ilmDurationMilliseconds(value);
+    return duration !== undefined && (duration === -1 || duration >= 0);
+  },
+};
+
+const CLUSTER_SETTING_DEFAULTS: Record<string, unknown> = {
+  "cluster.blocks.read_only": false,
+  "cluster.blocks.read_only_allow_delete": false,
+  "streams.logs.enabled": false,
+  "streams.logs.otel.enabled": false,
+  "streams.logs.ecs.enabled": false,
+  "search.knn_eval.enabled": true,
+  "slm.retention_schedule": "0 30 1 * * ?",
+  "slm.retention_duration": "1h",
+};
+
+function normalizeClusterSettingValue(name: string, value: unknown): unknown {
+  const remoteValue = normalizeRemoteClusterSetting(name, value);
+  if (remoteValue !== undefined) return remoteValue;
+  const validate = CLUSTER_SETTING_VALIDATORS[name];
+  if (!validate) throw badRequest(`unknown cluster setting [${name}]`);
+  if (!validate(value)) throw badRequest(`invalid value for cluster setting [${name}]`);
+  return value === "true" || value === "false" ? value === "true" : value;
+}
+
+function getFieldValue(source: DocumentSource, path: string): unknown {
+  const segments = path.split(".");
+  const read = (current: unknown, segmentIndex: number): unknown => {
+    if (segmentIndex === segments.length) return current;
+    if (Array.isArray(current)) {
+      return current.flatMap((entry) => {
+        const value = read(entry, segmentIndex);
+        return value === undefined ? [] : [value];
+      });
+    }
+    if (current === null || typeof current !== "object") return undefined;
+    const object = current as Record<string, unknown>;
+    const segment = segments[segmentIndex]!;
+    return segment in object ? read(object[segment], segmentIndex + 1) : undefined;
+  };
+  return read(source, 0);
+}
+
+function flattenValues(value: unknown): unknown[] {
+  return Array.isArray(value) ? value.flatMap(flattenValues) : [value];
+}
+
+function mappingAtPath(mappings: Record<string, unknown>, path: string): { mapping: Record<string, unknown> | undefined; multiField: boolean } {
+  let current: Record<string, unknown> = mappings;
+  let multiField = false;
+  for (const segment of path.split(".")) {
+    const properties = current.properties !== null && typeof current.properties === "object" && !Array.isArray(current.properties)
+      ? current.properties as Record<string, unknown>
+      : {};
+    const fields = current.fields !== null && typeof current.fields === "object" && !Array.isArray(current.fields)
+      ? current.fields as Record<string, unknown>
+      : {};
+    const isProperty = segment in properties;
+    const child = isProperty ? properties[segment] : fields[segment];
+    if (child === null || typeof child !== "object" || Array.isArray(child)) return { multiField, mapping: undefined };
+    if (!isProperty) multiField = true;
+    current = child as Record<string, unknown>;
+  }
+  return { mapping: current, multiField };
+}
+
+function setFieldValue(source: DocumentSource, path: string, value: unknown): void {
+  const segments = path.split(".").filter(Boolean);
+  if (segments.length === 0) throw badRequest("processor field name must not be empty");
+  let current = source;
+  for (const segment of segments.slice(0, -1)) {
+    const existing = current[segment];
+    if (existing === null || typeof existing !== "object" || Array.isArray(existing)) current[segment] = {};
+    current = current[segment] as DocumentSource;
+  }
+  current[segments.at(-1)!] = clone(value);
+}
+
+function removeFieldValue(source: DocumentSource, path: string): boolean {
+  const segments = path.split(".").filter(Boolean);
+  if (segments.length === 0) return false;
+  let current: DocumentSource = source;
+  for (const segment of segments.slice(0, -1)) {
+    const next = current[segment];
+    if (next === null || typeof next !== "object" || Array.isArray(next)) return false;
+    current = next as DocumentSource;
+  }
+  const leaf = segments.at(-1)!;
+  if (!(leaf in current)) return false;
+  delete current[leaf];
+  return true;
+}
+
+function getSetting(settings: Record<string, unknown>, name: string): unknown {
+  if (settings[name] !== undefined) return settings[name];
+  const segments = name.split(".");
+  let value: unknown = settings[segments.shift() ?? ""];
+  for (const segment of segments) {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+    value = (value as Record<string, unknown>)[segment];
+  }
+  return value;
+}
+
+function deleteNestedSetting(settings: Record<string, unknown>, name: string): void {
+  delete settings[name];
+  const segments = name.split(".");
+  const parents: Array<{ value: Record<string, unknown>; key: string }> = [];
+  let current: Record<string, unknown> = settings;
+  for (const segment of segments.slice(0, -1)) {
+    const next = objectRecord(current[segment]);
+    if (!next) return;
+    parents.push({ value: current, key: segment });
+    current = next;
+  }
+  delete current[segments.at(-1)!];
+  for (const parent of parents.reverse()) {
+    const child = objectRecord(parent.value[parent.key]);
+    if (child && Object.keys(child).length === 0) delete parent.value[parent.key];
+    else break;
+  }
+}
+
+function tierPreferenceForAllocationValue(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value) return undefined;
+  if (value.startsWith("data_")) return value;
+  const tiers: Record<string, string> = {
+    hot: "data_hot",
+    warm: "data_warm,data_hot",
+    cold: "data_cold,data_warm,data_hot",
+    frozen: "data_frozen,data_cold,data_warm,data_hot",
+  };
+  return tiers[value.toLowerCase()];
+}
+
+function migrateAllocationSettings(
+  input: Record<string, unknown>,
+  nodeAttribute: string,
+): { settings: Record<string, unknown>; migrated: boolean } {
+  const settings = structuredClone(input);
+  const allocationKeys = ["require", "include", "exclude"];
+  const paths = allocationKeys.map((key) => `index.routing.allocation.${key}.${nodeAttribute}`);
+  const previousTier = paths.map((path) => getSetting(settings, path)).find((value) => value !== undefined);
+  const changedPaths = paths.filter((path) => getSetting(settings, path) !== undefined);
+  if (changedPaths.length === 0) return { settings, migrated: false };
+  const existingPreference = getSetting(settings, "index.routing.allocation.include._tier_preference");
+  const preference = tierPreferenceForAllocationValue(previousTier);
+  if (existingPreference === undefined && preference !== undefined) {
+    settings["index.routing.allocation.include._tier_preference"] = preference;
+  }
+  for (const path of changedPaths) deleteNestedSetting(settings, path);
+  return { settings, migrated: true };
+}
+
+function migrateIlmPolicyAllocation(policy: IlmPolicyDefinition, nodeAttribute: string): IlmPolicyDefinition | undefined {
+  const migrated = structuredClone(policy);
+  let changed = false;
+  for (const phase of Object.values(migrated.policy.phases)) {
+    const actions = objectRecord(phase.actions);
+    const allocate = objectRecord(actions?.allocate);
+    if (!actions || !allocate) continue;
+    for (const key of ["require", "include", "exclude"]) {
+      const filter = objectRecord(allocate[key]);
+      if (filter && Object.hasOwn(filter, nodeAttribute)) {
+        delete filter[nodeAttribute];
+        if (Object.keys(filter).length === 0) delete allocate[key];
+        changed = true;
+      }
+    }
+    if (Object.keys(allocate).length === 0) delete actions.allocate;
+  }
+  if (!changed) return undefined;
+  migrated.version += 1;
+  migrated.modified_date = Date.now();
+  return migrated;
+}
+
+function settingEnabled(settings: Record<string, unknown>, name: string): boolean {
+  const value = getSetting(settings, name);
+  return value === true || value === "true";
+}
+
+function byteSizeValue(value: unknown, settingName: string): number {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  if (typeof value !== "string") throw badRequest(`index setting [${settingName}] must be a positive byte size`);
+  const match = /^\s*(\d+(?:\.\d+)?)\s*(b|kb|mb|gb|tb)?\s*$/i.exec(value);
+  if (!match) throw badRequest(`index setting [${settingName}] must be a positive byte size`);
+  const amount = Number(match[1]);
+  const unit = (match[2] ?? "b").toLowerCase();
+  const multiplier = unit === "tb" ? 1_099_511_627_776
+    : unit === "gb" ? 1_073_741_824
+      : unit === "mb" ? 1_048_576
+        : unit === "kb" ? 1_024 : 1;
+  const bytes = amount * multiplier;
+  if (!Number.isFinite(bytes) || bytes < 1) throw badRequest(`index setting [${settingName}] must be a positive byte size`);
+  return bytes;
+}
+
+function indexSettingsWithDefaults(settings: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    ...clone(settings),
+    "index.number_of_shards": getSetting(settings, "index.number_of_shards") ?? settings.number_of_shards ?? 1,
+    "index.number_of_replicas": getSetting(settings, "index.number_of_replicas") ?? settings.number_of_replicas ?? 1,
+    "index.translog.flush_threshold_size": getSetting(settings, "index.translog.flush_threshold_size") ?? "10gb",
+    ...(getSetting(settings, "index.number_of_routing_shards") === undefined && settings.number_of_routing_shards === undefined
+      ? {}
+      : { "index.number_of_routing_shards": getSetting(settings, "index.number_of_routing_shards") ?? settings.number_of_routing_shards }),
+  };
+}
+
+function settingsReferenceSynonymSet(value: unknown, id: string): boolean {
+  if (Array.isArray(value)) return value.some((entry) => settingsReferenceSynonymSet(entry, id));
+  if (!value || typeof value !== "object") return false;
+  return Object.entries(value as Record<string, unknown>).some(([key, entry]) =>
+    key === "synonyms_set" && entry === id || settingsReferenceSynonymSet(entry, id));
+}
+
+function settingsSynonymSetIds(value: unknown): string[] {
+  const ids = new Set<string>();
+  const visit = (entry: unknown): void => {
+    if (Array.isArray(entry)) {
+      entry.forEach(visit);
+      return;
+    }
+    const object = objectRecord(entry);
+    if (!object) return;
+    for (const [key, child] of Object.entries(object)) {
+      if (key === "synonyms_set" && typeof child === "string") ids.add(child);
+      visit(child);
+    }
+  };
+  visit(value);
+  return [...ids];
+}
+
+function objectRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function normalizeMlIdentifier(id: string, parameter: string): void {
+  if (!/^[a-z0-9][a-z0-9_-]*[a-z0-9]$|^[a-z0-9]$/.test(id)) {
+    throw badRequest(`[${parameter}] must start and end with a lowercase letter or number and contain only lowercase letters, numbers, underscores, or hyphens`);
+  }
+}
+
+function normalizeMlFilterItems(value: unknown): string[] {
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
+    throw badRequest("ML filter items must be an array of strings");
+  }
+  if (value.length > 10_000) throw badRequest("ML filters can contain at most [10000] items");
+  return [...new Set(value as string[])];
+}
+
+function mlCalendarTimestamp(value: unknown, field: string): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && /^-?\d+(?:\.\d+)?$/.test(value)) {
+    const numeric = Number(value);
+    if (Number.isFinite(numeric)) return numeric;
+  }
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  throw badRequest(`calendar event [${field}] must be an epoch-millisecond or ISO 8601 value`);
+}
+
+function normalizeMlAnomalyJobConfig(
+  id: string,
+  rawConfig: unknown,
+  baseConfig?: Record<string, unknown>,
+): Record<string, unknown> {
+  normalizeMlIdentifier(id, "job_id");
+  const patch = objectRecord(rawConfig);
+  if (!patch) throw badRequest("anomaly detection job configuration must be an object");
+  const merged = baseConfig ? mergeRecords(baseConfig, patch) : clone(patch);
+  const analysisConfig = objectRecord(merged.analysis_config);
+  if (!analysisConfig) throw badRequest("anomaly detection job requires [analysis_config]");
+  if (!Array.isArray(analysisConfig.detectors) || analysisConfig.detectors.length === 0
+    || analysisConfig.detectors.some((detector) => {
+      const item = objectRecord(detector);
+      return !item || typeof item.function !== "string" || item.function.length === 0;
+    })) {
+    throw badRequest("anomaly detection job [analysis_config.detectors] must contain at least one detector with a [function]");
+  }
+  const dataDescription = objectRecord(merged.data_description);
+  if (!dataDescription) throw badRequest("anomaly detection job requires [data_description]");
+  const bucketSpan = analysisConfig.bucket_span ?? "5m";
+  if (typeof bucketSpan !== "string" || !/^\d+(?:ms|s|m|h|d)$/.test(bucketSpan) || Number.parseFloat(bucketSpan) <= 0) {
+    throw badRequest("anomaly detection job [analysis_config.bucket_span] must be a positive duration");
+  }
+  return {
+    ...merged,
+    job_id: id,
+    analysis_config: { ...analysisConfig, bucket_span: bucketSpan },
+    data_description: {
+      time_field: "time",
+      time_format: "epoch",
+      ...dataDescription,
+    },
+  };
+}
+
+function normalizeMlDatafeedConfig(
+  id: string,
+  rawConfig: unknown,
+  defaultJobId?: string,
+  baseConfig?: Record<string, unknown>,
+): Record<string, unknown> {
+  normalizeMlIdentifier(id, "datafeed_id");
+  const patch = objectRecord(rawConfig);
+  if (!patch) throw badRequest("datafeed configuration must be an object");
+  const merged = baseConfig ? mergeRecords(baseConfig, patch) : clone(patch);
+  const jobId = typeof merged.job_id === "string" ? merged.job_id : defaultJobId;
+  if (!jobId) throw badRequest("datafeed requires [job_id]");
+  normalizeMlIdentifier(jobId, "job_id");
+  const rawIndices = merged.indices;
+  const indices = typeof rawIndices === "string" ? [rawIndices]
+    : Array.isArray(rawIndices) ? rawIndices
+      : [];
+  if (indices.length === 0 || indices.some((index) => typeof index !== "string" || index.length === 0)) {
+    throw badRequest("datafeed [indices] must contain at least one index expression");
+  }
+  const query = merged.query ?? { match_all: {} };
+  if (!objectRecord(query)) throw badRequest("datafeed [query] must be an object");
+  const queryDelay = merged.query_delay ?? "60s";
+  mlDurationMilliseconds(queryDelay, "query_delay");
+  const scrollSize = merged.scroll_size ?? 1_000;
+  if (!Number.isSafeInteger(scrollSize) || Number(scrollSize) < 1 || Number(scrollSize) > 10_000) {
+    throw badRequest("datafeed [scroll_size] must be an integer between [1] and [10000]");
+  }
+  if (merged.frequency !== undefined && mlDurationMilliseconds(merged.frequency, "frequency") < 1) {
+    throw badRequest("datafeed [frequency] must be a positive duration");
+  }
+  return {
+    ...merged,
+    datafeed_id: id,
+    job_id: jobId,
+    indices: indices as string[],
+    query: clone(query),
+    query_delay: queryDelay,
+    scroll_size: scrollSize,
+  };
+}
+
+function mlDurationMilliseconds(value: unknown, name: string): number {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return value;
+  if (typeof value === "string" && /^\d+$/.test(value)) return Number(value);
+  if (typeof value !== "string") throw badRequest("datafeed [" + name + "] must be a duration");
+  const match = /^(\d+)(ms|s|m|h|d)$/.exec(value);
+  if (!match) throw badRequest("datafeed [" + name + "] must be a duration");
+  const unit = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 }[match[2] as "ms" | "s" | "m" | "h" | "d"];
+  const duration = Number(match[1]) * unit;
+  if (!Number.isSafeInteger(duration)) throw badRequest("datafeed [" + name + "] must be a valid duration");
+  return duration;
+}
+
+function isValidAutoExpandReplicas(value: string): boolean {
+  if (value === "false") return true;
+  const match = /^(\d+)-(\d+|all)$/.exec(value);
+  if (!match) return false;
+  const minimum = Number(match[1]);
+  const maximum = match[2] === "all" ? Number.POSITIVE_INFINITY : Number(match[2]);
+  return Number.isSafeInteger(minimum)
+    && (match[2] === "all" || Number.isSafeInteger(maximum))
+    && minimum <= maximum;
+}
+
+function normalizeSecurityReplicaCount(value: unknown): number | undefined {
+  if (typeof value !== "number" && typeof value !== "string") return undefined;
+  if (typeof value === "string" && !/^\d+$/.test(value.trim())) return undefined;
+  const replicas = Number(value);
+  return Number.isSafeInteger(replicas) && replicas >= 0 ? replicas : undefined;
+}
+
+function settingsAnalysisSection(settings: Record<string, unknown>, section: "analyzer" | "filter"): Record<string, unknown> {
+  return objectRecord(objectRecord(settings["index.analysis"])?.[section])
+    ?? objectRecord(getSetting(settings, `index.analysis.${section}`))
+    ?? objectRecord(getSetting(settings, `analysis.${section}`))
+    ?? {};
+}
+
+function analyzerSynonymSetReferences(settings: Record<string, unknown>): Map<string, string[]> {
+  const analyzers = settingsAnalysisSection(settings, "analyzer");
+  const filters = settingsAnalysisSection(settings, "filter");
+  return new Map(Object.entries(analyzers).flatMap(([name, rawAnalyzer]) => {
+    const analyzer = objectRecord(rawAnalyzer);
+    const entries = Array.isArray(analyzer?.filter) ? analyzer.filter : [];
+    const references = entries.flatMap((rawFilter) => {
+      const inline = objectRecord(rawFilter);
+      const filterName = inline ? undefined : String(rawFilter);
+      const definition = inline ?? objectRecord(filters[filterName ?? ""]);
+      return typeof definition?.synonyms_set === "string" ? [definition.synonyms_set] : [];
+    });
+    return references.length > 0 ? [[name, [...new Set(references)].sort()] as const] : [];
+  }));
+}
+
+function analyzerNamesUsingSynonymSet(settings: Record<string, unknown>, id: string): string[] {
+  return [...analyzerSynonymSetReferences(settings)]
+    .flatMap(([name, ids]) => ids.includes(id) ? [name] : [])
+    .sort();
+}
+
+function inferFieldMapping(value: unknown, dynamic: unknown): Record<string, unknown> | undefined {
+  if (Array.isArray(value)) {
+    if (value.length >= 128 && value.length <= 4096 && value.every((entry) => typeof entry === "number" && Number.isFinite(entry))) {
+      return { type: "dense_vector", dims: value.length };
+    }
+    const first = value.find((entry) => entry !== null && entry !== undefined);
+    return first === undefined ? undefined : inferFieldMapping(first, dynamic);
+  }
+  if (value === null || value === undefined) return undefined;
+  if (typeof value === "string") {
+    if (/^\d{4}-\d{2}-\d{2}(?:T.*)?$/.test(value) && Number.isFinite(Date.parse(value))) return { type: "date" };
+    return { type: "text", fields: { keyword: { type: "keyword", ignore_above: 256 } } };
+  }
+  if (typeof value === "boolean") return { type: "boolean" };
+  if (typeof value === "number") return { type: Number.isInteger(value) ? "long" : "double" };
+  if (typeof value === "object") {
+    const child = inferProperties({}, value as Record<string, unknown>, dynamic);
+    return { type: "object", properties: child.properties };
+  }
+  return undefined;
+}
+
+function inferProperties(
+  existing: Record<string, unknown>,
+  source: Record<string, unknown>,
+  inheritedDynamic: unknown,
+): { properties: Record<string, unknown>; changed: boolean } {
+  const properties = clone(existing);
+  let changed = false;
+  for (const [field, value] of Object.entries(source)) {
+    const current = properties[field];
+    if (current === undefined) {
+      if (inheritedDynamic === false) continue;
+      if (inheritedDynamic === "strict") throw new ApiError(400, "strict_dynamic_mapping_exception", `mapping set to strict, dynamic introduction of [${field}] is not allowed`);
+      const mapping = inferFieldMapping(value, inheritedDynamic);
+      if (mapping) {
+        properties[field] = mapping;
+        changed = true;
+      }
+      continue;
+    }
+    const fieldMapping = current !== null && typeof current === "object" && !Array.isArray(current)
+      ? current as Record<string, unknown>
+      : {};
+    const type = fieldMapping.type;
+    const nestedDynamic = fieldMapping.dynamic ?? inheritedDynamic;
+    const objectValue = Array.isArray(value) ? value.find((entry) => entry !== null && typeof entry === "object" && !Array.isArray(entry)) : value;
+    if ((type === undefined || type === "object" || type === "nested") && objectValue !== null && typeof objectValue === "object" && !Array.isArray(objectValue)) {
+      const previousProperties = (fieldMapping.properties !== null && typeof fieldMapping.properties === "object" && !Array.isArray(fieldMapping.properties))
+        ? fieldMapping.properties as Record<string, unknown>
+        : {};
+      const nested = inferProperties(previousProperties, objectValue as Record<string, unknown>, nestedDynamic);
+      if (nested.changed) {
+        properties[field] = { ...fieldMapping, properties: nested.properties };
+        changed = true;
+      }
+    }
+  }
+  return { properties, changed };
+}
+
+function inferMappings(mappings: Record<string, unknown>, source: DocumentSource): { mappings: Record<string, unknown>; changed: boolean } {
+  const dynamic = mappings.dynamic ?? true;
+  const existing = mappings.properties !== null && typeof mappings.properties === "object" && !Array.isArray(mappings.properties)
+    ? mappings.properties as Record<string, unknown>
+    : {};
+  const inferred = inferProperties(existing, source, dynamic);
+  return inferred.changed
+    ? { mappings: { ...mappings, properties: inferred.properties }, changed: true }
+    : { mappings, changed: false };
+}
+
+function denseVectorValues(value: unknown, elementType: string): number[] | undefined {
+  if (Array.isArray(value)) {
+    return value.length > 0 && value.every((entry) => typeof entry === "number" && Number.isFinite(entry)) ? value as number[] : undefined;
+  }
+  if (typeof value !== "string") return undefined;
+  const encoded = value.startsWith("0x") ? Buffer.from(value.slice(2), "hex") : Buffer.from(value, "base64");
+  if (encoded.length === 0) return undefined;
+  if (elementType === "byte" || elementType === "bit") return [...encoded].map((entry) => entry > 127 ? entry - 256 : entry);
+  if (encoded.length % 4 !== 0) return undefined;
+  const vector = Array.from({ length: encoded.length / 4 }, (_, index) => encoded.readFloatBE(index * 4));
+  return vector.every(Number.isFinite) ? vector : undefined;
+}
+
+interface KnnEvalSettings {
+  visitPercentage?: number;
+  numCandidates?: number;
+  rescoreOversample?: number;
+  exact?: boolean;
+}
+
+interface KnnEvalVectorDocument {
+  key: string;
+  index: string;
+  shard: number;
+  id: string;
+  vector: number[];
+}
+
+function nestedAncestorForField(mappings: Record<string, unknown>, path: string): boolean {
+  let current: Record<string, unknown> = mappings;
+  const segments = path.split(".");
+  for (const segment of segments.slice(0, -1)) {
+    const properties = objectRecord(current.properties) ?? {};
+    const field = objectRecord(properties[segment]);
+    if (!field) return false;
+    if (field.type === "nested") return true;
+    current = field;
+  }
+  return false;
+}
+
+function normalizeKnnEvalSettings(value: unknown, k: number, options: { baseline: boolean; allowExact: boolean }): KnnEvalSettings {
+  const settings = objectRecord(value);
+  if (!settings) throw badRequest("each [knn_settings] entry must be an object");
+  const supported = new Set(["visit_percentage", "num_candidates", "rescore_vector", "exact"]);
+  const unknown = Object.keys(settings).find((field) => !supported.has(field));
+  if (unknown) throw badRequest(`unknown kNN evaluation setting [${unknown}]`);
+
+  const normalized: KnnEvalSettings = {};
+  if (settings.visit_percentage !== undefined) {
+    if (typeof settings.visit_percentage !== "number" || !Number.isFinite(settings.visit_percentage)
+      || settings.visit_percentage < 0 || settings.visit_percentage > 100) {
+      throw badRequest("kNN evaluation [visit_percentage] must be a number between [0] and [100]");
+    }
+    normalized.visitPercentage = settings.visit_percentage;
+  }
+  if (settings.num_candidates !== undefined) {
+    if (typeof settings.num_candidates !== "number" || !Number.isSafeInteger(settings.num_candidates)
+      || settings.num_candidates < k || settings.num_candidates > 10_000) {
+      throw badRequest(`kNN evaluation [num_candidates] must be an integer between [${k}] and [10000]`);
+    }
+    normalized.numCandidates = settings.num_candidates;
+  }
+  if (settings.rescore_vector !== undefined) {
+    const rescore = objectRecord(settings.rescore_vector);
+    if (!rescore || Object.keys(rescore).some((field) => field !== "oversample")
+      || typeof rescore.oversample !== "number" || !Number.isFinite(rescore.oversample) || rescore.oversample < 1) {
+      throw badRequest("kNN evaluation [rescore_vector] requires an [oversample] value of at least [1]");
+    }
+    normalized.rescoreOversample = rescore.oversample;
+  }
+  if (settings.exact !== undefined && typeof settings.exact !== "boolean") {
+    throw badRequest("kNN evaluation [exact] must be a boolean");
+  }
+  if (settings.exact === true) {
+    if (!options.baseline) throw badRequest("[exact] can only be set on the kNN evaluation [baseline]");
+    if (!options.allowExact) throw badRequest("an exact kNN evaluation baseline requires [allow_exact_baseline] to be true");
+    if (Object.keys(settings).some((field) => field !== "exact")) {
+      throw badRequest("an exact kNN evaluation baseline cannot be combined with other settings");
+    }
+    normalized.exact = true;
+  }
+  return normalized;
+}
+
+function reportedKnnEvalSettings(settings: KnnEvalSettings, k: number): Record<string, unknown> {
+  const rescoreWindowCapped = settings.rescoreOversample !== undefined && k * settings.rescoreOversample > 10_000;
+  const result: Record<string, unknown> = {
+    ...(settings.visitPercentage === undefined ? {} : { visit_percentage: settings.visitPercentage }),
+    ...(settings.numCandidates === undefined ? {} : { num_candidates: settings.numCandidates }),
+    ...(settings.rescoreOversample === undefined ? {} : { rescore_vector: { oversample: settings.rescoreOversample } }),
+    ...(settings.exact === undefined ? {} : { exact: settings.exact }),
+    rescore_window_capped: rescoreWindowCapped,
+    quantized_scores: settings.exact !== true && settings.rescoreOversample === undefined,
+  };
+  return result;
+}
+
+function normalizeDenseVectorMappings(mappings: Record<string, unknown>, source: DocumentSource): { mappings: Record<string, unknown>; changed: boolean } {
+  const updated = clone(mappings);
+  let changed = false;
+  const visit = (mapping: Record<string, unknown>, prefix = ""): void => {
+    const properties = mapping.properties !== null && typeof mapping.properties === "object" && !Array.isArray(mapping.properties)
+      ? mapping.properties as Record<string, unknown>
+      : {};
+    for (const [field, rawFieldMapping] of Object.entries(properties)) {
+      if (rawFieldMapping === null || typeof rawFieldMapping !== "object" || Array.isArray(rawFieldMapping)) continue;
+      const fieldMapping = rawFieldMapping as Record<string, unknown>;
+      const path = prefix ? `${prefix}.${field}` : field;
+      if (fieldMapping.type === "dense_vector") {
+        const value = getFieldValue(source, path);
+        if (value === undefined) continue;
+        const elementType = String(fieldMapping.element_type ?? "float");
+        if (!["float", "byte", "bit"].includes(elementType)) throw badRequest(`field [${path}] has unsupported dense_vector element_type [${elementType}]`);
+        const vector = denseVectorValues(value, elementType);
+        if (!vector) throw badRequest(`field [${path}] must contain a single vector of finite numbers or an encoded vector string`);
+        const inferredDimensions = elementType === "bit" ? vector.length * 8 : vector.length;
+        const dimensions = Number(fieldMapping.dims ?? inferredDimensions);
+        if (!Number.isInteger(dimensions) || dimensions < 1 || dimensions > 4096 || (elementType === "bit" && dimensions % 8 !== 0)) {
+          throw badRequest(`field [${path}] has invalid dense_vector dimensions [${dimensions}]`);
+        }
+        if (fieldMapping.dims === undefined) {
+          fieldMapping.dims = dimensions;
+          changed = true;
+        }
+        const expectedLength = elementType === "bit" ? dimensions / 8 : dimensions;
+        if (vector.length !== expectedLength) throw badRequest(`field [${path}] expects [${expectedLength}] vector values but received [${vector.length}]`);
+        if (elementType === "byte" && !vector.every((entry) => Number.isInteger(entry) && entry >= -128 && entry <= 127)) {
+          throw badRequest(`field [${path}] byte vectors must contain integers between [-128] and [127]`);
+        }
+        if (elementType === "bit" && !vector.every((entry) => Number.isInteger(entry) && entry >= -128 && entry <= 127)) {
+          throw badRequest(`field [${path}] bit vectors must contain integers between [-128] and [127]`);
+        }
+        const magnitude = Math.sqrt(vector.reduce((sum, entry) => sum + entry * entry, 0));
+        const similarity = String(fieldMapping.similarity ?? (elementType === "bit" ? "l2_norm" : "cosine"));
+        if (!["cosine", "dot_product", "l2_norm", "max_inner_product"].includes(similarity)) {
+          throw badRequest(`field [${path}] has unsupported dense_vector similarity [${similarity}]`);
+        }
+        if (elementType === "bit" && similarity !== "l2_norm") throw badRequest(`field [${path}] bit vectors only support [l2_norm] similarity`);
+        if (similarity === "cosine" && magnitude === 0) throw badRequest(`field [${path}] cannot contain a zero vector with [cosine] similarity`);
+        if (similarity === "dot_product" && elementType !== "byte" && Math.abs(magnitude - 1) > 0.001) {
+          throw badRequest(`field [${path}] vectors must have unit length for [dot_product] similarity`);
+        }
+        continue;
+      }
+      if (fieldMapping.properties !== null && typeof fieldMapping.properties === "object" && !Array.isArray(fieldMapping.properties)) {
+        visit(fieldMapping, path);
+      }
+    }
+  };
+  visit(updated);
+  return { mappings: updated, changed };
+}
+
+function validateGeoPointMappings(mappings: Record<string, unknown>, source: DocumentSource): void {
+  const visit = (mapping: Record<string, unknown>, prefix = ""): void => {
+    const properties = mapping.properties !== null && typeof mapping.properties === "object" && !Array.isArray(mapping.properties)
+      ? mapping.properties as Record<string, unknown>
+      : {};
+    for (const [field, rawFieldMapping] of Object.entries(properties)) {
+      if (rawFieldMapping === null || typeof rawFieldMapping !== "object" || Array.isArray(rawFieldMapping)) continue;
+      const fieldMapping = rawFieldMapping as Record<string, unknown>;
+      const path = prefix ? `${prefix}.${field}` : field;
+      if (fieldMapping.type === "geo_point") {
+        const value = getFieldValue(source, path);
+        if (value === undefined || value === null) continue;
+        const ignoreMalformed = fieldMapping.ignore_malformed === true;
+        try {
+          parseGeoPoints(value, {
+            coerce: ignoreMalformed,
+            ignoreMalformed,
+            ignoreZ: fieldMapping.ignore_z_value !== false,
+          });
+        } catch (error) {
+          throw badRequest(`field [${path}] contains an invalid geo_point: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        continue;
+      }
+      if (fieldMapping.properties !== null && typeof fieldMapping.properties === "object" && !Array.isArray(fieldMapping.properties)) {
+        visit(fieldMapping, path);
+      }
+    }
+  };
+  visit(mappings);
+}
+
+function validateGeoShapeMappings(mappings: Record<string, unknown>, source: DocumentSource): void {
+  const visit = (mapping: Record<string, unknown>, prefix = ""): void => {
+    const properties = mapping.properties !== null && typeof mapping.properties === "object" && !Array.isArray(mapping.properties)
+      ? mapping.properties as Record<string, unknown>
+      : {};
+    for (const [field, rawFieldMapping] of Object.entries(properties)) {
+      if (rawFieldMapping === null || typeof rawFieldMapping !== "object" || Array.isArray(rawFieldMapping)) continue;
+      const fieldMapping = rawFieldMapping as Record<string, unknown>;
+      const path = prefix ? `${prefix}.${field}` : field;
+      if (fieldMapping.type === "geo_shape") {
+        const value = getFieldValue(source, path);
+        if (value === undefined || value === null) continue;
+        try {
+          parseGeoShape(value, {
+            coerce: fieldMapping.coerce === true,
+            ignoreZ: fieldMapping.ignore_z_value !== false,
+          });
+        } catch (error) {
+          throw badRequest(`field [${path}] contains an invalid geo_shape: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        continue;
+      }
+      if (fieldMapping.properties !== null && typeof fieldMapping.properties === "object" && !Array.isArray(fieldMapping.properties)) {
+        visit(fieldMapping, path);
+      }
+    }
+  };
+  visit(mappings);
+}
+
+function validateCompletionMappings(mappings: Record<string, unknown>, source: DocumentSource): void {
+  const validateInput = (input: unknown, path: string): void => {
+    const inputs = typeof input === "string" ? [input] : input;
+    if (!Array.isArray(inputs) || inputs.length === 0 || !inputs.every((entry) => typeof entry === "string" && entry.length > 0)) {
+      throw badRequest(`field [${path}] completion input must be a non-empty string or array of strings`);
+    }
+    if ((inputs as string[]).some((entry) => /[\u0000\u001e\u001f]/u.test(entry))) {
+      throw badRequest(`field [${path}] completion input contains a reserved control character`);
+    }
+  };
+  const visit = (mapping: Record<string, unknown>, prefix = ""): void => {
+    const properties = mapping.properties !== null && typeof mapping.properties === "object" && !Array.isArray(mapping.properties)
+      ? mapping.properties as Record<string, unknown>
+      : {};
+    for (const [field, rawFieldMapping] of Object.entries(properties)) {
+      if (rawFieldMapping === null || typeof rawFieldMapping !== "object" || Array.isArray(rawFieldMapping)) continue;
+      const fieldMapping = rawFieldMapping as Record<string, unknown>;
+      const path = prefix ? `${prefix}.${field}` : field;
+      if (fieldMapping.type === "completion") {
+        const value = getFieldValue(source, path);
+        if (value === undefined || value === null) continue;
+        for (const candidate of flattenValues(value)) {
+          if (typeof candidate === "string") {
+            validateInput(candidate, path);
+            continue;
+          }
+          if (candidate === null || typeof candidate !== "object" || Array.isArray(candidate)) {
+            throw badRequest(`field [${path}] completion values must be strings or objects with [input]`);
+          }
+          const suggestion = candidate as Record<string, unknown>;
+          if (!("input" in suggestion)) throw badRequest(`field [${path}] completion object requires [input]`);
+          validateInput(suggestion.input, path);
+          if (suggestion.weight !== undefined) {
+            const weight = typeof suggestion.weight === "string" && /^\d+$/.test(suggestion.weight)
+              ? Number(suggestion.weight)
+              : suggestion.weight;
+            if (!Number.isSafeInteger(weight) || (weight as number) < 1) {
+              throw badRequest(`field [${path}] completion weight must be a positive integer`);
+            }
+          }
+        }
+        continue;
+      }
+      if (fieldMapping.properties !== null && typeof fieldMapping.properties === "object" && !Array.isArray(fieldMapping.properties)) {
+        visit(fieldMapping, path);
+      }
+    }
+  };
+  visit(mappings);
+}
+
+function replicaCount(metadata: IndexMetadata): number {
+  const settings = metadata.settings;
+  const flat = settings["index.number_of_replicas"] ?? settings.number_of_replicas;
+  const nested = typeof settings.index === "object" && settings.index !== null
+    ? (settings.index as Record<string, unknown>).number_of_replicas
+    : undefined;
+  const parsed = Number(flat ?? nested ?? 1);
+  return Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : 1;
+}
+
+function wildcardMatch(pattern: string, value: string): boolean {
+  const expression = new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".")}$`);
+  return expression.test(value);
+}
+
+function asAliasOptions(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function durationMilliseconds(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value !== "string") return undefined;
+  const match = /^(\d+(?:\.\d+)?)(ms|s|m|h|d|w)$/.exec(value.trim());
+  if (!match) return undefined;
+  const amount = Number(match[1]);
+  const unit = match[2];
+  const multiplier = unit === "ms" ? 1 : unit === "s" ? 1_000 : unit === "m" ? 60_000 : unit === "h" ? 3_600_000 : unit === "d" ? 86_400_000 : 604_800_000;
+  return amount * multiplier;
+}
+
+function searchContextKeepAliveMilliseconds(value: unknown): number {
+  const duration = durationMilliseconds(value);
+  if (duration === undefined || duration <= 0) throw badRequest(`invalid search context keep_alive [${String(value)}]`);
+  return duration;
+}
+
+function asyncSearchWaitMilliseconds(value: unknown, defaultValue: number): number {
+  if (value === undefined) return defaultValue;
+  if (value === "-1" || value === -1) return -1;
+  if (value === "0" || value === 0) return 0;
+  const duration = durationMilliseconds(value);
+  if (duration === undefined || duration < 0) throw badRequest(`invalid async search wait timeout [${String(value)}]`);
+  return duration;
+}
+
+interface ScrollContext {
+  indices: IndexState[];
+  request: SearchRequest;
+  position: number;
+  pageSize: number;
+  expiresAt: number;
+}
+
+interface RuntimeOperationStats {
+  count: number;
+  current: number;
+  failed: number;
+  timeInMillis: number;
+}
+
+interface IngestPipelineRuntimeStats extends RuntimeOperationStats {
+  processors: Map<string, RuntimeOperationStats & { type: string }>;
+}
+
+function emptyRuntimeOperationStats(): RuntimeOperationStats {
+  return { count: 0, current: 0, failed: 0, timeInMillis: 0 };
+}
+
+function runtimeStatsResponse(stats: RuntimeOperationStats): Record<string, number | string> {
+  return {
+    count: stats.count,
+    current: stats.current,
+    failed: stats.failed,
+    time: `${Math.round(stats.timeInMillis)}ms`,
+    time_in_millis: Math.round(stats.timeInMillis),
+  };
+}
+
+interface AsyncSearchContext {
+  id: string;
+  patterns: string | undefined;
+  request: SearchRequest;
+  startTime: number;
+  expiresAt: number;
+  state: "running" | "completed" | "failed";
+  response?: SearchResult;
+  error?: { type: string; reason: string };
+  completionStatus?: number;
+  completionTime?: number;
+  completion: Promise<void>;
+}
+
+function emptySearchResult(): SearchResult {
+  return {
+    took: 0,
+    timed_out: false,
+    _shards: { total: 0, successful: 0, skipped: 0, failed: 0 },
+    hits: { total: { value: 0, relation: "gte" }, max_score: null, hits: [] },
+  };
+}
+
+function byteSize(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value !== "string") return undefined;
+  const match = /^(\d+(?:\.\d+)?)\s*(b|kb|mb|gb|tb)$/i.exec(value.trim());
+  if (!match) return undefined;
+  const amount = Number(match[1]);
+  const power = { b: 0, kb: 1, mb: 2, gb: 3, tb: 4 }[match[2]!.toLowerCase() as "b" | "kb" | "mb" | "gb" | "tb"];
+  return amount * 1_000 ** power;
+}
+
+function rolloverConditions(state: IndexState, conditions: Record<string, unknown>): Record<string, boolean> {
+  const documentCount = state.shards.reduce((sum, shard) => sum + shard.documents.size, 0);
+  const primaryShardDocumentCount = Math.max(0, ...state.shards.map((shard) => shard.documents.size));
+  const storeBytesByShard = state.shards.map((shard) => [...shard.documents.values()]
+    .reduce((sum, document) => sum + Buffer.byteLength(JSON.stringify(document.source)), 0));
+  const storeBytes = storeBytesByShard.reduce((sum, bytes) => sum + bytes, 0);
+  const primaryShardStoreBytes = Math.max(0, ...storeBytesByShard);
+  const ageMilliseconds = Math.max(0, Date.now() - Date.parse(state.metadata.createdAt));
+  return Object.fromEntries(Object.entries(conditions).map(([key, rawValue]) => {
+    const threshold = Number(rawValue);
+    let met = false;
+    if (key === "max_docs" || key === "min_docs") met = Number.isFinite(threshold) && documentCount >= threshold;
+    else if (key === "max_primary_shard_docs") met = Number.isFinite(threshold) && primaryShardDocumentCount >= threshold;
+    else if (key === "max_age" || key === "min_age") {
+      const duration = durationMilliseconds(rawValue);
+      met = duration !== undefined && ageMilliseconds >= duration;
+    } else if (key === "max_size") {
+      const bytes = byteSize(rawValue);
+      met = bytes !== undefined && storeBytes >= bytes;
+    } else if (key === "max_primary_shard_size") {
+      const bytes = byteSize(rawValue);
+      met = bytes !== undefined && primaryShardStoreBytes >= bytes;
+    }
+    return [`[${key}: ${String(rawValue)}]`, met];
+  }));
+}
+
+export class ElasticsearchEngine {
+  readonly dataPath: string;
+  readonly clusterName: string;
+  readonly #eventLog: EventLog;
+  readonly #shardDataStore: ShardDataStore;
+  readonly #mutex = new AsyncMutex();
+  readonly #indices = new Map<string, IndexState>();
+  readonly #dataStreams = new Map<string, DataStreamMetadata>();
+  readonly #ingestPipelines = new Map<string, IngestPipelineDefinition>();
+  readonly #logstashPipelines = new Map<string, LogstashPipelineDefinition>();
+  #licenseState: LicenseState = createInitialLicenseState();
+  readonly #ingestPipelineStats = new Map<string, IngestPipelineRuntimeStats>();
+  readonly #storedScripts = new Map<string, StoredScriptDefinition>();
+  readonly #searchApplications = new Map<string, SearchApplicationDefinition>();
+  readonly #esqlDataSources = new Map<string, EsqlResourceDefinition>();
+  readonly #esqlDatasets = new Map<string, EsqlResourceDefinition>();
+  readonly #esqlViews = new Map<string, EsqlResourceDefinition>();
+  readonly #enrichPolicies = new Map<string, EnrichPolicyDefinition>();
+  readonly #ilmPolicies = new Map<string, IlmPolicyDefinition>();
+  #ilmOperationMode: IlmOperationMode = "RUNNING";
+  readonly #slmPolicies = new Map<string, SlmPolicyDefinition>();
+  readonly #dataTransforms = new Map<string, DataTransformRecord>();
+  #transformUpgradeMode = false;
+  readonly #rollupJobs = new Map<string, RollupJobRecord>();
+  readonly #connectors = new Map<string, ConnectorRecord>();
+  readonly #connectorSyncJobs = new Map<string, ConnectorSyncJobRecord>();
+  readonly #inferenceEndpoints = new Map<string, InferenceEndpointRecord>();
+  readonly #inferenceEncryptionKey: Buffer;
+  readonly #mlAnomalyJobs = new Map<string, MlAnomalyJobRecord>();
+  readonly #mlDataFrameAnalytics = new Map<string, MlDataFrameAnalyticsJobRecord>();
+  readonly #mlTrainedModels = new Map<string, MlTrainedModelRecord>();
+  readonly #mlDatafeeds = new Map<string, MlDatafeedRecord>();
+  readonly #mlFilters = new Map<string, MlFilterRecord>();
+  readonly #mlCalendars = new Map<string, MlCalendarRecord>();
+  #mlUpgradeMode = false;
+  readonly #watches = new Map<string, WatcherRecord>();
+  #watcherServiceState: WatcherServiceState = "started";
+  #watcherSettings: WatcherSettings = { index: { auto_expand_replicas: "0-1", number_of_replicas: 0 } };
+  #slmOperationMode: SlmOperationMode = "RUNNING";
+  #slmStats: SlmGlobalStats = {
+    retention_runs: 0,
+    retention_failed: 0,
+    retention_timed_out: 0,
+    retention_deletion_time_millis: 0,
+    total_snapshots_deleted: 0,
+    total_snapshot_deletion_failures: 0,
+    total_snapshots_failed: 0,
+    total_snapshots_taken: 0,
+  };
+  readonly #synonymSets = new Map<string, SynonymRuleDefinition[]>();
+  readonly #loadedSynonymSetsByIndex = new Map<string, Map<string, SynonymRuleDefinition[]>>();
+  #clusterSettings: ClusterSettings = { persistent: {}, transient: {} };
+  readonly #indexTemplates = new Map<string, IndexTemplateDefinition>();
+  readonly #legacyIndexTemplates = new Map<string, LegacyIndexTemplateDefinition>();
+  readonly #componentTemplates = new Map<string, ComponentTemplateDefinition>();
+  readonly #snapshotRepositories = new Map<string, SnapshotRepositoryDefinition>();
+  readonly #queryRuleSets = new Map<string, QueryRuleDefinition[]>();
+  readonly #securityUsers = new Map<string, SecurityUserRecord>();
+  readonly #securityUserProfiles = new Map<string, SecurityUserProfileRecord>();
+  readonly #securityProfileUidByUsername = new Map<string, string>();
+  readonly #securityAccessTokens = new Map<string, SecurityAccessTokenRecord>();
+  readonly #securityAccessTokensByRefreshHash = new Map<string, string>();
+  readonly #securityRoles = new Map<string, SecurityRoleDefinition>();
+  readonly #securityRoleMappings = new Map<string, SecurityRoleMappingDefinition>();
+  readonly #securityApplicationPrivileges = new Map<string, Map<string, SecurityApplicationPrivilegeDefinition>>();
+  readonly #securityApiKeys = new Map<string, SecurityApiKeyRecord>();
+  readonly #securityServiceAccounts = new Map<string, SecurityServiceAccountRecord>();
+  readonly #securityServiceAccountTokens = new Map<string, SecurityServiceAccountTokenRecord>();
+  #securityIndexSettings: Record<SecurityIndexName, SecurityIndexSettings> = {
+    security: { index: {} },
+    "security-profile": { index: {} },
+    "security-tokens": { index: {} },
+  };
+  #securityInternalToken: string | undefined;
+  #shardAllocationAssignments: ShardAllocationAssignment[] = [];
+  #allocationGeneration = 0;
+  #enrichSearchesTotal = 0;
+  readonly #pointInTimes = new Map<string, { indices: IndexState[]; routing?: string; expiresAt: number }>();
+  readonly #scrolls = new Map<string, ScrollContext>();
+  readonly #asyncSearches = new Map<string, AsyncSearchContext>();
+  #localShardCopies: Set<string> | undefined;
+
+  private constructor(dataPath: string, clusterName: string, inferenceEncryptionKey: Buffer) {
+    this.dataPath = dataPath;
+    this.clusterName = clusterName;
+    this.#inferenceEncryptionKey = inferenceEncryptionKey;
+    this.#eventLog = new EventLog(join(dataPath, "translog", "events.jsonl"));
+    this.#shardDataStore = new ShardDataStore(join(dataPath, "shards"));
+  }
+
+  static async open(dataPath: string, clusterName = "elasticsearch-ts", inferenceEncryptionKey?: string): Promise<ElasticsearchEngine> {
+    const key = await loadInferenceEncryptionKey(dataPath, inferenceEncryptionKey);
+    const engine = new ElasticsearchEngine(dataPath, clusterName, key);
+    for (const event of await engine.#eventLog.load()) {
+      engine.#applyEvent(event);
+      if (event.type === "create-index") await engine.#loadShardData(event.metadata);
+      else if (event.type === "put-data-stream" && event.backingIndex) await engine.#loadShardData(event.backingIndex);
+      else if (event.type === "rollover-alias") await engine.#loadShardData(event.newMetadata);
+      else if (event.type === "put-document" || event.type === "delete-document") await engine.#persistShardEvent(event);
+    }
+    engine.#reloadAllSynonymSets();
+    await engine.#shardDataStore.retainIndexUuids([...engine.#indices.values()].map((state) => state.metadata.uuid ?? state.metadata.name));
+    return engine;
+  }
+
+  get eventLogPosition(): number {
+    return this.#eventLog.position;
+  }
+
+  get eventLogHash(): string {
+    return this.#eventLog.hash;
+  }
+
+  get committedEventLogPosition(): number {
+    return this.#eventLog.committedPosition;
+  }
+
+  get committedEventLogHash(): string {
+    return this.#eventLog.committedHash;
+  }
+
+  get allocationGeneration(): number {
+    return this.#allocationGeneration;
+  }
+
+  readEventLog(sequence: number): EventLogEntry | undefined {
+    return this.#eventLog.read(sequence);
+  }
+
+  setEventPublisher(publisher: ((entry: EventLogEntry) => Promise<void>) | undefined): void {
+    this.#eventLog.setPublisher(publisher);
+  }
+
+  setEventProposer(proposer: ((event: StoreEvent, expectedPosition: number, expectedHash: string) => Promise<number | undefined>) | undefined): void {
+    this.#eventLog.setProposer(proposer);
+  }
+
+  setEventCommitPublisher(publisher: ((position: number) => Promise<void>) | undefined): void {
+    this.#eventLog.setCommitPublisher(publisher);
+  }
+
+  setEventAbortPublisher(publisher: ((position: number) => Promise<void>) | undefined): void {
+    this.#eventLog.setAbortPublisher(publisher);
+  }
+
+  setWriteAdmissionCheck(check: ((event: StoreEvent) => void) | undefined): void {
+    this.#eventLog.setAdmissionCheck(check);
+  }
+
+  getShardAllocationAssignments(): ShardAllocationAssignment[] {
+    return clone(this.#shardAllocationAssignments);
+  }
+
+  async updateShardAllocationAssignments(
+    assignments: ShardAllocationAssignment[],
+    primaryTerms: ShardPrimaryTermUpdate[] = [],
+  ): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      for (const assignment of assignments) {
+        const state = this.#indices.get(assignment.index);
+        if (!state || !state.shards[assignment.shard]
+          || !Number.isSafeInteger(assignment.copy) || assignment.copy < 0
+          || assignment.primary !== (assignment.copy === 0)) {
+          throw badRequest(`invalid shard allocation for [${assignment.index}][${assignment.shard}]`);
+        }
+      }
+      for (const update of primaryTerms) {
+        if (!this.#indices.get(update.index)?.shards[update.shard]
+          || !Number.isSafeInteger(update.primaryTerm) || update.primaryTerm < 1) {
+          throw badRequest(`invalid primary term for [${update.index}][${update.shard}]`);
+        }
+      }
+      const event: StoreEvent = {
+        type: "update-shard-allocations",
+        assignments: clone(assignments),
+        ...(primaryTerms.length ? { primaryTerms: clone(primaryTerms) } : {}),
+      };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  getShardPrimaryTerm(index: string, shardId: number): number {
+    const shard = this.#indices.get(index)?.shards[shardId];
+    if (!shard) throw notFound("resource_not_found_exception", `shard [${index}][${shardId}] not found`);
+    return shard.primaryTerm;
+  }
+
+  async emptyPrimaryShard(index: string, shardId: number): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const state = this.#indices.get(index);
+      const shard = state?.shards[shardId];
+      if (!state || !shard) throw notFound("resource_not_found_exception", `shard [${index}][${shardId}] not found`);
+      for (const document of [...shard.documents.values()]) {
+        const event: StoreEvent = {
+          type: "delete-document",
+          index,
+          id: document.id,
+          seqNo: shard.nextSeqNo,
+          shardId,
+        };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+        await this.#persistShardEvent(event);
+      }
+    });
+  }
+
+  async reconcileLocalShardCopies(copies: Iterable<LocalShardCopy>): Promise<void> {
+    const desired = new Set<string>();
+    for (const copy of copies) {
+      const state = this.#indices.get(copy.index);
+      if (!state || !Number.isSafeInteger(copy.shardId) || !state.shards[copy.shardId]) continue;
+      desired.add(shardCopyKey(state.metadata, copy.shardId));
+    }
+    await this.#mutex.runExclusive(async () => {
+      const current = this.#localShardCopies ?? new Set<string>();
+      const initialReconciliation = this.#localShardCopies === undefined;
+      for (const state of this.#indices.values()) {
+        for (const shard of state.shards) {
+          const key = shardCopyKey(state.metadata, shard.id);
+          if (desired.has(key)) {
+            if (!current.has(key)) {
+              await this.#shardDataStore.flushShard(
+                state.metadata,
+                shard.id,
+                shard.nextSeqNo,
+                shard.primaryTerm,
+                [...shard.documents.values()],
+                true,
+                true,
+              );
+            }
+          } else if (initialReconciliation || current.has(key)) {
+            await this.#shardDataStore.deleteShard(state.metadata, shard.id);
+          }
+        }
+      }
+      this.#localShardCopies = desired;
+    });
+  }
+
+  getClusterSettings(): ClusterSettings {
+    return clone(this.#clusterSettings);
+  }
+
+  getSnapshotRepository(name: string): SnapshotRepositoryDefinition {
+    const repository = this.#snapshotRepositories.get(name);
+    if (!repository) throw notFound("repository_missing_exception", `snapshot repository [${name}] is missing`);
+    return clone(repository);
+  }
+
+  getSnapshotRepositories(patterns?: string): Record<string, SnapshotRepositoryDefinition> {
+    const requested = patterns?.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    const repositories = [...this.#snapshotRepositories.entries()].filter(([name]) =>
+      !requested?.length || requested.some((pattern) => pattern === "_all" || wildcardMatch(pattern, name)));
+    if (requested?.length && repositories.length === 0 && requested.every((pattern) => !pattern.includes("*") && !pattern.includes("?"))) {
+      throw notFound("repository_missing_exception", `snapshot repository [${requested.join(",")}] is missing`);
+    }
+    return Object.fromEntries(repositories.map(([name, repository]) => [name, clone(repository)]));
+  }
+
+  async putSnapshotRepository(name: string, definition: Omit<SnapshotRepositoryDefinition, "uuid">): Promise<SnapshotRepositoryDefinition> {
+    if (!name || !/^[A-Za-z0-9_-]+$/.test(name)) throw badRequest(`invalid snapshot repository name [${name}]`);
+    return this.#mutex.runExclusive(async () => {
+      const repository = {
+        type: definition.type,
+        uuid: this.#snapshotRepositories.get(name)?.uuid ?? randomUUID(),
+        settings: clone(definition.settings),
+      } satisfies SnapshotRepositoryDefinition;
+      const event: StoreEvent = { type: "put-snapshot-repository", name, repository };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(repository);
+    });
+  }
+
+  async deleteSnapshotRepositories(patterns: string): Promise<string[]> {
+    return this.#mutex.runExclusive(async () => {
+      const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+      const names = [...this.#snapshotRepositories.keys()].filter((name) => requested.some((pattern) =>
+        pattern === "_all" || wildcardMatch(pattern, name)));
+      if (names.length === 0 && requested.length > 0 && requested.every((pattern) => !pattern.includes("*") && !pattern.includes("?"))) {
+        throw notFound("repository_missing_exception", `snapshot repository [${requested.join(",")}] is missing`);
+      }
+      for (const name of names) {
+        const event: StoreEvent = { type: "delete-snapshot-repository", name };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+      }
+      return names;
+    });
+  }
+
+  async resetSnapshotFeatureStates(): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const event: StoreEvent = { type: "reset-feature-states" };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  captureSnapshotContents(
+    patterns?: string,
+    includeGlobalState = true,
+    requestedFeatureStates?: string[],
+  ): SnapshotContents {
+    const metadata = this.listIndices(patterns);
+    const selected = new Set(metadata.map((index) => index.name));
+    const indices = metadata.map((index) => {
+      const state = this.#indices.get(index.name);
+      if (!state) throw new Error(`snapshot references missing index [${index.name}]`);
+      return { metadata: clone(state.metadata), documents: documentsForIndex(state).map((document) => clone(document)) };
+    });
+    const dataStreams = [...this.#dataStreams.values()]
+      .filter((stream) => stream.indices.length > 0 && stream.indices.every((index) => selected.has(index)))
+      .map((stream) => clone(stream));
+    const contents: SnapshotContents = { schemaVersion: 1, indices, dataStreams };
+    const featureStateNames = normalizeSnapshotFeatureStates(requestedFeatureStates, includeGlobalState);
+    if (featureStateNames.length > 0) {
+      const featureStates: NonNullable<SnapshotContents["featureStates"]> = {};
+      for (const name of featureStateNames) {
+        switch (name) {
+          case "async_search":
+            featureStates.async_search = {
+              searches: Object.fromEntries([...this.#asyncSearches]
+                .filter(([, context]) => context.state !== "running")
+                .map(([id, context]) => [id, {
+                  id: context.id,
+                  patterns: context.patterns,
+                  request: clone(context.request),
+                  startTime: context.startTime,
+                  expiresAt: context.expiresAt,
+                  state: context.state,
+                  ...(context.response === undefined ? {} : { response: clone(context.response) }),
+                  ...(context.error === undefined ? {} : { error: clone(context.error) }),
+                  ...(context.completionStatus === undefined ? {} : { completionStatus: context.completionStatus }),
+                  ...(context.completionTime === undefined ? {} : { completionTime: context.completionTime }),
+                }])) ,
+            };
+            break;
+          case "security":
+            featureStates.security = {
+              users: Object.fromEntries([...this.#securityUsers].map(([name, value]) => [name, clone(value)])),
+              userProfiles: Object.fromEntries([...this.#securityUserProfiles].map(([uid, value]) => [uid, clone(value)])),
+              accessTokens: Object.fromEntries([...this.#securityAccessTokens].map(([hash, value]) => [hash, clone(value)])),
+              roles: Object.fromEntries([...this.#securityRoles].map(([name, value]) => [name, clone(value)])),
+              roleMappings: Object.fromEntries([...this.#securityRoleMappings].map(([name, value]) => [name, clone(value)])),
+              applicationPrivileges: Object.fromEntries([...this.#securityApplicationPrivileges]
+                .map(([application, privileges]) => [application, Object.fromEntries([...privileges].map(([name, value]) => [name, clone(value)]))])),
+              apiKeys: Object.fromEntries([...this.#securityApiKeys].map(([id, value]) => [id, clone(value)])),
+              serviceAccounts: Object.fromEntries([...this.#securityServiceAccounts].map(([id, value]) => [id, clone(value)])),
+              serviceAccountTokens: Object.fromEntries([...this.#securityServiceAccountTokens].map(([id, value]) => [id, clone(value)])),
+              indexSettings: clone(this.#securityIndexSettings),
+            };
+            break;
+          case "query_rules":
+            featureStates.query_rules = {
+              rulesets: Object.fromEntries([...this.#queryRuleSets].map(([id, rules]) => [id, clone(rules)])),
+            };
+            break;
+          case "rollup":
+            featureStates.rollup = {
+              rollupJobs: Object.fromEntries([...this.#rollupJobs].map(([id, job]) => [id, clone(job)])),
+            };
+            break;
+          case "transform":
+            featureStates.transform = {
+              dataTransforms: Object.fromEntries([...this.#dataTransforms].map(([id, value]) => [id, clone(value)])),
+              transformUpgradeMode: this.#transformUpgradeMode,
+            };
+            break;
+          case "watcher":
+            featureStates.watcher = {
+              watches: Object.fromEntries([...this.#watches].map(([id, value]) => [id, clone(value)])),
+              watcherServiceState: this.#watcherServiceState,
+              watcherSettings: clone(this.#watcherSettings),
+            };
+            break;
+        }
+      }
+      contents.featureStates = featureStates;
+    }
+    if (includeGlobalState) {
+      contents.globalState = {
+        clusterSettings: clone(this.#clusterSettings),
+        indexTemplates: Object.fromEntries([...this.#indexTemplates].map(([name, value]) => [name, clone(value)])),
+        legacyIndexTemplates: Object.fromEntries([...this.#legacyIndexTemplates].map(([name, value]) => [name, clone(value)])),
+        componentTemplates: Object.fromEntries([...this.#componentTemplates].map(([name, value]) => [name, clone(value)])),
+        ingestPipelines: Object.fromEntries([...this.#ingestPipelines].map(([name, value]) => [name, clone(value)])),
+        logstashPipelines: Object.fromEntries([...this.#logstashPipelines].map(([name, value]) => [name, clone(value)])),
+        licenseState: clone(this.#licenseState),
+        storedScripts: Object.fromEntries([...this.#storedScripts].map(([name, value]) => [name, clone(value)])),
+        searchApplications: Object.fromEntries([...this.#searchApplications].map(([name, value]) => [name, clone(value)])),
+        synonymSets: Object.fromEntries([...this.#synonymSets].map(([name, value]) => [name, clone(value)])),
+        esqlDataSources: Object.fromEntries([...this.#esqlDataSources].map(([name, value]) => [name, clone(value)])),
+        esqlDatasets: Object.fromEntries([...this.#esqlDatasets].map(([name, value]) => [name, clone(value)])),
+        esqlViews: Object.fromEntries([...this.#esqlViews].map(([name, value]) => [name, clone(value)])),
+        enrichPolicies: Object.fromEntries([...this.#enrichPolicies].map(([name, value]) => [name, clone(value)])),
+        ilmPolicies: Object.fromEntries([...this.#ilmPolicies].map(([name, value]) => [name, clone(value)])),
+        ilmOperationMode: this.#ilmOperationMode,
+        mlUpgradeMode: this.#mlUpgradeMode,
+        slmPolicies: Object.fromEntries([...this.#slmPolicies].map(([name, value]) => [name, clone(value)])),
+        slmOperationMode: this.#slmOperationMode,
+        slmStats: clone(this.#slmStats),
+        rollupJobs: Object.fromEntries([...this.#rollupJobs].map(([id, job]) => [id, clone(job)])),
+        connectors: Object.fromEntries([...this.#connectors].map(([id, connector]) => [id, clone(connector)])),
+        connectorSyncJobs: Object.fromEntries([...this.#connectorSyncJobs].map(([id, job]) => [id, clone(job)])),
+        inferenceEndpoints: Object.fromEntries([...this.#inferenceEndpoints].map(([id, endpoint]) => [id, clone(endpoint)])),
+        mlTrainedModels: Object.fromEntries([...this.#mlTrainedModels].map(([id, model]) => [id, clone(model)])),
+        mlAnomalyJobs: Object.fromEntries([...this.#mlAnomalyJobs].map(([id, job]) => [id, clone(job)])),
+        mlDataFrameAnalytics: Object.fromEntries([...this.#mlDataFrameAnalytics].map(([id, job]) => [id, clone(job)])),
+        mlDatafeeds: Object.fromEntries([...this.#mlDatafeeds].map(([id, datafeed]) => [id, clone(datafeed)])),
+        mlFilters: Object.fromEntries([...this.#mlFilters].map(([id, filter]) => [id, clone(filter)])),
+        mlCalendars: Object.fromEntries([...this.#mlCalendars].map(([id, calendar]) => [id, clone(calendar)])),
+      };
+    }
+    return contents;
+  }
+
+  async restoreSnapshotContents(contents: SnapshotContents, options: RestoreSnapshotOptions = {}): Promise<{
+    indices: string[];
+    dataStreams: string[];
+    featureStates: SnapshotFeatureStateName[];
+  }> {
+    if (contents.schemaVersion !== 1 || !Array.isArray(contents.indices) || !Array.isArray(contents.dataStreams)) {
+      throw badRequest("snapshot repository contains unsupported snapshot contents");
+    }
+    const legacyFields: Record<SnapshotFeatureStateName, string[]> = {
+      async_search: [],
+      query_rules: [],
+      rollup: ["rollupJobs"],
+      security: [],
+      transform: ["dataTransforms", "transformUpgradeMode"],
+      watcher: ["watches", "watcherServiceState", "watcherSettings"],
+    };
+    const legacyState = contents.globalState;
+    const hasLegacyState = (name: SnapshotFeatureStateName): boolean => legacyState !== undefined
+      && legacyFields[name].some((field) => Object.hasOwn(legacyState, field));
+    const availableFeatureStates = SNAPSHOT_FEATURE_STATE_NAMES.filter((name) =>
+      objectRecord(contents.featureStates)?.[name] !== undefined || hasLegacyState(name));
+    const featureStateNames = normalizeSnapshotFeatureStates(
+      options.featureStates,
+      options.includeGlobalState === true,
+      availableFeatureStates,
+    );
+    const featureStateData = new Map<SnapshotFeatureStateName, Record<string, unknown>>();
+    for (const name of featureStateNames) {
+      const data = objectRecord(objectRecord(contents.featureStates)?.[name]);
+      if (data) {
+        featureStateData.set(name, data);
+        continue;
+      }
+      if (!legacyState || !hasLegacyState(name)) {
+        throw badRequest(`snapshot does not contain feature state [${name}]`);
+      }
+      featureStateData.set(name, Object.fromEntries(legacyFields[name]
+        .filter((field) => Object.hasOwn(legacyState, field))
+        .map((field) => [field, clone((legacyState as unknown as Record<string, unknown>)[field])])))
+    }
+    let rename: RegExp | undefined;
+    if (options.renamePattern !== undefined) {
+      try {
+        rename = new RegExp(options.renamePattern);
+      } catch {
+        throw badRequest(`invalid snapshot rename pattern [${options.renamePattern}]`);
+      }
+    }
+    const rewriteName = (name: string): string => rename
+      ? name.replace(rename, options.renameReplacement ?? "")
+      : name;
+    const patterns = options.indices?.length ? options.indices : ["*"];
+    const selected = contents.indices.filter(({ metadata }) => patterns.some((pattern) =>
+      pattern === "_all" || wildcardMatch(pattern, metadata.name)
+        || Object.keys(metadata.aliases).some((alias) => wildcardMatch(pattern, alias))));
+    if (selected.length === 0 && !options.ignoreUnavailable && options.indices?.length) {
+      throw notFound("snapshot_restore_exception", `snapshot does not contain requested indices [${options.indices.join(",")}]`);
+    }
+    if (selected.length === 0) throw badRequest("snapshot does not contain any indices to restore");
+
+    const restoredNames = new Map<string, string>();
+    for (const saved of selected) {
+      const name = rewriteName(saved.metadata.name);
+      if (!name) throw badRequest(`snapshot rename produced an empty index name for [${saved.metadata.name}]`);
+      const aliases = options.includeAliases === false ? {} : clone(saved.metadata.aliases);
+      const settings = { ...clone(saved.metadata.settings), ...clone(options.indexSettings ?? {}) };
+      for (const setting of options.ignoreIndexSettings ?? []) {
+        if (setting === "index.number_of_shards") throw badRequest("snapshot restore cannot ignore [index.number_of_shards]");
+        const path = setting.split(".").filter(Boolean);
+        let current: Record<string, unknown> = settings;
+        for (const segment of path.slice(0, -1)) {
+          const next = current[segment];
+          if (next === null || typeof next !== "object" || Array.isArray(next)) break;
+          current = next as Record<string, unknown>;
+        }
+        if (path.length > 0) delete current[path.at(-1)!];
+      }
+      try {
+        const existing = this.getIndex(name);
+        if (existing.state !== "closed") {
+          throw conflict("snapshot_restore_exception", `index [${name}] must be closed before it can be restored in place`);
+        }
+        await this.deleteIndex(name);
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.type !== "index_not_found_exception") throw error;
+      }
+      await this.createIndex(name, { settings, mappings: saved.metadata.mappings, aliases });
+      restoredNames.set(saved.metadata.name, name);
+      for (const document of saved.documents) {
+        await this.indexDocument(name, document.id, document.source, { ...(document.routing ? { routing: document.routing } : {}) });
+      }
+      if (saved.metadata.state === "closed") await this.closeIndex(name);
+    }
+
+    const restoredDataStreams: string[] = [];
+    for (const stream of contents.dataStreams) {
+      if (!stream.indices.every((index) => restoredNames.has(index))) continue;
+      const dataStream: DataStreamMetadata = {
+        ...clone(stream),
+        name: rewriteName(stream.name),
+        indices: stream.indices.map((index) => restoredNames.get(index)!),
+      };
+      const event: StoreEvent = { type: "put-data-stream", dataStream };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      restoredDataStreams.push(dataStream.name);
+    }
+
+    if (options.includeGlobalState && contents.globalState) {
+      const globalState = clone(contents.globalState);
+      for (const field of Object.values(legacyFields).flat()) delete globalState[field as keyof SnapshotGlobalState];
+      const event: StoreEvent = { type: "restore-global-state", state: globalState };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    }
+    for (const name of featureStateNames) {
+      const event: StoreEvent = { type: "restore-feature-state", name, state: featureStateData.get(name)! };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    }
+    return { indices: [...restoredNames.values()], dataStreams: restoredDataStreams, featureStates: featureStateNames };
+  }
+
+  getEffectiveClusterSetting(name: string): unknown {
+    return this.#clusterSettings.transient[name]
+      ?? this.#clusterSettings.persistent[name]
+      ?? CLUSTER_SETTING_DEFAULTS[name];
+  }
+
+  getDefaultClusterSettings(): Record<string, unknown> {
+    return clone(CLUSTER_SETTING_DEFAULTS);
+  }
+
+  async updateClusterSettings(update: { persistent?: Record<string, unknown>; transient?: Record<string, unknown> }): Promise<ClusterSettings> {
+    await this.#mutex.runExclusive(async () => {
+      const settings = clone(this.#clusterSettings);
+      for (const scope of ["persistent", "transient"] as const) {
+        const changes = update[scope];
+        if (!changes) continue;
+        const flattened = flattenSettings(changes);
+        const normalized: Record<string, unknown> = {};
+        for (const [name, value] of Object.entries(flattened)) {
+          normalized[name] = value === null ? null : normalizeClusterSettingValue(name, value);
+        }
+        settings[scope] = mergeClusterSettingsScope(settings[scope], normalized);
+      }
+      validateRemoteClusterSettings(settings);
+      const event: StoreEvent = { type: "update-cluster-settings", settings };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+    return this.getClusterSettings();
+  }
+
+  async prepareReplicatedEvent(entry: EventLogEntry): Promise<void> {
+    const activeAppend = this.#eventLog.activeAppend;
+    if (activeAppend) {
+      await this.#eventLog.appendReplicated(entry);
+      return;
+    }
+    await this.#mutex.runExclusive(async () => {
+      await this.#eventLog.appendReplicated(entry);
+    });
+  }
+
+  async commitReplicatedEvents(position: number): Promise<void> {
+    const activeAppend = this.#eventLog.activeAppend;
+    if (activeAppend) {
+      const firstSequence = this.#eventLog.committedPosition;
+      const committed = await this.#eventLog.commitThrough(position);
+      for (let offset = 0; offset < committed.length; offset += 1) {
+        const sequence = firstSequence + offset;
+        const event = committed[offset]!;
+        if (sequence === activeAppend.sequence && JSON.stringify(event) === JSON.stringify(activeAppend.event)) continue;
+        await this.#applyCommittedEvent(event);
+      }
+      return;
+    }
+    await this.#mutex.runExclusive(async () => {
+      for (const event of await this.#eventLog.commitThrough(position)) {
+        await this.#applyCommittedEvent(event);
+      }
+    });
+  }
+
+  async abortReplicatedEvents(position: number): Promise<void> {
+    if (this.#eventLog.activeAppend) {
+      await this.#eventLog.truncateUncommittedFrom(position);
+      return;
+    }
+    await this.#mutex.runExclusive(async () => {
+      await this.#eventLog.truncateUncommittedFrom(position);
+    });
+  }
+
+  async appendProposedEvent(event: StoreEvent, expectedPosition: number, expectedHash: string): Promise<number> {
+    return this.#mutex.runExclusive(async () => {
+      if (this.#eventLog.committedPosition !== expectedPosition || this.#eventLog.committedHash !== expectedHash) {
+        throw conflict("version_conflict_engine_exception", "the document changed while the primary prepared its write");
+      }
+      const sequence = await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      if (event.type === "put-document" || event.type === "delete-document") await this.#persistShardEvent(event);
+      return sequence;
+    });
+  }
+
+  async #applyCommittedEvent(event: StoreEvent): Promise<void> {
+    const removedIndices = event.type === "delete-index"
+      ? [this.#indices.get(event.index)?.metadata].filter((metadata): metadata is IndexMetadata => metadata !== undefined)
+      : event.type === "update-aliases"
+        ? event.deletedIndices
+      : event.type === "modify-data-streams"
+        ? event.deletedIndices
+      : event.type === "delete-data-stream"
+        ? (this.#dataStreams.get(event.name)?.indices ?? []).flatMap((name) => {
+          const metadata = this.#indices.get(name)?.metadata;
+          return metadata ? [metadata] : [];
+        })
+        : [];
+    this.#applyEvent(event);
+    if (event.type === "put-document" || event.type === "delete-document") await this.#persistShardEvent(event);
+    for (const metadata of removedIndices) await this.#shardDataStore.deleteIndex(metadata);
+  }
+
+  #loadSynonymSetsForIndex(state: IndexState): void {
+    const loaded = new Map<string, SynonymRuleDefinition[]>();
+    for (const id of settingsSynonymSetIds(state.metadata.settings)) {
+      const rules = this.#synonymSets.get(id);
+      if (rules) loaded.set(id, clone(rules));
+    }
+    this.#loadedSynonymSetsByIndex.set(state.metadata.name, loaded);
+  }
+
+  #reloadSynonymSet(id: string): void {
+    const rules = this.#synonymSets.get(id);
+    for (const state of this.#indices.values()) {
+      if (!settingsReferenceSynonymSet(state.metadata.settings, id)) continue;
+      const loaded = new Map(this.#loadedSynonymSetsByIndex.get(state.metadata.name) ?? []);
+      if (rules) loaded.set(id, clone(rules));
+      else loaded.delete(id);
+      this.#loadedSynonymSetsByIndex.set(state.metadata.name, loaded);
+    }
+  }
+
+  #reloadAllSynonymSets(): void {
+    for (const state of this.#indices.values()) this.#loadSynonymSetsForIndex(state);
+  }
+
+  #esqlResourceMap(kind: EsqlResourceKind): Map<string, EsqlResourceDefinition> {
+    if (kind === "data_source") return this.#esqlDataSources;
+    if (kind === "dataset") return this.#esqlDatasets;
+    return this.#esqlViews;
+  }
+
+  #replaceSnapshotFeatureState(name: SnapshotFeatureStateName, state: Record<string, unknown>): void {
+    switch (name) {
+      case "async_search": {
+        this.#asyncSearches.clear();
+        const savedSearches = objectRecord(state.searches) ?? {};
+        for (const [id, saved] of Object.entries(savedSearches)) {
+          const search = objectRecord(saved);
+          if (!search || (search.state !== "completed" && search.state !== "failed")
+            || search.request === null || typeof search.request !== "object" || Array.isArray(search.request)
+            || typeof search.startTime !== "number" || typeof search.expiresAt !== "number") continue;
+          const context: AsyncSearchContext = {
+            id: typeof search.id === "string" ? search.id : id,
+            patterns: typeof search.patterns === "string" ? search.patterns : undefined,
+            request: clone(search.request as SearchRequest),
+            startTime: search.startTime,
+            expiresAt: search.expiresAt,
+            state: search.state,
+            ...(objectRecord(search.response) === undefined ? {} : { response: clone(search.response as unknown as SearchResult) }),
+            ...(objectRecord(search.error) === undefined ? {} : { error: clone(search.error as { type: string; reason: string }) }),
+            ...(typeof search.completionStatus === "number" ? { completionStatus: search.completionStatus } : {}),
+            ...(typeof search.completionTime === "number" ? { completionTime: search.completionTime } : {}),
+            completion: Promise.resolve(),
+          };
+          this.#asyncSearches.set(context.id, context);
+        }
+        break;
+      }
+      case "query_rules": {
+        this.#queryRuleSets.clear();
+        for (const [id, rules] of Object.entries(objectRecord(state.rulesets) ?? {})) {
+          if (Array.isArray(rules)) this.#queryRuleSets.set(id, normalizeQueryRules(rules));
+        }
+        break;
+      }
+      case "rollup": {
+        this.#rollupJobs.clear();
+        for (const [id, job] of Object.entries(objectRecord(state.rollupJobs) ?? {})) {
+          this.#rollupJobs.set(id, clone(job as RollupJobRecord));
+        }
+        break;
+      }
+      case "security": {
+        this.#securityUsers.clear();
+        for (const [username, user] of Object.entries(objectRecord(state.users) ?? {})) {
+          this.#securityUsers.set(username, clone(user as SecurityUserRecord));
+        }
+        this.#securityUserProfiles.clear();
+        this.#securityProfileUidByUsername.clear();
+        for (const [uid, profile] of Object.entries(objectRecord(state.userProfiles) ?? {})) {
+          const record = clone(profile as SecurityUserProfileRecord);
+          this.#securityUserProfiles.set(uid, record);
+          this.#securityProfileUidByUsername.set(record.user.username, uid);
+        }
+        this.#securityAccessTokens.clear();
+        this.#securityAccessTokensByRefreshHash.clear();
+        for (const [hash, token] of Object.entries(objectRecord(state.accessTokens) ?? {})) {
+          const record = clone(token as SecurityAccessTokenRecord);
+          this.#securityAccessTokens.set(hash, record);
+          if (record.refreshTokenHash !== undefined) this.#securityAccessTokensByRefreshHash.set(record.refreshTokenHash, hash);
+        }
+        this.#securityRoles.clear();
+        for (const [roleName, role] of Object.entries(objectRecord(state.roles) ?? {})) {
+          this.#securityRoles.set(roleName, clone(role as SecurityRoleDefinition));
+        }
+        this.#securityRoleMappings.clear();
+        for (const [mappingName, mapping] of Object.entries(objectRecord(state.roleMappings) ?? {})) {
+          this.#securityRoleMappings.set(mappingName, normalizeSecurityRoleMapping(mapping));
+        }
+        this.#securityApplicationPrivileges.clear();
+        for (const [application, definitions] of Object.entries(objectRecord(state.applicationPrivileges) ?? {})) {
+          const privileges = new Map<string, SecurityApplicationPrivilegeDefinition>();
+          for (const [name, definition] of Object.entries(objectRecord(definitions) ?? {})) {
+            privileges.set(name, clone(definition as SecurityApplicationPrivilegeDefinition));
+          }
+          if (privileges.size > 0) this.#securityApplicationPrivileges.set(application, privileges);
+        }
+        this.#securityApiKeys.clear();
+        for (const [id, apiKey] of Object.entries(objectRecord(state.apiKeys) ?? {})) {
+          this.#securityApiKeys.set(id, clone(apiKey as SecurityApiKeyRecord));
+        }
+        this.#securityServiceAccounts.clear();
+        for (const [id, account] of Object.entries(objectRecord(state.serviceAccounts) ?? {})) {
+          this.#securityServiceAccounts.set(id, clone(account as SecurityServiceAccountRecord));
+        }
+        this.#securityServiceAccountTokens.clear();
+        for (const [id, token] of Object.entries(objectRecord(state.serviceAccountTokens) ?? {})) {
+          this.#securityServiceAccountTokens.set(id, clone(token as SecurityServiceAccountTokenRecord));
+        }
+        const indexSettings = objectRecord(state.indexSettings);
+        this.#securityIndexSettings = {
+          security: clone((objectRecord(indexSettings?.security) as unknown as SecurityIndexSettings | undefined) ?? { index: {} }),
+          "security-profile": clone((objectRecord(indexSettings?.["security-profile"]) as unknown as SecurityIndexSettings | undefined) ?? { index: {} }),
+          "security-tokens": clone((objectRecord(indexSettings?.["security-tokens"]) as unknown as SecurityIndexSettings | undefined) ?? { index: {} }),
+        };
+        break;
+      }
+      case "transform": {
+        this.#dataTransforms.clear();
+        for (const [id, transform] of Object.entries(objectRecord(state.dataTransforms) ?? {})) {
+          this.#dataTransforms.set(id, clone(transform as DataTransformRecord));
+        }
+        this.#transformUpgradeMode = state.transformUpgradeMode === true;
+        break;
+      }
+      case "watcher": {
+        this.#watches.clear();
+        for (const [id, watch] of Object.entries(objectRecord(state.watches) ?? {})) {
+          this.#watches.set(id, clone(watch as WatcherRecord));
+        }
+        this.#watcherServiceState = state.watcherServiceState === "stopped" ? "stopped" : "started";
+        this.#watcherSettings = clone((objectRecord(state.watcherSettings) ?? {
+          index: { auto_expand_replicas: "0-1", number_of_replicas: 0 },
+        }) as unknown as WatcherSettings);
+        break;
+      }
+    }
+  }
+
+  #applyEvent(event: StoreEvent): void {
+    if (event.type !== "put-document" && event.type !== "delete-document") this.#allocationGeneration += 1;
+    switch (event.type) {
+      case "create-index": {
+        const state = createIndexState({ ...event.metadata, state: event.metadata.state ?? "open" });
+        this.#shardAllocationAssignments = this.#shardAllocationAssignments.filter((assignment) => assignment.index !== event.metadata.name);
+        this.#indices.set(event.metadata.name, state);
+        this.#loadSynonymSetsForIndex(state);
+        break;
+      }
+      case "update-index-metadata": {
+        const state = this.#indices.get(event.metadata.name);
+        if (!state) throw new Error(`Event log updates missing index [${event.metadata.name}]`);
+        const metadata = { ...event.metadata, state: event.metadata.state ?? "open" };
+        if (primaryShardCount(metadata) !== state.shards.length) {
+          throw new Error(`Index [${metadata.name}] changed its primary shard count after creation`);
+        }
+        const mappingChanged = JSON.stringify(state.metadata.mappings) !== JSON.stringify(metadata.mappings);
+        state.metadata = metadata;
+        this.#loadSynonymSetsForIndex(state);
+        if (mappingChanged) {
+          for (const shard of state.shards) {
+            shard.invertedIndex = createInvertedIndex();
+            for (const document of shard.documents.values()) {
+              indexDocument(shard.invertedIndex, document.id, document.source, state.metadata.mappings, state.metadata.settings);
+            }
+          }
+        }
+        break;
+      }
+      case "update-aliases": {
+        for (const metadata of event.deletedIndices) {
+          this.#indices.delete(metadata.name);
+          this.#shardAllocationAssignments = this.#shardAllocationAssignments.filter((assignment) => assignment.index !== metadata.name);
+          this.#loadedSynonymSetsByIndex.delete(metadata.name);
+        }
+        for (const metadata of event.updatedIndices) {
+          const state = this.#indices.get(metadata.name);
+          if (!state) throw new Error(`Event log updates aliases on missing index [${metadata.name}]`);
+          state.metadata = metadata;
+          this.#loadSynonymSetsForIndex(state);
+        }
+        for (const dataStream of event.updatedDataStreams ?? []) {
+          if (!this.#dataStreams.has(dataStream.name)) {
+            throw new Error(`Event log updates aliases on missing data stream [${dataStream.name}]`);
+          }
+          this.#dataStreams.set(dataStream.name, { ...dataStream, aliases: dataStream.aliases ?? {} });
+        }
+        break;
+      }
+      case "modify-data-streams": {
+        for (const metadata of event.deletedIndices) {
+          this.#indices.delete(metadata.name);
+          this.#shardAllocationAssignments = this.#shardAllocationAssignments.filter((assignment) => assignment.index !== metadata.name);
+          this.#loadedSynonymSetsByIndex.delete(metadata.name);
+        }
+        for (const metadata of event.updatedIndices) {
+          const state = this.#indices.get(metadata.name);
+          if (!state) throw new Error(`Event log updates backing metadata on missing index [${metadata.name}]`);
+          state.metadata = metadata;
+          this.#loadSynonymSetsForIndex(state);
+        }
+        for (const dataStream of event.updatedDataStreams) {
+          if (!this.#dataStreams.has(dataStream.name)) {
+            throw new Error(`Event log updates backing indices on missing data stream [${dataStream.name}]`);
+          }
+          this.#dataStreams.set(dataStream.name, { ...dataStream, aliases: dataStream.aliases ?? {} });
+        }
+        break;
+      }
+      case "delete-index":
+        this.#indices.delete(event.index);
+        this.#shardAllocationAssignments = this.#shardAllocationAssignments.filter((assignment) => assignment.index !== event.index);
+        this.#loadedSynonymSetsByIndex.delete(event.index);
+        break;
+      case "put-index-template":
+        this.#indexTemplates.set(event.name, event.template);
+        break;
+      case "delete-index-template":
+        this.#indexTemplates.delete(event.name);
+        break;
+      case "put-legacy-index-template":
+        this.#legacyIndexTemplates.set(event.name, event.template);
+        break;
+      case "delete-legacy-index-template":
+        this.#legacyIndexTemplates.delete(event.name);
+        break;
+      case "put-component-template":
+        this.#componentTemplates.set(event.name, event.template);
+        break;
+      case "delete-component-template":
+        this.#componentTemplates.delete(event.name);
+        break;
+      case "put-data-stream":
+        if (event.backingIndex && !this.#indices.has(event.backingIndex.name)) {
+          const state = createIndexState(event.backingIndex);
+          this.#indices.set(event.backingIndex.name, state);
+          this.#loadSynonymSetsForIndex(state);
+        }
+        this.#dataStreams.set(event.dataStream.name, { ...event.dataStream, aliases: event.dataStream.aliases ?? {} });
+        break;
+      case "delete-data-stream": {
+        const stream = this.#dataStreams.get(event.name);
+        if (stream) for (const index of stream.indices) {
+          this.#indices.delete(index);
+          this.#shardAllocationAssignments = this.#shardAllocationAssignments.filter((assignment) => assignment.index !== index);
+          this.#loadedSynonymSetsByIndex.delete(index);
+        }
+        this.#dataStreams.delete(event.name);
+        break;
+      }
+      case "rollover-alias": {
+        const previous = this.#indices.get(event.oldMetadata.name);
+        if (!previous) throw new Error(`Event log rolls over missing index [${event.oldMetadata.name}]`);
+        previous.metadata = event.oldMetadata;
+        this.#loadSynonymSetsForIndex(previous);
+        const state = createIndexState(event.newMetadata);
+        this.#indices.set(event.newMetadata.name, state);
+        this.#loadSynonymSetsForIndex(state);
+        break;
+      }
+      case "put-ingest-pipeline":
+        this.#ingestPipelines.set(event.name, event.pipeline);
+        break;
+      case "delete-ingest-pipeline":
+        this.#ingestPipelines.delete(event.name);
+        break;
+      case "put-logstash-pipeline":
+        this.#logstashPipelines.set(event.name, event.pipeline);
+        break;
+      case "delete-logstash-pipeline":
+        this.#logstashPipelines.delete(event.name);
+        break;
+      case "set-license-state":
+        this.#licenseState = clone(event.state);
+        break;
+      case "put-stored-script":
+        this.#storedScripts.set(event.name, event.script);
+        break;
+      case "delete-stored-script":
+        this.#storedScripts.delete(event.name);
+        break;
+      case "put-search-application":
+        this.#searchApplications.set(event.application.name, event.application);
+        break;
+      case "delete-search-application":
+        this.#searchApplications.delete(event.name);
+        break;
+      case "put-esql-resource":
+        this.#esqlResourceMap(event.kind).set(event.name, clone(event.definition));
+        break;
+      case "delete-esql-resource":
+        this.#esqlResourceMap(event.kind).delete(event.name);
+        break;
+      case "put-enrich-policy":
+        this.#enrichPolicies.set(event.policy.name, clone(event.policy));
+        break;
+      case "execute-enrich-policy": {
+        const policy = this.#enrichPolicies.get(event.name);
+        if (!policy) throw new Error(`Event log executes missing enrich policy [${event.name}]`);
+        policy.execution = clone(event.execution);
+        break;
+      }
+      case "delete-enrich-policy":
+        this.#enrichPolicies.delete(event.name);
+        break;
+      case "put-ilm-policy":
+        this.#ilmPolicies.set(event.policy.name, clone(event.policy));
+        break;
+      case "delete-ilm-policy":
+        this.#ilmPolicies.delete(event.name);
+        break;
+      case "set-ilm-operation-mode":
+        this.#ilmOperationMode = event.operationMode;
+        break;
+      case "put-slm-policy":
+        this.#slmPolicies.set(event.policy.name, clone(event.policy));
+        break;
+      case "delete-slm-policy":
+        this.#slmPolicies.delete(event.name);
+        break;
+      case "set-slm-operation-mode":
+        this.#slmOperationMode = event.operationMode;
+        break;
+      case "record-slm-execution":
+        this.#slmPolicies.set(event.policy.name, clone(event.policy));
+        this.#slmStats = clone(event.stats);
+        if (this.#slmOperationMode === "STOPPING"
+          && ![...this.#slmPolicies.values()].some((policy) => policy.in_progress)) {
+          this.#slmOperationMode = "STOPPED";
+        }
+        break;
+      case "record-slm-retention":
+        for (const policy of event.policies) this.#slmPolicies.set(policy.name, clone(policy));
+        this.#slmStats = clone(event.stats);
+        break;
+      case "put-data-transform":
+        this.#dataTransforms.set(event.transform.id, clone(event.transform));
+        break;
+      case "delete-data-transform":
+        this.#dataTransforms.delete(event.id);
+        break;
+      case "set-transform-upgrade-mode":
+        this.#transformUpgradeMode = event.enabled;
+        break;
+      case "put-rollup-job":
+        this.#rollupJobs.set(event.job.id, clone(event.job));
+        break;
+      case "delete-rollup-job":
+        {
+          const job = this.#rollupJobs.get(event.id);
+          if (job) {
+            const deleted: RollupJobRecord = { ...job, state: "deleted" };
+            delete deleted.next_run_at;
+            this.#rollupJobs.set(event.id, deleted);
+          }
+        }
+        break;
+      case "set-ml-upgrade-mode":
+        this.#mlUpgradeMode = event.enabled;
+        break;
+      case "put-ml-filter":
+        this.#mlFilters.set(event.filter.filter_id, clone(event.filter));
+        break;
+      case "delete-ml-filter":
+        this.#mlFilters.delete(event.filterId);
+        break;
+      case "put-ml-calendar":
+        this.#mlCalendars.set(event.calendar.calendar_id, clone(event.calendar));
+        break;
+      case "delete-ml-calendar":
+        this.#mlCalendars.delete(event.calendarId);
+        break;
+      case "put-ml-anomaly-job":
+        this.#mlAnomalyJobs.set(event.job.id, clone(event.job));
+        for (const datafeed of event.datafeeds ?? []) this.#mlDatafeeds.set(datafeed.id, clone(datafeed));
+        break;
+      case "put-ml-data-frame-analytics":
+        this.#mlDataFrameAnalytics.set(event.job.id, clone(event.job));
+        break;
+      case "delete-ml-data-frame-analytics":
+        this.#mlDataFrameAnalytics.delete(event.id);
+        break;
+      case "process-ml-anomaly-data": {
+        const current = this.#mlAnomalyJobs.get(event.jobId);
+        if (!current) throw new Error("Event log references missing anomaly job [" + event.jobId + "]");
+        const currentRecords = current.results?.records ?? [];
+        const records = currentRecords.filter((record) =>
+          !event.replacedRecords.some((replacement) =>
+            Number(record.timestamp) === replacement.timestamp
+            && Number(record.detector_index) === replacement.detectorIndex
+            && Object.entries(replacement.labels).every(([field, value]) => record[field] === value)));
+        records.push(...clone(event.records));
+        const buckets = [...(current.results?.buckets ?? [])];
+        for (const bucket of event.buckets) {
+          const timestamp = Number(bucket.timestamp);
+          const index = buckets.findIndex((candidate) => Number(candidate.timestamp) === timestamp);
+          if (index >= 0) buckets[index] = clone(bucket);
+          else buckets.push(clone(bucket));
+        }
+        const categories = [...(current.categories ?? [])];
+        for (const category of event.categories ?? []) {
+          const index = categories.findIndex((candidate) => Number(candidate.category_id) === Number(category.category_id));
+          if (index >= 0) categories[index] = clone(category);
+          else categories.push(clone(category));
+        }
+        buckets.sort((left, right) => Number(left.timestamp) - Number(right.timestamp));
+        const job: MlAnomalyJobRecord = {
+          ...current,
+          dataStats: clone(event.dataStats),
+          modelState: { ...(current.modelState ?? {}), ...clone(event.modelStateUpdates) },
+          ...(categories.length === 0 ? {} : { categories: categories.slice(-10_000) }),
+          results: {
+            records: records.slice(-100_000),
+            buckets: buckets.slice(-50_000),
+          },
+        };
+        this.#mlAnomalyJobs.set(event.jobId, job);
+        break;
+      }
+      case "delete-ml-anomaly-job":
+        this.#mlAnomalyJobs.delete(event.id);
+        for (const id of event.datafeedIds) this.#mlDatafeeds.delete(id);
+        break;
+      case "put-ml-datafeed":
+        this.#mlDatafeeds.set(event.datafeed.id, clone(event.datafeed));
+        break;
+      case "delete-ml-datafeed":
+        this.#mlDatafeeds.delete(event.id);
+        break;
+      case "put-watcher":
+        this.#watches.set(event.watch.id, clone(event.watch));
+        break;
+      case "delete-watcher":
+        this.#watches.delete(event.id);
+        break;
+      case "put-connector":
+        this.#connectors.set(event.connector.id, clone(event.connector));
+        break;
+      case "delete-connector": {
+        if (event.hardDelete) {
+          this.#connectors.delete(event.id);
+        } else {
+          const connector = this.#connectors.get(event.id);
+          if (connector) this.#connectors.set(event.id, { ...clone(connector), deleted: true });
+        }
+        if (event.deleteSyncJobs) {
+          for (const [jobId, job] of this.#connectorSyncJobs) {
+            if (job.connector_id === event.id) this.#connectorSyncJobs.delete(jobId);
+          }
+        }
+        break;
+      }
+      case "put-connector-sync-job":
+        this.#connectorSyncJobs.set(event.job.id, clone(event.job));
+        break;
+      case "delete-connector-sync-job":
+        this.#connectorSyncJobs.delete(event.id);
+        break;
+      case "put-inference-endpoint":
+        this.#inferenceEndpoints.set(event.endpoint.inference_id, clone(event.endpoint));
+        break;
+      case "delete-inference-endpoint":
+        this.#inferenceEndpoints.delete(event.inferenceId);
+        break;
+      case "put-ml-trained-model":
+        this.#mlTrainedModels.set(event.model.model_id, clone(event.model));
+        break;
+      case "delete-ml-trained-model":
+        this.#mlTrainedModels.delete(event.modelId);
+        break;
+      case "put-ml-trained-model-alias":
+        for (const [id, model] of this.#mlTrainedModels) {
+          const aliases = model.aliases.filter((alias) => alias !== event.alias);
+          if (id === event.modelId) aliases.push(event.alias);
+          this.#mlTrainedModels.set(id, { ...model, aliases: [...new Set(aliases)].sort() });
+        }
+        break;
+      case "delete-ml-trained-model-alias": {
+        const model = this.#mlTrainedModels.get(event.modelId);
+        if (model) this.#mlTrainedModels.set(event.modelId, { ...model, aliases: model.aliases.filter((alias) => alias !== event.alias) });
+        break;
+      }
+      case "set-watcher-service-state":
+        this.#watcherServiceState = event.state;
+        break;
+      case "set-watcher-settings":
+        this.#watcherSettings = clone(event.settings);
+        break;
+      case "put-synonym-set":
+        this.#synonymSets.set(event.id, event.rules);
+        if (event.refresh !== false) this.#reloadSynonymSet(event.id);
+        break;
+      case "delete-synonym-set":
+        this.#synonymSets.delete(event.id);
+        break;
+      case "reload-search-analyzers":
+        for (const indexName of event.indexNames) {
+          const state = this.#indices.get(indexName);
+          if (!state) continue;
+          const loaded = new Map(this.#loadedSynonymSetsByIndex.get(indexName) ?? []);
+          for (const id of event.synonymSetIds) {
+            if (!settingsReferenceSynonymSet(state.metadata.settings, id)) continue;
+            const rules = this.#synonymSets.get(id);
+            if (rules) loaded.set(id, clone(rules));
+          }
+          this.#loadedSynonymSetsByIndex.set(indexName, loaded);
+        }
+        break;
+      case "put-query-ruleset":
+        this.#queryRuleSets.set(event.id, clone(event.rules));
+        break;
+      case "delete-query-ruleset":
+        this.#queryRuleSets.delete(event.id);
+        break;
+      case "update-cluster-settings":
+        this.#clusterSettings = clone(event.settings);
+        break;
+      case "update-shard-allocations":
+        this.#shardAllocationAssignments = clone(event.assignments);
+        for (const update of event.primaryTerms ?? []) {
+          const shard = this.#indices.get(update.index)?.shards[update.shard];
+          if (shard) shard.primaryTerm = Math.max(shard.primaryTerm, update.primaryTerm);
+        }
+        break;
+      case "put-security-user":
+        this.#securityUsers.set(event.user.username, clone(event.user));
+        if (event.invalidateApiKeysAt !== undefined) {
+          for (const apiKey of this.#securityApiKeys.values()) {
+            if (apiKey.username === event.user.username && apiKey.invalidatedAt === undefined) apiKey.invalidatedAt = event.invalidateApiKeysAt;
+          }
+        }
+        break;
+      case "delete-security-user":
+        this.#securityUsers.delete(event.username);
+        for (const apiKey of this.#securityApiKeys.values()) {
+          if (apiKey.username === event.username && apiKey.invalidatedAt === undefined) apiKey.invalidatedAt = event.invalidateApiKeysAt;
+        }
+        break;
+      case "put-security-user-profile":
+        this.#securityUserProfiles.set(event.profile.uid, clone(event.profile));
+        this.#securityProfileUidByUsername.set(event.profile.user.username, event.profile.uid);
+        break;
+      case "put-security-access-token":
+        this.#securityAccessTokens.set(event.token.accessTokenHash, clone(event.token));
+        if (event.token.refreshTokenHash !== undefined) {
+          this.#securityAccessTokensByRefreshHash.set(event.token.refreshTokenHash, event.token.accessTokenHash);
+        }
+        break;
+      case "rotate-security-access-token": {
+        const previous = this.#securityAccessTokens.get(event.invalidatedTokenHash);
+        if (previous && previous.invalidatedAt === undefined) previous.invalidatedAt = event.token.createdAt;
+        this.#securityAccessTokens.set(event.token.accessTokenHash, clone(event.token));
+        if (event.token.refreshTokenHash !== undefined) {
+          this.#securityAccessTokensByRefreshHash.set(event.token.refreshTokenHash, event.token.accessTokenHash);
+        }
+        break;
+      }
+      case "invalidate-security-access-tokens":
+        for (const hash of event.tokenHashes) {
+          const token = this.#securityAccessTokens.get(hash);
+          if (token && token.invalidatedAt === undefined) token.invalidatedAt = event.invalidatedAt;
+        }
+        break;
+      case "put-security-role":
+        this.#securityRoles.set(event.name, clone(event.role));
+        break;
+      case "delete-security-role":
+        this.#securityRoles.delete(event.name);
+        break;
+      case "put-security-role-mapping":
+        this.#securityRoleMappings.set(event.name, clone(event.mapping));
+        break;
+      case "delete-security-role-mapping":
+        this.#securityRoleMappings.delete(event.name);
+        break;
+      case "put-security-application-privileges":
+        for (const privilege of event.privileges) {
+          const applicationPrivileges = this.#securityApplicationPrivileges.get(privilege.application)
+            ?? new Map<string, SecurityApplicationPrivilegeDefinition>();
+          applicationPrivileges.set(privilege.name, clone(privilege));
+          this.#securityApplicationPrivileges.set(privilege.application, applicationPrivileges);
+        }
+        break;
+      case "delete-security-application-privileges":
+        for (const privilege of event.privileges) {
+          const applicationPrivileges = this.#securityApplicationPrivileges.get(privilege.application);
+          applicationPrivileges?.delete(privilege.name);
+          if (applicationPrivileges?.size === 0) this.#securityApplicationPrivileges.delete(privilege.application);
+        }
+        break;
+      case "put-security-api-key":
+        this.#securityApiKeys.set(event.apiKey.id, clone(event.apiKey));
+        break;
+      case "invalidate-security-api-keys":
+        for (const id of event.ids) {
+          const apiKey = this.#securityApiKeys.get(id);
+          if (apiKey && apiKey.invalidatedAt === undefined) apiKey.invalidatedAt = event.invalidatedAt;
+        }
+        break;
+      case "put-security-service-account":
+        this.#securityServiceAccounts.set(`${event.account.namespace}/${event.account.service}`, clone(event.account));
+        break;
+      case "delete-security-service-account":
+        this.#securityServiceAccounts.delete(`${event.namespace}/${event.service}`);
+        break;
+      case "put-security-service-account-token":
+        this.#securityServiceAccountTokens.set(
+          qualifiedServiceTokenName(event.token.namespace, event.token.service, event.token.name),
+          clone(event.token),
+        );
+        break;
+      case "delete-security-service-account-token":
+        this.#securityServiceAccountTokens.delete(event.qualifiedName);
+        break;
+      case "set-security-internal-token":
+        this.#securityInternalToken = event.token;
+        break;
+      case "set-security-index-settings":
+        for (const [name, settings] of Object.entries(event.settings) as Array<[SecurityIndexName, SecurityIndexSettings]>) {
+          this.#securityIndexSettings[name] = clone(settings);
+        }
+        break;
+      case "put-snapshot-repository":
+        this.#snapshotRepositories.set(event.name, clone(event.repository));
+        break;
+      case "delete-snapshot-repository":
+        this.#snapshotRepositories.delete(event.name);
+        break;
+      case "restore-global-state":
+        this.#clusterSettings = clone(event.state.clusterSettings);
+        this.#mlUpgradeMode = event.state.mlUpgradeMode === true;
+        this.#indexTemplates.clear();
+        for (const [name, template] of Object.entries(event.state.indexTemplates)) this.#indexTemplates.set(name, clone(template));
+        this.#legacyIndexTemplates.clear();
+        for (const [name, template] of Object.entries(event.state.legacyIndexTemplates)) this.#legacyIndexTemplates.set(name, clone(template));
+        this.#componentTemplates.clear();
+        for (const [name, template] of Object.entries(event.state.componentTemplates)) this.#componentTemplates.set(name, clone(template));
+        this.#ingestPipelines.clear();
+        for (const [name, pipeline] of Object.entries(event.state.ingestPipelines)) this.#ingestPipelines.set(name, clone(pipeline));
+        this.#logstashPipelines.clear();
+        for (const [name, pipeline] of Object.entries(event.state.logstashPipelines ?? {})) this.#logstashPipelines.set(name, clone(pipeline));
+        if (event.state.licenseState) this.#licenseState = clone(event.state.licenseState);
+        this.#storedScripts.clear();
+        for (const [name, script] of Object.entries(event.state.storedScripts)) this.#storedScripts.set(name, clone(script));
+        this.#searchApplications.clear();
+        for (const [name, application] of Object.entries(event.state.searchApplications)) this.#searchApplications.set(name, clone(application));
+        this.#esqlDataSources.clear();
+        for (const [name, definition] of Object.entries(event.state.esqlDataSources ?? {})) this.#esqlDataSources.set(name, clone(definition));
+        this.#esqlDatasets.clear();
+        for (const [name, definition] of Object.entries(event.state.esqlDatasets ?? {})) this.#esqlDatasets.set(name, clone(definition));
+        this.#esqlViews.clear();
+        for (const [name, definition] of Object.entries(event.state.esqlViews ?? {})) this.#esqlViews.set(name, clone(definition));
+        if (Object.hasOwn(event.state, "enrichPolicies")) {
+          this.#enrichPolicies.clear();
+          for (const [name, policy] of Object.entries(event.state.enrichPolicies ?? {})) this.#enrichPolicies.set(name, clone(policy));
+        }
+        if (Object.hasOwn(event.state, "ilmPolicies") || Object.hasOwn(event.state, "ilmOperationMode")) {
+          this.#ilmPolicies.clear();
+          for (const [name, policy] of Object.entries(event.state.ilmPolicies ?? {})) this.#ilmPolicies.set(name, clone(policy));
+          this.#ilmOperationMode = event.state.ilmOperationMode === "STOPPED" ? "STOPPED" : "RUNNING";
+        }
+        if (Object.hasOwn(event.state, "slmPolicies") || Object.hasOwn(event.state, "slmOperationMode") || Object.hasOwn(event.state, "slmStats")) {
+          this.#slmPolicies.clear();
+          for (const [name, policy] of Object.entries(event.state.slmPolicies ?? {})) this.#slmPolicies.set(name, clone(policy));
+          this.#slmOperationMode = event.state.slmOperationMode === "STOPPED" || event.state.slmOperationMode === "STOPPING"
+            ? event.state.slmOperationMode
+            : "RUNNING";
+          this.#slmStats = clone((event.state.slmStats ?? {
+            retention_runs: 0,
+            retention_failed: 0,
+            retention_timed_out: 0,
+            retention_deletion_time_millis: 0,
+            total_snapshots_deleted: 0,
+            total_snapshot_deletion_failures: 0,
+            total_snapshots_failed: 0,
+            total_snapshots_taken: 0,
+          }) as SlmGlobalStats);
+        }
+        if (Object.hasOwn(event.state, "dataTransforms") || Object.hasOwn(event.state, "transformUpgradeMode")) {
+          this.#replaceSnapshotFeatureState("transform", { dataTransforms: event.state.dataTransforms, transformUpgradeMode: event.state.transformUpgradeMode });
+        }
+        if (Object.hasOwn(event.state, "rollupJobs")) {
+          this.#replaceSnapshotFeatureState("rollup", { rollupJobs: event.state.rollupJobs });
+        }
+        if (Object.hasOwn(event.state, "watches") || Object.hasOwn(event.state, "watcherServiceState") || Object.hasOwn(event.state, "watcherSettings")) {
+          this.#replaceSnapshotFeatureState("watcher", {
+            watches: event.state.watches,
+            watcherServiceState: event.state.watcherServiceState,
+            watcherSettings: event.state.watcherSettings,
+          });
+        }
+        if (Object.hasOwn(event.state, "connectors")) {
+          this.#connectors.clear();
+          for (const [id, connector] of Object.entries(event.state.connectors ?? {})) this.#connectors.set(id, clone(connector));
+        }
+        if (Object.hasOwn(event.state, "connectorSyncJobs")) {
+          this.#connectorSyncJobs.clear();
+          for (const [id, job] of Object.entries(event.state.connectorSyncJobs ?? {})) this.#connectorSyncJobs.set(id, clone(job));
+        }
+        if (Object.hasOwn(event.state, "inferenceEndpoints")) {
+          this.#inferenceEndpoints.clear();
+          for (const [id, endpoint] of Object.entries(event.state.inferenceEndpoints ?? {})) this.#inferenceEndpoints.set(id, clone(endpoint));
+        }
+        if (Object.hasOwn(event.state, "mlTrainedModels")) {
+          this.#mlTrainedModels.clear();
+          for (const [id, model] of Object.entries(event.state.mlTrainedModels ?? {})) this.#mlTrainedModels.set(id, clone(model));
+        }
+        if (Object.hasOwn(event.state, "mlAnomalyJobs")) {
+          this.#mlAnomalyJobs.clear();
+          for (const [id, job] of Object.entries(event.state.mlAnomalyJobs ?? {})) this.#mlAnomalyJobs.set(id, clone(job));
+        }
+        if (Object.hasOwn(event.state, "mlDataFrameAnalytics")) {
+          this.#mlDataFrameAnalytics.clear();
+          for (const [id, job] of Object.entries(event.state.mlDataFrameAnalytics ?? {})) this.#mlDataFrameAnalytics.set(id, clone(job));
+        }
+        if (Object.hasOwn(event.state, "mlDatafeeds")) {
+          this.#mlDatafeeds.clear();
+          for (const [id, datafeed] of Object.entries(event.state.mlDatafeeds ?? {})) this.#mlDatafeeds.set(id, clone(datafeed));
+        }
+        if (Object.hasOwn(event.state, "mlFilters")) {
+          this.#mlFilters.clear();
+          for (const [id, filter] of Object.entries(event.state.mlFilters ?? {})) this.#mlFilters.set(id, clone(filter));
+        }
+        if (Object.hasOwn(event.state, "mlCalendars")) {
+          this.#mlCalendars.clear();
+          for (const [id, calendar] of Object.entries(event.state.mlCalendars ?? {})) this.#mlCalendars.set(id, clone(calendar));
+        }
+        this.#synonymSets.clear();
+        for (const [id, rules] of Object.entries(event.state.synonymSets)) this.#synonymSets.set(id, clone(rules));
+        this.#reloadAllSynonymSets();
+        break;
+      case "restore-feature-state":
+        this.#replaceSnapshotFeatureState(event.name, event.state);
+        break;
+      case "reset-feature-states":
+        for (const name of SNAPSHOT_FEATURE_STATE_NAMES) this.#replaceSnapshotFeatureState(name, {});
+        break;
+      case "put-document": {
+        const state = this.#indices.get(event.index);
+        if (!state) throw new Error(`Event log references missing index [${event.index}]`);
+        const shardId = event.document.shardId ?? shardForDocument(state.metadata, event.document.id, event.document.routing);
+        const shard = state.shards[shardId];
+        if (!shard) throw new Error(`Event log references missing primary shard [${shardId}] for index [${event.index}]`);
+        const document = { ...event.document, shardId };
+        if (document.seqNo < shard.nextSeqNo) break;
+        if (document.seqNo > shard.nextSeqNo) {
+          throw new Error(`Event log skipped sequence number [${shard.nextSeqNo}] for shard [${event.index}][${shardId}]`);
+        }
+        shard.documents.set(document.id, document);
+        indexDocument(shard.invertedIndex, document.id, document.source, state.metadata.mappings, state.metadata.settings);
+        shard.nextSeqNo = Math.max(shard.nextSeqNo, document.seqNo + 1);
+        shard.primaryTerm = Math.max(shard.primaryTerm, document.primaryTerm);
+        break;
+      }
+      case "delete-document": {
+        const state = this.#indices.get(event.index);
+        if (state) {
+          const shard = event.shardId === undefined
+            ? state.shards.find((candidate) => candidate.documents.has(event.id)) ?? shardFor(state, event.id)
+            : state.shards[event.shardId];
+          if (shard) {
+            if (event.seqNo < shard.nextSeqNo) break;
+            if (event.seqNo > shard.nextSeqNo) {
+              throw new Error(`Event log skipped sequence number [${shard.nextSeqNo}] for shard [${event.index}][${shard.id}]`);
+            }
+            shard.documents.delete(event.id);
+            removeDocument(shard.invertedIndex, event.id);
+            shard.nextSeqNo = Math.max(shard.nextSeqNo, event.seqNo + 1);
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  async #loadShardData(metadata: IndexMetadata): Promise<void> {
+    const state = this.#indices.get(metadata.name);
+    if (!state || state.metadata.uuid !== metadata.uuid) return;
+    for (const recovered of await this.#shardDataStore.loadIndex(metadata)) {
+      const shard = state.shards[recovered.shardId];
+      if (!shard) throw new Error(`Shard storage references missing shard [${metadata.name}][${recovered.shardId}]`);
+      if (recovered.snapshot) {
+        shard.documents.clear();
+        shard.invertedIndex = createInvertedIndex();
+        for (const document of recovered.snapshot.documents) {
+          shard.documents.set(document.id, clone(document));
+          indexDocument(shard.invertedIndex, document.id, document.source, metadata.mappings, metadata.settings);
+        }
+        shard.nextSeqNo = recovered.snapshot.nextSequenceNumber;
+        shard.primaryTerm = recovered.snapshot.primaryTerm;
+      }
+      for (const event of recovered.events) this.#applyEvent(event);
+    }
+  }
+
+  async #persistShardEvent(event: Extract<StoreEvent, { type: "put-document" | "delete-document" }>): Promise<void> {
+    const state = this.#indices.get(event.index);
+    if (!state) return;
+    const shardId = event.type === "put-document"
+      ? event.document.shardId ?? shardForDocument(state.metadata, event.document.id, event.document.routing)
+      : event.shardId ?? shardForDocument(state.metadata, event.id);
+    if (this.#localShardCopies !== undefined && !this.#localShardCopies.has(shardCopyKey(state.metadata, shardId))) return;
+    const normalized = event.type === "put-document"
+      ? { ...event, document: { ...event.document, shardId } }
+      : { ...event, shardId };
+    await this.#shardDataStore.appendIfNew(state.metadata, shardId, normalized);
+    const flushThreshold = byteSizeValue(
+      getSetting(state.metadata.settings, "index.translog.flush_threshold_size") ?? "10gb",
+      "index.translog.flush_threshold_size",
+    );
+    if (await this.#shardDataStore.translogBytes(state.metadata, shardId) >= flushThreshold) {
+      const shard = state.shards[shardId]!;
+      await this.#shardDataStore.flushShard(
+        state.metadata,
+        shardId,
+        shard.nextSeqNo,
+        shard.primaryTerm,
+        [...shard.documents.values()],
+      );
+    }
+  }
+
+  #mergeIndexDefinitions(left: IndexDefinition, right: IndexDefinition): IndexDefinition {
+    const merged: IndexDefinition = {};
+    if (left.settings || right.settings) merged.settings = mergeRecords(left.settings ?? {}, right.settings ?? {});
+    if (left.mappings || right.mappings) merged.mappings = mergeRecords(left.mappings ?? {}, right.mappings ?? {});
+    if (left.aliases || right.aliases) merged.aliases = mergeRecords(left.aliases ?? {}, right.aliases ?? {});
+    return merged;
+  }
+
+  #matchingIndexTemplate(
+    indexName: string,
+    substitutions?: Record<string, IndexTemplateDefinition>,
+  ): [string, IndexTemplateDefinition] | undefined {
+    const templates = new Map(this.#indexTemplates);
+    for (const [name, template] of Object.entries(substitutions ?? {})) templates.set(name, template);
+    return [...templates.entries()]
+      .filter(([, candidate]) => candidate.index_patterns.some((pattern) => wildcardMatch(pattern, indexName)))
+      .sort((left, right) => Number(right[1].priority ?? 0) - Number(left[1].priority ?? 0))[0];
+  }
+
+  #templateDefinition(
+    indexName: string,
+    request: IndexDefinition,
+    explicitTemplate?: string,
+    substitutions?: {
+      indexTemplates?: Record<string, IndexTemplateDefinition>;
+      componentTemplates?: Record<string, ComponentTemplateDefinition>;
+    },
+  ): IndexDefinition {
+    const matchedTemplate = this.#matchingIndexTemplate(indexName, substitutions?.indexTemplates);
+    const template = explicitTemplate
+      ? substitutions?.indexTemplates?.[explicitTemplate] ?? this.#indexTemplates.get(explicitTemplate)
+      : matchedTemplate?.[1];
+    let result: IndexDefinition = {};
+    if (!template && !explicitTemplate) {
+      const legacyTemplates = [...this.#legacyIndexTemplates.entries()]
+        .filter(([, candidate]) => candidate.index_patterns.some((pattern) => wildcardMatch(pattern, indexName)))
+        .sort((left, right) => Number(left[1].order ?? 0) - Number(right[1].order ?? 0) || left[0].localeCompare(right[0]));
+      for (const [, legacyTemplate] of legacyTemplates) {
+        result = this.#mergeIndexDefinitions(result, legacyTemplate);
+      }
+    }
+    for (const componentName of template?.composed_of ?? []) {
+      const component = substitutions?.componentTemplates?.[componentName] ?? this.#componentTemplates.get(componentName);
+      if (!component) throw notFound("resource_not_found_exception", `component template [${componentName}] not found`);
+      result = this.#mergeIndexDefinitions(result, component.template);
+    }
+    if (template?.template) result = this.#mergeIndexDefinitions(result, template.template);
+    return this.#mergeIndexDefinitions(result, request);
+  }
+
+  async createIndex(name: string, definition: IndexDefinition = {}): Promise<IndexMetadata> {
+    assertIndexName(name);
+    return this.#mutex.runExclusive(async () => {
+      if (this.#resourceNameExists(name)) throw conflict("resource_already_exists_exception", `index [${name}] already exists`);
+      const resolved = this.#templateDefinition(name, definition);
+      const aliases = clone(resolved.aliases ?? {});
+      this.#assertIndexAliasesAvailable(name, aliases);
+      const metadata: IndexMetadata = {
+        name,
+        uuid: randomUUID(),
+        createdAt: new Date().toISOString(),
+        state: "open",
+        settings: indexSettingsWithDefaults(resolved.settings),
+        mappings: clone(resolved.mappings ?? { dynamic: true, properties: {} }),
+        aliases,
+      };
+      primaryShardCount(metadata);
+      const event: StoreEvent = { type: "create-index", metadata };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(metadata);
+    });
+  }
+
+  async deleteIndex(name: string): Promise<void> {
+    return this.#mutex.runExclusive(async () => {
+      const state = this.#indices.get(name);
+      if (!state) throw notFound("index_not_found_exception", `no such index [${name}]`);
+      this.#assertIndexMetadataMutable(state.metadata);
+      if ([...this.#dataStreams.values()].some((stream) => stream.indices.includes(name))) {
+        throw badRequest(`cannot delete backing index [${name}] directly; delete its data stream instead`);
+      }
+      const metadata = state.metadata;
+      const event: StoreEvent = { type: "delete-index", index: name };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      await this.#shardDataStore.deleteIndex(metadata);
+    });
+  }
+
+  async closeIndex(name: string): Promise<void> {
+    await this.#setIndexState(name, "closed");
+  }
+
+  async openIndex(name: string): Promise<void> {
+    await this.#setIndexState(name, "open");
+  }
+
+  async #setIndexState(name: string, state: "open" | "closed"): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const current = this.#indices.get(name);
+      if (!current) throw notFound("index_not_found_exception", `no such index [${name}]`);
+      if (current.metadata.state === state) return;
+      this.#assertIndexMetadataMutable(current.metadata);
+      const metadata: IndexMetadata = { ...current.metadata, state };
+      const event: StoreEvent = { type: "update-index-metadata", metadata };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  #assertIndexOpen(state: IndexState): void {
+    if (state.metadata.state === "closed") throw new ApiError(400, "index_closed_exception", `index [${state.metadata.name}] is closed`);
+  }
+
+  #throwIndexBlock(metadata: IndexMetadata, blockId: number, operation: "read" | "write" | "metadata"): never {
+    throw new ApiError(403, "cluster_block_exception", `index [${metadata.name}] blocked by: [${blockId}/index ${operation} (api)]`);
+  }
+
+  #assertIndexReadable(state: IndexState): void {
+    this.#assertIndexOpen(state);
+    if (settingEnabled(state.metadata.settings, "index.blocks.read")) this.#throwIndexBlock(state.metadata, 7, "read");
+  }
+
+  #assertIndexWritable(state: IndexState): void {
+    this.#assertIndexOpen(state);
+    if (settingEnabled(state.metadata.settings, "index.blocks.write")
+      || settingEnabled(state.metadata.settings, "index.blocks.read_only")) {
+      this.#throwIndexBlock(state.metadata, 8, "write");
+    }
+  }
+
+  #assertIndexMetadataReadable(metadata: IndexMetadata): void {
+    if (settingEnabled(metadata.settings, "index.blocks.metadata")) this.#throwIndexBlock(metadata, 9, "metadata");
+  }
+
+  #assertIndexMetadataMutable(metadata: IndexMetadata): void {
+    if (settingEnabled(metadata.settings, "index.blocks.metadata")
+      || settingEnabled(metadata.settings, "index.blocks.read_only")) {
+      this.#throwIndexBlock(metadata, 9, "metadata");
+    }
+  }
+
+  async updateIndexBlock(
+    patterns: string,
+    block: "metadata" | "read" | "read_only" | "write",
+    enabled: boolean,
+    allowNoIndices = true,
+  ): Promise<string[]> {
+    return this.#mutex.runExclusive(async () => {
+      const requested = this.listIndices(patterns);
+      if (!allowNoIndices && requested.length === 0) throw notFound("index_not_found_exception", `no indices match [${patterns}]`);
+      for (const metadata of requested) {
+        const updated: IndexMetadata = {
+          ...metadata,
+          settings: { ...metadata.settings, [`index.blocks.${block}`]: enabled },
+        };
+        const event: StoreEvent = { type: "update-index-metadata", metadata: updated };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+      }
+      return requested.map((metadata) => metadata.name);
+    });
+  }
+
+  async transformIndex(
+    operation: IndexTransform,
+    sourceName: string,
+    targetName: string,
+    settings: Record<string, unknown> = {},
+    aliases: Record<string, unknown> = {},
+  ): Promise<IndexMetadata> {
+    assertIndexName(targetName);
+    return this.#mutex.runExclusive(async () => {
+      const source = this.#indices.get(sourceName);
+      if (!source) throw notFound("index_not_found_exception", `no such index [${sourceName}]`);
+      this.#assertIndexMetadataReadable(source.metadata);
+      this.#assertIndexReadable(source);
+      const pastTense = operation === "clone" ? "cloned" : operation === "shrink" ? "shrunk" : "split";
+      if (!settingEnabled(source.metadata.settings, "index.blocks.write")
+        && !settingEnabled(source.metadata.settings, "index.blocks.read_only")) {
+        throw badRequest(`index [${sourceName}] must be read-only before it can be ${pastTense}`);
+      }
+      if ([...this.#dataStreams.values()].some((stream) => stream.indices.at(-1) === sourceName)) {
+        throw badRequest(`current write index [${sourceName}] of a data stream cannot be ${pastTense}`);
+      }
+      if (this.#resourceNameExists(targetName)) {
+        throw conflict("resource_already_exists_exception", `index [${targetName}] already exists`);
+      }
+
+      const sourceShardCount = primaryShardCount(source.metadata);
+      const sourceRoutingShardCount = Number(
+        getSetting(source.metadata.settings, "index.number_of_routing_shards") ?? sourceShardCount,
+      );
+      const targetSettings = flattenSettings(source.metadata.settings);
+      if (operation === "clone") {
+        delete targetSettings["index.number_of_replicas"];
+        delete targetSettings["index.auto_expand_replicas"];
+      }
+      for (const [name, value] of Object.entries(flattenSettings(settings))) {
+        if (value === null) delete targetSettings[name];
+        else targetSettings[name] = clone(value);
+      }
+
+      const requestedRoutingShardCount = getSetting(targetSettings, "index.number_of_routing_shards");
+      if (requestedRoutingShardCount !== undefined && Number(requestedRoutingShardCount) !== sourceRoutingShardCount) {
+        throw badRequest(`target index must preserve [index.number_of_routing_shards] at [${sourceRoutingShardCount}]`);
+      }
+
+      const requestedShardCount = getSetting(targetSettings, "index.number_of_shards");
+      if (operation !== "clone" && requestedShardCount === undefined) {
+        throw badRequest(`${operation} target settings must specify [index.number_of_shards]`);
+      }
+      const targetDefinition = this.#makeIndexMetadata(targetName, {
+        settings: {
+          ...targetSettings,
+          ...(operation !== "clone" ? { "index.number_of_routing_shards": sourceRoutingShardCount } : {}),
+        },
+        mappings: clone(source.metadata.mappings),
+        aliases: clone(aliases),
+      });
+      const targetShardCount = primaryShardCount(targetDefinition);
+      const targetRoutingShardCount = Number(
+        getSetting(targetDefinition.settings, "index.number_of_routing_shards") ?? targetShardCount,
+      );
+      if (targetRoutingShardCount !== sourceRoutingShardCount) {
+        throw badRequest(`target index must preserve [index.number_of_routing_shards] at [${sourceRoutingShardCount}]`);
+      }
+      if (operation === "clone" && targetShardCount !== sourceShardCount) {
+        throw badRequest(`clone target must have the same number of primary shards as source index [${sourceName}]`);
+      }
+      if (operation === "split" && (targetShardCount <= sourceShardCount
+        || targetShardCount % sourceShardCount !== 0
+        || sourceRoutingShardCount % targetShardCount !== 0)) {
+        throw badRequest(`split target shard count [${targetShardCount}] must be a multiple of [${sourceShardCount}] and a divisor of [${sourceRoutingShardCount}]`);
+      }
+      if (operation === "shrink" && (targetShardCount >= sourceShardCount || sourceShardCount % targetShardCount !== 0)) {
+        throw badRequest(`shrink target shard count [${targetShardCount}] must be a factor of source shard count [${sourceShardCount}]`);
+      }
+      this.#assertIndexAliasesAvailable(targetName, targetDefinition.aliases);
+
+      const documents = documentsForIndex(source);
+      let targetCreated = false;
+      try {
+        const createEvent: StoreEvent = { type: "create-index", metadata: targetDefinition };
+        await this.#eventLog.append(createEvent);
+        this.#applyEvent(createEvent);
+        targetCreated = true;
+        for (const document of documents) {
+          await this.#putDocumentUnlocked(targetName, document.id, document.source, {
+            ...(document.routing === undefined ? {} : { routing: document.routing }),
+          }, { version: document.version, indexedAt: document.indexedAt });
+        }
+        return clone(targetDefinition);
+      } catch (error) {
+        if (targetCreated) {
+          try {
+            const deleteEvent: StoreEvent = { type: "delete-index", index: targetName };
+            await this.#eventLog.append(deleteEvent);
+            this.#applyEvent(deleteEvent);
+            await this.#shardDataStore.deleteIndex(targetDefinition);
+          } catch {
+            // Keep the original transformation error if cleanup also fails.
+          }
+        }
+        throw error;
+      }
+    });
+  }
+
+  getIndex(name: string): IndexMetadata {
+    const state = this.#indices.get(name);
+    if (!state) throw notFound("index_not_found_exception", `no such index [${name}]`);
+    return clone(state.metadata);
+  }
+
+  getGlobalCheckpoints(indexName: string): number[] {
+    const targets = this.#readIndexNames(indexName);
+    if (targets.length !== 1) {
+      throw badRequest(`index [${indexName}] must resolve to a single index to read global checkpoints`);
+    }
+    const state = this.#indices.get(targets[0]!);
+    if (!state) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
+    return state.shards.map((shard) => shard.nextSeqNo - 1);
+  }
+
+  assertIndexMetadataReadable(name: string): void {
+    const state = this.#indices.get(name);
+    if (!state) throw notFound("index_not_found_exception", `no such index [${name}]`);
+    this.#assertIndexMetadataReadable(state.metadata);
+  }
+
+  documentWriteShard(indexName: string, id: string, routing?: string, existingDocument = false): { index: string; shardId: number } | undefined {
+    if (existingDocument) {
+      const targets = this.#readIndexNames(indexName);
+      for (const target of targets) {
+        const state = this.#indices.get(target);
+        if (!state) continue;
+        const shard = shardFor(state, id, routing);
+        if (shard.documents.has(id)) return { index: target, shardId: shard.id };
+      }
+      return undefined;
+    }
+    const target = this.#writeIndexName(indexName);
+    if (!target) return undefined;
+    const state = this.#indices.get(target);
+    if (!state) return undefined;
+    return { index: target, shardId: shardFor(state, id, routing).id };
+  }
+
+  getMappings(patterns?: string): Record<string, unknown> {
+    return Object.fromEntries(this.listIndices(patterns).map((metadata) => {
+      this.#assertIndexMetadataReadable(metadata);
+      return [metadata.name, { mappings: clone(metadata.mappings) }];
+    }));
+  }
+
+  getAliases(patterns?: string, aliasFilter?: string): Record<string, unknown> {
+    const aliasPatterns = aliasFilter?.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    const results = new Map<string, Record<string, unknown>>();
+    for (const metadata of this.listIndices(patterns)) {
+      this.#assertIndexMetadataReadable(metadata);
+      const aliases = Object.fromEntries(Object.entries(metadata.aliases).filter(([name]) => !aliasPatterns?.length
+        || aliasPatterns.some((pattern) => wildcardMatch(pattern, name))));
+      if (!aliasPatterns?.length || Object.keys(aliases).length > 0) results.set(metadata.name, { aliases });
+    }
+    for (const stream of this.getDataStreams(patterns, { allowNoMatch: true })) {
+      const aliases = Object.fromEntries(Object.entries(stream.aliases ?? {}).filter(([name]) => !aliasPatterns?.length
+        || aliasPatterns.some((pattern) => wildcardMatch(pattern, name))));
+      if (!aliasPatterns?.length || Object.keys(aliases).length > 0) results.set(stream.name, { aliases });
+    }
+    return Object.fromEntries(results);
+  }
+
+  async putMapping(patterns: string, mapping: Record<string, unknown>): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const requested = this.listIndices(patterns);
+      if (requested.length === 0) throw notFound("index_not_found_exception", `no such index [${patterns}]`);
+      for (const metadata of requested) {
+        this.#assertIndexMetadataMutable(metadata);
+        const updated: IndexMetadata = { ...metadata, mappings: mergeRecords(metadata.mappings, mapping) };
+        const event: StoreEvent = { type: "update-index-metadata", metadata: updated };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+      }
+    });
+  }
+
+  getSettings(patterns?: string): Record<string, unknown> {
+    return Object.fromEntries(this.listIndices(patterns).map((metadata) => {
+      this.#assertIndexMetadataReadable(metadata);
+      return [metadata.name, { settings: { index: clone(metadata.settings) } }];
+    }));
+  }
+
+  shardCount(patterns?: string): number {
+    return this.listIndices(patterns).reduce((sum, metadata) => sum + primaryShardCount(metadata), 0);
+  }
+
+  async flush(patterns?: string, force = true, allowNoIndices = true): Promise<{ total: number; successful: number; failed: number }> {
+    return this.#mutex.runExclusive(async () => {
+      let indices: IndexMetadata[];
+      try {
+        indices = this.listIndices(patterns);
+      } catch (error) {
+        if (allowNoIndices && error instanceof ApiError && error.statusCode === 404) {
+          return { total: 0, successful: 0, failed: 0 };
+        }
+        throw error;
+      }
+      let total = 0;
+      let successful = 0;
+      for (const metadata of indices) {
+        const state = this.#indices.get(metadata.name);
+        if (!state) continue;
+        this.#assertIndexOpen(state);
+        for (const shard of state.shards) {
+          if (this.#localShardCopies !== undefined && !this.#localShardCopies.has(shardCopyKey(metadata, shard.id))) continue;
+          total += 1;
+          await this.#shardDataStore.flushShard(
+            metadata,
+            shard.id,
+            shard.nextSeqNo,
+            shard.primaryTerm,
+            [...shard.documents.values()],
+            force,
+          );
+          successful += 1;
+        }
+      }
+      return { total, successful, failed: total - successful };
+    });
+  }
+
+  searchShards(patterns?: string, routing?: string): Record<string, unknown> {
+    const indices = this.listIndices(patterns);
+    const shardGroups: Array<Array<Record<string, unknown>>> = [];
+    const indexDetails: Record<string, Record<string, unknown>> = {};
+    for (const metadata of indices) {
+      const state = this.#indices.get(metadata.name);
+      if (!state || state.metadata.state === "closed") continue;
+      indexDetails[metadata.name] = {};
+      for (const shard of shardsForIndex(state, routing)) {
+        shardGroups.push([{
+          index: metadata.name,
+          node: "local",
+          relocating_node: null,
+          primary: true,
+          shard: shard.id,
+          state: "STARTED",
+          allocation_id: { id: `${metadata.uuid ?? metadata.name}-primary-${shard.id}` },
+          relocation_failure_info: { failed_attempts: 0 },
+        }]);
+      }
+    }
+    return { nodes: {}, shards: shardGroups, indices: indexDetails };
+  }
+
+  writeShardStats(indexName: string, activeDataNodes = 1): { total: number; successful: number; failed: number } {
+    const metadata = this.getIndex(indexName);
+    const configuredCopies = 1 + replicaCount(metadata);
+    const activeCopies = Math.min(configuredCopies, Math.max(0, activeDataNodes));
+    return { total: activeCopies, successful: activeCopies, failed: 0 };
+  }
+
+  async putSettings(patterns: string, settings: Record<string, unknown>): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const requested = this.listIndices(patterns);
+      if (requested.length === 0) throw notFound("index_not_found_exception", `no such index [${patterns}]`);
+      for (const metadata of requested) {
+        this.#assertIndexMetadataMutable(metadata);
+        const updated: IndexMetadata = { ...metadata, settings: mergeRecords(metadata.settings, settings) };
+        const requestedShardCount = getSetting(settings, "index.number_of_shards") ?? settings.number_of_shards;
+        if (requestedShardCount !== undefined && Number(requestedShardCount) !== primaryShardCount(metadata)) {
+          throw badRequest(`primary shard count for index [${metadata.name}] cannot be changed after creation`);
+        }
+        const requestedFlushThreshold = getSetting(settings, "index.translog.flush_threshold_size");
+        if (requestedFlushThreshold !== undefined) byteSizeValue(requestedFlushThreshold, "index.translog.flush_threshold_size");
+        const event: StoreEvent = { type: "update-index-metadata", metadata: updated };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+      }
+    });
+  }
+
+  async updateAliases(actions: AliasAction[]): Promise<Record<string, unknown>> {
+    return this.#mutex.runExclusive(async () => {
+      const workingIndices = new Map([...this.#indices.values()].map((state) => [state.metadata.name, clone(state.metadata)]));
+      const workingStreams = new Map([...this.#dataStreams.values()].map((stream) => [stream.name, clone(stream)]));
+      const removed = new Map<string, IndexMetadata>();
+      const results: Array<Record<string, unknown>> = new Array(actions.length);
+      let hasErrors = false;
+      const order = actions.map((action, position) => ({ action, position }))
+        .sort((left, right) => Number(right.action.action === "remove_index") - Number(left.action.action === "remove_index"));
+
+      for (const { action, position } of order) {
+        const indexCopy = new Map([...workingIndices].map(([name, metadata]) => [name, clone(metadata)]));
+        const streamCopy = new Map([...workingStreams].map(([name, stream]) => [name, clone(stream)]));
+        const removedCopy = new Map(removed);
+        try {
+          const resolved: string[] = [];
+          const resolvedIndices: string[] = [];
+          const resolvedStreams: string[] = [];
+          for (const pattern of action.indices) {
+            const trimmed = pattern.trim();
+            if (!trimmed) throw badRequest("alias action requires a non-empty index expression");
+            const wildcard = /[*?]/.test(trimmed) || trimmed === "_all";
+            const matches = action.action === "remove_index"
+              ? [...indexCopy.values()].filter((metadata) => trimmed === "_all" || wildcardMatch(trimmed, metadata.name))
+              : [...indexCopy.values()].filter((metadata) => trimmed === "_all" || wildcardMatch(trimmed, metadata.name)
+                || Object.keys(metadata.aliases).some((alias) => wildcardMatch(trimmed, alias)));
+            const streamMatches = [...streamCopy.values()].filter((stream) => trimmed === "_all"
+              || wildcardMatch(trimmed, stream.name)
+              || (action.action !== "remove_index" && Object.keys(stream.aliases ?? {}).some((alias) => wildcardMatch(trimmed, alias))));
+            if (action.action === "remove_index" && streamMatches.length > 0) {
+              throw badRequest(`remove_index cannot target data stream [${streamMatches[0]!.name}]`);
+            }
+            if (matches.length > 0 && streamMatches.length > 0) {
+              throw badRequest("wildcard alias actions cannot target both indices and data streams");
+            }
+            if (matches.length === 0 && streamMatches.length === 0 && !wildcard) {
+              const isAlias = [...indexCopy.values()].some((metadata) => Object.hasOwn(metadata.aliases, trimmed));
+              if (isAlias && action.action === "remove_index") throw badRequest(`remove_index cannot target alias [${trimmed}]`);
+              throw notFound("index_not_found_exception", `no such index [${trimmed}]`);
+            }
+            for (const metadata of matches) {
+              if (!resolvedIndices.includes(metadata.name)) resolvedIndices.push(metadata.name);
+              if (!resolved.includes(metadata.name)) resolved.push(metadata.name);
+            }
+            for (const stream of streamMatches) {
+              if (!resolvedStreams.includes(stream.name)) resolvedStreams.push(stream.name);
+              if (!resolved.includes(stream.name)) resolved.push(stream.name);
+            }
+          }
+          if (resolved.length === 0 && action.mustExist) {
+            throw notFound("index_not_found_exception", `no indices match [${action.indices.join(",")}]`);
+          }
+
+          for (const name of resolvedIndices) {
+            const metadata = indexCopy.get(name);
+            if (metadata) this.#assertIndexMetadataMutable(metadata);
+          }
+
+          if (action.action === "remove_index") {
+            for (const name of resolvedIndices) {
+              const metadata = indexCopy.get(name);
+              if (!metadata) continue;
+              if ([...this.#dataStreams.values()].some((stream) => stream.indices.includes(name))) {
+                throw badRequest(`cannot delete backing index [${name}] directly; delete its data stream instead`);
+              }
+              indexCopy.delete(name);
+              removedCopy.set(name, metadata);
+            }
+          } else {
+            if (action.aliases.length === 0) throw badRequest("alias action requires at least one alias");
+            for (const alias of action.aliases) if (action.action === "add") assertIndexName(alias);
+            if (resolvedStreams.length > 0) {
+              const unsupported = Object.keys(action.options ?? {}).find((key) => !["is_hidden", "is_write_index"].includes(key));
+              if (unsupported) throw badRequest(`data stream aliases do not support [${unsupported}]`);
+              for (const key of ["is_hidden", "is_write_index"] as const) {
+                if (action.options?.[key] !== undefined && typeof action.options[key] !== "boolean") {
+                  throw badRequest(`data stream alias option [${key}] must be a boolean`);
+                }
+              }
+            }
+            for (const name of resolvedIndices) {
+              const metadata = indexCopy.get(name)!;
+              const aliases = clone(metadata.aliases);
+              const aliasNames = action.action === "add"
+                ? action.aliases
+                : Object.keys(aliases).filter((alias) => action.aliases.some((pattern) => wildcardMatch(pattern, alias)));
+              if (action.action === "remove" && aliasNames.length === 0 && action.mustExist) {
+                throw notFound("aliases_not_found_exception", `aliases [${action.aliases.join(",")}] missing`);
+              }
+              for (const alias of aliasNames) {
+                if (action.action === "add") {
+                  if (alias === name || indexCopy.has(alias) || streamCopy.has(alias)) {
+                    throw badRequest(`alias [${alias}] conflicts with an existing index or data stream`);
+                  }
+                  if ([...streamCopy.values()].some((stream) => Object.hasOwn(stream.aliases ?? {}, alias))) {
+                    throw badRequest(`alias [${alias}] cannot point to both indices and data streams`);
+                  }
+                  aliases[alias] = clone(action.options ?? {});
+                } else {
+                  if (!Object.hasOwn(aliases, alias)) {
+                    if (action.mustExist) throw notFound("aliases_not_found_exception", `aliases [${alias}] missing`);
+                  } else delete aliases[alias];
+                }
+              }
+              indexCopy.set(name, { ...metadata, aliases });
+            }
+            for (const name of resolvedStreams) {
+              const stream = streamCopy.get(name)!;
+              const aliases = clone(stream.aliases ?? {});
+              const aliasNames = action.action === "add"
+                ? action.aliases
+                : Object.keys(aliases).filter((alias) => action.aliases.some((pattern) => wildcardMatch(pattern, alias)));
+              if (action.action === "remove" && aliasNames.length === 0 && action.mustExist) {
+                throw notFound("aliases_not_found_exception", `aliases [${action.aliases.join(",")}] missing`);
+              }
+              for (const alias of aliasNames) {
+                if (action.action === "add") {
+                  if (alias === name || indexCopy.has(alias) || streamCopy.has(alias)) {
+                    throw badRequest(`alias [${alias}] conflicts with an existing index or data stream`);
+                  }
+                  if ([...indexCopy.values()].some((metadata) => Object.hasOwn(metadata.aliases, alias))) {
+                    throw badRequest(`alias [${alias}] cannot point to both indices and data streams`);
+                  }
+                  aliases[alias] = clone(action.options ?? {});
+                } else {
+                  if (!Object.hasOwn(aliases, alias)) {
+                    if (action.mustExist) throw notFound("aliases_not_found_exception", `aliases [${alias}] missing`);
+                  } else delete aliases[alias];
+                }
+              }
+              streamCopy.set(name, { ...stream, aliases });
+            }
+            if (action.action === "add") {
+              for (const alias of action.aliases) {
+                const indexWriters = [...indexCopy.values()].filter((metadata) =>
+                  metadata.aliases[alias] !== null && typeof metadata.aliases[alias] === "object"
+                  && (metadata.aliases[alias] as Record<string, unknown>).is_write_index === true);
+                const streamWriters = [...streamCopy.values()].filter((stream) =>
+                  stream.aliases[alias] !== null && typeof stream.aliases[alias] === "object"
+                  && (stream.aliases[alias] as Record<string, unknown>).is_write_index === true);
+                if (indexWriters.length > 0 && streamWriters.length > 0) {
+                  throw badRequest(`alias [${alias}] cannot point to both indices and data streams`);
+                }
+                if (indexWriters.length + streamWriters.length > 1) {
+                  throw badRequest(`alias [${alias}] can have only one write index or data stream`);
+                }
+              }
+            }
+          }
+          workingIndices.clear();
+          for (const [name, metadata] of indexCopy) workingIndices.set(name, metadata);
+          workingStreams.clear();
+          for (const [name, stream] of streamCopy) workingStreams.set(name, stream);
+          removed.clear();
+          for (const [name, metadata] of removedCopy) removed.set(name, metadata);
+          results[position] = {
+            action: {
+              type: action.action,
+              indices: resolved,
+              aliases: action.action === "remove_index" ? [] : action.aliases,
+            },
+            status: 200,
+          };
+        } catch (error) {
+          hasErrors = true;
+          results[position] = {
+            action: {
+              type: action.action,
+              indices: action.indices,
+              aliases: action.action === "remove_index" ? [] : action.aliases,
+            },
+            status: error instanceof ApiError ? error.statusCode : 500,
+            error: error instanceof ApiError
+              ? { type: error.type, reason: error.message }
+              : { type: "internal_server_error", reason: error instanceof Error ? error.message : String(error) },
+          };
+        }
+      }
+
+      const deletedIndices = [...removed.values()];
+      const updatedIndices = [...workingIndices].flatMap(([name, metadata]) => {
+        const current = this.#indices.get(name)?.metadata;
+        return current && JSON.stringify(current.aliases) !== JSON.stringify(metadata.aliases) ? [metadata] : [];
+      });
+      const updatedDataStreams = [...workingStreams].flatMap(([name, stream]) => {
+        const current = this.#dataStreams.get(name);
+        return current && JSON.stringify(current.aliases ?? {}) !== JSON.stringify(stream.aliases ?? {}) ? [stream] : [];
+      });
+      if (deletedIndices.length > 0 || updatedIndices.length > 0 || updatedDataStreams.length > 0) {
+        const event: StoreEvent = { type: "update-aliases", updatedIndices, updatedDataStreams, deletedIndices };
+        await this.#eventLog.append(event);
+        await this.#applyCommittedEvent(event);
+      }
+      return hasErrors ? { acknowledged: true, errors: true, action_results: results } : { acknowledged: true };
+    });
+  }
+
+  aliasesExist(indexPatterns: string | undefined, aliasPatterns: string, options: { allowNoIndices?: boolean; ignoreUnavailable?: boolean } = {}): boolean {
+    const indicesByName = new Map<string, IndexMetadata>();
+    const selectors = indexPatterns?.split(",").map((pattern) => pattern.trim()).filter(Boolean) ?? [];
+    if (selectors.length === 0) {
+      for (const metadata of this.listIndices()) indicesByName.set(metadata.name, metadata);
+    } else {
+      for (const selector of selectors) {
+        const wildcard = /[*?]/.test(selector) || selector === "_all";
+        let matches: IndexMetadata[];
+        try {
+          matches = this.listIndices(selector);
+        } catch (error) {
+          if (options.ignoreUnavailable && error instanceof ApiError && error.statusCode === 404) continue;
+          throw error;
+        }
+        if (wildcard && matches.length === 0 && options.allowNoIndices === false) {
+          throw notFound("index_not_found_exception", `no indices match [${selector}]`);
+        }
+        for (const metadata of matches) indicesByName.set(metadata.name, metadata);
+      }
+    }
+    const indices = [...indicesByName.values()];
+    if (indices.length === 0 && options.allowNoIndices === false) {
+      throw notFound("index_not_found_exception", `no indices match [${indexPatterns ?? "*"}]`);
+    }
+    const patterns = aliasPatterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    const matchingStreams = [...this.#dataStreams.values()].filter((stream) => selectors.length === 0
+      || selectors.some((selector) => selector === "*" || selector === "_all"
+        || wildcardMatch(selector, stream.name)
+        || Object.keys(stream.aliases ?? {}).some((alias) => wildcardMatch(selector, alias))));
+    return indices.some((metadata) => Object.keys(metadata.aliases).some((alias) => patterns.some((pattern) => wildcardMatch(pattern, alias))))
+      || matchingStreams.some((stream) => Object.keys(stream.aliases ?? {}).some((alias) => patterns.some((pattern) => wildcardMatch(pattern, alias))));
+  }
+
+  async #setAliasOnIndexUnlocked(index: string, alias: string, add: boolean): Promise<void> {
+    assertIndexName(alias);
+    const state = this.#indices.get(index);
+    if (!state) throw notFound("index_not_found_exception", "no such index [" + index + "]");
+    const aliases = clone(state.metadata.aliases);
+    if (add) aliases[alias] = {};
+    else {
+      if (!Object.hasOwn(aliases, alias)) throw notFound("alias_not_found_exception", "alias [" + alias + "] missing");
+      delete aliases[alias];
+    }
+    const metadata: IndexMetadata = { ...state.metadata, aliases };
+    const event: StoreEvent = { type: "update-index-metadata", metadata };
+    await this.#eventLog.append(event);
+    this.#applyEvent(event);
+  }
+
+  async putSearchApplication(application: SearchApplicationDefinition, create = false): Promise<{ acknowledged: true }> {
+    validateSearchApplicationDefinition(application);
+    assertIndexName(application.name);
+    const definition: SearchApplicationDefinition = {
+      ...clone(application),
+      indices: [...new Set(application.indices)].sort(),
+    };
+    await this.#mutex.runExclusive(async () => {
+      if (create && this.#searchApplications.has(definition.name)) {
+        throw conflict("resource_already_exists_exception", "search application [" + definition.name + "] already exists");
+      }
+      if (this.#indices.has(definition.name) || this.#dataStreams.has(definition.name)) {
+        throw badRequest("search application name [" + definition.name + "] conflicts with an existing index or data stream");
+      }
+      const targets = new Set<string>();
+      for (const selector of definition.indices) {
+        if (selector === definition.name) throw badRequest("search application cannot target itself");
+        const resolved = this.listIndices(selector);
+        if (resolved.length === 0) throw notFound("index_not_found_exception", "no indices match [" + selector + "]");
+        for (const metadata of resolved) targets.add(metadata.name);
+      }
+      const existingAliasIndices = this.listIndices()
+        .filter((metadata) => Object.hasOwn(metadata.aliases, definition.name))
+        .map((metadata) => metadata.name);
+      for (const index of [...targets].sort()) await this.#setAliasOnIndexUnlocked(index, definition.name, true);
+      for (const index of existingAliasIndices.filter((current) => !targets.has(current))) {
+        await this.#setAliasOnIndexUnlocked(index, definition.name, false);
+      }
+      const event: StoreEvent = { type: "put-search-application", application: definition };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+    return { acknowledged: true };
+  }
+
+  getSearchApplication(name: string): SearchApplicationDefinition {
+    const application = this.#searchApplications.get(name);
+    if (!application) throw notFound("resource_not_found_exception", "search application [" + name + "] not found");
+    const indices = this.listIndices()
+      .filter((metadata) => Object.hasOwn(metadata.aliases, name))
+      .map((metadata) => metadata.name)
+      .sort();
+    return { ...clone(application), indices };
+  }
+
+  listSearchApplications(): Array<Pick<SearchApplicationDefinition, "name" | "updated_at_millis"> & Partial<Pick<SearchApplicationDefinition, "analytics_collection_name">>> {
+    return [...this.#searchApplications.values()]
+      .sort((left, right) => left.name.localeCompare(right.name))
+      .map((application) => ({
+        name: application.name,
+        ...(application.analytics_collection_name === undefined ? {} : { analytics_collection_name: application.analytics_collection_name }),
+        updated_at_millis: application.updated_at_millis,
+      }));
+  }
+
+  renderSearchApplication(name: string, params: Record<string, unknown> = {}): Record<string, unknown> {
+    const application = this.#searchApplications.get(name);
+    if (!application) throw notFound("resource_not_found_exception", "search application [" + name + "] not found");
+    return renderSearchApplicationQuery(application, params);
+  }
+
+  async deleteSearchApplication(name: string): Promise<{ acknowledged: true }> {
+    await this.#mutex.runExclusive(async () => {
+      if (!this.#searchApplications.has(name)) {
+        throw notFound("resource_not_found_exception", "search application [" + name + "] not found");
+      }
+      const indices = this.listIndices()
+        .filter((metadata) => Object.hasOwn(metadata.aliases, name))
+        .map((metadata) => metadata.name);
+      for (const index of indices) await this.#setAliasOnIndexUnlocked(index, name, false);
+      const event: StoreEvent = { type: "delete-search-application", name };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+    return { acknowledged: true };
+  }
+
+  async putEsqlResource(
+    kind: EsqlResourceKind,
+    name: string,
+    definition: EsqlResourceDefinition,
+  ): Promise<{ acknowledged: true }> {
+    assertIndexName(name);
+    if (!definition || typeof definition !== "object" || Array.isArray(definition)) {
+      throw badRequest(`ES|QL ${kind.replace("_", " ")} definition must be an object`);
+    }
+    const stored: EsqlResourceDefinition = { ...clone(definition), name };
+    await this.#mutex.runExclusive(async () => {
+      if (kind === "dataset") {
+        const sourceName = stored.data_source;
+        if (typeof sourceName !== "string" || !this.#esqlDataSources.has(sourceName)) {
+          throw notFound("resource_not_found_exception", `ES|QL data source [${String(sourceName ?? "")}] not found`);
+        }
+        if (this.#indices.has(name) || this.#dataStreams.has(name) || this.#esqlViews.has(name)) {
+          throw conflict("resource_already_exists_exception", `ES|QL dataset [${name}] conflicts with an existing name`);
+        }
+      }
+      if (kind === "view" && (this.#indices.has(name) || this.#dataStreams.has(name) || this.#esqlDatasets.has(name))) {
+        throw conflict("resource_already_exists_exception", `ES|QL view [${name}] conflicts with an existing name`);
+      }
+      if (kind === "data_source") {
+        const previous = this.#esqlDataSources.get(name);
+        if (previous && stored.settings !== undefined) {
+          stored.settings = preserveRedactedEsqlSecrets(stored.settings, previous.settings);
+        }
+      }
+      const event: StoreEvent = { type: "put-esql-resource", kind, name, definition: stored };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+    return { acknowledged: true };
+  }
+
+  getEsqlResource(kind: EsqlResourceKind, name: string): EsqlResourceDefinition {
+    const definition = this.#esqlResourceMap(kind).get(name);
+    if (!definition) throw notFound("resource_not_found_exception", `ES|QL ${kind.replace("_", " ")} [${name}] not found`);
+    const response = clone(definition);
+    if (kind === "data_source" && response.settings !== undefined) response.settings = redactEsqlSecrets(response.settings);
+    return response;
+  }
+
+  listEsqlResources(kind: EsqlResourceKind, patterns = "_all"): EsqlResourceDefinition[] {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    return [...this.#esqlResourceMap(kind).values()]
+      .filter((definition) => requested.some((pattern) => pattern === "_all" || wildcardMatch(pattern, definition.name)))
+      .sort((left, right) => left.name.localeCompare(right.name))
+      .map((definition) => {
+        const response = clone(definition);
+        if (kind === "data_source" && response.settings !== undefined) response.settings = redactEsqlSecrets(response.settings);
+        return response;
+      });
+  }
+
+  async deleteEsqlResources(kind: EsqlResourceKind, patterns: string): Promise<string[]> {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    return this.#mutex.runExclusive(async () => {
+      const definitions = this.#esqlResourceMap(kind);
+      const names = [...definitions.keys()].filter((name) => requested.some((pattern) => pattern === "_all" || wildcardMatch(pattern, name)));
+      if (kind === "data_source") {
+        const usedBy = names.flatMap((name) => [...this.#esqlDatasets.values()]
+          .filter((dataset) => dataset.data_source === name)
+          .map((dataset) => ({ name, dataset: dataset.name })));
+        if (usedBy.length > 0) {
+          throw conflict("resource_in_use_exception", `ES|QL data source [${usedBy[0]!.name}] is referenced by dataset [${usedBy[0]!.dataset}]`);
+        }
+      }
+      if (names.length === 0 && requested.length > 0 && requested.every((pattern) => !pattern.includes("*") && !pattern.includes("?"))) {
+        throw notFound("resource_not_found_exception", `ES|QL ${kind.replace("_", " ")} [${requested.join(",")}] not found`);
+      }
+      for (const name of names) {
+        const event: StoreEvent = { type: "delete-esql-resource", kind, name };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+      }
+      return names;
+    });
+  }
+
+  getSlmOperationMode(): SlmOperationMode {
+    return this.#slmOperationMode;
+  }
+
+  async setSlmOperationMode(operationMode: SlmOperationMode): Promise<SlmOperationMode> {
+    return this.#mutex.runExclusive(async () => {
+      const nextMode = operationMode === "STOPPED"
+        && [...this.#slmPolicies.values()].some((policy) => policy.in_progress)
+        ? "STOPPING"
+        : operationMode;
+      if (this.#slmOperationMode !== nextMode) {
+        const event: StoreEvent = { type: "set-slm-operation-mode", operationMode: nextMode };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+      }
+      return this.#slmOperationMode;
+    });
+  }
+
+  async putSlmPolicy(name: string, definition: unknown): Promise<SlmPolicyDefinition> {
+    return this.#mutex.runExclusive(async () => {
+      const policy = normalizeSlmPolicy(name, definition, this.#slmPolicies.get(name));
+      if (!this.#snapshotRepositories.has(policy.policy.repository)) {
+        throw notFound("repository_missing_exception", `snapshot repository [${policy.policy.repository}] is missing`);
+      }
+      const event: StoreEvent = { type: "put-slm-policy", policy };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(policy);
+    });
+  }
+
+  listSlmPolicies(patterns = "_all"): SlmPolicyDefinition[] {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    return [...this.#slmPolicies.values()]
+      .filter((policy) => requested.some((pattern) => pattern === "_all" || pattern === "*" || wildcardMatch(pattern, policy.name)))
+      .sort((left, right) => left.name.localeCompare(right.name))
+      .map(clone);
+  }
+
+  getSlmPolicy(name: string): SlmPolicyDefinition {
+    const policy = this.#slmPolicies.get(name);
+    if (!policy) throw notFound("resource_not_found_exception", `snapshot lifecycle policy [${name}] not found`);
+    return clone(policy);
+  }
+
+  getSlmPoliciesWithInfo(patterns = "_all"): Record<string, Record<string, unknown>> {
+    const formatAttempt = (attempt: SlmSnapshotAttempt | undefined): Record<string, unknown> | undefined => attempt
+      ? { snapshot_name: attempt.snapshot_name, time: new Date(attempt.time).toISOString(), time_millis: attempt.time,
+        ...(attempt.cause === undefined ? {} : { cause: attempt.cause }) }
+      : undefined;
+    return Object.fromEntries(this.listSlmPolicies(patterns).map((policy) => [policy.name, {
+      version: policy.version,
+      modified_date: new Date(policy.modified_date).toISOString(),
+      modified_date_millis: policy.modified_date,
+      policy: clone(policy.policy),
+      next_execution: new Date(policy.next_execution_millis).toISOString(),
+      next_execution_millis: policy.next_execution_millis,
+      stats: clone(policy.stats),
+      ...(policy.last_success ? { last_success: formatAttempt(policy.last_success) } : {}),
+      ...(policy.last_failure ? { last_failure: formatAttempt(policy.last_failure) } : {}),
+      ...(policy.in_progress ? { in_progress: clone(policy.in_progress) } : {}),
+    }]));
+  }
+
+  async deleteSlmPolicies(patterns: string): Promise<string[]> {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    return this.#mutex.runExclusive(async () => {
+      const names = [...this.#slmPolicies.keys()].filter((name) => requested.some((pattern) =>
+        pattern === "_all" || pattern === "*" || wildcardMatch(pattern, name)));
+      if (names.length === 0 && requested.length > 0 && requested.every((pattern) => !pattern.includes("*") && !pattern.includes("?"))) {
+        throw notFound("resource_not_found_exception", `snapshot lifecycle policy [${requested.join(",")}] not found`);
+      }
+      const running = names.find((name) => this.#slmPolicies.get(name)?.in_progress);
+      if (running) throw conflict("snapshot_in_progress_exception", `snapshot lifecycle policy [${running}] has an operation in progress`);
+      for (const name of names) {
+        const event: StoreEvent = { type: "delete-slm-policy", name };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+      }
+      return names;
+    });
+  }
+
+  getDueSlmPolicies(now = Date.now()): SlmPolicyDefinition[] {
+    if (this.#slmOperationMode !== "RUNNING") return [];
+    return [...this.#slmPolicies.values()]
+      .filter((policy) => policy.next_execution_millis <= now && !policy.in_progress)
+      .sort((left, right) => left.next_execution_millis - right.next_execution_millis || left.name.localeCompare(right.name))
+      .map(clone);
+  }
+
+  async beginSlmExecution(
+    name: string,
+    snapshotName: string,
+    options: { scheduled?: boolean; now?: number } = {},
+  ): Promise<SlmPolicyDefinition | undefined> {
+    return this.#mutex.runExclusive(async () => {
+      const now = options.now ?? Date.now();
+      const current = this.#slmPolicies.get(name);
+      if (!current) throw notFound("resource_not_found_exception", `snapshot lifecycle policy [${name}] not found`);
+      if (options.scheduled && (this.#slmOperationMode !== "RUNNING" || current.next_execution_millis > now || current.in_progress)) return undefined;
+      if (current.in_progress) throw conflict("snapshot_in_progress_exception", `snapshot lifecycle policy [${name}] already has an operation in progress`);
+      const policy = clone(current);
+      if (options.scheduled) policy.next_execution_millis = nextSlmExecution(policy.policy.schedule, now);
+      policy.in_progress = { name: snapshotName, uuid: randomUUID(), state: "STARTED", start_time_millis: now };
+      const event: StoreEvent = { type: "record-slm-execution", policy, stats: clone(this.#slmStats) };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(policy);
+    });
+  }
+
+  async completeSlmExecution(
+    name: string,
+    result: { snapshotName: string; success: boolean; cause?: string; now?: number },
+  ): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const current = this.#slmPolicies.get(name);
+      if (!current) return;
+      const now = result.now ?? Date.now();
+      const policy = clone(current);
+      delete policy.in_progress;
+      const stats = clone(this.#slmStats);
+      if (result.success) {
+        policy.stats.snapshots_taken += 1;
+        policy.last_success = { snapshot_name: result.snapshotName, time: now };
+        stats.total_snapshots_taken += 1;
+      } else {
+        policy.stats.snapshots_failed += 1;
+        policy.last_failure = {
+          snapshot_name: result.snapshotName,
+          time: now,
+          ...(result.cause === undefined ? {} : { cause: result.cause }),
+        };
+        stats.total_snapshots_failed += 1;
+      }
+      const event: StoreEvent = { type: "record-slm-execution", policy, stats };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  getSlmStats(): Record<string, unknown> {
+    return {
+      ...clone(this.#slmStats),
+      retention_deletion_time: formatIlmDuration(this.#slmStats.retention_deletion_time_millis),
+      policy_stats: this.listSlmPolicies().map((policy) => clone(policy.stats)),
+    };
+  }
+
+  async recordSlmRetention(
+    deletedByPolicy: Record<string, number>,
+    failuresByPolicy: Record<string, number> = {},
+    deletionTimeMillis = 0,
+    failed = false,
+    timedOut = false,
+  ): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const policies: SlmPolicyDefinition[] = [];
+      for (const name of new Set([...Object.keys(deletedByPolicy), ...Object.keys(failuresByPolicy)])) {
+        const current = this.#slmPolicies.get(name);
+        if (!current) continue;
+        const policy = clone(current);
+        policy.stats.snapshots_deleted += deletedByPolicy[name] ?? 0;
+        policy.stats.snapshot_deletion_failures += failuresByPolicy[name] ?? 0;
+        policies.push(policy);
+      }
+      const stats = clone(this.#slmStats);
+      const deleted = Object.values(deletedByPolicy).reduce((total, count) => total + count, 0);
+      const failedDeletions = Object.values(failuresByPolicy).reduce((total, count) => total + count, 0);
+      stats.retention_runs += 1;
+      stats.retention_failed += failed ? 1 : 0;
+      stats.retention_timed_out += timedOut ? 1 : 0;
+      stats.retention_deletion_time_millis += Math.max(0, deletionTimeMillis);
+      stats.total_snapshots_deleted += deleted;
+      stats.total_snapshot_deletion_failures += failedDeletions;
+      const event: StoreEvent = { type: "record-slm-retention", policies, stats };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  getDataTransforms(patterns = "_all"): DataTransformRecord[] {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    return [...this.#dataTransforms.values()]
+      .filter((transform) => requested.some((pattern) => pattern === "_all" || pattern === "*" || wildcardMatch(pattern, transform.id)))
+      .sort((left, right) => left.id.localeCompare(right.id))
+      .map(clone);
+  }
+
+  getDataTransform(id: string): DataTransformRecord {
+    const transform = this.#dataTransforms.get(id);
+    if (!transform) throw notFound("resource_not_found_exception", `transform [${id}] not found`);
+    return clone(transform);
+  }
+
+  getRollupJobs(patterns = "_all"): RollupJobRecord[] {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    return [...this.#rollupJobs.values()]
+      .filter((job) => job.state !== "deleted"
+        && requested.some((pattern) => pattern === "_all" || pattern === "*" || wildcardMatch(pattern, job.id)))
+      .sort((left, right) => left.id.localeCompare(right.id))
+      .map(clone);
+  }
+
+  getRollupJob(id: string): RollupJobRecord {
+    const job = this.#rollupJobs.get(id);
+    if (!job || job.state === "deleted") throw notFound("resource_not_found_exception", "rollup job [" + id + "] not found");
+    return clone(job);
+  }
+
+  getRollupCapabilities(patterns = "_all"): RollupJobRecord[] {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    return [...this.#rollupJobs.values()]
+      .filter((job) => requested.some((pattern) => pattern === "_all" || pattern === "*"
+        || job.config.index_pattern === pattern || wildcardMatch(job.config.index_pattern, pattern)))
+      .sort((left, right) => left.id.localeCompare(right.id))
+      .map(clone);
+  }
+
+  getRollupIndexCapabilities(patterns: string): RollupJobRecord[] {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    return [...this.#rollupJobs.values()]
+      .filter((job) => requested.some((pattern) => pattern === "_all" || pattern === "*"
+        || wildcardMatch(pattern, job.config.rollup_index)))
+      .sort((left, right) => left.id.localeCompare(right.id))
+      .map(clone);
+  }
+
+  async putRollupJob(id: string, rawConfig: unknown): Promise<RollupJobRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#rollupJobs.get(id);
+      if (current && current.state !== "deleted") throw conflict("resource_already_exists_exception", "rollup job [" + id + "] already exists");
+      const config = normalizeRollupJobConfig(id, rawConfig);
+      const job: RollupJobRecord = {
+        id,
+        config,
+        create_time: Date.now(),
+        state: "stopped",
+        stats: { pages_processed: 0, documents_processed: 0, rollups_indexed: 0, trigger_count: 0 },
+      };
+      const event: StoreEvent = { type: "put-rollup-job", job };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(job);
+    });
+  }
+
+  async deleteRollupJob(id: string): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const current = this.#rollupJobs.get(id);
+      if (!current || current.state === "deleted") throw notFound("resource_not_found_exception", "rollup job [" + id + "] not found");
+      if (current.state === "started" || current.state === "indexing") {
+        throw conflict("rollup_job_running_exception", "rollup job [" + id + "] must be stopped before it can be deleted");
+      }
+      const event: StoreEvent = { type: "delete-rollup-job", id };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async startRollupJob(id: string): Promise<RollupJobRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#rollupJobs.get(id);
+      if (!current || current.state === "deleted") throw notFound("resource_not_found_exception", "rollup job [" + id + "] not found");
+      if (current.state === "started" || current.state === "indexing") return clone(current);
+      const job: RollupJobRecord = { ...clone(current), state: "started", next_run_at: Date.now() };
+      delete job.reason;
+      const event: StoreEvent = { type: "put-rollup-job", job };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(job);
+    });
+  }
+
+  async stopRollupJob(id: string): Promise<RollupJobRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#rollupJobs.get(id);
+      if (!current || current.state === "deleted") throw notFound("resource_not_found_exception", "rollup job [" + id + "] not found");
+      if (current.state === "stopped") return clone(current);
+      const job: RollupJobRecord = { ...clone(current), state: "stopped" };
+      delete job.next_run_at;
+      const event: StoreEvent = { type: "put-rollup-job", job };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(job);
+    });
+  }
+
+  getDueRollupJobs(now = Date.now()): RollupJobRecord[] {
+    return [...this.#rollupJobs.values()]
+      .filter((job) => (job.state === "started" || job.state === "indexing") && (job.next_run_at ?? 0) <= now)
+      .sort((left, right) => (left.next_run_at ?? 0) - (right.next_run_at ?? 0) || left.id.localeCompare(right.id))
+      .map(clone);
+  }
+
+  async executeRollupJob(id: string): Promise<void> {
+    const job = await this.#mutex.runExclusive(async () => {
+      const current = this.#rollupJobs.get(id);
+      if (!current || current.state === "deleted") throw notFound("resource_not_found_exception", "rollup job [" + id + "] not found");
+      if (current.state !== "started" && current.state !== "indexing") return undefined;
+      if (current.state === "indexing") return clone(current);
+      const indexing: RollupJobRecord = { ...clone(current), state: "indexing" };
+      const event: StoreEvent = { type: "put-rollup-job", job: indexing };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(indexing);
+    });
+    if (!job) return;
+
+    const readAll = (patterns: string, query: unknown): RollupSourceDocument[] => {
+      const pageSize = Math.min(job.config.page_size, 10_000);
+      let page = this.search(patterns, { query, size: pageSize, scroll: "1m", _source: true });
+      const results: RollupSourceDocument[] = [];
+      const scrollId = page._scroll_id;
+      try {
+        while (true) {
+          for (const hit of page.hits.hits) {
+            if (hit._source) results.push({ id: hit._id, source: hit._source as Record<string, unknown> });
+          }
+          if (!scrollId || page.hits.hits.length === 0) break;
+          page = this.scroll(scrollId, "1m");
+        }
+      } finally {
+        if (scrollId) this.clearScroll(scrollId);
+      }
+      return results;
+    };
+
+    let pagesProcessed = 0;
+    let documentsProcessed = 0;
+    let rollupsIndexed = 0;
+    try {
+      const matchingSourceIndices = this.listIndices(job.config.index_pattern).map((index) => index.name)
+        .filter((index) => index !== job.config.rollup_index);
+      if (!this.#indices.has(job.config.rollup_index)) {
+        try {
+          await this.createIndex(job.config.rollup_index);
+        } catch (error) {
+          if (!this.#indices.has(job.config.rollup_index)) throw error;
+        }
+      }
+      const sourceDocs = matchingSourceIndices.length === 0
+        ? []
+        : readAll(matchingSourceIndices.join(","), { match_all: {} });
+      documentsProcessed = sourceDocs.length;
+      pagesProcessed = Math.ceil(sourceDocs.length / Math.min(job.config.page_size, 10_000));
+      const summaries = buildRollupDocuments(id, job.config, sourceDocs);
+      const indexedIds = new Set(summaries.map((document) => document.id));
+      for (const summary of summaries) {
+        await this.indexDocument(job.config.rollup_index, summary.id, summary.source);
+        rollupsIndexed += 1;
+      }
+      const previousSummaries = readAll(job.config.rollup_index, { term: { "_rollup.job_id": id } });
+      for (const previous of previousSummaries) {
+        if (!indexedIds.has(previous.id)) await this.deleteDocument(job.config.rollup_index, previous.id);
+      }
+      await this.#mutex.runExclusive(async () => {
+        const current = this.#rollupJobs.get(id);
+        if (!current || current.state === "deleted") return;
+        const now = Date.now();
+        const nextState = current.state === "stopped" ? "stopped" : "started";
+        const updated: RollupJobRecord = {
+          ...clone(current),
+          state: nextState,
+          last_run_at: now,
+          stats: {
+            pages_processed: current.stats.pages_processed + pagesProcessed,
+            documents_processed: current.stats.documents_processed + documentsProcessed,
+            rollups_indexed: current.stats.rollups_indexed + rollupsIndexed,
+            trigger_count: current.stats.trigger_count + 1,
+          },
+          ...(nextState === "started" ? { next_run_at: nextSlmExecution(current.config.cron, now) } : {}),
+        };
+        if (nextState === "stopped") delete updated.next_run_at;
+        const event: StoreEvent = { type: "put-rollup-job", job: updated };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+      });
+    } catch (error) {
+      await this.#mutex.runExclusive(async () => {
+        const current = this.#rollupJobs.get(id);
+        if (!current || current.state === "deleted") return;
+        const updated: RollupJobRecord = {
+          ...clone(current),
+          state: "failed",
+          stats: {
+            ...current.stats,
+            pages_processed: current.stats.pages_processed + pagesProcessed,
+            documents_processed: current.stats.documents_processed + documentsProcessed,
+            rollups_indexed: current.stats.rollups_indexed + rollupsIndexed,
+            trigger_count: current.stats.trigger_count + 1,
+          },
+          reason: error instanceof Error ? error.message : String(error),
+        };
+        delete updated.next_run_at;
+        const event: StoreEvent = { type: "put-rollup-job", job: updated };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+      });
+      throw error;
+    }
+  }
+
+  async putDataTransform(id: string, rawConfig: unknown): Promise<DataTransformRecord> {
+    return this.#mutex.runExclusive(async () => {
+      if (this.#dataTransforms.has(id)) throw conflict("resource_already_exists_exception", `transform [${id}] already exists`);
+      const config = normalizeDataTransformConfig(id, rawConfig);
+      const transform = dataTransformRecord(id, config);
+      const event: StoreEvent = { type: "put-data-transform", transform };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(transform);
+    });
+  }
+
+  async updateDataTransform(id: string, rawConfig: unknown): Promise<DataTransformRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#dataTransforms.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `transform [${id}] not found`);
+      if (current.state === "started" || current.state === "indexing") {
+        throw conflict("transform_already_started_exception", `transform [${id}] must be stopped before it can be updated`);
+      }
+      const config = normalizeDataTransformConfig(id, rawConfig, current.config);
+      const transform: DataTransformRecord = { ...clone(current), config, version: current.version + 1 };
+      delete transform.reason;
+      const event: StoreEvent = { type: "put-data-transform", transform };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(transform);
+    });
+  }
+
+  async deleteDataTransform(id: string, options: { force?: boolean; deleteDestination?: boolean } = {}): Promise<void> {
+    const destination = await this.#mutex.runExclusive(async () => {
+      const current = this.#dataTransforms.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `transform [${id}] not found`);
+      if ((current.state === "started" || current.state === "indexing") && !options.force) {
+        throw conflict("transform_already_started_exception", `transform [${id}] must be stopped before it can be deleted`);
+      }
+      const event: StoreEvent = { type: "delete-data-transform", id };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return current.config.dest.index;
+    });
+    if (options.deleteDestination && ![...this.#dataTransforms.values()].some((transform) => transform.config.dest.index === destination)) {
+      const metadata = this.listIndices().find((index) => index.name === destination);
+      if (metadata) await this.deleteIndex(destination);
+    }
+  }
+
+  getTransformUpgradeMode(): boolean {
+    return this.#transformUpgradeMode;
+  }
+
+  async setTransformUpgradeMode(enabled: boolean): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      if (this.#transformUpgradeMode === enabled) return;
+      const event: StoreEvent = { type: "set-transform-upgrade-mode", enabled };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  getMlUpgradeMode(): boolean {
+    return this.#mlUpgradeMode;
+  }
+
+  async setMlUpgradeMode(enabled: boolean): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      if (this.#mlUpgradeMode === enabled) return;
+      const event: StoreEvent = { type: "set-ml-upgrade-mode", enabled };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  getMlTrainedModels(patterns = "_all"): MlTrainedModelRecord[] {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    return [...this.#mlTrainedModels.values()]
+      .filter((model) => requested.some((pattern) => pattern === "_all" || pattern === "*"
+        || wildcardMatch(pattern, model.model_id) || model.aliases.some((alias) => wildcardMatch(pattern, alias))))
+      .sort((left, right) => left.model_id.localeCompare(right.model_id))
+      .map(clone);
+  }
+
+  getMlTrainedModel(modelId: string): MlTrainedModelRecord {
+    const model = this.#mlTrainedModels.get(modelId)
+      ?? [...this.#mlTrainedModels.values()].find((candidate) => candidate.aliases.includes(modelId));
+    if (!model) throw notFound("resource_not_found_exception", `trained model [${modelId}] not found`);
+    return clone(model);
+  }
+
+  async putMlTrainedModel(modelId: string, rawConfig: unknown): Promise<MlTrainedModelRecord> {
+    return this.#mutex.runExclusive(async () => {
+      if (this.#mlTrainedModels.has(modelId)) throw conflict("resource_already_exists_exception", `trained model [${modelId}] already exists`);
+      const config = normalizeMlTrainedModelConfig(modelId, rawConfig);
+      const metadata = objectRecord(config.metadata) ?? {};
+      const rawAliases = metadata.model_aliases ?? [];
+      if (!Array.isArray(rawAliases) || rawAliases.some((alias) => typeof alias !== "string" || alias.length === 0)) {
+        throw badRequest("trained model metadata [model_aliases] must be an array of non-empty strings");
+      }
+      const aliases = [...new Set(rawAliases as string[])];
+      for (const alias of aliases) {
+        if (alias === modelId || /\d+$/.test(alias)) throw badRequest(`trained model alias [${alias}] cannot end in a number or match its model ID`);
+        if ([...this.#mlTrainedModels.values()].some((candidate) => candidate.aliases.includes(alias))) {
+          throw conflict("resource_already_exists_exception", `trained model alias [${alias}] is already assigned`);
+        }
+      }
+      const size = Number(config.model_size_bytes ?? (typeof config.compressed_definition === "string"
+        ? Buffer.byteLength(config.compressed_definition, "base64")
+        : config.definition === undefined ? 0 : Buffer.byteLength(JSON.stringify(config.definition), "utf8")));
+      if (!Number.isFinite(size) || size < 0) throw badRequest("trained model [model_size_bytes] must be non-negative");
+      config.model_size_bytes ??= size;
+      const model: MlTrainedModelRecord = {
+        model_id: modelId,
+        config,
+        create_time: Date.now(),
+        aliases,
+        stats: { inference_count: 0, missing_all_fields_count: 0, error_count: 0, timeout_count: 0, cache_hit_count: 0, cache_miss_count: 0 },
+      };
+      const event: StoreEvent = { type: "put-ml-trained-model", model };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(model);
+    });
+  }
+
+  async putMlTrainedModelDefinitionPart(modelId: string, part: number, rawBody: unknown): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const current = this.#mlTrainedModels.get(modelId);
+      if (!current) throw notFound("resource_not_found_exception", `trained model [${modelId}] not found`);
+      const body = objectRecord(rawBody);
+      if (!body || typeof body.definition !== "string") throw badRequest("trained model definition part requires [definition]");
+      const bytes = Buffer.from(body.definition, "base64");
+      if (bytes.length === 0 || bytes.toString("base64").replace(/=+$/, "") !== body.definition.replace(/=+$/, "")) {
+        throw badRequest("trained model definition part [definition] must be a non-empty base64 string");
+      }
+      const totalParts = Number(body.total_parts);
+      const totalLength = Number(body.total_definition_length);
+      if (!Number.isSafeInteger(part) || part < 0 || !Number.isSafeInteger(totalParts) || totalParts < 1 || part >= totalParts) {
+        throw badRequest("trained model definition part numbers must start at [0] and stay below [total_parts]");
+      }
+      if (!Number.isSafeInteger(totalLength) || totalLength < 1) throw badRequest("trained model [total_definition_length] must be a positive integer");
+      const previous = current.definition_parts;
+      if (previous && (previous.total_parts !== totalParts || previous.total_definition_length !== totalLength)) {
+        throw conflict("conflict", "trained model definition parts must use a consistent [total_parts] and [total_definition_length]");
+      }
+      const parts = { ...(previous?.parts ?? {}) };
+      const oldPart = parts[String(part)];
+      if (oldPart !== undefined && oldPart !== body.definition) throw conflict("conflict", `trained model definition part [${part}] was already uploaded`);
+      parts[String(part)] = body.definition;
+      const definitionParts = { total_parts: totalParts, total_definition_length: totalLength, parts };
+      let config = clone(current.config);
+      const complete = completeMlTrainedModelDefinition(parts, totalParts);
+      if (complete !== undefined) {
+        config.compressed_definition = complete;
+        const decoded = tryDecodeMlTrainedModelDefinition(complete);
+        if (decoded) config = normalizeMlTrainedModelConfig(modelId, { ...config, definition: decoded });
+      }
+      const model = { ...clone(current), config, definition_parts: definitionParts };
+      const event: StoreEvent = { type: "put-ml-trained-model", model };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async putMlTrainedModelVocabulary(modelId: string, rawBody: unknown): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const current = this.#mlTrainedModels.get(modelId);
+      if (!current) throw notFound("resource_not_found_exception", `trained model [${modelId}] not found`);
+      const body = objectRecord(rawBody);
+      if (!body || !Array.isArray(body.vocabulary) || body.vocabulary.length === 0
+        || body.vocabulary.some((entry) => typeof entry !== "string")) {
+        throw badRequest("trained model vocabulary must be a non-empty array of strings");
+      }
+      if (body.merges !== undefined && (!Array.isArray(body.merges) || body.merges.some((entry) => typeof entry !== "string"))) {
+        throw badRequest("trained model vocabulary [merges] must be an array of strings");
+      }
+      if (body.scores !== undefined && (!Array.isArray(body.scores) || body.scores.length !== body.vocabulary.length
+        || body.scores.some((entry) => typeof entry !== "number" || !Number.isFinite(entry)))) {
+        throw badRequest("trained model vocabulary [scores] must contain one finite number per vocabulary entry");
+      }
+      const modelType = current.config.model_type;
+      if (modelType === "tree_ensemble") throw badRequest("trained model vocabulary is supported only for NLP models");
+      const vocabulary = {
+        vocabulary: body.vocabulary as string[],
+        ...(body.merges === undefined ? {} : { merges: body.merges as string[] }),
+        ...(body.scores === undefined ? {} : { scores: body.scores as number[] }),
+      };
+      const model = { ...clone(current), vocabulary };
+      const event: StoreEvent = { type: "put-ml-trained-model", model };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async deleteMlTrainedModel(modelId: string): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const current = this.getMlTrainedModel(modelId);
+      if (current.deployment?.state === "started") throw conflict("resource_in_use_exception", `trained model [${current.model_id}] has an active deployment`);
+      const serialized = JSON.stringify({ pipelines: [...this.#ingestPipelines], endpoints: [...this.#inferenceEndpoints] });
+      if (serialized.includes(current.model_id)) throw conflict("resource_in_use_exception", `trained model [${current.model_id}] is referenced by an inference endpoint or ingest pipeline`);
+      const event: StoreEvent = { type: "delete-ml-trained-model", modelId: current.model_id };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async putMlTrainedModelAlias(modelId: string, alias: string, reassign = false): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const model = this.getMlTrainedModel(modelId);
+      if (!alias || alias === model.model_id || /\d+$/.test(alias)) {
+        throw badRequest(`trained model alias [${alias}] cannot be empty, match a model ID, or end in a number`);
+      }
+      const owner = [...this.#mlTrainedModels.values()].find((candidate) => candidate.aliases.includes(alias));
+      if (owner && owner.model_id !== model.model_id && !reassign) {
+        throw conflict("resource_already_exists_exception", `trained model alias [${alias}] is already assigned to [${owner.model_id}]`);
+      }
+      const event: StoreEvent = { type: "put-ml-trained-model-alias", modelId: model.model_id, alias };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async deleteMlTrainedModelAlias(modelId: string, alias: string): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const model = this.getMlTrainedModel(modelId);
+      if (!model.aliases.includes(alias)) throw notFound("resource_not_found_exception", `trained model alias [${alias}] not found for [${model.model_id}]`);
+      const event: StoreEvent = { type: "delete-ml-trained-model-alias", modelId: model.model_id, alias };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async startMlTrainedModelDeployment(modelId: string, rawOptions: unknown): Promise<MlTrainedModelRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.getMlTrainedModel(modelId);
+      if (!trainedModelIsFullyDefined(current)) throw badRequest(`trained model [${current.model_id}] is not fully defined`);
+      if (current.config.model_type !== "tree_ensemble") {
+        throw badRequest(`trained model deployment runtime [${String(current.config.model_type ?? "unknown")}] is not available in this TypeScript server`);
+      }
+      const options = objectRecord(rawOptions) ?? {};
+      const allocations = Number(options.number_of_allocations ?? 1);
+      const threads = Number(options.threads_per_allocation ?? 1);
+      const queueCapacity = Number(options.queue_capacity ?? 1024);
+      if (!Number.isSafeInteger(allocations) || allocations < 1) throw badRequest("deployment [number_of_allocations] must be a positive integer");
+      if (!Number.isSafeInteger(threads) || threads < 1) throw badRequest("deployment [threads_per_allocation] must be a positive integer");
+      if (!Number.isSafeInteger(queueCapacity) || queueCapacity < 0) throw badRequest("deployment [queue_capacity] must be a non-negative integer");
+      const priority: "low" | "normal" = options.priority === "low" ? "low" : "normal";
+      const adaptive = objectRecord(options.adaptive_allocations);
+      const deployment = {
+        deployment_id: typeof options.deployment_id === "string" && options.deployment_id ? options.deployment_id : current.model_id,
+        state: "started" as const,
+        start_time: Date.now(),
+        number_of_allocations: adaptive?.enabled === true ? Number(adaptive.max_number_of_allocations ?? adaptive.min_number_of_allocations ?? 1) : allocations,
+        threads_per_allocation: threads,
+        queue_capacity: queueCapacity,
+        cache_size: typeof options.cache_size === "string" || typeof options.cache_size === "number"
+          ? options.cache_size
+          : String(current.config.model_size_bytes ?? "0b"),
+        priority,
+        ...(adaptive ? { adaptive_allocations: clone(adaptive) } : {}),
+      };
+      const model = { ...clone(current), deployment };
+      const event: StoreEvent = { type: "put-ml-trained-model", model };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(model);
+    });
+  }
+
+  async stopMlTrainedModelDeployment(modelId: string, options: { force?: boolean; allowNoMatch?: boolean } = {}): Promise<MlTrainedModelRecord | undefined> {
+    return this.#mutex.runExclusive(async () => {
+      let current: MlTrainedModelRecord;
+      try {
+        current = this.getMlTrainedModel(modelId);
+      } catch (error) {
+        if (options.allowNoMatch) return undefined;
+        throw error;
+      }
+      if (!current.deployment || current.deployment.state === "stopped") {
+        if (options.allowNoMatch) return undefined;
+        throw notFound("resource_not_found_exception", `trained model deployment [${current.model_id}] not found`);
+      }
+      const serialized = JSON.stringify([...this.#ingestPipelines]);
+      if (!options.force && serialized.includes(current.model_id)) {
+        throw conflict("resource_in_use_exception", `trained model deployment [${current.model_id}] is used by an ingest pipeline; set [force] to stop it`);
+      }
+      const model = { ...clone(current), deployment: { ...current.deployment, state: "stopped" as const } };
+      const event: StoreEvent = { type: "put-ml-trained-model", model };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(model);
+    });
+  }
+
+  async updateMlTrainedModelDeployment(modelId: string, options: unknown): Promise<MlTrainedModelRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.getMlTrainedModel(modelId);
+      if (!current.deployment || current.deployment.state !== "started") {
+        throw notFound("resource_not_found_exception", `trained model deployment [${current.model_id}] is not started`);
+      }
+      const patch = objectRecord(options);
+      if (!patch) throw badRequest("trained model deployment update must be an object");
+      const deployment = { ...current.deployment };
+      if (patch.number_of_allocations !== undefined) {
+        const value = Number(patch.number_of_allocations);
+        if (!Number.isSafeInteger(value) || value < 1) throw badRequest("deployment [number_of_allocations] must be a positive integer");
+        deployment.number_of_allocations = value;
+      }
+      if (patch.threads_per_allocation !== undefined) {
+        const value = Number(patch.threads_per_allocation);
+        if (!Number.isSafeInteger(value) || value < 1) throw badRequest("deployment [threads_per_allocation] must be a positive integer");
+        deployment.threads_per_allocation = value;
+      }
+      if (patch.queue_capacity !== undefined) {
+        const value = Number(patch.queue_capacity);
+        if (!Number.isSafeInteger(value) || value < 0) throw badRequest("deployment [queue_capacity] must be a non-negative integer");
+        deployment.queue_capacity = value;
+      }
+      if (patch.priority === "normal" || patch.priority === "low") deployment.priority = patch.priority;
+      if (typeof patch.cache_size === "string" || typeof patch.cache_size === "number") deployment.cache_size = patch.cache_size;
+      const model = { ...clone(current), deployment };
+      const event: StoreEvent = { type: "put-ml-trained-model", model };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(model);
+    });
+  }
+
+  getMlTrainedModelStats(modelId = "_all"): MlTrainedModelRecord[] {
+    return this.getMlTrainedModels(modelId);
+  }
+
+  async inferMlTrainedModel(modelId: string, docs: unknown[], inferenceConfig?: unknown): Promise<Record<string, unknown>> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.getMlTrainedModel(modelId);
+      const inferred = inferMlTrainedModel(current, docs, inferenceConfig);
+      const updated: MlTrainedModelRecord = {
+        ...clone(current),
+        stats: {
+          ...current.stats,
+          inference_count: current.stats.inference_count + 1,
+          missing_all_fields_count: current.stats.missing_all_fields_count + inferred.missing_all_fields_count,
+          cache_miss_count: current.stats.cache_miss_count + 1,
+        },
+      };
+      const event: StoreEvent = { type: "put-ml-trained-model", model: updated };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { model_id: current.model_id, inference_results: inferred.inference_results };
+    });
+  }
+
+  getMlDataFrameAnalytics(patterns = "_all"): MlDataFrameAnalyticsJobRecord[] {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    return [...this.#mlDataFrameAnalytics.values()]
+      .filter((job) => requested.some((pattern) => pattern === "_all" || pattern === "*" || wildcardMatch(pattern, job.id)))
+      .sort((left, right) => left.id.localeCompare(right.id))
+      .map(clone);
+  }
+
+  getMlDataFrameAnalyticsJob(id: string): MlDataFrameAnalyticsJobRecord {
+    const job = this.#mlDataFrameAnalytics.get(id);
+    if (!job) throw notFound("resource_not_found_exception", `data frame analytics job [${id}] not found`);
+    return clone(job);
+  }
+
+  async putMlDataFrameAnalyticsJob(id: string, rawConfig: unknown): Promise<MlDataFrameAnalyticsJobRecord> {
+    return this.#mutex.runExclusive(async () => {
+      if (this.#mlDataFrameAnalytics.has(id)) throw conflict("resource_already_exists_exception", `data frame analytics job [${id}] already exists`);
+      const config = normalizeMlDataFrameAnalyticsConfig(id, rawConfig);
+      const now = Date.now();
+      const job: MlDataFrameAnalyticsJobRecord = {
+        id,
+        config,
+        create_time: now,
+        state: "stopped",
+        progress: [],
+        stats: { documents_processed: 0, documents_indexed: 0, model_bytes: 0, feature_count: 0 },
+      };
+      const event: StoreEvent = { type: "put-ml-data-frame-analytics", job };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(job);
+    });
+  }
+
+  async updateMlDataFrameAnalyticsJob(id: string, rawPatch: unknown): Promise<MlDataFrameAnalyticsJobRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#mlDataFrameAnalytics.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `data frame analytics job [${id}] not found`);
+      if (current.state === "starting" || current.state === "started") {
+        throw conflict("job_already_open_exception", `data frame analytics job [${id}] must be stopped before it can be updated`);
+      }
+      const config = normalizeMlDataFrameAnalyticsConfig(id, rawPatch, current.config);
+      const job: MlDataFrameAnalyticsJobRecord = { ...clone(current), config, state: "stopped" };
+      delete job.reason;
+      const event: StoreEvent = { type: "put-ml-data-frame-analytics", job };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(job);
+    });
+  }
+
+  async deleteMlDataFrameAnalyticsJob(id: string, options: { force?: boolean; deleteDestination?: boolean } = {}): Promise<void> {
+    const destination = await this.#mutex.runExclusive(async () => {
+      const current = this.#mlDataFrameAnalytics.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `data frame analytics job [${id}] not found`);
+      if (!options.force && (current.state === "starting" || current.state === "started")) {
+        throw conflict("job_already_open_exception", `data frame analytics job [${id}] must be stopped before it can be deleted`);
+      }
+      const event: StoreEvent = { type: "delete-ml-data-frame-analytics", id };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      const config = objectRecord(current.config.dest);
+      return typeof config?.index === "string" ? config.index : undefined;
+    });
+    if (options.deleteDestination && destination && ![...this.#mlDataFrameAnalytics.values()].some((job) =>
+      objectRecord(job.config.dest)?.index === destination)) {
+      if (this.#indices.has(destination)) await this.deleteIndex(destination);
+    }
+  }
+
+  async startMlDataFrameAnalyticsJob(id: string): Promise<MlDataFrameAnalyticsJobRecord> {
+    const starting = await this.#mutex.runExclusive(async () => {
+      const current = this.#mlDataFrameAnalytics.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `data frame analytics job [${id}] not found`);
+      if (this.#mlUpgradeMode) throw conflict("ml_upgrade_mode_exception", "data frame analytics jobs cannot be started while machine learning is in upgrade mode");
+      if (current.state === "starting" || current.state === "started") {
+        throw conflict("job_already_open_exception", `data frame analytics job [${id}] is already started`);
+      }
+      const job: MlDataFrameAnalyticsJobRecord = {
+        ...clone(current),
+        state: "starting",
+        progress: [{ phase: "reindexing", progress_percent: 0 }],
+      };
+      delete job.reason;
+      const event: StoreEvent = { type: "put-ml-data-frame-analytics", job };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return job;
+    });
+
+    const startedAt = performance.now();
+    try {
+      const source = objectRecord(starting.config.source) ?? {};
+      const sourceIndices = Array.isArray(source.index) ? source.index.join(",") : String(source.index ?? "");
+      const metadata = this.listIndices(sourceIndices);
+      const sourceNames = new Set(metadata.map((index) => index.name));
+      const destination = objectRecord(starting.config.dest) ?? {};
+      const destinationIndex = String(destination.index ?? "");
+      if (!destinationIndex) throw badRequest("data frame analytics configuration requires [dest.index]");
+      if (sourceNames.has(destinationIndex)) throw badRequest("data frame analytics destination index must not be one of the source indices");
+      if (!this.#indices.has(destinationIndex)) {
+        await this.createIndex(destinationIndex, metadata.length > 0
+          ? { mappings: metadata[0]!.mappings }
+          : {});
+      }
+      const documents = this.documentsMatchingQuery(sourceIndices, source.query ?? { match_all: {} });
+      const result = runMlDataFrameAnalytics(id, starting.config, documents);
+      for (const output of result.outputs) {
+        await this.indexDocument(destinationIndex, output.id, output.source);
+      }
+      return this.#mutex.runExclusive(async () => {
+        const current = this.#mlDataFrameAnalytics.get(id);
+        if (!current) throw notFound("resource_not_found_exception", `data frame analytics job [${id}] not found`);
+        const job: MlDataFrameAnalyticsJobRecord = {
+          ...clone(current),
+          state: "stopped",
+          progress: [{ phase: "reindexing", progress_percent: 100 }],
+          stats: {
+            documents_processed: result.documentsProcessed,
+            documents_indexed: result.outputs.length,
+            model_bytes: result.modelBytes,
+            feature_count: result.featureNames.length,
+            training_docs_count: result.trainingDocuments,
+            processing_time_ms: Math.max(0, performance.now() - startedAt),
+            assignment_explanation: "data frame analytics completed on the local node",
+          },
+        };
+        const event: StoreEvent = { type: "put-ml-data-frame-analytics", job };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+        return clone(job);
+      });
+    } catch (error) {
+      await this.#mutex.runExclusive(async () => {
+        const current = this.#mlDataFrameAnalytics.get(id);
+        if (!current) return;
+        const job: MlDataFrameAnalyticsJobRecord = {
+          ...clone(current),
+          state: "failed",
+          reason: error instanceof Error ? error.message : String(error),
+          progress: [{ phase: "reindexing", progress_percent: 0 }],
+        };
+        const event: StoreEvent = { type: "put-ml-data-frame-analytics", job };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+      });
+      throw error;
+    }
+  }
+
+  async stopMlDataFrameAnalyticsJob(id: string): Promise<MlDataFrameAnalyticsJobRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#mlDataFrameAnalytics.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `data frame analytics job [${id}] not found`);
+      const job: MlDataFrameAnalyticsJobRecord = { ...clone(current), state: "stopped" };
+      const event: StoreEvent = { type: "put-ml-data-frame-analytics", job };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(job);
+    });
+  }
+
+  previewMlDataFrameAnalytics(rawConfig: unknown, limit = 100): { feature_values: Array<Record<string, unknown>> } {
+    const config = normalizeMlDataFrameAnalyticsConfig(undefined, rawConfig, undefined, false);
+    const source = objectRecord(config.source) ?? {};
+    const sourceIndices = Array.isArray(source.index) ? source.index.join(",") : String(source.index ?? "");
+    const documents = this.documentsMatchingQuery(sourceIndices, source.query ?? { match_all: {} });
+    return previewMlDataFrameAnalytics(config, documents, limit);
+  }
+
+  explainMlDataFrameAnalytics(rawConfig: unknown): Record<string, unknown> {
+    const config = normalizeMlDataFrameAnalyticsConfig(undefined, rawConfig, undefined, false);
+    const source = objectRecord(config.source) ?? {};
+    const sourceIndices = Array.isArray(source.index) ? source.index.join(",") : String(source.index ?? "");
+    const documents = this.documentsMatchingQuery(sourceIndices, source.query ?? { match_all: {} });
+    return explainMlDataFrameAnalytics(config, documents);
+  }
+
+  evaluateMlDataFrameAnalytics(rawConfig: unknown): Record<string, unknown> {
+    const config = objectRecord(rawConfig);
+    if (!config || typeof config.index !== "string" || config.index.length === 0) {
+      throw badRequest("data frame evaluation requires [index]");
+    }
+    return evaluateMlDataFrameAnalytics(config, this.documentsMatchingQuery(config.index, config.query ?? { match_all: {} }));
+  }
+
+  getMlAnomalyJobs(patterns = "_all"): MlAnomalyJobRecord[] {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    return [...this.#mlAnomalyJobs.values()]
+      .filter((job) => requested.some((pattern) => pattern === "_all" || pattern === "*" || wildcardMatch(pattern, job.id)))
+      .sort((left, right) => left.id.localeCompare(right.id))
+      .map(clone);
+  }
+
+  #createMlAnomalyModelSnapshot(job: MlAnomalyJobRecord, requestedTime = Date.now()): MlAnomalyModelSnapshot {
+    const previousTimes = (job.modelSnapshots ?? []).map((snapshot) => snapshot.timestamp + 1);
+    const timestamp = Math.max(Math.floor(requestedTime), ...previousTimes);
+    const snapshotId = String(timestamp);
+    const modelState = clone(job.modelState ?? {});
+    const dataStats = job.dataStats ? clone(job.dataStats) : undefined;
+    const results = job.results ? clone(job.results) : undefined;
+    const modelBytes = Buffer.byteLength(JSON.stringify(modelState), "utf8");
+    const resultBuckets = results?.buckets ?? [];
+    const latestResultTimestamp = resultBuckets.reduce<number | undefined>((latest, bucket) => {
+      const value = Number(bucket.timestamp);
+      return Number.isFinite(value) ? Math.max(latest ?? Number.NEGATIVE_INFINITY, value) : latest;
+    }, undefined);
+    const analysisLimits = objectRecord(job.config.analysis_limits) ?? {};
+    const snapshot: MlAnomalyModelSnapshot = {
+      job_id: job.id,
+      ...(typeof job.config.description === "string" ? { description: job.config.description } : {}),
+      ...(dataStats?.latest_record_timestamp === undefined ? {} : { latest_record_time_stamp: dataStats.latest_record_timestamp }),
+      ...(latestResultTimestamp === undefined ? {} : { latest_result_time_stamp: latestResultTimestamp }),
+      min_version: "9.6.0",
+      model_size_stats: {
+        bucket_allocation_failures_count: 0,
+        job_id: job.id,
+        log_time: new Date(timestamp).toISOString(),
+        memory_status: "ok",
+        model_bytes: modelBytes,
+        model_bytes_exceeded: 0,
+        model_bytes_memory_limit: analysisLimits.model_memory_limit ?? "1gb",
+        output_memory_allocator_bytes: modelBytes,
+        peak_model_bytes: modelBytes,
+        assignment_memory_basis: "model_memory_limit",
+        result_type: "model_size_stats",
+        total_by_field_count: 0,
+        total_over_field_count: 0,
+        total_partition_field_count: 0,
+        categorization_status: "ok",
+        categorized_doc_count: 0,
+        dead_category_count: 0,
+        failed_category_count: 0,
+        frequent_category_count: 0,
+        rare_category_count: 0,
+        total_category_count: 0,
+        timestamp,
+      },
+      modelState,
+      ...(dataStats === undefined ? {} : { dataStats }),
+      ...(results === undefined ? {} : { results }),
+      ...(job.categories === undefined ? {} : { categories: clone(job.categories) }),
+      retain: false,
+      snapshot_doc_count: Object.keys(modelState).length + (results?.records.length ?? 0) + resultBuckets.length,
+      snapshot_id: snapshotId,
+      timestamp,
+    };
+    return snapshot;
+  }
+
+  getMlAnomalyModelSnapshots(jobId: string, selector = "_all"): MlAnomalyModelSnapshot[] {
+    const job = this.getMlAnomalyJob(jobId);
+    const requested = selector.split(",").map((value) => value.trim()).filter(Boolean);
+    return (job.modelSnapshots ?? [])
+      .filter((snapshot) => requested.some((pattern) => pattern === "_all" || pattern === "*" || wildcardMatch(pattern, snapshot.snapshot_id)))
+      .sort((left, right) => left.timestamp - right.timestamp)
+      .map(clone);
+  }
+
+  async deleteMlAnomalyModelSnapshot(jobId: string, snapshotId: string): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const current = this.#mlAnomalyJobs.get(jobId);
+      if (!current) throw notFound("resource_not_found_exception", `anomaly detection job [${jobId}] not found`);
+      const snapshot = (current.modelSnapshots ?? []).find((entry) => entry.snapshot_id === snapshotId);
+      if (!snapshot) throw notFound("resource_not_found_exception", `model snapshot [${snapshotId}] for job [${jobId}] not found`);
+      if (current.config.model_snapshot_id === snapshotId) {
+        throw conflict("snapshot_in_use_exception", `model snapshot [${snapshotId}] is the current snapshot for job [${jobId}]`);
+      }
+      const job: MlAnomalyJobRecord = {
+        ...clone(current),
+        modelSnapshots: (current.modelSnapshots ?? []).filter((entry) => entry.snapshot_id !== snapshotId),
+      };
+      const event: StoreEvent = { type: "put-ml-anomaly-job", job };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async updateMlAnomalyModelSnapshot(
+    jobId: string,
+    snapshotId: string,
+    rawPatch: unknown,
+  ): Promise<MlAnomalyModelSnapshot> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#mlAnomalyJobs.get(jobId);
+      if (!current) throw notFound("resource_not_found_exception", `anomaly detection job [${jobId}] not found`);
+      const patch = objectRecord(rawPatch);
+      if (!patch) throw badRequest("model snapshot update must be an object");
+      const snapshots = clone(current.modelSnapshots ?? []);
+      const index = snapshots.findIndex((entry) => entry.snapshot_id === snapshotId);
+      if (index < 0) throw notFound("resource_not_found_exception", `model snapshot [${snapshotId}] for job [${jobId}] not found`);
+      const snapshot = snapshots[index]!;
+      if (Object.hasOwn(patch, "description")) {
+        if (typeof patch.description !== "string") throw badRequest("model snapshot [description] must be a string");
+        snapshot.description = patch.description;
+      }
+      if (Object.hasOwn(patch, "retain")) {
+        if (typeof patch.retain !== "boolean") throw badRequest("model snapshot [retain] must be a boolean");
+        snapshot.retain = patch.retain;
+      }
+      snapshots[index] = snapshot;
+      const job: MlAnomalyJobRecord = { ...clone(current), modelSnapshots: snapshots };
+      const event: StoreEvent = { type: "put-ml-anomaly-job", job };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(snapshot);
+    });
+  }
+
+  async revertMlAnomalyModelSnapshot(
+    jobId: string,
+    snapshotId: string,
+    deleteInterveningResults = false,
+  ): Promise<MlAnomalyModelSnapshot> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#mlAnomalyJobs.get(jobId);
+      if (!current) throw notFound("resource_not_found_exception", `anomaly detection job [${jobId}] not found`);
+      if (current.state !== "closed") throw conflict("job_already_open_exception", `anomaly detection job [${jobId}] must be closed before reverting a model snapshot`);
+      const snapshot = snapshotId === "empty"
+        ? undefined
+        : (current.modelSnapshots ?? []).find((entry) => entry.snapshot_id === snapshotId);
+      if (snapshotId !== "empty" && !snapshot) {
+        throw notFound("resource_not_found_exception", `model snapshot [${snapshotId}] for job [${jobId}] not found`);
+      }
+      const job: MlAnomalyJobRecord = { ...clone(current), modelState: clone(snapshot?.modelState ?? {}) };
+      if (deleteInterveningResults) {
+        if (snapshot?.dataStats) job.dataStats = clone(snapshot.dataStats);
+        else delete job.dataStats;
+        if (snapshot?.results) job.results = clone(snapshot.results);
+        else delete job.results;
+        if (snapshot?.categories) job.categories = clone(snapshot.categories);
+        else delete job.categories;
+      }
+      job.config = { ...clone(current.config), model_snapshot_id: snapshotId };
+      const event: StoreEvent = { type: "put-ml-anomaly-job", job };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return snapshot ? clone(snapshot) : this.#createMlAnomalyModelSnapshot(job);
+    });
+  }
+
+  async upgradeMlAnomalyModelSnapshot(jobId: string, snapshotId: string): Promise<MlAnomalyModelSnapshot> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#mlAnomalyJobs.get(jobId);
+      if (!current) throw notFound("resource_not_found_exception", `anomaly detection job [${jobId}] not found`);
+      if (current.state !== "closed") throw conflict("job_already_open_exception", `anomaly detection job [${jobId}] must be closed before upgrading a model snapshot`);
+      if (current.config.model_snapshot_id === snapshotId) {
+        throw conflict("snapshot_in_use_exception", `model snapshot [${snapshotId}] is the current snapshot for job [${jobId}]`);
+      }
+      const snapshots = clone(current.modelSnapshots ?? []);
+      const index = snapshots.findIndex((entry) => entry.snapshot_id === snapshotId);
+      if (index < 0) throw notFound("resource_not_found_exception", `model snapshot [${snapshotId}] for job [${jobId}] not found`);
+      snapshots[index] = { ...snapshots[index]!, min_version: "9.6.0" };
+      const job: MlAnomalyJobRecord = { ...clone(current), modelSnapshots: snapshots };
+      const event: StoreEvent = { type: "put-ml-anomaly-job", job };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(snapshots[index]!);
+    });
+  }
+
+  async createMlAnomalyForecast(
+    jobId: string,
+    options: { durationMs: number; expiresInMs: number; maxModelMemory: string },
+  ): Promise<MlAnomalyForecastRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#mlAnomalyJobs.get(jobId);
+      if (!current) throw notFound("resource_not_found_exception", `anomaly detection job [${jobId}] not found`);
+      if (current.state !== "opened") throw conflict("job_not_open_exception", `anomaly detection job [${jobId}] must be open to create a forecast`);
+      const analysisConfig = objectRecord(current.config.analysis_config) ?? {};
+      const detectors = Array.isArray(analysisConfig.detectors) ? analysisConfig.detectors.map(objectRecord) : [];
+      if (detectors.some((detector) => typeof detector?.over_field_name === "string")) {
+        throw badRequest("forecasts are not supported for anomaly detection jobs that perform population analysis");
+      }
+      if (!Number.isFinite(options.durationMs) || options.durationMs <= 0) throw badRequest("forecast [duration] must be a positive duration");
+      if (!Number.isFinite(options.expiresInMs) || options.expiresInMs < 0) throw badRequest("forecast [expires_in] must be a non-negative duration");
+      const latestTimestamp = current.dataStats?.latest_record_timestamp;
+      if (latestTimestamp === undefined) throw conflict("no_data_to_forecast_exception", `anomaly detection job [${jobId}] has no processed data to forecast`);
+      const bucketSpanMs = mlDurationMilliseconds(analysisConfig.bucket_span ?? "5m", "bucket_span");
+      const bucketCount = Math.ceil(options.durationMs / bucketSpanMs);
+      if (!Number.isSafeInteger(bucketCount) || bucketCount > 10_000) {
+        throw badRequest("forecast [duration] exceeds the supported 10000 bucket horizon");
+      }
+      const forecastId = randomUUID();
+      const createdAt = Date.now();
+      const forecastStart = Math.floor(latestTimestamp / bucketSpanMs) * bucketSpanMs;
+      const results: Array<Record<string, unknown>> = [];
+      const rawDetectors = Array.isArray(analysisConfig.detectors) ? analysisConfig.detectors : [];
+      for (const [modelKey, model] of Object.entries(current.modelState ?? {})) {
+        let series: unknown;
+        try {
+          series = JSON.parse(modelKey) as unknown;
+        } catch {
+          continue;
+        }
+        const seriesKey = Array.isArray(series) ? series : [];
+        const detectorIndex = Number(seriesKey[0]);
+        if (!Number.isSafeInteger(detectorIndex) || detectorIndex < 0) continue;
+        const detector = objectRecord(rawDetectors[detectorIndex]) ?? {};
+        const labels = objectRecord(seriesKey[1]) ?? {};
+        const deviation = model.count < 2 ? 0 : Math.sqrt(Math.max(0, model.m2 / (model.count - 1)));
+        for (let step = 1; step <= bucketCount; step += 1) {
+          const timestamp = forecastStart + step * bucketSpanMs;
+          results.push({
+            bucket_span: bucketSpanMs / 1_000,
+            detector_index: detectorIndex,
+            field_name: typeof detector.field_name === "string" ? detector.field_name : "_count",
+            forecast_id: forecastId,
+            forecast_lower: model.mean - 1.96 * deviation,
+            forecast_prediction: model.mean,
+            forecast_upper: model.mean + 1.96 * deviation,
+            function: detector.function,
+            job_id: jobId,
+            result_type: "model_forecast",
+            timestamp,
+            timestamp_string: new Date(timestamp).toISOString(),
+            ...labels,
+          });
+          if (results.length >= 100_000) break;
+        }
+        if (results.length >= 100_000) break;
+      }
+      const forecast: MlAnomalyForecastRecord = {
+        forecast_id: forecastId,
+        job_id: jobId,
+        create_timestamp: createdAt,
+        ...(options.expiresInMs === 0 ? {} : { expires_at: createdAt + options.expiresInMs }),
+        duration_ms: options.durationMs,
+        max_model_memory: options.maxModelMemory,
+        results,
+      };
+      const job: MlAnomalyJobRecord = { ...clone(current), forecasts: [...(current.forecasts ?? []), forecast] };
+      const event: StoreEvent = { type: "put-ml-anomaly-job", job };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(forecast);
+    });
+  }
+
+  async deleteMlAnomalyForecasts(jobId: string, selector = "_all", allowNoForecasts = true): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const current = this.#mlAnomalyJobs.get(jobId);
+      if (!current) throw notFound("resource_not_found_exception", `anomaly detection job [${jobId}] not found`);
+      const forecasts = current.forecasts ?? [];
+      if (forecasts.length === 0 && !allowNoForecasts) {
+        throw notFound("resource_not_found_exception", `anomaly detection job [${jobId}] has no forecasts to delete`);
+      }
+      const requested = selector.split(",").map((value) => value.trim()).filter(Boolean);
+      const deleteAll = requested.length === 0 || requested.some((value) => value === "_all" || value === "*");
+      const retained = deleteAll ? [] : forecasts.filter((forecast) =>
+        !requested.some((pattern) => wildcardMatch(pattern, forecast.forecast_id)));
+      if (!deleteAll && retained.length === forecasts.length && !allowNoForecasts) {
+        throw notFound("resource_not_found_exception", `no forecasts match [${selector}] for job [${jobId}]`);
+      }
+      const job: MlAnomalyJobRecord = { ...clone(current), forecasts: retained };
+      const event: StoreEvent = { type: "put-ml-anomaly-job", job };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async deleteExpiredMlData(selector = "_all"): Promise<void> {
+    const requested = selector.split(",").map((value) => value.trim()).filter(Boolean);
+    const patterns = requested.length > 0 ? requested : ["_all"];
+    const now = Date.now();
+    const dayMilliseconds = 24 * 60 * 60 * 1_000;
+    await this.#mutex.runExclusive(async () => {
+      for (const current of this.#mlAnomalyJobs.values()) {
+        const groups = Array.isArray(current.config.groups)
+          ? current.config.groups.filter((value): value is string => typeof value === "string")
+          : [];
+        const selected = patterns.some((pattern) => pattern === "_all" || pattern === "*"
+          || wildcardMatch(pattern, current.id)
+          || groups.some((group) => wildcardMatch(pattern, group)));
+        if (!selected) continue;
+
+        const job: MlAnomalyJobRecord = clone(current);
+        let changed = false;
+        const resultsRetentionDays = current.config.results_retention_days;
+        if (typeof resultsRetentionDays === "number" && Number.isFinite(resultsRetentionDays)
+          && resultsRetentionDays >= 0 && current.results) {
+          const latestBucketTimestamp = current.results.buckets.reduce<number | undefined>((latest, bucket) => {
+            const timestamp = Number(bucket.timestamp);
+            return Number.isFinite(timestamp) ? Math.max(latest ?? Number.NEGATIVE_INFINITY, timestamp) : latest;
+          }, undefined);
+          if (latestBucketTimestamp !== undefined) {
+            const cutoff = latestBucketTimestamp - resultsRetentionDays * dayMilliseconds;
+            const records = current.results.records.filter((record) => {
+              const timestamp = Number(record.timestamp);
+              return !Number.isFinite(timestamp) || timestamp >= cutoff;
+            });
+            const buckets = current.results.buckets.filter((bucket) => {
+              const timestamp = Number(bucket.timestamp);
+              return !Number.isFinite(timestamp) || timestamp >= cutoff;
+            });
+            if (records.length !== current.results.records.length || buckets.length !== current.results.buckets.length) {
+              job.results = { records, buckets };
+              changed = true;
+            }
+          }
+        }
+
+        const snapshots = current.modelSnapshots ?? [];
+        if (snapshots.length > 0) {
+          const latestSnapshotTimestamp = snapshots.reduce((latest, snapshot) => Math.max(latest, snapshot.timestamp), Number.NEGATIVE_INFINITY);
+          const configuredSnapshotRetention = current.config.model_snapshot_retention_days;
+          const snapshotRetentionDays = typeof configuredSnapshotRetention === "number"
+            && Number.isFinite(configuredSnapshotRetention) && configuredSnapshotRetention >= 0
+            ? configuredSnapshotRetention : 10;
+          const configuredDailyRetention = current.config.daily_model_snapshot_retention_after_days;
+          const dailyRetentionDays = typeof configuredDailyRetention === "number"
+            && Number.isFinite(configuredDailyRetention) && configuredDailyRetention >= 0
+            ? Math.min(configuredDailyRetention, snapshotRetentionDays)
+            : Math.min(1, snapshotRetentionDays);
+          const retentionCutoff = latestSnapshotTimestamp - snapshotRetentionDays * dayMilliseconds;
+          const dailyRetentionCutoff = latestSnapshotTimestamp - dailyRetentionDays * dayMilliseconds;
+          const firstSnapshotByDay = new Map<number, MlAnomalyModelSnapshot>();
+          for (const snapshot of snapshots) {
+            if (snapshot.timestamp < retentionCutoff || snapshot.timestamp >= dailyRetentionCutoff) continue;
+            const day = Math.floor(snapshot.timestamp / dayMilliseconds);
+            const existing = firstSnapshotByDay.get(day);
+            if (!existing || snapshot.timestamp < existing.timestamp) firstSnapshotByDay.set(day, snapshot);
+          }
+          const retainedSnapshots = snapshots.filter((snapshot) => {
+            if (snapshot.retain || snapshot.snapshot_id === current.config.model_snapshot_id) return true;
+            if (snapshot.timestamp < retentionCutoff) return false;
+            if (snapshot.timestamp >= dailyRetentionCutoff) return true;
+            return firstSnapshotByDay.get(Math.floor(snapshot.timestamp / dayMilliseconds))?.snapshot_id === snapshot.snapshot_id;
+          });
+          if (retainedSnapshots.length !== snapshots.length) {
+            job.modelSnapshots = retainedSnapshots;
+            changed = true;
+          }
+        }
+
+        const forecasts = current.forecasts ?? [];
+        const activeForecasts = forecasts.filter((forecast) => forecast.expires_at === undefined || forecast.expires_at > now);
+        if (activeForecasts.length !== forecasts.length) {
+          job.forecasts = activeForecasts;
+          changed = true;
+        }
+
+        if (changed) {
+          const event: StoreEvent = { type: "put-ml-anomaly-job", job };
+          await this.#eventLog.append(event);
+          this.#applyEvent(event);
+        }
+      }
+    });
+  }
+
+  getMlAnomalyJob(id: string): MlAnomalyJobRecord {
+    const job = this.#mlAnomalyJobs.get(id);
+    if (!job) throw notFound("resource_not_found_exception", `anomaly detection job [${id}] not found`);
+    return clone(job);
+  }
+
+  async postMlAnomalyData(id: string, input: unknown): Promise<MlAnomalyDataResponse> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#mlAnomalyJobs.get(id);
+      if (!current) throw notFound("resource_not_found_exception", "anomaly detection job [" + id + "] not found");
+      const { response, delta } = processMlAnomalyInput(current, input);
+      const event: StoreEvent = { type: "process-ml-anomaly-data", jobId: id, ...delta };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return response;
+    });
+  }
+
+  flushMlAnomalyJob(id: string): { flushed: false; last_finalized_bucket_end: number } {
+    const job = this.#mlAnomalyJobs.get(id);
+    if (!job) throw notFound("resource_not_found_exception", `anomaly detection job [${id}] not found`);
+    if (job.state !== "opened") {
+      throw conflict("job_not_open_exception", `anomaly detection job [${id}] must be open to flush data`);
+    }
+    const analysisConfig = objectRecord(job.config.analysis_config) ?? {};
+    const bucketSpan = mlDurationMilliseconds(analysisConfig.bucket_span ?? "5m", "bucket_span");
+    const latestTimestamp = job.dataStats?.latest_record_timestamp;
+    const lastFinalizedBucketEnd = latestTimestamp === undefined
+      ? 0
+      : Math.floor(latestTimestamp / bucketSpan) * bucketSpan + bucketSpan;
+    return { flushed: false, last_finalized_bucket_end: lastFinalizedBucketEnd };
+  }
+
+  async resetMlAnomalyJob(id: string): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const current = this.#mlAnomalyJobs.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `anomaly detection job [${id}] not found`);
+      if (current.state !== "closed") {
+        throw conflict("job_already_open_exception", `anomaly detection job [${id}] must be closed before it can be reset`);
+      }
+      const job: MlAnomalyJobRecord = { ...clone(current) };
+      delete job.dataStats;
+      delete job.modelState;
+      delete job.results;
+      delete job.forecasts;
+      delete job.categories;
+      const event: StoreEvent = { type: "put-ml-anomaly-job", job };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async putMlAnomalyJob(id: string, rawConfig: unknown): Promise<MlAnomalyJobRecord> {
+    return this.#mutex.runExclusive(async () => {
+      if (this.#mlAnomalyJobs.has(id)) throw conflict("resource_already_exists_exception", `anomaly detection job [${id}] already exists`);
+      let config = normalizeMlAnomalyJobConfig(id, rawConfig);
+      const datafeeds: MlDatafeedRecord[] = [];
+      const embeddedDatafeed = objectRecord(config.datafeed_config);
+      if (embeddedDatafeed) {
+        const datafeedId = typeof embeddedDatafeed.datafeed_id === "string" ? embeddedDatafeed.datafeed_id : undefined;
+        if (!datafeedId) throw badRequest("embedded [datafeed_config] requires [datafeed_id]");
+        if ([...this.#mlDatafeeds.values()].some((datafeed) => datafeed.config.job_id === id)) {
+          throw conflict("resource_already_exists_exception", "anomaly detection job [" + id + "] already has a datafeed");
+        }
+        if (this.#mlDatafeeds.has(datafeedId)) throw conflict("resource_already_exists_exception", `datafeed [${datafeedId}] already exists`);
+        const datafeedConfig = normalizeMlDatafeedConfig(datafeedId, embeddedDatafeed, id);
+        if (datafeedConfig.job_id !== id) throw badRequest("embedded datafeed [job_id] must match the anomaly detection job ID");
+        const datafeed: MlDatafeedRecord = {
+          id: datafeedId,
+          config: datafeedConfig,
+          create_time: Date.now(),
+          state: "stopped",
+          buckets_count: 0,
+          search_count: 0,
+        };
+        datafeeds.push(datafeed);
+        config = { ...config, datafeed_config: datafeedConfig };
+      }
+      const job: MlAnomalyJobRecord = { id, config, create_time: Date.now(), state: "closed" };
+      const event: StoreEvent = { type: "put-ml-anomaly-job", job, datafeeds };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(job);
+    });
+  }
+
+  async updateMlAnomalyJob(id: string, rawConfig: unknown): Promise<MlAnomalyJobRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#mlAnomalyJobs.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `anomaly detection job [${id}] not found`);
+      if (current.state !== "closed") throw conflict("job_already_open_exception", `anomaly detection job [${id}] must be closed before it can be updated`);
+      const patch = objectRecord(rawConfig);
+      if (patch && Object.hasOwn(patch, "datafeed_config")) {
+        throw badRequest("update the datafeed through the datafeed API");
+      }
+      const job: MlAnomalyJobRecord = {
+        ...clone(current),
+        config: normalizeMlAnomalyJobConfig(id, rawConfig, current.config),
+      };
+      const event: StoreEvent = { type: "put-ml-anomaly-job", job };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(job);
+    });
+  }
+
+  async setMlAnomalyJobState(id: string, state: "closed" | "opened"): Promise<MlAnomalyJobRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#mlAnomalyJobs.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `anomaly detection job [${id}] not found`);
+      if (current.state === state) return clone(current);
+      if (state === "opened" && this.#mlUpgradeMode) {
+        throw conflict("ml_upgrade_mode_exception", "anomaly detection jobs cannot be opened while machine learning is in upgrade mode");
+      }
+      const now = Date.now();
+      const job: MlAnomalyJobRecord = { ...clone(current), state };
+      if (state === "opened") job.opened_time = now;
+      else {
+        delete job.opened_time;
+        if ((current.dataStats?.processed_record_count ?? 0) > 0) {
+          const snapshot = this.#createMlAnomalyModelSnapshot(current, now);
+          job.modelSnapshots = [...(current.modelSnapshots ?? []), snapshot];
+          job.config = { ...clone(current.config), model_snapshot_id: snapshot.snapshot_id };
+        }
+      }
+      const datafeeds = state === "closed"
+        ? [...this.#mlDatafeeds.values()]
+          .filter((datafeed) => datafeed.config.job_id === id && datafeed.state !== "stopped")
+          .map((datafeed): MlDatafeedRecord => ({ ...clone(datafeed), state: "stopped" }))
+        : [];
+      const event: StoreEvent = { type: "put-ml-anomaly-job", job, datafeeds };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(job);
+    });
+  }
+
+  async deleteMlAnomalyJob(id: string, force = false): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const current = this.#mlAnomalyJobs.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `anomaly detection job [${id}] not found`);
+      const datafeeds = [...this.#mlDatafeeds.values()].filter((datafeed) => datafeed.config.job_id === id);
+      if (!force && (current.state !== "closed" || datafeeds.some((datafeed) => datafeed.state !== "stopped"))) {
+        throw conflict("job_already_open_exception", `anomaly detection job [${id}] and its datafeeds must be closed before deletion`);
+      }
+      const event: StoreEvent = { type: "delete-ml-anomaly-job", id, datafeedIds: datafeeds.map(({ id: datafeedId }) => datafeedId) };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  getMlDatafeeds(patterns = "_all"): MlDatafeedRecord[] {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    return [...this.#mlDatafeeds.values()]
+      .filter((datafeed) => requested.some((pattern) => pattern === "_all" || pattern === "*" || wildcardMatch(pattern, datafeed.id)))
+      .sort((left, right) => left.id.localeCompare(right.id))
+      .map(clone);
+  }
+
+  getMlFilters(patterns = "_all"): MlFilterRecord[] {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    return [...this.#mlFilters.values()]
+      .filter((filter) => requested.some((pattern) => pattern === "_all" || pattern === "*" || wildcardMatch(pattern, filter.filter_id)))
+      .sort((left, right) => left.filter_id.localeCompare(right.filter_id))
+      .map(clone);
+  }
+
+  getMlCalendars(patterns = "_all"): Array<Omit<MlCalendarRecord, "events">> {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    return [...this.#mlCalendars.values()]
+      .filter((calendar) => requested.some((pattern) => pattern === "_all" || pattern === "*" || wildcardMatch(pattern, calendar.calendar_id)))
+      .sort((left, right) => left.calendar_id.localeCompare(right.calendar_id))
+      .map((calendar) => {
+        const { events: _events, ...metadata } = clone(calendar);
+        return metadata;
+      });
+  }
+
+  getMlCalendar(id: string): Omit<MlCalendarRecord, "events"> {
+    const calendar = this.#mlCalendars.get(id);
+    if (!calendar) throw notFound("resource_not_found_exception", `calendar [${id}] not found`);
+    const { events: _events, ...metadata } = clone(calendar);
+    return metadata;
+  }
+
+  getMlCalendarEvents(patterns = "_all"): MlCalendarEvent[] {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    return [...this.#mlCalendars.values()]
+      .filter((calendar) => requested.some((pattern) => pattern === "_all" || pattern === "*" || wildcardMatch(pattern, calendar.calendar_id)))
+      .flatMap((calendar) => calendar.events.map(clone))
+      .sort((left, right) => Number(left.start_time) - Number(right.start_time) || left.event_id.localeCompare(right.event_id));
+  }
+
+  async putMlCalendar(id: string, rawConfig: unknown): Promise<Omit<MlCalendarRecord, "events">> {
+    normalizeMlIdentifier(id, "calendar_id");
+    const config = objectRecord(rawConfig);
+    if (!config) throw badRequest("calendar configuration must be an object");
+    if (config.description !== undefined && typeof config.description !== "string") {
+      throw badRequest("calendar [description] must be a string");
+    }
+    if (config.job_ids !== undefined
+      && !(typeof config.job_ids === "string" || Array.isArray(config.job_ids) && config.job_ids.every((jobId) => typeof jobId === "string"))) {
+      throw badRequest("calendar [job_ids] must be a string or an array of strings");
+    }
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#mlCalendars.get(id);
+      const rawJobIds = config.job_ids;
+      const jobIds = rawJobIds === undefined ? current?.job_ids ?? []
+        : typeof rawJobIds === "string" ? rawJobIds.split(",").map((jobId) => jobId.trim()).filter(Boolean)
+          : rawJobIds as string[];
+      const description = typeof config.description === "string" ? config.description : current?.description;
+      const calendar: MlCalendarRecord = {
+        calendar_id: id,
+        job_ids: [...new Set(jobIds)],
+        events: current?.events ?? [],
+        ...(description === undefined ? {} : { description }),
+      };
+      const event: StoreEvent = { type: "put-ml-calendar", calendar };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      const { events: _events, ...metadata } = clone(calendar);
+      return metadata;
+    });
+  }
+
+  async deleteMlCalendar(id: string): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      if (!this.#mlCalendars.has(id)) throw notFound("resource_not_found_exception", `calendar [${id}] not found`);
+      const event: StoreEvent = { type: "delete-ml-calendar", calendarId: id };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async addMlCalendarEvents(id: string, rawEvents: unknown): Promise<MlCalendarEvent[]> {
+    if (!Array.isArray(rawEvents) || rawEvents.length === 0) throw badRequest("calendar event request requires one or more [events]");
+    const events = rawEvents.map((rawEvent): MlCalendarEvent => {
+      const input = objectRecord(rawEvent);
+      if (!input || typeof input.description !== "string") throw badRequest("each calendar event requires a [description]");
+      const startTime = mlCalendarTimestamp(input.start_time, "start_time");
+      const endTime = mlCalendarTimestamp(input.end_time, "end_time");
+      if (endTime <= startTime) throw badRequest("calendar event [end_time] must be later than [start_time]");
+      for (const field of ["skip_result", "skip_model_update"] as const) {
+        if (input[field] !== undefined && typeof input[field] !== "boolean") {
+          throw badRequest(`calendar event [${field}] must be a boolean`);
+        }
+      }
+      if (input.force_time_shift !== undefined && (typeof input.force_time_shift !== "number" || !Number.isFinite(input.force_time_shift))) {
+        throw badRequest("calendar event [force_time_shift] must be a finite number");
+      }
+      const eventId = typeof input.event_id === "string" && input.event_id.length > 0
+        ? input.event_id
+        : randomUUID().replaceAll("-", "");
+      return {
+        calendar_id: id,
+        event_id: eventId,
+        description: input.description,
+        start_time: startTime,
+        end_time: endTime,
+        skip_result: input.skip_result === undefined ? true : input.skip_result as boolean,
+        skip_model_update: input.skip_model_update === undefined ? true : input.skip_model_update as boolean,
+        ...(typeof input.force_time_shift === "number" ? { force_time_shift: input.force_time_shift } : {}),
+      };
+    });
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#mlCalendars.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `calendar [${id}] not found`);
+      const ids = new Set(current.events.map((event) => event.event_id));
+      for (const event of events) {
+        if (ids.has(event.event_id)) throw conflict("resource_already_exists_exception", `calendar event [${event.event_id}] already exists`);
+        ids.add(event.event_id);
+      }
+      const calendar: MlCalendarRecord = { ...clone(current), events: [...current.events, ...events] };
+      const event: StoreEvent = { type: "put-ml-calendar", calendar };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(events);
+    });
+  }
+
+  async deleteMlCalendarEvent(id: string, eventId: string): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const current = this.#mlCalendars.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `calendar [${id}] not found`);
+      const events = current.events.filter((event) => event.event_id !== eventId);
+      if (events.length === current.events.length) throw notFound("resource_not_found_exception", `calendar event [${eventId}] not found`);
+      const calendar: MlCalendarRecord = { ...clone(current), events };
+      const event: StoreEvent = { type: "put-ml-calendar", calendar };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async updateMlCalendarJobs(id: string, rawJobIds: unknown, add: boolean): Promise<Omit<MlCalendarRecord, "events">> {
+    const jobIds = typeof rawJobIds === "string" ? rawJobIds.split(",").map((jobId) => jobId.trim()).filter(Boolean)
+      : Array.isArray(rawJobIds) && rawJobIds.every((jobId) => typeof jobId === "string") ? rawJobIds as string[]
+        : undefined;
+    if (!jobIds || jobIds.length === 0) throw badRequest("calendar job update requires one or more job IDs");
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#mlCalendars.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `calendar [${id}] not found`);
+      const nextJobIds = new Set(current.job_ids);
+      for (const jobId of jobIds) {
+        if (add) nextJobIds.add(jobId);
+        else nextJobIds.delete(jobId);
+      }
+      const calendar: MlCalendarRecord = { ...clone(current), job_ids: [...nextJobIds] };
+      const event: StoreEvent = { type: "put-ml-calendar", calendar };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      const { events: _events, ...metadata } = clone(calendar);
+      return metadata;
+    });
+  }
+
+  async putMlFilter(id: string, rawConfig: unknown): Promise<MlFilterRecord> {
+    normalizeMlIdentifier(id, "filter_id");
+    const config = objectRecord(rawConfig);
+    if (!config) throw badRequest("ML filter configuration must be an object");
+    if (config.description !== undefined && typeof config.description !== "string") {
+      throw badRequest("ML filter [description] must be a string");
+    }
+    const filter: MlFilterRecord = {
+      filter_id: id,
+      items: normalizeMlFilterItems(config.items),
+      ...(typeof config.description === "string" ? { description: config.description } : {}),
+    };
+    return this.#mutex.runExclusive(async () => {
+      const event: StoreEvent = { type: "put-ml-filter", filter };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(filter);
+    });
+  }
+
+  async updateMlFilter(id: string, rawPatch: unknown): Promise<MlFilterRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#mlFilters.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `ML filter [${id}] not found`);
+      const patch = objectRecord(rawPatch);
+      if (!patch) throw badRequest("ML filter update must be an object");
+      if (patch.description !== undefined && typeof patch.description !== "string") {
+        throw badRequest("ML filter [description] must be a string");
+      }
+      const additions = patch.add_items === undefined ? [] : normalizeMlFilterItems(patch.add_items);
+      const removals = patch.remove_items === undefined ? [] : normalizeMlFilterItems(patch.remove_items);
+      const removed = new Set(removals);
+      const items = current.items.filter((item) => !removed.has(item));
+      const present = new Set(items);
+      for (const item of additions) {
+        if (present.has(item)) continue;
+        items.push(item);
+        present.add(item);
+      }
+      if (items.length > 10_000) throw badRequest("ML filters can contain at most [10000] items");
+      const filter: MlFilterRecord = {
+        filter_id: id,
+        items,
+        ...(patch.description === undefined
+          ? current.description === undefined ? {} : { description: current.description }
+          : { description: patch.description as string }),
+      };
+      const event: StoreEvent = { type: "put-ml-filter", filter };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(filter);
+    });
+  }
+
+  async deleteMlFilter(id: string): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      if (!this.#mlFilters.has(id)) throw notFound("resource_not_found_exception", `ML filter [${id}] not found`);
+      const event: StoreEvent = { type: "delete-ml-filter", filterId: id };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  getMlDatafeed(id: string): MlDatafeedRecord {
+    const datafeed = this.#mlDatafeeds.get(id);
+    if (!datafeed) throw notFound("resource_not_found_exception", `datafeed [${id}] not found`);
+    return clone(datafeed);
+  }
+
+  async putMlDatafeed(id: string, rawConfig: unknown): Promise<MlDatafeedRecord> {
+    return this.#mutex.runExclusive(async () => {
+      if (this.#mlDatafeeds.has(id)) throw conflict("resource_already_exists_exception", `datafeed [${id}] already exists`);
+      const config = normalizeMlDatafeedConfig(id, rawConfig);
+      if ([...this.#mlDatafeeds.values()].some((datafeed) => datafeed.config.job_id === config.job_id)) {
+        throw conflict("resource_already_exists_exception", "anomaly detection job [" + String(config.job_id) + "] already has a datafeed");
+      }
+      if (!this.#mlAnomalyJobs.has(String(config.job_id))) {
+        throw notFound("resource_not_found_exception", `anomaly detection job [${String(config.job_id)}] not found`);
+      }
+      const datafeed: MlDatafeedRecord = {
+        id,
+        config,
+        create_time: Date.now(),
+        state: "stopped",
+        buckets_count: 0,
+        search_count: 0,
+      };
+      const event: StoreEvent = { type: "put-ml-datafeed", datafeed };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(datafeed);
+    });
+  }
+
+  async updateMlDatafeed(id: string, rawConfig: unknown): Promise<MlDatafeedRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#mlDatafeeds.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `datafeed [${id}] not found`);
+      if (current.state !== "stopped") throw conflict("datafeed_already_started_exception", `datafeed [${id}] must be stopped before it can be updated`);
+      const config = normalizeMlDatafeedConfig(id, rawConfig, current.config.job_id as string, current.config);
+      if (config.job_id !== current.config.job_id) throw badRequest("datafeed [job_id] cannot be changed");
+      const datafeed: MlDatafeedRecord = { ...clone(current), config };
+      const event: StoreEvent = { type: "put-ml-datafeed", datafeed };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(datafeed);
+    });
+  }
+
+  async setMlDatafeedState(
+    id: string,
+    state: "stopped" | "started",
+    closeJob = false,
+    options: { startTime?: number; endTime?: number } = {},
+  ): Promise<MlDatafeedRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#mlDatafeeds.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `datafeed [${id}] not found`);
+      const jobId = String(current.config.job_id);
+      const job = this.#mlAnomalyJobs.get(jobId);
+      if (!job) throw notFound("resource_not_found_exception", `anomaly detection job [${jobId}] not found`);
+      if (state === "started" && job.state !== "opened") {
+        throw conflict("job_not_open_exception", `anomaly detection job [${jobId}] must be opened before its datafeed can be started`);
+      }
+      if (state === "started" && this.#mlUpgradeMode) {
+        throw conflict("ml_upgrade_mode_exception", "datafeeds cannot be started while machine learning is in upgrade mode");
+      }
+      if (current.state === state && !closeJob && state === "stopped") return clone(current);
+      const datafeed: MlDatafeedRecord = { ...clone(current), state };
+      if (state === "started") {
+        if (options.startTime !== undefined) datafeed.start_time = options.startTime;
+        else delete datafeed.start_time;
+        if (options.endTime !== undefined) datafeed.end_time = options.endTime;
+        else delete datafeed.end_time;
+        datafeed.next_run_at = Date.now();
+        delete datafeed.last_error;
+      } else {
+        delete datafeed.next_run_at;
+      }
+      if (closeJob) {
+        const updatedJob: MlAnomalyJobRecord = { ...clone(job), state: "closed" };
+        delete updatedJob.opened_time;
+        const datafeeds = [...this.#mlDatafeeds.values()]
+          .filter((candidate) => candidate.config.job_id === jobId)
+          .map((candidate): MlDatafeedRecord => {
+            const stopped = { ...clone(candidate), state: "stopped" as const };
+            delete stopped.next_run_at;
+            return stopped;
+          });
+        const event: StoreEvent = { type: "put-ml-anomaly-job", job: updatedJob, datafeeds };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+        return clone(datafeeds.find((candidate) => candidate.id === id) ?? datafeed);
+      }
+      const event: StoreEvent = { type: "put-ml-datafeed", datafeed };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(datafeed);
+    });
+  }
+
+  getDueMlDatafeeds(now = Date.now()): MlDatafeedRecord[] {
+    if (this.#mlUpgradeMode) return [];
+    return [...this.#mlDatafeeds.values()]
+      .filter((datafeed) => datafeed.state === "started" && (datafeed.next_run_at ?? 0) <= now)
+      .sort((left, right) => (left.next_run_at ?? 0) - (right.next_run_at ?? 0) || left.id.localeCompare(right.id))
+      .map(clone);
+  }
+
+  async executeMlDatafeed(id: string): Promise<void> {
+    const datafeed = this.getMlDatafeed(id);
+    if (datafeed.state !== "started") return;
+    const jobId = String(datafeed.config.job_id);
+    const job = this.getMlAnomalyJob(jobId);
+    const analysisConfig = objectRecord(job.config.analysis_config) ?? {};
+    const dataDescription = objectRecord(job.config.data_description) ?? {};
+    const timeField = typeof dataDescription.time_field === "string" ? dataDescription.time_field : "time";
+    const timeFormat = typeof dataDescription.time_format === "string" ? dataDescription.time_format : "epoch";
+    const summaryCountField = typeof analysisConfig.summary_count_field_name === "string"
+      ? analysisConfig.summary_count_field_name
+      : undefined;
+    const bucketSpan = mlDurationMilliseconds(analysisConfig.bucket_span ?? "5m", "bucket_span");
+    const frequency = datafeed.config.frequency === undefined
+      ? Math.max(1_000, Math.floor(bucketSpan / 2))
+      : Math.max(1, mlDurationMilliseconds(datafeed.config.frequency, "frequency"));
+    const queryDelay = mlDurationMilliseconds(datafeed.config.query_delay ?? "60s", "query_delay");
+    const startedAt = Date.now();
+    const startedAtMonotonic = performance.now();
+    let searchCount = 1;
+    let latestTimestamp = Math.max(
+      datafeed.latest_processed_timestamp ?? Number.NEGATIVE_INFINITY,
+      job.dataStats?.latest_record_timestamp ?? Number.NEGATIVE_INFINITY,
+    );
+    const latestStart = Number.isFinite(latestTimestamp) ? latestTimestamp + 1 : Number.NEGATIVE_INFINITY;
+    const searchStart = Math.max(latestStart, datafeed.start_time ?? Number.NEGATIVE_INFINITY);
+    const searchEnd = datafeed.end_time ?? startedAt - queryDelay;
+    let processedBuckets = job.dataStats?.bucket_count ?? datafeed.buckets_count;
+    let failure: unknown;
+    const toInputTime = (timestamp: number): string | number => timeFormat === "epoch_ms"
+      ? timestamp
+      : timeFormat === "epoch" ? timestamp / 1_000 : new Date(timestamp).toISOString();
+
+    try {
+      const indices = Array.isArray(datafeed.config.indices) ? datafeed.config.indices.map(String) : [];
+      const aggregationDefinitions = datafeed.config.aggregations === undefined
+        ? undefined
+        : objectRecord(datafeed.config.aggregations);
+      if (datafeed.config.aggregations !== undefined && !aggregationDefinitions) {
+        throw badRequest("datafeed [aggregations] must be an object");
+      }
+      const range: Record<string, unknown> = {};
+      if (Number.isFinite(searchStart)) range.gte = toInputTime(searchStart);
+      if (Number.isFinite(searchEnd)) range.lt = toInputTime(searchEnd);
+      const filters: unknown[] = [datafeed.config.query ?? { match_all: {} }];
+      if (Object.keys(range).length > 0) filters.push({ range: { [timeField]: range } });
+      const query = { bool: { filter: filters } };
+      const scrollSize = Number(datafeed.config.scroll_size ?? 1_000);
+      const runtimeMappings = objectRecord(datafeed.config.runtime_mappings);
+      if (aggregationDefinitions) {
+        const records: Array<Record<string, unknown>> = [];
+        let pageDefinitions = aggregationDefinitions;
+        while (this.getMlDatafeed(id).state === "started") {
+          const response = this.search(indices.join(","), {
+            query,
+            size: 0,
+            _source: false,
+            aggs: pageDefinitions,
+            ...(runtimeMappings ? { runtime_mappings: runtimeMappings } : {}),
+          });
+          records.push(...mlDatafeedAggregationRecords(
+            aggregationDefinitions,
+            response.aggregations,
+            timeField,
+            timeFormat,
+            summaryCountField,
+          ));
+          const nextPage = nextMlDatafeedAggregationPage(aggregationDefinitions, response.aggregations);
+          if (!nextPage) break;
+          pageDefinitions = nextPage;
+          searchCount += 1;
+        }
+        if (records.length > 0) {
+          const result = await this.postMlAnomalyData(jobId, sortMlAnomalyRecords(records, timeField, timeFormat));
+          if (result.latest_record_timestamp !== undefined) {
+            latestTimestamp = Math.max(latestTimestamp, result.latest_record_timestamp);
+          }
+          processedBuckets = this.getMlAnomalyJob(jobId).dataStats?.bucket_count ?? processedBuckets;
+        }
+      } else {
+        let scrollId: string | undefined;
+        try {
+          let page = this.search(indices.join(","), {
+            query,
+            size: scrollSize,
+            scroll: "1m",
+            _source: true,
+            sort: [{ [timeField]: { order: "asc" } }],
+            ...(runtimeMappings ? { runtime_mappings: runtimeMappings } : {}),
+          });
+          scrollId = page._scroll_id;
+          while (true) {
+            if (this.getMlDatafeed(id).state !== "started") break;
+            const records = page.hits.hits.flatMap((hit) => hit._source ? [hit._source] : []);
+            if (records.length > 0) {
+              const result = await this.postMlAnomalyData(jobId, records);
+              if (result.latest_record_timestamp !== undefined) {
+                latestTimestamp = Math.max(latestTimestamp, result.latest_record_timestamp);
+              }
+              processedBuckets = this.getMlAnomalyJob(jobId).dataStats?.bucket_count ?? processedBuckets;
+            }
+            if (!scrollId || page.hits.hits.length === 0) break;
+            page = this.scroll(scrollId, "1m");
+            searchCount += 1;
+          }
+        } finally {
+          if (scrollId) this.clearScroll(scrollId);
+        }
+      }
+    } catch (error) {
+      failure = error;
+    }
+
+    await this.#mutex.runExclusive(async () => {
+      const current = this.#mlDatafeeds.get(id);
+      if (!current) return;
+      const searchDuration = Math.max(0, performance.now() - startedAtMonotonic);
+      const updated: MlDatafeedRecord = {
+        ...clone(current),
+        search_count: current.search_count + searchCount,
+        buckets_count: Math.max(current.buckets_count, processedBuckets),
+        last_search_time: startedAt,
+        last_search_end_time: Date.now(),
+        last_search_duration_ms: searchDuration,
+        total_search_time_ms: (current.total_search_time_ms ?? 0) + searchDuration,
+      };
+      if (searchStart !== undefined && Number.isFinite(searchStart)) updated.last_search_interval_start = searchStart;
+      if (Number.isFinite(searchEnd)) updated.last_search_interval_end = searchEnd;
+      if (Number.isFinite(latestTimestamp)) updated.latest_processed_timestamp = latestTimestamp;
+      if (failure) updated.last_error = failure instanceof Error ? failure.message : String(failure);
+      else delete updated.last_error;
+      if (current.state === "started") {
+        if (current.end_time !== undefined && current.end_time <= Date.now()) {
+          updated.state = "stopped";
+          delete updated.next_run_at;
+        } else {
+          updated.next_run_at = Date.now() + frequency;
+        }
+      } else {
+        delete updated.next_run_at;
+      }
+      const event: StoreEvent = { type: "put-ml-datafeed", datafeed: updated };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+    if (failure) throw failure;
+  }
+
+  async deleteMlDatafeed(id: string): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const current = this.#mlDatafeeds.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `datafeed [${id}] not found`);
+      if (current.state !== "stopped") throw conflict("datafeed_already_started_exception", `datafeed [${id}] must be stopped before it can be deleted`);
+      const event: StoreEvent = { type: "delete-ml-datafeed", id };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async startDataTransform(id: string, initialDelay?: unknown): Promise<DataTransformRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#dataTransforms.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `transform [${id}] not found`);
+      if (current.state === "started" || current.state === "indexing") {
+        throw conflict("transform_already_started_exception", `transform [${id}] is already started`);
+      }
+      const delay = initialDelay === undefined ? 0 : dataTransformDuration(initialDelay, 0);
+      const transform: DataTransformRecord = {
+        ...clone(current),
+        state: "started",
+        next_run_at: Date.now() + delay,
+      };
+      delete transform.reason;
+      const event: StoreEvent = { type: "put-data-transform", transform };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(transform);
+    });
+  }
+
+  async stopDataTransform(id: string, allowNoMatch = false): Promise<DataTransformRecord | undefined> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#dataTransforms.get(id);
+      if (!current) {
+        if (allowNoMatch && (id.includes("*") || id.includes("?"))) return undefined;
+        throw notFound("resource_not_found_exception", `transform [${id}] not found`);
+      }
+      const transform: DataTransformRecord = { ...clone(current), state: "stopped" };
+      delete transform.next_run_at;
+      const event: StoreEvent = { type: "put-data-transform", transform };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(transform);
+    });
+  }
+
+  async resetDataTransform(id: string, force = false): Promise<DataTransformRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#dataTransforms.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `transform [${id}] not found`);
+      if ((current.state === "started" || current.state === "indexing") && !force) {
+        throw conflict("transform_already_started_exception", `transform [${id}] must be stopped before it can be reset`);
+      }
+      const now = Date.now();
+      const transform: DataTransformRecord = {
+        ...clone(current),
+        state: "stopped",
+        checkpoint: 0,
+        last_checkpoint: { checkpoint: 0, timestamp_millis: now, docs_processed: 0, docs_indexed: 0, total_docs: 0, duration_ms: 0 },
+        stats: initialDataTransformStats(),
+      };
+      delete transform.next_run_at;
+      delete transform.reason;
+      const event: StoreEvent = { type: "put-data-transform", transform };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(transform);
+    });
+  }
+
+  async scheduleDataTransformNow(id: string): Promise<DataTransformRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#dataTransforms.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `transform [${id}] not found`);
+      const transform: DataTransformRecord = { ...clone(current), state: "started", next_run_at: Date.now() };
+      delete transform.reason;
+      const event: StoreEvent = { type: "put-data-transform", transform };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(transform);
+    });
+  }
+
+  getDueDataTransforms(now = Date.now()): DataTransformRecord[] {
+    return [...this.#dataTransforms.values()]
+      .filter((transform) => (transform.state === "started" || transform.state === "indexing")
+        && (transform.next_run_at ?? 0) <= now)
+      .sort((left, right) => (left.next_run_at ?? 0) - (right.next_run_at ?? 0) || left.id.localeCompare(right.id))
+      .map(clone);
+  }
+
+  previewDataTransform(rawConfig: unknown, limit = 100): { preview: DocumentSource[]; generated_dest_index: Record<string, unknown> } {
+    const config = normalizeDataTransformConfig("_preview", rawConfig);
+    const result = this.#calculateDataTransform("_preview", config, limit);
+    const properties: Record<string, unknown> = {};
+    for (const document of result.outputs) {
+      for (const [name, value] of Object.entries(document.source)) {
+        properties[name] ??= typeof value === "number" ? { type: "double" }
+          : typeof value === "boolean" ? { type: "boolean" }
+            : typeof value === "string" ? { type: "keyword" }
+              : { type: "object", dynamic: true };
+      }
+    }
+    return {
+      preview: result.outputs.map(({ source }) => source),
+      generated_dest_index: {
+        aliases: Object.fromEntries((Array.isArray(config.dest.aliases) ? config.dest.aliases : [])
+          .flatMap((alias) => {
+            const definition = objectRecord(alias);
+            if (typeof definition?.alias !== "string") return [];
+            const options = Object.fromEntries(Object.entries(definition).filter(([key]) => !["alias", "move_on_creation"].includes(key)));
+            return [[definition.alias, options]];
+          })),
+        mappings: { properties },
+        settings: {},
+      },
+    };
+  }
+
+  async executeDataTransform(id: string, now = Date.now()): Promise<boolean> {
+    const snapshot = await this.#mutex.runExclusive(async () => {
+      const current = this.#dataTransforms.get(id);
+      if (!current || (current.state !== "started" && current.state !== "indexing") || (current.next_run_at ?? 0) > now) return undefined;
+      const transform: DataTransformRecord = {
+        ...clone(current),
+        state: "indexing",
+        next_run_at: now + 300_000,
+        stats: { ...current.stats, trigger_count: current.stats.trigger_count + 1 },
+      };
+      const event: StoreEvent = { type: "put-data-transform", transform };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return transform;
+    });
+    if (!snapshot) return false;
+
+    const startedAt = performance.now();
+    try {
+      const calculated = this.#calculateDataTransform(snapshot.id, snapshot.config);
+      const destination = snapshot.config.dest.index;
+      if (!this.listIndices().some((index) => index.name === destination)) await this.createIndex(destination);
+      const aliasActions: AliasAction[] = [];
+      for (const rawAlias of Array.isArray(snapshot.config.dest.aliases) ? snapshot.config.dest.aliases : []) {
+        const alias = objectRecord(rawAlias);
+        if (typeof alias?.alias !== "string") continue;
+        if (alias.move_on_creation === true) {
+          const indicesWithAlias = this.listIndices().filter((index) => Object.hasOwn(index.aliases, alias.alias as string));
+          for (const index of indicesWithAlias) {
+            if (index.name !== destination) aliasActions.push({ action: "remove", indices: [index.name], aliases: [alias.alias as string] });
+          }
+        }
+        const options = Object.fromEntries(Object.entries(alias).filter(([key]) => !["alias", "move_on_creation"].includes(key)));
+        aliasActions.push({ action: "add", indices: [destination], aliases: [alias.alias], options });
+      }
+      if (aliasActions.length > 0) await this.updateAliases(aliasActions);
+      const previousDocuments = this.documentsMatchingQuery(destination, { match_all: {} });
+      const expectedIds = new Set(calculated.outputs.map((document) => document.id));
+      for (const document of calculated.outputs) {
+        await this.indexDocument(destination, document.id, document.source, {
+          ...(typeof snapshot.config.dest.pipeline === "string" ? { pipeline: snapshot.config.dest.pipeline } : {}),
+        });
+      }
+      let deleted = 0;
+      const identityFields = snapshot.config.pivot
+        ? Object.keys(snapshot.config.pivot.group_by ?? {})
+        : snapshot.config.latest?.unique_key ?? [];
+      const retention = objectRecord(objectRecord(snapshot.config.retention_policy)?.time);
+      const retentionField = typeof retention?.field === "string" ? retention.field : undefined;
+      const retentionAge = retention?.max_age === undefined ? undefined : dataTransformDuration(retention.max_age, Number.NaN);
+      const retentionCutoff = retentionField && Number.isFinite(retentionAge) ? Date.now() - retentionAge! : undefined;
+      for (const document of previousDocuments) {
+        const key = Object.fromEntries(identityFields.map((field) => [field, getFieldValue(document._source, field) ?? null]));
+        const ownId = transformDocumentId(snapshot.id, key);
+        const rawRetentionValue = retentionField ? getFieldValue(document._source, retentionField) : undefined;
+        const retentionTimestamp = typeof rawRetentionValue === "number" ? rawRetentionValue
+          : rawRetentionValue === undefined ? Number.NaN : Date.parse(String(rawRetentionValue));
+        const expired = retentionCutoff !== undefined && Number.isFinite(retentionTimestamp) && retentionTimestamp < retentionCutoff;
+        if (document._id === ownId && (!expectedIds.has(ownId) || expired)) {
+          await this.deleteDocument(document._index, document._id);
+          deleted += 1;
+        }
+      }
+      const finishedAt = Date.now();
+      const duration = Math.max(0, performance.now() - startedAt);
+      await this.#mutex.runExclusive(async () => {
+        const current = this.#dataTransforms.get(id);
+        if (!current) return;
+        const stats = { ...current.stats };
+        stats.documents_processed += calculated.documentsProcessed;
+        stats.documents_indexed += calculated.outputs.length;
+        stats.documents_deleted += deleted;
+        stats.search_time_in_ms += duration;
+        stats.index_time_in_ms += duration;
+        stats.processing_time_in_ms += duration;
+        stats.search_total += calculated.pages;
+        stats.index_total += calculated.outputs.length;
+        stats.processing_total += 1;
+        stats.pages_processed += calculated.pages;
+        stats.exponential_avg_checkpoint_duration_ms = stats.exponential_avg_checkpoint_duration_ms === 0
+          ? duration : (stats.exponential_avg_checkpoint_duration_ms + duration) / 2;
+        stats.exponential_avg_documents_indexed = stats.exponential_avg_documents_indexed === 0
+          ? calculated.outputs.length : (stats.exponential_avg_documents_indexed + calculated.outputs.length) / 2;
+        stats.exponential_avg_documents_processed = stats.exponential_avg_documents_processed === 0
+          ? calculated.documentsProcessed : (stats.exponential_avg_documents_processed + calculated.documentsProcessed) / 2;
+        const checkpoint = current.checkpoint + 1;
+        const transform: DataTransformRecord = {
+          ...clone(current),
+          state: current.state === "stopped" ? "stopped" : current.config.sync ? "started" : "stopped",
+          checkpoint,
+          last_checkpoint: {
+            checkpoint,
+            timestamp_millis: finishedAt,
+            docs_processed: calculated.documentsProcessed,
+            docs_indexed: calculated.outputs.length,
+            total_docs: calculated.documentsProcessed,
+            duration_ms: duration,
+          },
+          stats,
+        };
+        if (transform.state === "started") transform.next_run_at = finishedAt + dataTransformDuration(transform.config.frequency, 60_000);
+        else delete transform.next_run_at;
+        delete transform.reason;
+        const event: StoreEvent = { type: "put-data-transform", transform };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+      });
+      return true;
+    } catch (error) {
+      await this.#mutex.runExclusive(async () => {
+        const current = this.#dataTransforms.get(id);
+        if (!current) return;
+        const transform: DataTransformRecord = {
+          ...clone(current),
+          state: current.state === "stopped" ? "stopped" : "failed",
+          reason: error instanceof Error ? error.message : String(error),
+          stats: { ...current.stats, search_failures: current.stats.search_failures + 1 },
+        };
+        delete transform.next_run_at;
+        const event: StoreEvent = { type: "put-data-transform", transform };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+      });
+      throw error;
+    }
+  }
+
+  #calculateDataTransform(
+    id: string,
+    config: DataTransformConfig,
+    maxResults = Number.POSITIVE_INFINITY,
+  ): { outputs: Array<{ id: string; source: DocumentSource }>; documentsProcessed: number; pages: number } {
+    if (config.pivot) {
+      const outputs: Array<{ id: string; source: DocumentSource }> = [];
+      const groupBy = config.pivot.group_by ?? {};
+      const metrics = config.pivot.aggregations ?? {};
+      const pageSize = Math.max(10, Math.min(65_536, Number(config.settings?.max_page_search_size ?? 500)));
+      const groupNames = Object.keys(groupBy);
+      const documents = this.documentsMatchingQuery(transformSourceIndices(config), config.source.query ?? { match_all: {} });
+      const buckets = new Map<string, { keys: Record<string, unknown>; documents: StoredDocument[] }>();
+      for (const hit of documents) {
+        const stored: StoredDocument = {
+          id: hit._id,
+          source: hit._source,
+          version: 1,
+          seqNo: 0,
+          primaryTerm: 1,
+          indexedAt: "",
+        };
+        let combinations: Array<Record<string, unknown>> = [{}];
+        for (const name of groupNames) {
+          const definition = groupBy[name];
+          const group = objectRecord(definition) ?? {};
+          const options = objectRecord(Object.values(group)[0]) ?? {};
+          const values = transformGroupValues(getFieldValue(hit._source, String(options.field)), definition);
+          combinations = combinations.flatMap((combination) => values.map((value) => ({ ...combination, [name]: value })));
+          if (combinations.length === 0) break;
+        }
+        for (const keys of combinations) {
+          const encoded = JSON.stringify(keys);
+          const bucket = buckets.get(encoded) ?? { keys, documents: [] };
+          if (!bucket.documents.some((document) => document.id === stored.id)) bucket.documents.push(stored);
+          buckets.set(encoded, bucket);
+        }
+      }
+      const compare = (left: unknown, right: unknown): number => {
+        if (left === right) return 0;
+        if (left === null || left === undefined) return -1;
+        if (right === null || right === undefined) return 1;
+        if (typeof left === "number" && typeof right === "number") return left - right;
+        return String(left).localeCompare(String(right));
+      };
+      const ordered = [...buckets.values()].sort((left, right) => {
+        for (const name of groupNames) {
+          const group = objectRecord(groupBy[name]) ?? {};
+          const options = objectRecord(Object.values(group)[0]) ?? {};
+          const order = String(options.order ?? "asc").toLowerCase() === "desc" ? -1 : 1;
+          const comparison = compare(left.keys[name], right.keys[name]);
+          if (comparison !== 0) return comparison * order;
+        }
+        return 0;
+      });
+      const selected = ordered.slice(0, maxResults);
+      for (const bucket of selected) {
+        const source: DocumentSource = {};
+        for (const [name, key] of Object.entries(bucket.keys)) {
+          const definition = objectRecord(groupBy[name]) ?? {};
+          const dateHistogram = objectRecord(definition.date_histogram);
+          const value = dateHistogram && typeof key === "number" && config.settings?.dates_as_epoch_millis !== true
+            ? new Date(key).toISOString()
+            : key;
+          setFieldValue(source, name, value);
+        }
+        const aggregations = Object.keys(metrics).length === 0 ? {} : aggregateDocuments(metrics, bucket.documents);
+        for (const name of Object.keys(metrics)) setFieldValue(source, name, transformMetricValue(aggregations[name]));
+        outputs.push({ id: transformDocumentId(id, bucket.keys), source });
+      }
+      return {
+        outputs,
+        documentsProcessed: documents.length,
+        pages: Math.ceil(selected.length / pageSize),
+      };
+    }
+
+    const latest = config.latest!;
+    const source = transformSourceIndices(config);
+    const documents = this.documentsMatchingQuery(source, config.source.query ?? { match_all: {} });
+    const latestByKey = new Map<string, { key: Record<string, unknown>; document: DocumentSource; id: string; sort: unknown }>();
+    const compare = (left: unknown, right: unknown): number => {
+      if (left === right) return 0;
+      if (left === undefined || left === null) return -1;
+      if (right === undefined || right === null) return 1;
+      if (typeof left === "number" && typeof right === "number") return left - right;
+      const leftDate = typeof left === "string" ? Date.parse(left) : Number.NaN;
+      const rightDate = typeof right === "string" ? Date.parse(right) : Number.NaN;
+      if (Number.isFinite(leftDate) && Number.isFinite(rightDate)) return leftDate - rightDate;
+      return String(left).localeCompare(String(right));
+    };
+    for (const hit of documents) {
+      const key = Object.fromEntries(latest.unique_key.map((field) => [field, getFieldValue(hit._source, field) ?? null]));
+      const encoded = JSON.stringify(key);
+      const sortValue = getFieldValue(hit._source, latest.sort);
+      const current = latestByKey.get(encoded);
+      if (!current || compare(sortValue, current.sort) > 0
+        || (compare(sortValue, current.sort) === 0 && hit._id.localeCompare(current.id) < 0)) {
+        latestByKey.set(encoded, { key, document: clone(hit._source), id: hit._id, sort: sortValue });
+      }
+    }
+    const outputs = [...latestByKey.values()].slice(0, maxResults).map((entry) => ({
+      id: transformDocumentId(id, entry.key),
+      source: entry.document,
+    }));
+    return { outputs, documentsProcessed: documents.length, pages: documents.length > 0 ? 1 : 0 };
+  }
+
+  getConnectors(includeDeleted = false): ConnectorRecord[] {
+    return [...this.#connectors.values()]
+      .filter((connector) => includeDeleted || connector.deleted !== true)
+      .sort((left, right) => String(left.index_name ?? "").localeCompare(String(right.index_name ?? "")))
+      .map(clone);
+  }
+
+  getInferenceEndpoints(taskType?: string): InferenceEndpointRecord[] {
+    return [...this.#inferenceEndpoints.values()]
+      .filter((endpoint) => taskType === undefined || endpoint.task_type === taskType)
+      .sort((left, right) => left.inference_id.localeCompare(right.inference_id))
+      .map(clone);
+  }
+
+  getInferenceEndpoint(inferenceId: string, taskType?: string): InferenceEndpointRecord {
+    const endpoint = this.#inferenceEndpoints.get(inferenceId);
+    if (!endpoint || taskType !== undefined && endpoint.task_type !== taskType) {
+      throw notFound("resource_not_found_exception", `inference endpoint [${inferenceId}] not found`);
+    }
+    return clone(endpoint);
+  }
+
+  getInferenceEndpointForExecution(inferenceId: string, taskType?: string): InferenceEndpointRecord {
+    const endpoint = this.getInferenceEndpoint(inferenceId, taskType);
+    return {
+      ...endpoint,
+      service_settings: decryptInferenceSettings(endpoint.encrypted_service_settings, this.#inferenceEncryptionKey),
+      ...(endpoint.encrypted_task_settings === undefined ? {} : {
+        task_settings: decryptInferenceSettings(endpoint.encrypted_task_settings, this.#inferenceEncryptionKey),
+      }),
+    };
+  }
+
+  async saveInferenceEndpoint(
+    endpoint: Pick<InferenceEndpointRecord, "inference_id" | "task_type" | "service" | "service_settings" | "task_settings" | "chunking_settings">,
+  ): Promise<{ endpoint: InferenceEndpointRecord; created: boolean }> {
+    return this.#mutex.runExclusive(async () => {
+      if (!endpoint.inference_id || !endpoint.task_type || !endpoint.service) {
+        throw badRequest("inference endpoint requires [inference_id], [task_type], and [service]");
+      }
+      const current = this.#inferenceEndpoints.get(endpoint.inference_id);
+      if (current && current.task_type !== endpoint.task_type) {
+        throw conflict("resource_already_exists_exception", `inference endpoint [${endpoint.inference_id}] already exists for task type [${current.task_type}]`);
+      }
+      const record: InferenceEndpointRecord = {
+        inference_id: endpoint.inference_id,
+        task_type: endpoint.task_type,
+        service: endpoint.service,
+        service_settings: redactInferenceSettings(endpoint.service_settings),
+        encrypted_service_settings: encryptInferenceSettings(endpoint.service_settings, this.#inferenceEncryptionKey),
+        ...(endpoint.task_settings === undefined ? {} : {
+          task_settings: redactInferenceSettings(endpoint.task_settings),
+          encrypted_task_settings: encryptInferenceSettings(endpoint.task_settings, this.#inferenceEncryptionKey),
+        }),
+        ...(endpoint.chunking_settings === undefined ? {} : { chunking_settings: clone(endpoint.chunking_settings) }),
+        created_at: current?.created_at ?? Date.now(),
+      };
+      const event: StoreEvent = { type: "put-inference-endpoint", endpoint: record };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { endpoint: clone(record), created: current === undefined };
+    });
+  }
+
+  async deleteInferenceEndpoint(inferenceId: string, taskType?: string): Promise<boolean> {
+    return this.#mutex.runExclusive(async () => {
+      const endpoint = this.#inferenceEndpoints.get(inferenceId);
+      if (!endpoint || taskType !== undefined && endpoint.task_type !== taskType) return false;
+      const event: StoreEvent = { type: "delete-inference-endpoint", inferenceId };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return true;
+    });
+  }
+
+  getConnector(id: string, includeDeleted = false): ConnectorRecord {
+    const connector = this.#connectors.get(id);
+    if (!connector || (!includeDeleted && connector.deleted === true)) {
+      throw notFound("resource_not_found_exception", `connector [${id}] not found`);
+    }
+    return clone(connector);
+  }
+
+  async saveConnector(connector: ConnectorRecord): Promise<{ connector: ConnectorRecord; created: boolean }> {
+    return this.#mutex.runExclusive(async () => {
+      if (!connector.id) throw badRequest("connector ID must be a non-empty identifier");
+      if (typeof connector.index_name === "string" && connector.index_name.length > 0) {
+        const duplicate = [...this.#connectors.values()].find((existing) => existing.id !== connector.id
+          && existing.deleted !== true && existing.index_name === connector.index_name);
+        if (duplicate) throw conflict("resource_already_exists_exception", `index name [${connector.index_name}] is used by another connector`);
+      }
+      const created = !this.#connectors.has(connector.id);
+      const event: StoreEvent = { type: "put-connector", connector: clone(connector) };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { connector: clone(connector), created };
+    });
+  }
+
+  async updateConnectorRecord(id: string, update: (connector: ConnectorRecord) => ConnectorRecord): Promise<ConnectorRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#connectors.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `connector [${id}] not found`);
+      const connector = update(clone(current));
+      if (connector.id !== id) throw badRequest("connector ID cannot be changed");
+      const event: StoreEvent = { type: "put-connector", connector: clone(connector) };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(connector);
+    });
+  }
+
+  async removeConnector(id: string, hardDelete: boolean, deleteSyncJobs: boolean): Promise<ConnectorRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const connector = this.#connectors.get(id);
+      if (!connector) throw notFound("resource_not_found_exception", `connector [${id}] not found`);
+      const event: StoreEvent = { type: "delete-connector", id, hardDelete, deleteSyncJobs };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(connector);
+    });
+  }
+
+  getConnectorSyncJobs(): ConnectorSyncJobRecord[] {
+    return [...this.#connectorSyncJobs.values()]
+      .sort((left, right) => String(left.created_at ?? "").localeCompare(String(right.created_at ?? "")))
+      .map(clone);
+  }
+
+  getConnectorSyncJob(id: string): ConnectorSyncJobRecord {
+    const job = this.#connectorSyncJobs.get(id);
+    if (!job) throw notFound("resource_not_found_exception", `connector sync job [${id}] not found`);
+    return clone(job);
+  }
+
+  async saveConnectorSyncJob(job: ConnectorSyncJobRecord): Promise<ConnectorSyncJobRecord> {
+    return this.#mutex.runExclusive(async () => {
+      if (!job.id) throw badRequest("connector sync job ID must be a non-empty identifier");
+      const event: StoreEvent = { type: "put-connector-sync-job", job: clone(job) };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(job);
+    });
+  }
+
+  async updateConnectorSyncJobRecord(
+    id: string,
+    update: (job: ConnectorSyncJobRecord) => ConnectorSyncJobRecord,
+  ): Promise<ConnectorSyncJobRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#connectorSyncJobs.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `connector sync job [${id}] not found`);
+      const job = update(clone(current));
+      if (job.id !== id) throw badRequest("connector sync job ID cannot be changed");
+      const event: StoreEvent = { type: "put-connector-sync-job", job: clone(job) };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(job);
+    });
+  }
+
+  async removeConnectorSyncJob(id: string): Promise<boolean> {
+    return this.#mutex.runExclusive(async () => {
+      const found = this.#connectorSyncJobs.has(id);
+      if (!found) return false;
+      const event: StoreEvent = { type: "delete-connector-sync-job", id };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return true;
+    });
+  }
+
+  getWatchers(patterns = "_all"): WatcherRecord[] {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    return [...this.#watches.values()]
+      .filter((watch) => requested.some((pattern) => pattern === "_all" || pattern === "*" || wildcardMatch(pattern, watch.id)))
+      .sort((left, right) => left.id.localeCompare(right.id))
+      .map(clone);
+  }
+
+  getWatcher(id: string): WatcherRecord {
+    const watch = this.#watches.get(id);
+    if (!watch) throw notFound("resource_not_found_exception", `watch [${id}] not found`);
+    return clone(watch);
+  }
+
+  async putWatcher(
+    id: string,
+    definition: unknown,
+    options: { active?: boolean; ifSeqNo?: number; ifPrimaryTerm?: number; version?: number } = {},
+  ): Promise<{ watch: WatcherRecord; created: boolean }> {
+    return this.#mutex.runExclusive(async () => {
+      if (!id || id.includes(",") || id.includes("/")) throw badRequest("watch ID must be a non-empty identifier");
+      const current = this.#watches.get(id);
+      if (options.ifSeqNo !== undefined || options.ifPrimaryTerm !== undefined) {
+        if (!current || current.seq_no !== options.ifSeqNo || current.primary_term !== options.ifPrimaryTerm) {
+          throw conflict("version_conflict_engine_exception", `watch [${id}] version changed`);
+        }
+      }
+      if (options.version !== undefined && (!current || current.version !== options.version)) {
+        throw conflict("version_conflict_engine_exception", `watch [${id}] version changed`);
+      }
+      const active = options.active ?? true;
+      const normalized = normalizeWatcherDefinition(definition);
+      const initial = createWatcherRecord(id, normalized, active);
+      const watch: WatcherRecord = current ? {
+        ...initial,
+        version: current.version + 1,
+        seq_no: current.seq_no + 1,
+        primary_term: current.primary_term,
+        status: { ...initial.status, version: current.status.version + 1 },
+      } : initial;
+      const event: StoreEvent = { type: "put-watcher", watch };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { watch: clone(watch), created: current === undefined };
+    });
+  }
+
+  async deleteWatcher(id: string): Promise<{ found: boolean; id: string; version: number }> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#watches.get(id);
+      if (!current) return { found: false, id, version: 0 };
+      const event: StoreEvent = { type: "delete-watcher", id };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { found: true, id, version: current.version + 1 };
+    });
+  }
+
+  async setWatcherActivation(id: string, active: boolean): Promise<WatcherRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#watches.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `watch [${id}] not found`);
+      const now = Date.now();
+      const watch: WatcherRecord = {
+        ...clone(current),
+        seq_no: current.seq_no + 1,
+        version: current.version + 1,
+        status: {
+          ...clone(current.status),
+          version: current.status.version + 1,
+          state: { active, timestamp: new Date(now).toISOString() },
+        },
+      };
+      if (active) watch.next_run_at = nextWatcherExecution(watch.watch, now);
+      else delete watch.next_run_at;
+      const event: StoreEvent = { type: "put-watcher", watch };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(watch);
+    });
+  }
+
+  async acknowledgeWatcher(id: string, actionId?: string): Promise<WatcherRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#watches.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `watch [${id}] not found`);
+      const actions = clone(current.status.actions);
+      const selected = actionId === undefined ? Object.keys(actions) : [actionId];
+      if (selected.some((name) => !Object.hasOwn(actions, name))) {
+        throw notFound("resource_not_found_exception", `action [${actionId}] not found in watch [${id}]`);
+      }
+      const timestamp = new Date().toISOString();
+      for (const name of selected) actions[name]!.ack = { state: "acked", timestamp };
+      const watch: WatcherRecord = {
+        ...clone(current),
+        seq_no: current.seq_no + 1,
+        version: current.version + 1,
+        status: { ...clone(current.status), version: current.status.version + 1, actions },
+      };
+      const event: StoreEvent = { type: "put-watcher", watch };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(watch);
+    });
+  }
+
+  async recordWatcherExecution(
+    id: string,
+    result: { conditionMet: boolean; actions: Record<string, { successful: boolean; reason?: string; throttled?: boolean }>; nextRunAt?: number; now?: number; failed?: boolean },
+  ): Promise<WatcherRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#watches.get(id);
+      if (!current) throw notFound("resource_not_found_exception", `watch [${id}] not found`);
+      const now = result.now ?? Date.now();
+      const timestamp = new Date(now).toISOString();
+      const statuses = clone(current.status.actions);
+      if (!result.conditionMet && !result.failed) {
+        for (const status of Object.values(statuses)) {
+          status.ack = { state: "awaits_successful_execution" };
+        }
+      }
+      for (const [name, outcome] of Object.entries(result.actions)) {
+        const status = statuses[name] ?? { ack: { state: "awaits_successful_execution" as const } };
+        if (outcome.throttled) {
+          status.last_throttle = { reason: outcome.reason ?? "action is throttled", timestamp };
+          statuses[name] = status;
+          continue;
+        }
+        status.last_execution = { successful: outcome.successful, timestamp, ...(outcome.reason ? { reason: outcome.reason } : {}) };
+        if (outcome.successful) {
+          status.last_successful_execution = { successful: true, timestamp };
+          if (status.ack.state !== "acked") status.ack = { state: "ackable", timestamp };
+        }
+        statuses[name] = status;
+      }
+      const watch: WatcherRecord = {
+        ...clone(current),
+        seq_no: current.seq_no + 1,
+        version: current.version + 1,
+        last_execution_at: now,
+        status: {
+          ...clone(current.status),
+          version: current.status.version + 1,
+          actions: statuses,
+          last_checked: timestamp,
+          ...(result.conditionMet ? { last_met_condition: timestamp } : {}),
+          execution_state: result.failed || Object.values(result.actions).some((action) => !action.successful && !action.throttled)
+            ? "failed"
+            : !result.conditionMet ? "execution_not_needed"
+              : Object.values(result.actions).some((action) => action.throttled) ? "throttled" : "executed",
+        },
+      };
+      if (result.nextRunAt !== undefined && watch.status.state.active) watch.next_run_at = result.nextRunAt;
+      const event: StoreEvent = { type: "put-watcher", watch };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(watch);
+    });
+  }
+
+  getDueWatchers(now = Date.now()): WatcherRecord[] {
+    if (this.#watcherServiceState !== "started") return [];
+    return [...this.#watches.values()]
+      .filter((watch) => watch.status.state.active && watch.next_run_at !== undefined && watch.next_run_at <= now)
+      .sort((left, right) => (left.next_run_at ?? 0) - (right.next_run_at ?? 0) || left.id.localeCompare(right.id))
+      .map(clone);
+  }
+
+  getWatcherServiceState(): WatcherServiceState {
+    return this.#watcherServiceState;
+  }
+
+  async setWatcherServiceState(state: WatcherServiceState): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      if (state === this.#watcherServiceState) return;
+      const event: StoreEvent = { type: "set-watcher-service-state", state };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  getWatcherSettings(): WatcherSettings {
+    return clone(this.#watcherSettings);
+  }
+
+  async setWatcherSettings(settings: WatcherSettings): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const event: StoreEvent = { type: "set-watcher-settings", settings: clone(settings) };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  getIlmOperationMode(): IlmOperationMode {
+    return this.#ilmOperationMode;
+  }
+
+  async setIlmOperationMode(operationMode: IlmOperationMode): Promise<IlmOperationMode> {
+    return this.#mutex.runExclusive(async () => {
+      if (this.#ilmOperationMode !== operationMode) {
+        const event: StoreEvent = { type: "set-ilm-operation-mode", operationMode };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+      }
+      return this.#ilmOperationMode;
+    });
+  }
+
+  async putIlmPolicy(name: string, definition: unknown): Promise<IlmPolicyDefinition> {
+    return this.#mutex.runExclusive(async () => {
+      const policy = normalizeIlmPolicy(name, definition, this.#ilmPolicies.get(name));
+      const event: StoreEvent = { type: "put-ilm-policy", policy };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(policy);
+    });
+  }
+
+  listIlmPolicies(patterns = "_all"): IlmPolicyDefinition[] {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    return [...this.#ilmPolicies.values()]
+      .filter((policy) => requested.some((pattern) => pattern === "_all" || pattern === "*" || wildcardMatch(pattern, policy.name)))
+      .sort((left, right) => left.name.localeCompare(right.name))
+      .map(clone);
+  }
+
+  getIlmPolicy(name: string): IlmPolicyDefinition {
+    const policy = this.#ilmPolicies.get(name);
+    if (!policy) throw notFound("resource_not_found_exception", `lifecycle policy [${name}] not found`);
+    return clone(policy);
+  }
+
+  getIlmPoliciesWithUsage(patterns = "_all"): Record<string, Record<string, unknown>> {
+    return Object.fromEntries(this.listIlmPolicies(patterns).map((policy) => {
+      const indices = this.listIndices().filter((metadata) => getSetting(metadata.settings, "index.lifecycle.name") === policy.name);
+      const backingIndexNames = new Set(indices.map((metadata) => metadata.name));
+      const dataStreams = this.getDataStreams().filter((stream) => stream.indices.some((name) => backingIndexNames.has(name)));
+      const composableTemplates = [...this.#indexTemplates].flatMap(([name, template]) =>
+        getSetting(template.template?.settings ?? {}, "index.lifecycle.name") === policy.name ? [name] : []);
+      return [policy.name, {
+        version: policy.version,
+        modified_date: policy.modified_date,
+        policy: clone(policy.policy),
+        in_use_by: {
+          indices: indices.filter((metadata) => ![...this.#dataStreams.values()].some((stream) => stream.indices.includes(metadata.name)))
+            .map((metadata) => metadata.name).sort(),
+          data_streams: dataStreams.map((stream) => stream.name).sort(),
+          composable_templates: composableTemplates.sort(),
+        },
+      }];
+    }));
+  }
+
+  async deleteIlmPolicies(patterns: string): Promise<string[]> {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    return this.#mutex.runExclusive(async () => {
+      const names = [...this.#ilmPolicies.keys()].filter((name) => requested.some((pattern) =>
+        pattern === "_all" || pattern === "*" || wildcardMatch(pattern, name)));
+      if (names.length === 0 && requested.length > 0 && requested.every((pattern) => !pattern.includes("*") && !pattern.includes("?"))) {
+        throw notFound("resource_not_found_exception", `lifecycle policy [${requested.join(",")}] not found`);
+      }
+      for (const name of names) {
+        const event: StoreEvent = { type: "delete-ilm-policy", name };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+      }
+      return names;
+    });
+  }
+
+  async migrateIlmToDataTiers(options: {
+    nodeAttribute?: string;
+    legacyTemplateToDelete?: string;
+    dryRun?: boolean;
+  } = {}): Promise<Record<string, unknown>> {
+    const nodeAttribute = options.nodeAttribute ?? "data";
+    const dryRun = options.dryRun ?? false;
+    if (!/^[A-Za-z0-9_-]+$/.test(nodeAttribute)) throw badRequest("[node_attribute] must be a valid node attribute name");
+    if (!dryRun && this.#ilmOperationMode !== "STOPPED") {
+      throw badRequest("ILM must be stopped before migrating to data tiers");
+    }
+    return this.#mutex.runExclusive(async () => {
+      const migratedIndices: string[] = [];
+      const migratedPolicies: string[] = [];
+      const migratedLegacyTemplates: string[] = [];
+      const migratedComposableTemplates: string[] = [];
+      const migratedComponentTemplates: string[] = [];
+      const indexUpdates: IndexMetadata[] = [];
+      for (const state of this.#indices.values()) {
+        const migration = migrateAllocationSettings(state.metadata.settings, nodeAttribute);
+        if (!migration.migrated) continue;
+        migratedIndices.push(state.metadata.name);
+        indexUpdates.push({ ...state.metadata, settings: migration.settings });
+      }
+      const policyUpdates: IlmPolicyDefinition[] = [];
+      for (const policy of this.#ilmPolicies.values()) {
+        const migration = migrateIlmPolicyAllocation(policy, nodeAttribute);
+        if (!migration) continue;
+        migratedPolicies.push(policy.name);
+        policyUpdates.push(migration);
+      }
+      const legacyUpdates: Array<[string, LegacyIndexTemplateDefinition]> = [];
+      for (const [name, template] of this.#legacyIndexTemplates) {
+        if (!template.settings) continue;
+        const migration = migrateAllocationSettings(template.settings, nodeAttribute);
+        if (!migration.migrated) continue;
+        migratedLegacyTemplates.push(name);
+        legacyUpdates.push([name, { ...template, settings: migration.settings }]);
+      }
+      const composableUpdates: Array<[string, IndexTemplateDefinition]> = [];
+      for (const [name, template] of this.#indexTemplates) {
+        if (!template.template?.settings) continue;
+        const migration = migrateAllocationSettings(template.template.settings, nodeAttribute);
+        if (!migration.migrated) continue;
+        migratedComposableTemplates.push(name);
+        composableUpdates.push([name, {
+          ...template,
+          template: { ...template.template, settings: migration.settings },
+        }]);
+      }
+      const componentUpdates: Array<[string, ComponentTemplateDefinition]> = [];
+      for (const [name, template] of this.#componentTemplates) {
+        if (!template.template.settings) continue;
+        const migration = migrateAllocationSettings(template.template.settings, nodeAttribute);
+        if (!migration.migrated) continue;
+        migratedComponentTemplates.push(name);
+        componentUpdates.push([name, { ...template, template: { ...template.template, settings: migration.settings } }]);
+      }
+      let removedLegacyTemplate: string | undefined;
+      if (!dryRun) {
+        for (const metadata of indexUpdates) {
+          const event: StoreEvent = { type: "update-index-metadata", metadata };
+          await this.#eventLog.append(event);
+          this.#applyEvent(event);
+        }
+        for (const policy of policyUpdates) {
+          const event: StoreEvent = { type: "put-ilm-policy", policy };
+          await this.#eventLog.append(event);
+          this.#applyEvent(event);
+        }
+        for (const [name, template] of legacyUpdates) {
+          const event: StoreEvent = { type: "put-legacy-index-template", name, template };
+          await this.#eventLog.append(event);
+          this.#applyEvent(event);
+        }
+        for (const [name, template] of composableUpdates) {
+          const event: StoreEvent = { type: "put-index-template", name, template };
+          await this.#eventLog.append(event);
+          this.#applyEvent(event);
+        }
+        for (const [name, template] of componentUpdates) {
+          const event: StoreEvent = { type: "put-component-template", name, template };
+          await this.#eventLog.append(event);
+          this.#applyEvent(event);
+        }
+        if (options.legacyTemplateToDelete && this.#legacyIndexTemplates.has(options.legacyTemplateToDelete)) {
+          const name = options.legacyTemplateToDelete;
+          const event: StoreEvent = { type: "delete-legacy-index-template", name };
+          await this.#eventLog.append(event);
+          this.#applyEvent(event);
+          removedLegacyTemplate = name;
+        }
+      }
+      return {
+        dry_run: dryRun,
+        ...(removedLegacyTemplate ? { removed_legacy_template: removedLegacyTemplate } : {}),
+        migrated_ilm_policies: migratedPolicies.sort(),
+        migrated_indices: migratedIndices.sort(),
+        migrated_legacy_templates: migratedLegacyTemplates.sort(),
+        migrated_composable_templates: migratedComposableTemplates.sort(),
+        migrated_component_templates: migratedComponentTemplates.sort(),
+      };
+    });
+  }
+
+  async removeIlmPolicyFromIndices(patterns: string): Promise<{ failed_indexes: string[]; has_failures: boolean }> {
+    const indices = this.#resolveIlmIndices(patterns);
+    const failedIndexes: string[] = [];
+    for (const metadata of indices) {
+      try {
+        await this.#mutex.runExclusive(async () => {
+          const state = this.#indices.get(metadata.name);
+          if (!state) return;
+          this.#assertIndexMetadataMutable(state.metadata);
+          const settings = clone(state.metadata.settings);
+          delete settings["index.lifecycle.name"];
+          const nestedIndex = objectRecord(settings.index);
+          if (nestedIndex) {
+            const lifecycle = objectRecord(nestedIndex.lifecycle);
+            if (lifecycle) delete lifecycle.name;
+            if (lifecycle && Object.keys(lifecycle).length === 0) delete nestedIndex.lifecycle;
+          }
+          const updated: IndexMetadata = { ...state.metadata, settings };
+          delete updated.ilm;
+          const event: StoreEvent = { type: "update-index-metadata", metadata: updated };
+          await this.#eventLog.append(event);
+          this.#applyEvent(event);
+        });
+      } catch {
+        failedIndexes.push(metadata.name);
+      }
+    }
+    return { failed_indexes: failedIndexes, has_failures: failedIndexes.length > 0 };
+  }
+
+  async retryIlmIndices(patterns: string): Promise<void> {
+    for (const metadata of this.#resolveIlmIndices(patterns)) {
+      const lifecycle = metadata.ilm;
+      if (!lifecycle || lifecycle.step !== "ERROR") continue;
+      await this.#storeIlmState(metadata.name, {
+        ...lifecycle,
+        step: lifecycle.failed_step ?? lifecycle.action,
+        step_time_millis: Date.now(),
+        failed_step: undefined,
+        step_info: undefined,
+      });
+    }
+  }
+
+  async moveIlmIndex(
+    indexName: string,
+    currentStep: Record<string, unknown>,
+    nextStep: Record<string, unknown>,
+  ): Promise<void> {
+    const metadata = this.getIndex(indexName);
+    const state = metadata.ilm;
+    if (!state) throw badRequest(`index [${indexName}] is not managed by ILM`);
+    const expected = currentStep.phase === state.phase
+      && (currentStep.action === undefined || currentStep.action === state.action)
+      && (currentStep.name === undefined || currentStep.name === state.step);
+    if (!expected) throw conflict("illegal_state_exception", `index [${indexName}] is not at the specified current lifecycle step`);
+    const phaseName = nextStep.phase;
+    if (typeof phaseName !== "string") throw badRequest("[next_step.phase] must be specified");
+    const policy = this.#ilmPolicies.get(state.policy);
+    const phases = objectRecord(policy?.policy.phases);
+    const phaseIndex = phases ? Object.keys(phases).indexOf(phaseName) : -1;
+    if (!phases || phaseIndex < 0) throw badRequest(`lifecycle policy [${state.policy}] has no phase [${phaseName}]`);
+    const phase = objectRecord(phases[phaseName]);
+    const actions = objectRecord(phase?.actions) ?? {};
+    const actionNames = Object.keys(actions);
+    const actionName = typeof nextStep.action === "string" ? nextStep.action : actionNames[0];
+    if (actionName && !Object.hasOwn(actions, actionName)) {
+      throw badRequest(`lifecycle phase [${phaseName}] has no action [${actionName}]`);
+    }
+    const actionIndex = actionName ? actionNames.indexOf(actionName) : 0;
+    const stepName = typeof nextStep.name === "string" ? nextStep.name : actionName ?? "complete";
+    await this.#storeIlmState(indexName, {
+      ...state,
+      phase: phaseName,
+      phase_index: phaseIndex,
+      phase_time_millis: Date.now(),
+      action: actionName ?? "complete",
+      action_index: actionIndex,
+      action_time_millis: Date.now(),
+      step: stepName,
+      step_time_millis: Date.now(),
+      failed_step: undefined,
+      step_info: undefined,
+    });
+  }
+
+  async runIlmIteration(): Promise<void> {
+    if (this.#ilmOperationMode !== "RUNNING") return;
+    for (const metadata of this.listIndices()) {
+      const policyName = getSetting(metadata.settings, "index.lifecycle.name");
+      if (typeof policyName !== "string" || !policyName) continue;
+      let state = metadata.ilm;
+      const policy = this.#ilmPolicies.get(policyName);
+      if (!state || state.policy !== policyName) {
+        const now = Date.now();
+        state = {
+          policy: policyName,
+          policy_version: policy?.version ?? 0,
+          lifecycle_date_millis: Date.parse(metadata.createdAt) || now,
+          phase: "new",
+          phase_time_millis: now,
+          action: "complete",
+          action_time_millis: now,
+          step: "complete",
+          step_time_millis: now,
+          phase_index: -1,
+          action_index: 0,
+        };
+        await this.#storeIlmState(metadata.name, state);
+        continue;
+      }
+      if (state.step === "ERROR") continue;
+      if (!policy) {
+        await this.#failIlmStep(metadata.name, state, "check-policy-exists", `lifecycle policy [${policyName}] does not exist`);
+        continue;
+      }
+      const phases = Object.entries(policy.policy.phases)
+        .sort(([left], [right]) => ["hot", "warm", "cold", "frozen", "delete"].indexOf(left)
+          - ["hot", "warm", "cold", "frozen", "delete"].indexOf(right));
+      if (phases.length === 0) continue;
+      const currentPhaseIndex = state.phase === "new" ? -1 : phases.findIndex(([name]) => name === state!.phase);
+      if (currentPhaseIndex < -1) continue;
+      const lifecycleAge = Math.max(0, Date.now() - state.lifecycle_date_millis);
+      if (currentPhaseIndex === -1) {
+        const target = phases.findIndex(([, phase]) => lifecycleAge >= phaseMinAgeMilliseconds(phase));
+        if (target < 0) continue;
+        await this.#enterIlmPhase(metadata.name, state, phases[target]![0], target, phases[target]![1], policy.version);
+        continue;
+      }
+      const currentPhase = phases[currentPhaseIndex];
+      if (!currentPhase) continue;
+      const actions = objectRecord(currentPhase[1].actions) ?? {};
+      const actionNames = Object.keys(actions);
+      if (state.policy_version !== policy.version) {
+        const currentAction = state.action === "complete" ? undefined : state.action;
+        const currentActionIndex = currentAction === undefined ? actionNames.length : actionNames.indexOf(currentAction);
+        const nextActionIndex = currentActionIndex < 0 ? 0 : currentActionIndex;
+        const nextAction = actionNames[nextActionIndex] ?? "complete";
+        state = {
+          ...state,
+          policy_version: policy.version,
+          action_index: nextActionIndex,
+          action: nextAction,
+          step: nextAction,
+        };
+        await this.#storeIlmState(metadata.name, state);
+        continue;
+      }
+      if (state.action_index < actionNames.length) {
+        const actionName = actionNames[state.action_index]!;
+        const action = objectRecord(actions[actionName]) ?? {};
+        try {
+          const completed = await this.#executeIlmAction(metadata.name, actionName, action);
+          if (!completed) continue;
+          if (actionName === "rollover") {
+            const updated = this.getIndex(metadata.name);
+            const rolledState = updated.ilm ?? state;
+            state = { ...rolledState, lifecycle_date_millis: Date.now() };
+          }
+          const nextIndex = state.action_index + 1;
+          const nextAction = actionNames[nextIndex] ?? "complete";
+          await this.#storeIlmState(metadata.name, {
+            ...state,
+            policy_version: policy.version,
+            action_index: nextIndex,
+            action: nextAction,
+            action_time_millis: Date.now(),
+            step: nextAction,
+            step_time_millis: Date.now(),
+          });
+        } catch (error) {
+          await this.#failIlmStep(metadata.name, state, actionName, error instanceof Error ? error.message : String(error));
+        }
+        continue;
+      }
+      const nextIndex = currentPhaseIndex + 1;
+      const nextPhase = phases[nextIndex];
+      if (!nextPhase || lifecycleAge < phaseMinAgeMilliseconds(nextPhase[1])) continue;
+      await this.#enterIlmPhase(metadata.name, state, nextPhase[0], nextIndex, nextPhase[1], policy.version);
+    }
+  }
+
+  explainIlm(
+    patterns: string,
+    options: { onlyErrors?: boolean; onlyManaged?: boolean } = {},
+  ): Record<string, unknown> {
+    const indices: Record<string, Record<string, unknown>> = {};
+    const now = Date.now();
+    for (const metadata of this.#resolveIlmIndices(patterns)) {
+      const state = metadata.ilm;
+      const assignedPolicy = getSetting(metadata.settings, "index.lifecycle.name");
+      const managed = typeof assignedPolicy === "string" && assignedPolicy.length > 0;
+      if (options.onlyManaged && !managed) continue;
+      if (options.onlyErrors && state?.step !== "ERROR") continue;
+      if (!managed) {
+        indices[metadata.name] = {
+          index: metadata.name,
+          managed: false,
+          unmanaged_reason: "index is not associated with a lifecycle policy",
+        };
+        continue;
+      }
+      const creationDate = Date.parse(metadata.createdAt) || now;
+      const lifecycleDate = state?.lifecycle_date_millis ?? creationDate;
+      const phaseTime = state?.phase_time_millis ?? now;
+      const actionTime = state?.action_time_millis ?? now;
+      const stepTime = state?.step_time_millis ?? now;
+      const age = Math.max(0, now - lifecycleDate);
+      indices[metadata.name] = {
+        index: metadata.name,
+        index_creation_date_millis: creationDate,
+        index_creation_date: new Date(creationDate).toISOString(),
+        time_since_index_creation: formatIlmDuration(now - creationDate),
+        managed: true,
+        policy: assignedPolicy,
+        lifecycle_date_millis: lifecycleDate,
+        lifecycle_date: new Date(lifecycleDate).toISOString(),
+        age: formatIlmDuration(age),
+        phase: state?.phase ?? "new",
+        phase_time_millis: phaseTime,
+        phase_time: new Date(phaseTime).toISOString(),
+        action: state?.action ?? "complete",
+        action_time_millis: actionTime,
+        action_time: new Date(actionTime).toISOString(),
+        step: state?.step ?? "complete",
+        step_time_millis: stepTime,
+        step_time: new Date(stepTime).toISOString(),
+        ...(state?.failed_step ? { failed_step: state.failed_step } : {}),
+        ...(state?.step_info ? { step_info: clone(state.step_info) } : {}),
+      };
+    }
+    return { indices };
+  }
+
+  #resolveIlmIndices(patterns: string): IndexMetadata[] {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    const indices = new Map<string, IndexMetadata>();
+    try {
+      for (const metadata of this.listIndices(patterns)) indices.set(metadata.name, metadata);
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.statusCode !== 404) throw error;
+    }
+    for (const stream of this.getDataStreams(patterns, { allowNoMatch: true })) {
+      for (const name of stream.indices) {
+        const metadata = this.#indices.get(name)?.metadata;
+        if (metadata) indices.set(name, clone(metadata));
+      }
+    }
+    if (indices.size === 0 && requested.length > 0 && requested.every((pattern) => !pattern.includes("*") && !pattern.includes("?"))) {
+      throw notFound("index_not_found_exception", `no indices match [${patterns}]`);
+    }
+    return [...indices.values()].sort((left, right) => left.name.localeCompare(right.name));
+  }
+
+  async #storeIlmState(indexName: string, ilm: IlmIndexLifecycleState | undefined): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const state = this.#indices.get(indexName);
+      if (!state) return;
+      const metadata: IndexMetadata = { ...state.metadata };
+      if (ilm) metadata.ilm = clone(ilm);
+      else delete metadata.ilm;
+      if (JSON.stringify(metadata.ilm) === JSON.stringify(state.metadata.ilm)) return;
+      const event: StoreEvent = { type: "update-index-metadata", metadata };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async #enterIlmPhase(
+    indexName: string,
+    state: IlmIndexLifecycleState,
+    phaseName: string,
+    phaseIndex: number,
+    phase: Record<string, unknown>,
+    policyVersion: number,
+  ): Promise<void> {
+    const actionNames = Object.keys(objectRecord(phase.actions) ?? {});
+    const action = actionNames[0] ?? "complete";
+    const now = Date.now();
+    await this.#storeIlmState(indexName, {
+      ...state,
+      policy_version: policyVersion,
+      phase: phaseName,
+      phase_index: phaseIndex,
+      phase_time_millis: now,
+      action,
+      action_index: 0,
+      action_time_millis: now,
+      step: action,
+      step_time_millis: now,
+      failed_step: undefined,
+      step_info: undefined,
+    });
+  }
+
+  async #failIlmStep(indexName: string, state: IlmIndexLifecycleState, failedStep: string, reason: string): Promise<void> {
+    await this.#storeIlmState(indexName, {
+      ...state,
+      step: "ERROR",
+      step_time_millis: Date.now(),
+      failed_step: failedStep,
+      step_info: { reason },
+    });
+  }
+
+  async #executeIlmAction(indexName: string, actionName: string, action: Record<string, unknown>): Promise<boolean> {
+    const metadata = this.getIndex(indexName);
+    if (actionName === "rollover") {
+      const stream = this.getDataStreams().find((candidate) => candidate.indices.at(-1) === indexName);
+      let result: { rolledOver: boolean };
+      if (stream) result = await this.rolloverDataStream(stream.name, undefined, false, action);
+      else {
+        const alias = Object.entries(metadata.aliases).find(([, value]) => asAliasOptions(value)?.is_write_index === true)?.[0]
+          ?? (Object.keys(metadata.aliases).length === 1 ? Object.keys(metadata.aliases)[0] : undefined);
+        if (!alias) throw badRequest(`index [${indexName}] has no write data stream or rollover alias`);
+        result = await this.rolloverAlias(alias, undefined, false, action);
+      }
+      return result.rolledOver;
+    }
+    if (actionName === "delete") {
+      const stream = this.getDataStreams().find((candidate) => candidate.indices.includes(indexName));
+      if (stream) await this.modifyDataStreams([{ action: "delete_backing_index", dataStream: stream.name, index: indexName }]);
+      else await this.deleteIndex(indexName);
+      return true;
+    }
+    if (actionName === "readonly") {
+      await this.putSettings(indexName, { "index.blocks.write": true });
+      return true;
+    }
+    if (actionName === "set_priority") {
+      const priority = action.priority;
+      if (typeof priority !== "number" || !Number.isFinite(priority)) throw badRequest("[set_priority.priority] must be a number");
+      await this.putSettings(indexName, { "index.priority": priority });
+      return true;
+    }
+    if (actionName === "forcemerge") return true;
+    if (actionName === "allocate" || actionName === "migrate") {
+      const require = objectRecord(action.require) ?? {};
+      const tier = require.data ?? action.data_tier;
+      if (typeof tier === "string" && tier) {
+        await this.putSettings(indexName, { "index.routing.allocation.include._tier_preference": tier });
+      }
+      return true;
+    }
+    throw badRequest(`lifecycle action [${actionName}] is not supported by this server`);
+  }
+
+  async putEnrichPolicy(
+    name: string,
+    type: EnrichPolicyType,
+    config: EnrichPolicyDefinition["config"],
+  ): Promise<{ acknowledged: true }> {
+    assertIndexName(name);
+    if (!["match", "range", "geo_match"].includes(type)) throw badRequest(`unsupported enrich policy type [${type}]`);
+    if (!Array.isArray(config.indices) || config.indices.length === 0 || config.indices.some((index) => typeof index !== "string" || !index.trim())) {
+      throw badRequest("enrich policy requires one or more source indices");
+    }
+    if (typeof config.match_field !== "string" || !config.match_field.trim()) throw badRequest("enrich policy requires a [match_field]");
+    if (!Array.isArray(config.enrich_fields) || config.enrich_fields.length === 0
+      || config.enrich_fields.some((field) => typeof field !== "string" || !field.trim())) {
+      throw badRequest("enrich policy requires one or more [enrich_fields]");
+    }
+    const policy: EnrichPolicyDefinition = {
+      name,
+      type,
+      config: {
+        indices: [...new Set(config.indices.map((index) => index.trim()))],
+        match_field: config.match_field.trim(),
+        enrich_fields: [...new Set(config.enrich_fields.map((field) => field.trim()))],
+        ...(config.query === undefined ? {} : { query: clone(config.query) }),
+      },
+    };
+    await this.#mutex.runExclusive(async () => {
+      const event: StoreEvent = { type: "put-enrich-policy", policy };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+    return { acknowledged: true };
+  }
+
+  getEnrichPolicy(name: string): EnrichPolicyDefinition {
+    const policy = this.#enrichPolicies.get(name);
+    if (!policy) throw notFound("resource_not_found_exception", `enrich policy [${name}] not found`);
+    return clone(policy);
+  }
+
+  listEnrichPolicies(patterns = "_all"): EnrichPolicyDefinition[] {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    return [...this.#enrichPolicies.values()]
+      .filter((policy) => requested.some((pattern) => pattern === "_all" || wildcardMatch(pattern, policy.name)))
+      .sort((left, right) => left.name.localeCompare(right.name))
+      .map((policy) => clone(policy));
+  }
+
+  async deleteEnrichPolicy(name: string): Promise<{ acknowledged: true }> {
+    return this.#mutex.runExclusive(async () => {
+      if (!this.#enrichPolicies.has(name)) throw notFound("resource_not_found_exception", `enrich policy [${name}] not found`);
+      const event: StoreEvent = { type: "delete-enrich-policy", name };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { acknowledged: true };
+    });
+  }
+
+  async executeEnrichPolicy(name: string): Promise<{ status: { phase: "COMPLETE" } }> {
+    return this.#mutex.runExclusive(async () => {
+      const policy = this.#enrichPolicies.get(name);
+      if (!policy) throw notFound("resource_not_found_exception", `enrich policy [${name}] not found`);
+      const metadata = this.listIndices(policy.config.indices.join(","))
+        .filter((index) => !index.name.startsWith(".enrich-"));
+      const resolveGeoShape = this.#createGeoShapeResolver();
+      const documents: NonNullable<EnrichPolicyDefinition["execution"]>["documents"] = [];
+      const fieldTypes: Record<string, string> = {};
+      for (const index of metadata) {
+        if (index.state !== "open") throw badRequest(`enrich source index [${index.name}] must be open`);
+        for (const field of policy.config.enrich_fields) {
+          const mapping = mappingAtPath(index.mappings, field).mapping;
+          if (!fieldTypes[field] && typeof mapping?.type === "string") fieldTypes[field] = mapping.type;
+        }
+        const state = this.#indices.get(index.name);
+        if (!state) continue;
+        const sourceDocuments = documentsForIndex(state);
+        for (const document of sourceDocuments) {
+          if (policy.config.query !== undefined && !matchesQuery(
+            document.source,
+            document.id,
+            policy.config.query,
+            sourceDocuments,
+            index.mappings,
+            { resolveGeoShape },
+          )) continue;
+          const matchValue = getFieldValue(document.source, policy.config.match_field);
+          if (matchValue === undefined || matchValue === null) continue;
+          const enrichValues = Object.fromEntries(policy.config.enrich_fields.map((field) => [
+            field,
+            getFieldValue(document.source, field) ?? null,
+          ]));
+          documents.push({ source_index: index.name, match_value: clone(matchValue), enrich_values: enrichValues });
+        }
+      }
+      const execution = {
+        executed_at: new Date().toISOString(),
+        source_indices: metadata.map((index) => index.name),
+        field_types: fieldTypes,
+        documents,
+      };
+      const event: StoreEvent = { type: "execute-enrich-policy", name, execution };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { status: { phase: "COMPLETE" } };
+    });
+  }
+
+  enrichPolicyFieldTypes(name: string): Record<string, string> {
+    const policy = this.getEnrichPolicy(name);
+    const types: Record<string, string> = { ...(policy.execution?.field_types ?? {}) };
+    if (policy.execution) return types;
+    for (const index of this.listIndices(policy.config.indices.join(","))) {
+      for (const field of policy.config.enrich_fields) {
+        if (types[field]) continue;
+        const fieldMapping = mappingAtPath(index.mappings, field).mapping;
+        if (typeof fieldMapping?.type === "string") types[field] = fieldMapping.type;
+      }
+    }
+    return types;
+  }
+
+  lookupEnrichPolicy(
+    name: string,
+    value: unknown,
+    shapeRelation: EnrichShapeRelation = "intersects",
+  ): NonNullable<EnrichPolicyDefinition["execution"]>["documents"] {
+    const policy = this.#enrichPolicies.get(name);
+    if (!policy) throw notFound("resource_not_found_exception", `enrich policy [${name}] not found`);
+    if (!policy.execution) throw badRequest(`enrich policy [${name}] has not been executed`);
+    this.#enrichSearchesTotal += 1;
+    return policy.execution.documents
+      .filter((document) => matchesEnrichValue(policy.type, value, document.match_value, shapeRelation))
+      .map((document) => clone(document));
+  }
+
+  enrichStats(executingPolicies: Array<Record<string, unknown>> = []): Record<string, unknown> {
+    return {
+      coordinator_stats: [{
+        node_id: "local",
+        executed_searches_total: this.#enrichSearchesTotal,
+        queue_size: 0,
+        remote_requests_current: 0,
+        remote_requests_total: 0,
+      }],
+      executing_policies: clone(executingPolicies),
+      cache_stats: [{
+        node_id: "local",
+        count: 0,
+        hits: 0,
+        hits_time_in_millis: 0,
+        misses: 0,
+        misses_time_in_millis: 0,
+        evictions: 0,
+        size_in_bytes: 0,
+      }],
+    };
+  }
+
+  async putSynonymsSet(
+    id: string,
+    incomingRules: SynonymRuleDefinition[],
+    append = false,
+    refresh = true,
+  ): Promise<"created" | "updated"> {
+    if (!id) throw badRequest("synonyms set must be specified");
+    if (!Array.isArray(incomingRules)) throw badRequest("synonyms_set must be an array or an object");
+    for (const rule of incomingRules) {
+      if (!rule || typeof rule.id !== "string" || rule.id.length === 0) throw badRequest("synonym rule id must be specified");
+      if (typeof rule.synonyms !== "string") throw badRequest("synonym rule requires a [synonyms] string");
+      validateSolrSynonymRule(rule.synonyms);
+    }
+    return this.#mutex.runExclusive(async () => {
+      const existing = this.#synonymSets.get(id);
+      const rules = new Map<string, SynonymRuleDefinition>(
+        append ? (existing ?? []).map((rule) => [rule.id, rule]) : [],
+      );
+      for (const rule of incomingRules) rules.set(rule.id, clone(rule));
+      if (rules.size > 100_000) throw badRequest("synonyms set exceeds the maximum of [100000] rules");
+      const definition = [...rules.values()].sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
+      const event: StoreEvent = { type: "put-synonym-set", id, rules: definition, refresh };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return existing ? "updated" : "created";
+    });
+  }
+
+  async putSynonymRule(setId: string, ruleId: string, synonyms: string, refresh = true): Promise<"created" | "updated"> {
+    if (!setId) throw badRequest("synonyms set must be specified");
+    if (!ruleId) throw badRequest("synonym rule id must be specified");
+    if (typeof synonyms !== "string") throw badRequest("synonym rule requires a [synonyms] string");
+    validateSolrSynonymRule(synonyms);
+    return this.#mutex.runExclusive(async () => {
+      const existing = this.#synonymSets.get(setId);
+      if (!existing) throw notFound("resource_not_found_exception", "synonyms set [" + setId + "] not found");
+      const status = existing.some((rule) => rule.id === ruleId) ? "updated" : "created";
+      const rules = new Map(existing.map((rule) => [rule.id, rule]));
+      rules.set(ruleId, { id: ruleId, synonyms });
+      if (rules.size > 100_000) throw badRequest("synonyms set exceeds the maximum of [100000] rules");
+      const definition = [...rules.values()].sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
+      const event: StoreEvent = { type: "put-synonym-set", id: setId, rules: definition, refresh };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return status;
+    });
+  }
+
+  getSynonymsSets(from = 0, size = 10): {
+    count: number;
+    results: Array<{ synonyms_set: string; count: number }>;
+  } {
+    if (!Number.isSafeInteger(from) || from < 0) throw badRequest("synonyms [from] must be a non-negative integer");
+    if (!Number.isSafeInteger(size) || size < 0) throw badRequest("synonyms [size] must be a non-negative integer");
+    const sets = [...this.#synonymSets.entries()].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
+    return {
+      count: sets.length,
+      results: sets.slice(from, from + size).map(([synonymsSet, rules]) => ({ synonyms_set: synonymsSet, count: rules.length })),
+    };
+  }
+
+  getSynonymsSet(id: string, from = 0, size = 10, searchAfter?: string): {
+    count: number;
+    synonyms_set: SynonymRuleDefinition[];
+  } {
+    if (!Number.isSafeInteger(from) || from < 0) throw badRequest("synonyms [from] must be a non-negative integer");
+    if (!Number.isSafeInteger(size) || size < 0) throw badRequest("synonyms [size] must be a non-negative integer");
+    const rules = this.#synonymSets.get(id);
+    if (!rules) throw notFound("resource_not_found_exception", "synonyms set [" + id + "] not found");
+    const sorted = [...rules].sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
+    const cursorIndex = searchAfter === undefined ? -1 : sorted.findIndex((rule) => rule.id > searchAfter);
+    const start = searchAfter === undefined ? from : cursorIndex < 0 ? sorted.length : cursorIndex;
+    return { count: sorted.length, synonyms_set: clone(sorted.slice(start, start + size)) };
+  }
+
+  getSynonymRule(setId: string, ruleId: string): SynonymRuleDefinition {
+    const rules = this.#synonymSets.get(setId);
+    if (!rules) throw notFound("resource_not_found_exception", "synonyms set [" + setId + "] not found");
+    const rule = rules.find((item) => item.id === ruleId);
+    if (!rule) throw notFound("resource_not_found_exception", "synonym rule [" + ruleId + "] not found");
+    return clone(rule);
+  }
+
+  getSynonymRules(setId: string): SynonymRuleDefinition[] {
+    const rules = this.#synonymSets.get(setId);
+    if (!rules) throw notFound("resource_not_found_exception", "synonyms set [" + setId + "] not found");
+    return clone(rules);
+  }
+
+  getSynonymSetDefinitions(indexName?: string): ReadonlyMap<string, SynonymRuleDefinition[]> {
+    const definitions = indexName ? this.#loadedSynonymSetsByIndex.get(indexName) ?? new Map() : this.#synonymSets;
+    return new Map([...definitions].map(([id, rules]) => [id, clone(rules)]));
+  }
+
+  async putQueryRuleset(rulesetId: string, input: unknown): Promise<{ result: "created" | "updated" }> {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(rulesetId)) throw badRequest("query ruleset ID is invalid");
+    const rulesObject = objectRecord(input);
+    if (!rulesObject || !Object.hasOwn(rulesObject, "rules")) throw badRequest("query ruleset requires [rules]");
+    const rules = normalizeQueryRules(rulesObject.rules);
+    return this.#mutex.runExclusive(async () => {
+      const result = this.#queryRuleSets.has(rulesetId) ? "updated" : "created";
+      const event: StoreEvent = { type: "put-query-ruleset", id: rulesetId, rules };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { result };
+    });
+  }
+
+  async putQueryRule(rulesetId: string, ruleId: string, input: unknown): Promise<{ result: "created" | "updated" }> {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(rulesetId)
+      || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(ruleId)) throw badRequest("query ruleset or rule ID is invalid");
+    const definition = normalizeQueryRule(input, ruleId);
+    return this.#mutex.runExclusive(async () => {
+      const existing = this.#queryRuleSets.get(rulesetId);
+      if (!existing) throw notFound("resource_not_found_exception", `query ruleset [${rulesetId}] not found`);
+      const found = existing.some((rule) => rule.rule_id === ruleId);
+      const rules = found
+        ? existing.map((rule) => rule.rule_id === ruleId ? definition : rule)
+        : [...existing, definition];
+      if (rules.length > 100) throw badRequest("query ruleset exceeds the maximum of [100] rules");
+      const event: StoreEvent = { type: "put-query-ruleset", id: rulesetId, rules: clone(rules) };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { result: found ? "updated" : "created" };
+    });
+  }
+
+  getQueryRuleset(rulesetId: string): { ruleset_id: string; rules: QueryRuleDefinition[] } {
+    const rules = this.#queryRuleSets.get(rulesetId);
+    if (!rules) throw notFound("resource_not_found_exception", `query ruleset [${rulesetId}] not found`);
+    return { ruleset_id: rulesetId, rules: clone(rules) };
+  }
+
+  getQueryRule(rulesetId: string, ruleId: string): QueryRuleDefinition {
+    const rules = this.#queryRuleSets.get(rulesetId);
+    if (!rules) throw notFound("resource_not_found_exception", `query ruleset [${rulesetId}] not found`);
+    const rule = rules.find((entry) => entry.rule_id === ruleId);
+    if (!rule) throw notFound("resource_not_found_exception", `query rule [${ruleId}] not found`);
+    return clone(rule);
+  }
+
+  listQueryRulesets(from = 0, size = 100): {
+    count: number;
+    results: Array<{
+      ruleset_id: string;
+      rule_total_count: number;
+      rule_criteria_types_counts: Record<string, number>;
+      rule_type_counts: Record<string, number>;
+    }>;
+  } {
+    if (!Number.isSafeInteger(from) || from < 0) throw badRequest("query rulesets [from] must be a non-negative integer");
+    if (!Number.isSafeInteger(size) || size < 0) throw badRequest("query rulesets [size] must be a non-negative integer");
+    const entries = [...this.#queryRuleSets].sort(([left], [right]) => left.localeCompare(right));
+    return {
+      count: entries.length,
+      results: entries.slice(from, from + size).map(([ruleset_id, rules]) => {
+        const criteriaCounts: Record<string, number> = {};
+        const typeCounts: Record<string, number> = {};
+        for (const rule of rules) {
+          typeCounts[rule.type] = (typeCounts[rule.type] ?? 0) + 1;
+          for (const criterion of rule.criteria) criteriaCounts[criterion.type] = (criteriaCounts[criterion.type] ?? 0) + 1;
+        }
+        return {
+          ruleset_id,
+          rule_total_count: rules.length,
+          rule_criteria_types_counts: criteriaCounts,
+          rule_type_counts: typeCounts,
+        };
+      }),
+    };
+  }
+
+  async deleteQueryRuleset(rulesetId: string): Promise<{ acknowledged: true }> {
+    return this.#mutex.runExclusive(async () => {
+      if (!this.#queryRuleSets.has(rulesetId)) throw notFound("resource_not_found_exception", `query ruleset [${rulesetId}] not found`);
+      const event: StoreEvent = { type: "delete-query-ruleset", id: rulesetId };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { acknowledged: true };
+    });
+  }
+
+  async deleteQueryRule(rulesetId: string, ruleId: string): Promise<{ acknowledged: true }> {
+    return this.#mutex.runExclusive(async () => {
+      const rules = this.#queryRuleSets.get(rulesetId);
+      if (!rules) throw notFound("resource_not_found_exception", `query ruleset [${rulesetId}] not found`);
+      if (!rules.some((rule) => rule.rule_id === ruleId)) throw notFound("resource_not_found_exception", `query rule [${ruleId}] not found`);
+      const event: StoreEvent = { type: "put-query-ruleset", id: rulesetId, rules: rules.filter((rule) => rule.rule_id !== ruleId) };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { acknowledged: true };
+    });
+  }
+
+  testQueryRuleset(rulesetId: string, matchCriteria: unknown): {
+    total_matched_rules: number;
+    matched_rules: Array<{ ruleset_id: string; rule_id: string }>;
+  } {
+    const criteria = objectRecord(matchCriteria);
+    if (!criteria) throw badRequest("query ruleset test requires a [match_criteria] object");
+    const rules = this.#queryRuleSets.get(rulesetId);
+    if (!rules) throw notFound("resource_not_found_exception", `query ruleset [${rulesetId}] not found`);
+    const matchedRules = orderQueryRules(rules).filter((rule) => queryRuleMatches(rule, criteria));
+    return {
+      total_matched_rules: matchedRules.length,
+      matched_rules: matchedRules.map(({ rule_id }) => ({ ruleset_id: rulesetId, rule_id })),
+    };
+  }
+
+  getSynonymReloadDetails(id: string, nodeIds: string[]): Record<string, unknown> {
+    let totalNodes = 0;
+    const reloadDetails: Array<Record<string, unknown>> = [];
+    for (const state of this.#indices.values()) {
+      const analyzers = analyzerNamesUsingSynonymSet(state.metadata.settings, id);
+      if (analyzers.length === 0 || state.metadata.state !== "open") continue;
+      totalNodes += nodeIds.length;
+      reloadDetails.push({
+        index: state.metadata.name,
+        reloaded_analyzers: analyzers,
+        reloaded_node_ids: [...nodeIds].sort(),
+      });
+    }
+    return {
+      _shards: { total: totalNodes, successful: totalNodes, failed: 0, skipped: 0, failures: [] },
+      reload_details: reloadDetails,
+    };
+  }
+
+  async reloadSearchAnalyzers(
+    patterns: string,
+    nodeIds: string[],
+    options: { allowNoIndices?: boolean; ignoreUnavailable?: boolean; expandWildcards?: string } = {},
+  ): Promise<Record<string, unknown>> {
+    const allowNoIndices = options.allowNoIndices ?? true;
+    const ignoreUnavailable = options.ignoreUnavailable ?? false;
+    const expandWildcards = new Set((options.expandWildcards ?? "open").split(","));
+    let metadata: IndexMetadata[];
+    try {
+      metadata = this.listIndices(patterns);
+    } catch (error) {
+      if (ignoreUnavailable && error instanceof ApiError && error.statusCode === 404) {
+        metadata = [];
+      } else {
+        throw error;
+      }
+    }
+    metadata = metadata.filter((item) => {
+      const matchedWildcard = patterns.split(",").some((pattern) => {
+        const trimmed = pattern.trim();
+        const wildcard = /[*?]/.test(trimmed) || trimmed === "_all";
+        return wildcard && (trimmed === "_all" || wildcardMatch(trimmed, item.name)
+          || Object.keys(item.aliases).some((alias) => wildcardMatch(trimmed, alias)));
+      });
+      if (!matchedWildcard) return true;
+      if (expandWildcards.has("none")) return false;
+      const hidden = getSetting(item.settings, "index.hidden") === true;
+      if (hidden && !expandWildcards.has("hidden") && !expandWildcards.has("all")) return false;
+      if (item.state === "closed") return expandWildcards.has("closed") || expandWildcards.has("all");
+      return expandWildcards.has("open") || expandWildcards.has("all");
+    });
+    if (metadata.length === 0 && !allowNoIndices) throw notFound("index_not_found_exception", `no indices match [${patterns}]`);
+
+    const indexNames: string[] = [];
+    const synonymSetIds = new Set<string>();
+    const reloadDetails: Array<{ index: string; reloaded_analyzers: string[]; reloaded_node_ids: string[] }> = [];
+    for (const item of metadata) {
+      const state = this.#indices.get(item.name);
+      if (!state) continue;
+      if (state.metadata.state !== "open") {
+        if (ignoreUnavailable) continue;
+        this.#assertIndexOpen(state);
+      }
+      const references = analyzerSynonymSetReferences(item.settings);
+      const setIds = new Set([...references.values()].flat());
+      const analyzers = [...references].filter(([, ids]) => ids.some((id) => setIds.has(id))).map(([name]) => name).sort();
+      if (analyzers.length === 0) continue;
+      for (const id of setIds) {
+        if (!this.#synonymSets.has(id)) throw badRequest(`synonyms set [${id}] referenced by analyzer was not found`);
+        synonymSetIds.add(id);
+      }
+      indexNames.push(item.name);
+      reloadDetails.push({ index: item.name, reloaded_analyzers: analyzers, reloaded_node_ids: [...nodeIds].sort() });
+    }
+
+    if (indexNames.length > 0) {
+      const event: StoreEvent = {
+        type: "reload-search-analyzers",
+        indexNames,
+        synonymSetIds: [...synonymSetIds].sort(),
+      };
+      await this.#mutex.runExclusive(async () => {
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+      });
+    }
+    const total = reloadDetails.reduce((sum, detail) => sum + detail.reloaded_node_ids.length, 0);
+    return {
+      _shards: { total, successful: total, failed: 0, skipped: 0, failures: [] },
+      reload_details: reloadDetails,
+    };
+  }
+
+  async deleteSynonymRule(setId: string, ruleId: string, refresh = true): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const rules = this.#synonymSets.get(setId);
+      if (!rules) throw notFound("resource_not_found_exception", "synonyms set [" + setId + "] not found");
+      if (!rules.some((rule) => rule.id === ruleId)) {
+        throw notFound("resource_not_found_exception", "synonym rule [" + ruleId + "] not found on synonyms set [" + setId + "]");
+      }
+      const event: StoreEvent = { type: "put-synonym-set", id: setId, rules: rules.filter((rule) => rule.id !== ruleId), refresh };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async deleteSynonymsSet(id: string): Promise<{ acknowledged: true }> {
+    await this.#mutex.runExclusive(async () => {
+      if (!this.#synonymSets.has(id)) throw notFound("resource_not_found_exception", "synonyms set [" + id + "] not found");
+      const usedBy = [...this.#indices.values()].find((state) => settingsReferenceSynonymSet(state.metadata.settings, id));
+      if (usedBy) throw badRequest(`synonyms set [${id}] is used by an analyzer in index [${usedBy.metadata.name}]`);
+      const event: StoreEvent = { type: "delete-synonym-set", id };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+    return { acknowledged: true };
+  }
+
+  hasIndex(name: string): boolean {
+    return this.#indices.has(name);
+  }
+
+  hasWriteTarget(name: string): boolean {
+    return this.#writeIndexName(name) !== undefined;
+  }
+
+  isDataStream(name: string): boolean {
+    return this.#dataStreams.has(name);
+  }
+
+  getSecurityInternalToken(): string | undefined {
+    return this.#securityInternalToken;
+  }
+
+  getSecurityIndexSettings(): Record<SecurityIndexName, SecurityIndexSettings> {
+    return clone(this.#securityIndexSettings);
+  }
+
+  async updateSecurityIndexSettings(input: Record<string, unknown>): Promise<{ acknowledged: true }> {
+    const knownIndices: SecurityIndexName[] = ["security", "security-profile", "security-tokens"];
+    const updates: Partial<Record<SecurityIndexName, SecurityIndexSettings>> = {};
+
+    for (const [name, rawGroup] of Object.entries(input)) {
+      if (!knownIndices.includes(name as SecurityIndexName)) throw badRequest(`unknown security index settings group [${name}]`);
+      const group = objectRecord(rawGroup);
+      if (!group || Object.keys(group).some((field) => field !== "index")) {
+        throw badRequest(`security index settings group [${name}] must contain only [index]`);
+      }
+      if (group.index === undefined) continue;
+      const index = objectRecord(group.index);
+      if (!index) throw badRequest(`security index settings [${name}.index] must be an object`);
+      const unsupported = Object.keys(index).find((field) => field !== "auto_expand_replicas" && field !== "number_of_replicas");
+      if (unsupported) throw badRequest(`setting [index.${unsupported}] cannot be updated for security index [${name}]`);
+      if (Object.keys(index).length === 0) continue;
+
+      const indexName = name as SecurityIndexName;
+      const next = clone(this.#securityIndexSettings[indexName]);
+      const hasAutoExpand = Object.prototype.hasOwnProperty.call(index, "auto_expand_replicas");
+      const autoExpand = index.auto_expand_replicas;
+      if (hasAutoExpand && autoExpand !== null) {
+        if (typeof autoExpand !== "string" || !isValidAutoExpandReplicas(autoExpand)) {
+          throw badRequest(`[index.auto_expand_replicas] must be [false] or a range such as [0-1] or [0-all]`);
+        }
+        next.index.auto_expand_replicas = autoExpand;
+      } else {
+        if (hasAutoExpand) delete next.index.auto_expand_replicas;
+        if (Object.prototype.hasOwnProperty.call(index, "number_of_replicas")) {
+          const replicas = normalizeSecurityReplicaCount(index.number_of_replicas);
+          if (replicas === undefined) throw badRequest(`[index.number_of_replicas] must be a non-negative integer`);
+          next.index.number_of_replicas = replicas;
+        }
+      }
+      updates[indexName] = next;
+    }
+
+    if (Object.keys(updates).length === 0) return { acknowledged: true };
+
+    await this.#mutex.runExclusive(async () => {
+      for (const name of Object.keys(updates) as SecurityIndexName[]) {
+        if (!this.#isSecurityIndexInUse(name)) throw badRequest(`security index [${name}] is not in use`);
+      }
+      const event: StoreEvent = { type: "set-security-index-settings", settings: updates };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+    return { acknowledged: true };
+  }
+
+  #isSecurityIndexInUse(name: SecurityIndexName): boolean {
+    if (name === "security-profile") return this.#securityUserProfiles.size > 0;
+    if (name === "security-tokens") return this.#securityAccessTokens.size > 0;
+    return this.#securityUsers.size > 0
+      || this.#securityRoles.size > 0
+      || this.#securityRoleMappings.size > 0
+      || this.#securityApplicationPrivileges.size > 0
+      || this.#securityApiKeys.size > 0
+      || this.#securityServiceAccounts.size > 0
+      || this.#securityServiceAccountTokens.size > 0;
+  }
+
+  async initializeSecurityInternalToken(): Promise<string> {
+    return this.#mutex.runExclusive(async () => {
+      if (this.#securityInternalToken) return this.#securityInternalToken;
+      const token = randomBytes(32).toString("base64url");
+      const event: StoreEvent = { type: "set-security-internal-token", token };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return token;
+    });
+  }
+
+  hasSecurityUser(username: string): boolean {
+    return this.#securityUsers.has(username);
+  }
+
+  hasSecurityRole(name: string): boolean {
+    return this.#securityRoles.has(name);
+  }
+
+  getSecurityUser(username: string): Omit<SecurityUserRecord, "passwordHash"> | undefined {
+    const user = this.#securityUsers.get(username);
+    if (!user) return undefined;
+    const { passwordHash: _passwordHash, ...publicUser } = clone(user);
+    return publicUser;
+  }
+
+  getSecurityUsers(): Array<Omit<SecurityUserRecord, "passwordHash">> {
+    return [...this.#securityUsers.keys()].sort().flatMap((username) => {
+      const user = this.getSecurityUser(username);
+      return user ? [user] : [];
+    });
+  }
+
+  getSecurityRole(name: string): SecurityRoleDefinition | undefined {
+    const role = this.#securityRoles.get(name);
+    return role ? clone(role) : undefined;
+  }
+
+  getSecurityRoles(): Record<string, SecurityRoleDefinition> {
+    return Object.fromEntries([...this.#securityRoles.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([name, role]) => [name, clone(role)]));
+  }
+
+  getSecurityRoleMappings(): Record<string, SecurityRoleMappingDefinition> {
+    return Object.fromEntries([...this.#securityRoleMappings.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([name, mapping]) => [name, clone(mapping)]));
+  }
+
+  resolveSecurityRoleMappingRoles(user: { username: string; metadata: Record<string, unknown> }): string[] {
+    return resolveSecurityRoleMappingRoles(this.#securityRoleMappings.values(), {
+      username: user.username,
+      metadata: clone(user.metadata),
+      ...(user.metadata.groups === undefined ? {} : { groups: clone(user.metadata.groups) }),
+      ...(user.metadata.dn === undefined ? {} : { dn: clone(user.metadata.dn) }),
+      realm: { name: "native", type: "native" },
+    }, (id) => {
+      const script = this.#storedScripts.get(id);
+      return script ? clone(script as unknown as Record<string, unknown>) : undefined;
+    });
+  }
+
+  getSecurityApplicationPrivilegeDefinitions(): SecurityApplicationPrivilegeDefinition[] {
+    return [...this.#securityApplicationPrivileges.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .flatMap(([, privileges]) => [...privileges.entries()]
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([, definition]) => clone(definition)));
+  }
+
+  async putSecurityApplicationPrivileges(
+    definitions: SecurityApplicationPrivilegeDefinition[],
+  ): Promise<Record<string, Record<string, { created: boolean }>>> {
+    const normalized = definitions.map((definition) => normalizeSecurityApplicationPrivilege(
+      definition.application,
+      definition.name,
+      definition,
+    ));
+    if (normalized.some((definition) => definition === undefined)) {
+      throw badRequest("application privilege definition requires a valid application, name, and actions array");
+    }
+    const privileges = normalized as SecurityApplicationPrivilegeDefinition[];
+    const keys = privileges.map(({ application, name }) => `${application}\u0000${name}`);
+    if (new Set(keys).size !== keys.length) throw badRequest("application privilege request contains duplicate names");
+
+    const response: Record<string, Record<string, { created: boolean }>> = {};
+    await this.#mutex.runExclusive(async () => {
+      const event: StoreEvent = { type: "put-security-application-privileges", privileges };
+      for (const privilege of privileges) {
+        const appResponse = response[privilege.application] ?? (response[privilege.application] = {});
+        appResponse[privilege.name] = { created: !this.#securityApplicationPrivileges.get(privilege.application)?.has(privilege.name) };
+      }
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+    return response;
+  }
+
+  async deleteSecurityApplicationPrivileges(
+    application: string,
+    names: string[],
+  ): Promise<Record<string, Record<string, { found: boolean }>>> {
+    const uniqueNames = [...new Set(names)];
+    const response: Record<string, Record<string, { found: boolean }>> = { [application]: {} };
+    await this.#mutex.runExclusive(async () => {
+      const applicationPrivileges = this.#securityApplicationPrivileges.get(application);
+      const deleted = uniqueNames.filter((name) => applicationPrivileges?.has(name) === true)
+        .map((name) => ({ application, name }));
+      for (const name of uniqueNames) response[application]![name] = { found: deleted.some((privilege) => privilege.name === name) };
+      if (deleted.length === 0) return;
+      const event: StoreEvent = { type: "delete-security-application-privileges", privileges: deleted };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+    return response;
+  }
+
+  async authenticateSecurityUser(username: string, password: string): Promise<Omit<SecurityUserRecord, "passwordHash"> | undefined> {
+    const user = this.#securityUsers.get(username);
+    if (!user || !user.enabled || !await verifyPassword(password, user.passwordHash)) return undefined;
+    const { passwordHash: _passwordHash, ...publicUser } = clone(user);
+    return publicUser;
+  }
+
+  getSecurityUserProfile(uid: string): SecurityUserProfileRecord | undefined {
+    const profile = this.#securityUserProfiles.get(uid);
+    return profile ? clone(profile) : undefined;
+  }
+
+  getSecurityUserProfileUid(username: string): string | undefined {
+    return this.#securityProfileUidByUsername.get(username);
+  }
+
+  getSecurityUserProfiles(): SecurityUserProfileRecord[] {
+    return [...this.#securityUserProfiles.values()]
+      .sort((left, right) => left.uid.localeCompare(right.uid))
+      .map((profile) => clone(profile));
+  }
+
+  async activateSecurityUserProfile(user: Omit<SecurityUserRecord, "passwordHash">): Promise<SecurityUserProfileRecord> {
+    return this.#mutex.runExclusive(async () => {
+      const existingUid = this.#securityProfileUidByUsername.get(user.username);
+      const existing = existingUid ? this.#securityUserProfiles.get(existingUid) : undefined;
+      const profile: SecurityUserProfileRecord = {
+        uid: existing?.uid ?? `u_${randomBytes(32).toString("base64url")}_0`,
+        user: {
+          username: user.username,
+          roles: [...user.roles],
+          realm_name: "native",
+          full_name: user.full_name ?? null,
+          email: user.email ?? null,
+        },
+        labels: clone(existing?.labels ?? {}),
+        data: clone(existing?.data ?? {}),
+        enabled: true,
+        last_synchronized: Date.now(),
+        seq_no: existing ? existing.seq_no + 1 : 0,
+        primary_term: existing?.primary_term ?? 1,
+      };
+      const event: StoreEvent = { type: "put-security-user-profile", profile };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(profile);
+    });
+  }
+
+  async updateSecurityUserProfileData(
+    uid: string,
+    update: { labels?: Record<string, unknown>; data?: Record<string, unknown> },
+    expectedVersion?: { seqNo: number; primaryTerm: number },
+  ): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const existing = this.#securityUserProfiles.get(uid);
+      if (!existing) throw notFound("resource_not_found_exception", `user profile [${uid}] not found`);
+      if (expectedVersion && (existing.seq_no !== expectedVersion.seqNo || existing.primary_term !== expectedVersion.primaryTerm)) {
+        throw conflict("version_conflict_engine_exception", `user profile [${uid}] has changed; current version is [${existing.seq_no}]/[${existing.primary_term}]`);
+      }
+      const profile: SecurityUserProfileRecord = {
+        ...clone(existing),
+        labels: { ...clone(existing.labels), ...clone(update.labels ?? {}) },
+        data: { ...clone(existing.data), ...clone(update.data ?? {}) },
+        seq_no: existing.seq_no + 1,
+      };
+      const event: StoreEvent = { type: "put-security-user-profile", profile };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async setSecurityUserProfileEnabled(uid: string, enabled: boolean): Promise<boolean> {
+    return this.#mutex.runExclusive(async () => {
+      const existing = this.#securityUserProfiles.get(uid);
+      if (!existing) return false;
+      if (existing.enabled === enabled) return true;
+      const profile: SecurityUserProfileRecord = {
+        ...clone(existing),
+        enabled,
+        seq_no: existing.seq_no + 1,
+      };
+      const event: StoreEvent = { type: "put-security-user-profile", profile };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return true;
+    });
+  }
+
+  async createSecurityAccessToken(
+    principal: SecurityTokenPrincipal,
+    includeRefreshToken = true,
+  ): Promise<{ accessToken: string; expiresIn: number; refreshToken?: string }> {
+    return this.#mutex.runExclusive(async () => {
+      const created = createSecurityTokenRecord(principal, includeRefreshToken);
+      const event: StoreEvent = { type: "put-security-access-token", token: created.token };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return {
+        accessToken: created.accessToken,
+        expiresIn: Math.floor((created.token.expiresAt - created.token.createdAt) / 1000),
+        ...(created.refreshToken === undefined ? {} : { refreshToken: created.refreshToken }),
+      };
+    });
+  }
+
+  async refreshSecurityAccessToken(refreshToken: string): Promise<{ accessToken: string; expiresIn: number; refreshToken?: string } | undefined> {
+    const refreshTokenHash = hashSecurityToken(refreshToken);
+    return this.#mutex.runExclusive(async () => {
+      const accessTokenHash = this.#securityAccessTokensByRefreshHash.get(refreshTokenHash);
+      const existing = accessTokenHash ? this.#securityAccessTokens.get(accessTokenHash) : undefined;
+      if (!existing || existing.invalidatedAt !== undefined || existing.refreshExpiresAt === undefined || existing.refreshExpiresAt <= Date.now()) {
+        return undefined;
+      }
+      const user = this.#securityUsers.get(existing.username);
+      if (!user?.enabled) return undefined;
+      const principal: SecurityTokenPrincipal = {
+        username: existing.username,
+        roles: existing.roles,
+        ...(existing.full_name === undefined ? {} : { full_name: existing.full_name }),
+        ...(existing.email === undefined ? {} : { email: existing.email }),
+        metadata: existing.metadata,
+        roleDefinitions: existing.roleDefinitions,
+        ...(existing.limitedBy === undefined ? {} : { limitedBy: existing.limitedBy }),
+        ...(existing.apiKey === undefined ? {} : { apiKey: existing.apiKey }),
+        authenticationType: existing.authenticationType,
+      };
+      const created = createSecurityTokenRecord(principal, true);
+      const event: StoreEvent = {
+        type: "rotate-security-access-token",
+        invalidatedTokenHash: existing.accessTokenHash,
+        token: created.token,
+      };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return {
+        accessToken: created.accessToken,
+        expiresIn: Math.floor((created.token.expiresAt - created.token.createdAt) / 1000),
+        ...(created.refreshToken === undefined ? {} : { refreshToken: created.refreshToken }),
+      };
+    });
+  }
+
+  authenticateSecurityAccessToken(accessToken: string): Omit<SecurityAccessTokenRecord, "accessTokenHash" | "refreshTokenHash"> | undefined {
+    const token = this.#securityAccessTokens.get(hashSecurityToken(accessToken));
+    if (!token || token.invalidatedAt !== undefined || token.expiresAt <= Date.now()) return undefined;
+    const user = this.#securityUsers.get(token.username);
+    if (!user?.enabled) return undefined;
+    const { accessTokenHash: _accessTokenHash, refreshTokenHash: _refreshTokenHash, ...principal } = clone(token);
+    return principal;
+  }
+
+  async invalidateSecurityAccessTokens(input: {
+    accessToken?: string;
+    refreshToken?: string;
+    username?: string;
+  }): Promise<{ invalidatedTokens: number; previouslyInvalidatedTokens: number }> {
+    return this.#mutex.runExclusive(async () => {
+      const hashes = input.accessToken !== undefined
+        ? [hashSecurityToken(input.accessToken)]
+        : input.refreshToken !== undefined
+          ? [this.#securityAccessTokensByRefreshHash.get(hashSecurityToken(input.refreshToken))].filter((hash): hash is string => hash !== undefined)
+          : [...this.#securityAccessTokens.values()]
+            .filter((token) => token.username === input.username)
+            .map((token) => token.accessTokenHash);
+      const existing = hashes.flatMap((hash) => {
+        const token = this.#securityAccessTokens.get(hash);
+        return token ? [token] : [];
+      });
+      const valid = existing.filter((token) => token.invalidatedAt === undefined);
+      if (valid.length > 0) {
+        const event: StoreEvent = {
+          type: "invalidate-security-access-tokens",
+          tokenHashes: valid.map((token) => token.accessTokenHash),
+          invalidatedAt: Date.now(),
+        };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+      }
+      return {
+        invalidatedTokens: valid.length,
+        previouslyInvalidatedTokens: existing.length - valid.length,
+      };
+    });
+  }
+
+  async putSecurityUser(username: string, input: {
+    password?: string;
+    roles?: string[];
+    enabled?: boolean;
+    full_name?: string | null;
+    email?: string | null;
+    metadata?: Record<string, unknown>;
+  }): Promise<{ created: boolean }> {
+    if (!username || username.length > 256) throw badRequest("username must be a non-empty string of at most 256 characters");
+    if (input.password !== undefined && (typeof input.password !== "string" || input.password.length < 6)) {
+      throw badRequest("password must be at least 6 characters long");
+    }
+    if (input.roles !== undefined && (!Array.isArray(input.roles) || !input.roles.every((role) => typeof role === "string"))) {
+      throw badRequest("roles must be an array of role names");
+    }
+    if (input.enabled !== undefined && typeof input.enabled !== "boolean") throw badRequest("enabled must be a boolean");
+    if (input.full_name !== undefined && input.full_name !== null && typeof input.full_name !== "string") throw badRequest("full_name must be a string or null");
+    if (input.email !== undefined && input.email !== null && typeof input.email !== "string") throw badRequest("email must be a string or null");
+    if (input.metadata !== undefined && (input.metadata === null || typeof input.metadata !== "object" || Array.isArray(input.metadata))) {
+      throw badRequest("metadata must be an object");
+    }
+    const passwordHash = input.password === undefined ? undefined : await hashPassword(input.password);
+    let created = false;
+    await this.#mutex.runExclusive(async () => {
+      const existing = this.#securityUsers.get(username);
+      if (!existing && input.roles === undefined) throw badRequest("roles are required when creating a user");
+      const roles = input.roles ?? existing?.roles ?? [];
+      const missingRole = roles.find((role) => !this.#securityRoles.has(role));
+      if (missingRole) throw notFound("role_not_found_exception", `role [${missingRole}] not found`);
+      if (passwordHash === undefined && !existing) throw badRequest("password is required when creating a user");
+      const user: SecurityUserRecord = {
+        username,
+        passwordHash: passwordHash ?? existing!.passwordHash,
+        roles: [...new Set(roles)],
+        enabled: input.enabled ?? existing?.enabled ?? true,
+        full_name: input.full_name === undefined ? existing?.full_name ?? null : input.full_name,
+        email: input.email === undefined ? existing?.email ?? null : input.email,
+        metadata: input.metadata === undefined ? clone(existing?.metadata ?? {}) : clone(input.metadata),
+      };
+      created = existing === undefined;
+      const invalidateApiKeysAt = existing?.enabled === true && user.enabled === false ? Date.now() : undefined;
+      const event: StoreEvent = {
+        type: "put-security-user",
+        user,
+        ...(invalidateApiKeysAt === undefined ? {} : { invalidateApiKeysAt }),
+      };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+    return { created };
+  }
+
+  async changeSecurityUserPassword(username: string, password: string): Promise<void> {
+    if (typeof password !== "string" || password.length < 6) throw badRequest("password must be at least 6 characters long");
+    const passwordHash = await hashPassword(password);
+    await this.#mutex.runExclusive(async () => {
+      const existing = this.#securityUsers.get(username);
+      if (!existing) throw notFound("user_not_found_exception", `user [${username}] not found`);
+      const event: StoreEvent = { type: "put-security-user", user: { ...clone(existing), passwordHash } };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async deleteSecurityUser(username: string): Promise<boolean> {
+    if (username === "elastic") throw badRequest("the built-in [elastic] user cannot be deleted");
+    return this.#mutex.runExclusive(async () => {
+      if (!this.#securityUsers.has(username)) return false;
+      const event: StoreEvent = { type: "delete-security-user", username, invalidateApiKeysAt: Date.now() };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return true;
+    });
+  }
+
+  async putSecurityRole(name: string, definition: unknown, allowBuiltIn = false): Promise<void> {
+    if (!name || name.length > 256) throw badRequest("role name must be a non-empty string of at most 256 characters");
+    if (name === "superuser" && !allowBuiltIn) throw badRequest("the built-in [superuser] role cannot be changed");
+    const role = normalizeSecurityRole(definition);
+    if (!role) throw badRequest("role definition must include valid cluster and indices privileges");
+    await this.#mutex.runExclusive(async () => {
+      const event: StoreEvent = { type: "put-security-role", name, role };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async deleteSecurityRole(name: string): Promise<boolean> {
+    if (name === "superuser") throw badRequest("the built-in [superuser] role cannot be deleted");
+    return this.#mutex.runExclusive(async () => {
+      if (!this.#securityRoles.has(name)) return false;
+      const event: StoreEvent = { type: "delete-security-role", name };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return true;
+    });
+  }
+
+  async putSecurityRoleMapping(name: string, definition: unknown): Promise<{ role_mapping: { created: boolean } }> {
+    if (!name || name.length > 256) throw badRequest("role mapping name must be a non-empty string of at most 256 characters");
+    if (name.endsWith("-read-only-operator-mapping")) {
+      throw badRequest("role mapping names cannot end with [-read-only-operator-mapping]");
+    }
+    const mapping = normalizeSecurityRoleMapping(definition);
+    for (const template of mapping.role_templates ?? []) {
+      const id = template.template.id;
+      if (id === undefined) continue;
+      const script = this.#storedScripts.get(id);
+      if (!script) throw notFound("resource_not_found_exception", `stored role template [${id}] not found`);
+      if (script.lang !== "mustache") throw badRequest(`stored role template [${id}] must use the [mustache] language`);
+    }
+    return this.#mutex.runExclusive(async () => {
+      const created = !this.#securityRoleMappings.has(name);
+      const event: StoreEvent = { type: "put-security-role-mapping", name, mapping };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { role_mapping: { created } };
+    });
+  }
+
+  async deleteSecurityRoleMapping(name: string): Promise<{ found: boolean }> {
+    return this.#mutex.runExclusive(async () => {
+      const found = this.#securityRoleMappings.has(name);
+      if (!found) return { found: false };
+      const event: StoreEvent = { type: "delete-security-role-mapping", name };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { found: true };
+    });
+  }
+
+  getSecurityServiceAccount(namespace: string, service: string): SecurityServiceAccountRecord | undefined {
+    const account = this.#securityServiceAccounts.get(`${namespace}/${service}`);
+    return account ? clone(account) : undefined;
+  }
+
+  getSecurityServiceAccounts(): SecurityServiceAccountRecord[] {
+    return [...this.#securityServiceAccounts.values()]
+      .sort((left, right) => `${left.namespace}/${left.service}`.localeCompare(`${right.namespace}/${right.service}`))
+      .map((account) => clone(account));
+  }
+
+  getSecurityServiceAccountTokens(namespace: string, service: string): Array<Omit<SecurityServiceAccountTokenRecord, "secretHash">> {
+    return [...this.#securityServiceAccountTokens.values()]
+      .filter((token) => token.namespace === namespace && token.service === service)
+      .sort((left, right) => left.name.localeCompare(right.name))
+      .map(({ secretHash: _secretHash, ...token }) => clone(token));
+  }
+
+  async putSecurityServiceAccount(namespace: string, service: string, input: {
+    roles: string[];
+    enabled?: boolean;
+    description?: string;
+    actor: string;
+  }): Promise<{ created: boolean }> {
+    const validIdentifier = (value: string): boolean => /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value);
+    if (!validIdentifier(namespace) || namespace === "elastic" || !validIdentifier(service)) {
+      throw badRequest("user-managed service account namespace and service must be valid identifiers; [elastic] is reserved");
+    }
+    if (!Array.isArray(input.roles) || input.roles.length > 1000 || !input.roles.every((role) => typeof role === "string")) {
+      throw badRequest("service account [roles] must be an array of at most 1000 role names");
+    }
+    if (input.enabled !== undefined && typeof input.enabled !== "boolean") throw badRequest("service account [enabled] must be a boolean");
+    if (input.description !== undefined && typeof input.description !== "string") throw badRequest("service account [description] must be a string");
+    const key = `${namespace}/${service}`;
+    return this.#mutex.runExclusive(async () => {
+      const existing = this.#securityServiceAccounts.get(key);
+      const hasTokens = [...this.#securityServiceAccountTokens.values()]
+        .some((token) => token.namespace === namespace && token.service === service);
+      if (!existing && hasTokens) {
+        throw conflict("resource_in_use_exception", `cannot create service account [${key}] because it has leftover service tokens; delete the tokens first`);
+      }
+      const now = Date.now();
+      const account: SecurityServiceAccountRecord = {
+        namespace,
+        service,
+        roles: [...new Set(input.roles)],
+        enabled: input.enabled ?? true,
+        ...(input.description === undefined ? {} : { description: input.description }),
+        createdBy: existing?.createdBy ?? input.actor,
+        createdAt: existing?.createdAt ?? now,
+        updatedBy: input.actor,
+        updatedAt: now,
+      };
+      const event: StoreEvent = { type: "put-security-service-account", account };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { created: existing === undefined };
+    });
+  }
+
+  async deleteSecurityServiceAccount(namespace: string, service: string, force = false): Promise<{ found: boolean }> {
+    const validIdentifier = (value: string): boolean => /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value);
+    if (!validIdentifier(namespace) || !validIdentifier(service)) throw badRequest("service account namespace and service must be valid identifiers");
+    if (namespace === "elastic") throw badRequest("built-in service accounts cannot be deleted");
+    return this.#mutex.runExclusive(async () => {
+      const key = `${namespace}/${service}`;
+      const accountExists = this.#securityServiceAccounts.has(key);
+      const hasTokens = [...this.#securityServiceAccountTokens.values()]
+        .some((token) => token.namespace === namespace && token.service === service);
+      if (hasTokens && !force) {
+        throw conflict("resource_in_use_exception", `cannot delete service account [${key}] because it has service tokens; delete the tokens first, or set force=true to delete the account and leave its tokens in place`);
+      }
+      if (!accountExists) return { found: false };
+      const event: StoreEvent = { type: "delete-security-service-account", namespace, service };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { found: true };
+    });
+  }
+
+  async createSecurityServiceAccountToken(namespace: string, service: string, requestedName: string | undefined, actor: string): Promise<{ name: string; value: string }> {
+    const validIdentifier = (value: string): boolean => /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value);
+    if (!validIdentifier(namespace) || !validIdentifier(service)) throw badRequest("service account namespace and service must be valid identifiers");
+    const validTokenName = (value: string): boolean => /^[A-Za-z0-9][A-Za-z0-9_-]{0,255}$/.test(value);
+    if (requestedName !== undefined && !validTokenName(requestedName)) {
+      throw badRequest("service account token name must be 1 to 256 alphanumeric, dash, or underscore characters and cannot start with an underscore");
+    }
+    let result: { name: string; value: string } | undefined;
+    await this.#mutex.runExclusive(async () => {
+      const builtIn = isBuiltInServiceAccount(namespace, service);
+      if (namespace === "elastic" && !builtIn) throw notFound("resource_not_found_exception", `service account [${namespace}/${service}] does not exist`);
+      if (!builtIn && !this.#securityServiceAccounts.has(`${namespace}/${service}`)) {
+        throw notFound("resource_not_found_exception", `service account [${namespace}/${service}] does not exist`);
+      }
+      const name = requestedName ?? `token_${randomBytes(16).toString("base64url")}`;
+      const qualifiedName = qualifiedServiceTokenName(namespace, service, name);
+      if (this.#securityServiceAccountTokens.has(qualifiedName)) {
+        throw conflict("resource_already_exists_exception", `service account token [${qualifiedName}] already exists`);
+      }
+      const secret = randomBytes(16).toString("base64url");
+      const token: SecurityServiceAccountTokenRecord = {
+        namespace,
+        service,
+        name,
+        secretHash: hashApiKeySecret(secret),
+        createdBy: actor,
+        createdAt: Date.now(),
+      };
+      const event: StoreEvent = { type: "put-security-service-account-token", token };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      result = { name, value: encodeServiceAccountToken(qualifiedName, secret) };
+    });
+    if (!result) throw new Error("service account token event committed without a token");
+    return result;
+  }
+
+  async deleteSecurityServiceAccountToken(namespace: string, service: string, name: string): Promise<{ found: boolean }> {
+    const validIdentifier = (value: string): boolean => /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value);
+    if (!validIdentifier(namespace) || !validIdentifier(service)) throw badRequest("service account namespace and service must be valid identifiers");
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,255}$/.test(name)) {
+      throw badRequest("service account token name must be 1 to 256 alphanumeric, dash, or underscore characters and cannot start with an underscore");
+    }
+    if (namespace === "elastic" && !isBuiltInServiceAccount(namespace, service)) return { found: false };
+    const qualifiedName = qualifiedServiceTokenName(namespace, service, name);
+    return this.#mutex.runExclusive(async () => {
+      if (!this.#securityServiceAccountTokens.has(qualifiedName)) return { found: false };
+      const event: StoreEvent = { type: "delete-security-service-account-token", qualifiedName };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { found: true };
+    });
+  }
+
+  authenticateSecurityServiceAccountToken(value: string): {
+    username: string;
+    roles: string[];
+    metadata: Record<string, unknown>;
+    roleDefinitions: SecurityRoleDefinition[];
+    tokenName: string;
+  } | undefined {
+    const parsed = parseServiceAccountToken(value);
+    if (!parsed) return undefined;
+    const token = this.#securityServiceAccountTokens.get(parsed.qualifiedName);
+    if (!token || !verifyApiKeySecret(parsed.secret, token.secretHash)) return undefined;
+    const builtinAccount = BUILT_IN_SERVICE_ACCOUNTS[`${parsed.namespace}/${parsed.service}`];
+    const userManagedAccount = this.#securityServiceAccounts.get(`${parsed.namespace}/${parsed.service}`);
+    if (!builtinAccount && (!userManagedAccount || !userManagedAccount.enabled)) return undefined;
+    const roleNames = userManagedAccount?.roles ?? [];
+    return {
+      username: `${parsed.namespace}/${parsed.service}`,
+      roles: [...roleNames],
+      metadata: { _elastic_service_account: true, ...(builtinAccount ? { _elastic_service_account_builtin: true } : {}) },
+      roleDefinitions: builtinAccount
+        ? [clone(builtinAccount.roleDescriptor)]
+        : roleNames.flatMap((roleName) => {
+          const role = this.#securityRoles.get(roleName);
+          return role ? [clone(role)] : [];
+        }),
+      tokenName: parsed.name,
+    };
+  }
+
+  async createSecurityApiKey(username: string, input: {
+    name: string;
+    ownerType?: "native" | "service_account";
+    type?: "cross_cluster";
+    access?: SecurityCrossClusterAccess;
+    certificateIdentity?: string;
+    roleDescriptors?: Record<string, unknown>;
+    expiresAt?: number;
+    metadata?: Record<string, unknown>;
+    limitedBy?: SecurityRoleDefinition[];
+  }): Promise<{ apiKey: Omit<SecurityApiKeyRecord, "secretHash">; secret: string; encoded: string }> {
+    if (!input.name || input.name.length > 256 || input.name.trim() !== input.name || input.name.startsWith("_")) {
+      throw badRequest("API key name must be at most 256 characters, have no surrounding whitespace, and not begin with an underscore");
+    }
+    if (input.expiresAt !== undefined && (!Number.isSafeInteger(input.expiresAt) || input.expiresAt <= Date.now())) {
+      throw badRequest("API key expiration must be a future timestamp");
+    }
+    if (input.metadata !== undefined && (input.metadata === null || typeof input.metadata !== "object" || Array.isArray(input.metadata))) {
+      throw badRequest("metadata must be an object");
+    }
+    const roleDescriptors: Record<string, SecurityRoleDefinition> = {};
+    if (input.roleDescriptors !== undefined) {
+      if (input.roleDescriptors === null || typeof input.roleDescriptors !== "object" || Array.isArray(input.roleDescriptors)) {
+        throw badRequest("role_descriptors must be an object");
+      }
+      for (const [name, definition] of Object.entries(input.roleDescriptors)) {
+        const role = normalizeSecurityRole(definition);
+        if (!role) throw badRequest(`API key role descriptor [${name}] is invalid`);
+        roleDescriptors[name] = role;
+      }
+    }
+    const hasRoleDescriptors = Object.keys(roleDescriptors).length > 0;
+    const secrets = createApiKeySecret();
+    let record: SecurityApiKeyRecord | undefined;
+    await this.#mutex.runExclusive(async () => {
+      const user = this.#securityUsers.get(username);
+      const serviceAccount = this.#securityServiceAccounts.get(username);
+      const builtInServiceAccount = BUILT_IN_SERVICE_ACCOUNTS[username];
+      const ownerType = input.ownerType ?? (user ? "native" : "service_account");
+      if (ownerType === "service_account"
+        ? !builtInServiceAccount && !serviceAccount?.enabled
+        : !user?.enabled) {
+        throw notFound("user_not_found_exception", `user [${username}] not found`);
+      }
+      const effectiveRoles = ownerType === "service_account"
+        ? new Set(serviceAccount?.roles ?? [])
+        : new Set([...(user?.roles ?? []), ...(user ? this.resolveSecurityRoleMappingRoles(user) : [])]);
+      const limitedBy = input.limitedBy === undefined
+        ? ownerType === "service_account" && builtInServiceAccount ? [clone(builtInServiceAccount.roleDescriptor)] : [...effectiveRoles].flatMap((roleName) => {
+          const role = this.#securityRoles.get(roleName);
+          return role ? [clone(role)] : [];
+        })
+        : clone(input.limitedBy);
+      record = {
+        id: secrets.id,
+        name: input.name,
+        secretHash: hashApiKeySecret(secrets.secret),
+        username,
+        ...(ownerType === "service_account" ? { realm: "_service_account", realmType: "_service_account" } : { realm: "native", realmType: "native" }),
+        ...(input.type === undefined ? {} : { type: input.type }),
+        ...(input.access === undefined ? {} : { access: clone(input.access) }),
+        ...(input.certificateIdentity === undefined ? {} : { certificateIdentity: input.certificateIdentity }),
+        ...(hasRoleDescriptors ? { roleDescriptors } : {}),
+        limitedBy,
+        createdAt: Date.now(),
+        ...(input.expiresAt === undefined ? {} : { expiresAt: input.expiresAt }),
+        metadata: clone(input.metadata ?? {}),
+      };
+      const event: StoreEvent = { type: "put-security-api-key", apiKey: record };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+    if (!record) throw new Error("API key event committed without a record");
+    const { secretHash: _secretHash, ...apiKey } = clone(record);
+    return { apiKey, secret: secrets.secret, encoded: secrets.encoded };
+  }
+
+  async createSecurityCrossClusterApiKey(username: string, input: {
+    name: string;
+    access: unknown;
+    ownerType?: "native" | "service_account";
+    expiresAt?: number;
+    metadata?: Record<string, unknown>;
+    certificateIdentity?: string;
+  }): Promise<{ apiKey: Omit<SecurityApiKeyRecord, "secretHash">; secret: string; encoded: string }> {
+    const access = normalizeSecurityCrossClusterAccess(input.access);
+    if (input.metadata !== undefined && (input.metadata === null || typeof input.metadata !== "object" || Array.isArray(input.metadata))) {
+      throw badRequest("metadata must be an object");
+    }
+    if (input.metadata && Object.keys(input.metadata).some((key) => key.startsWith("_"))) {
+      throw badRequest("cross-cluster API key metadata keys cannot begin with [_]");
+    }
+    if (input.certificateIdentity !== undefined && typeof input.certificateIdentity !== "string") {
+      throw badRequest("certificate_identity must be a string");
+    }
+    return this.createSecurityApiKey(username, {
+      name: input.name,
+      ...(input.ownerType === undefined ? {} : { ownerType: input.ownerType }),
+      type: "cross_cluster",
+      access,
+      ...(input.certificateIdentity === undefined ? {} : { certificateIdentity: input.certificateIdentity }),
+      roleDescriptors: crossClusterRoleDescriptors(access),
+      limitedBy: [],
+      ...(input.expiresAt === undefined ? {} : { expiresAt: input.expiresAt }),
+      ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
+    });
+  }
+
+  authenticateSecurityApiKey(id: string, secret: string): Omit<SecurityApiKeyRecord, "secretHash"> | undefined {
+    const apiKey = this.#securityApiKeys.get(id);
+    const owner = apiKey ? this.#securityUsers.get(apiKey.username) : undefined;
+    const serviceAccountOwner = apiKey ? this.#securityServiceAccounts.get(apiKey.username) : undefined;
+    const activeServiceAccountOwner = apiKey && (BUILT_IN_SERVICE_ACCOUNTS[apiKey.username] !== undefined || serviceAccountOwner?.enabled === true);
+    const activeOwner = apiKey?.realmType === "_service_account" ? activeServiceAccountOwner : owner?.enabled;
+    if (!apiKey || apiKey.type === "cross_cluster" || !activeOwner || apiKey.invalidatedAt !== undefined || (apiKey.expiresAt !== undefined && apiKey.expiresAt <= Date.now())
+      || !verifyApiKeySecret(secret, apiKey.secretHash)) return undefined;
+    const { secretHash: _secretHash, ...publicApiKey } = clone(apiKey);
+    return publicApiKey;
+  }
+
+  getSecurityApiKeys(): Array<Omit<SecurityApiKeyRecord, "secretHash">> {
+    return [...this.#securityApiKeys.values()].map((apiKey) => {
+      const { secretHash: _secretHash, ...publicApiKey } = clone(apiKey);
+      return publicApiKey;
+    });
+  }
+
+  async invalidateSecurityApiKeys(ids: string[]): Promise<string[]> {
+    const existingIds = [...new Set(ids)].filter((id) => {
+      const apiKey = this.#securityApiKeys.get(id);
+      return apiKey !== undefined && apiKey.invalidatedAt === undefined;
+    });
+    if (existingIds.length === 0) return [];
+    await this.#mutex.runExclusive(async () => {
+      const event: StoreEvent = { type: "invalidate-security-api-keys", ids: existingIds, invalidatedAt: Date.now() };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+    return existingIds;
+  }
+
+  async updateSecurityApiKey(
+    id: string,
+    username: string,
+    input: {
+      roleDescriptors?: Record<string, unknown>;
+      metadata?: Record<string, unknown>;
+      expiresAt?: number | null;
+    },
+  ): Promise<{ updated: boolean }> {
+    const roleDescriptors: Record<string, SecurityRoleDefinition> | undefined = input.roleDescriptors === undefined
+      ? undefined
+      : Object.fromEntries(Object.entries(input.roleDescriptors).map(([name, definition]) => {
+        const role = normalizeSecurityRole(definition);
+        if (!role) throw badRequest(`API key role descriptor [${name}] is invalid`);
+        return [name, role];
+      }));
+    if (input.metadata !== undefined
+      && (input.metadata === null || typeof input.metadata !== "object" || Array.isArray(input.metadata))) {
+      throw badRequest("metadata must be an object");
+    }
+    if (input.metadata && Object.keys(input.metadata).some((key) => key.startsWith("_"))) {
+      throw badRequest("API key metadata keys cannot begin with [_]");
+    }
+    if (input.expiresAt !== undefined && input.expiresAt !== null
+      && (!Number.isSafeInteger(input.expiresAt) || input.expiresAt <= Date.now())) {
+      throw badRequest("API key expiration must be a future timestamp");
+    }
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#securityApiKeys.get(id);
+      if (!current || current.username !== username || current.invalidatedAt !== undefined
+        || current.type === "cross_cluster"
+        || (current.expiresAt !== undefined && current.expiresAt <= Date.now())) {
+        throw notFound("api_key_not_found", `API key [${id}] does not exist or cannot be updated`);
+      }
+      const owner = this.#securityUsers.get(current.username);
+      const serviceAccountOwner = this.#securityServiceAccounts.get(current.username);
+      const serviceAccountActive = BUILT_IN_SERVICE_ACCOUNTS[current.username] !== undefined || serviceAccountOwner?.enabled === true;
+      const ownerActive = current.realmType === "_service_account" ? serviceAccountActive : owner?.enabled === true;
+      if (!ownerActive) throw notFound("api_key_not_found", `API key [${id}] does not exist or cannot be updated`);
+      const next = clone(current);
+      if (roleDescriptors !== undefined) {
+        if (Object.keys(roleDescriptors).length === 0) delete next.roleDescriptors;
+        else next.roleDescriptors = roleDescriptors;
+      }
+      if (input.metadata !== undefined) next.metadata = clone(input.metadata);
+      if (input.expiresAt !== undefined) {
+        if (input.expiresAt === null) delete next.expiresAt;
+        else next.expiresAt = input.expiresAt;
+      }
+      const effectiveRoles = current.realmType === "_service_account"
+        ? new Set(serviceAccountOwner?.roles ?? [])
+        : new Set([...(owner?.roles ?? []), ...(owner ? this.resolveSecurityRoleMappingRoles(owner) : [])]);
+      next.limitedBy = current.realmType === "_service_account" && BUILT_IN_SERVICE_ACCOUNTS[current.username]
+        ? [clone(BUILT_IN_SERVICE_ACCOUNTS[current.username]!.roleDescriptor)]
+        : [...effectiveRoles].flatMap((roleName) => {
+        const role = this.#securityRoles.get(roleName);
+        return role ? [clone(role)] : [];
+      });
+      if (JSON.stringify(next) === JSON.stringify(current)) return { updated: false };
+      const event: StoreEvent = { type: "put-security-api-key", apiKey: next };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { updated: true };
+    });
+  }
+
+  async updateSecurityCrossClusterApiKey(id: string, username: string, input: {
+    access: unknown;
+    ownerType?: "native" | "service_account";
+    metadata?: Record<string, unknown>;
+    expiresAt?: number | null;
+    certificateIdentity?: string | null;
+  }): Promise<{ updated: boolean }> {
+    const access = normalizeSecurityCrossClusterAccess(input.access);
+    if (input.metadata !== undefined
+      && (input.metadata === null || typeof input.metadata !== "object" || Array.isArray(input.metadata))) {
+      throw badRequest("metadata must be an object");
+    }
+    if (input.metadata && Object.keys(input.metadata).some((key) => key.startsWith("_"))) {
+      throw badRequest("cross-cluster API key metadata keys cannot begin with [_]");
+    }
+    if (input.expiresAt !== undefined && input.expiresAt !== null
+      && (!Number.isSafeInteger(input.expiresAt) || input.expiresAt <= Date.now())) {
+      throw badRequest("API key expiration must be a future timestamp");
+    }
+    if (input.certificateIdentity !== undefined && input.certificateIdentity !== null && typeof input.certificateIdentity !== "string") {
+      throw badRequest("certificate_identity must be a string or null");
+    }
+    return this.#mutex.runExclusive(async () => {
+      const current = this.#securityApiKeys.get(id);
+      if (!current || current.type !== "cross_cluster" || current.username !== username || current.invalidatedAt !== undefined
+        || (current.expiresAt !== undefined && current.expiresAt <= Date.now())) {
+        throw notFound("api_key_not_found", `cross-cluster API key [${id}] does not exist or cannot be updated`);
+      }
+      const ownerActive = current.realmType === "_service_account"
+        ? BUILT_IN_SERVICE_ACCOUNTS[current.username] !== undefined || this.#securityServiceAccounts.get(current.username)?.enabled === true
+        : this.#securityUsers.get(current.username)?.enabled === true;
+      if (!ownerActive) throw notFound("api_key_not_found", `cross-cluster API key [${id}] does not exist or cannot be updated`);
+      const next = clone(current);
+      next.access = access;
+      next.roleDescriptors = Object.fromEntries(Object.entries(crossClusterRoleDescriptors(access)).map(([name, role]) => [name, normalizeSecurityRole(role)!]));
+      next.limitedBy = [];
+      if (input.metadata !== undefined) next.metadata = clone(input.metadata);
+      if (input.expiresAt !== undefined) {
+        if (input.expiresAt === null) delete next.expiresAt;
+        else next.expiresAt = input.expiresAt;
+      }
+      if (input.certificateIdentity !== undefined) {
+        if (input.certificateIdentity === null) delete next.certificateIdentity;
+        else next.certificateIdentity = input.certificateIdentity;
+      }
+      if (input.ownerType !== undefined) {
+        next.realm = input.ownerType === "service_account" ? "_service_account" : "native";
+        next.realmType = input.ownerType === "service_account" ? "_service_account" : "native";
+      }
+      if (JSON.stringify(next) === JSON.stringify(current)) return { updated: false };
+      const event: StoreEvent = { type: "put-security-api-key", apiKey: next };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { updated: true };
+    });
+  }
+
+  async putStoredScript(name: string, script: StoredScriptDefinition): Promise<{ acknowledged: true }> {
+    if (!name) throw badRequest("script ID must not be empty");
+    if (!script || typeof script.lang !== "string" || script.lang.length === 0 || script.source === undefined) {
+      throw badRequest("stored script requires lang and source");
+    }
+    if (script.lang === "painless") validatePainlessScript(script.source);
+    else if (script.lang !== "mustache") throw badRequest(`script language [${script.lang}] is not available`);
+    await this.#mutex.runExclusive(async () => {
+      const event: StoreEvent = { type: "put-stored-script", name, script: clone(script) };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+    return { acknowledged: true };
+  }
+
+  getStoredScript(name: string): Record<string, unknown> {
+    const script = this.#storedScripts.get(name);
+    return script
+      ? { _id: name, found: true, script: clone(script) }
+      : { _id: name, found: false };
+  }
+
+  getStoredScriptDefinition(name: string): StoredScriptDefinition | undefined {
+    const script = this.#storedScripts.get(name);
+    return script ? clone(script) : undefined;
+  }
+
+  async deleteStoredScript(name: string): Promise<{ acknowledged: true }> {
+    await this.#mutex.runExclusive(async () => {
+      if (!this.#storedScripts.has(name)) throw notFound("resource_not_found_exception", `script [${name}] not found`);
+      const event: StoreEvent = { type: "delete-stored-script", name };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+    return { acknowledged: true };
+  }
+
+  renderSearchTemplate(request: unknown, pathId?: string): { template_output: Record<string, unknown> } {
+    const object = request !== null && typeof request === "object" && !Array.isArray(request)
+      ? request as Record<string, unknown>
+      : {};
+    const id = pathId ?? (typeof object.id === "string" ? object.id : undefined);
+    let source: unknown;
+    if (id !== undefined) {
+      const script = this.#storedScripts.get(id);
+      if (!script) throw notFound("resource_not_found_exception", `search template [${id}] not found`);
+      if (script.lang !== "mustache") throw badRequest(`stored script [${id}] is not a mustache search template`);
+      source = script.source;
+    } else {
+      source = object.source;
+    }
+    if (object.file !== undefined && source === undefined) throw badRequest("file-based search templates are not configured");
+    const params = object.params !== null && typeof object.params === "object" && !Array.isArray(object.params)
+      ? object.params as Record<string, unknown>
+      : {};
+    return { template_output: renderSearchTemplateSource(source, params) };
+  }
+
+  async putIngestPipeline(name: string, pipeline: IngestPipelineDefinition): Promise<void> {
+    if (!name) throw badRequest("pipeline ID must not be empty");
+    if (!pipeline || !Array.isArray(pipeline.processors)) throw badRequest("ingest pipeline requires a processors array");
+    const validateProcessors = (processors: Array<Record<string, unknown>>): void => {
+      for (const processor of processors) {
+        if (processor.if !== undefined && processor.if !== true && processor.if !== false
+          && processor.if !== "true" && processor.if !== "false") this.#resolvePainlessScript(processor.if);
+        if (processor.script !== undefined) this.#resolvePainlessScript(processor.script);
+        if (Array.isArray(processor.on_failure)) {
+          validateProcessors(processor.on_failure.map((entry) => asAliasOptions(entry) ?? {}));
+        }
+      }
+    };
+    validateProcessors(pipeline.processors);
+    if (pipeline.on_failure) validateProcessors(pipeline.on_failure);
+    await this.#mutex.runExclusive(async () => {
+      const event: StoreEvent = { type: "put-ingest-pipeline", name, pipeline: clone(pipeline) };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async putLogstashPipeline(name: string, value: unknown): Promise<void> {
+    if (!/^[A-Za-z_][A-Za-z0-9_-]*$/u.test(name)) {
+      throw badRequest("Logstash pipeline IDs must start with a letter or underscore and contain only letters, numbers, underscores, or hyphens");
+    }
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw badRequest("Logstash pipeline definition must be an object");
+    const pipeline = value as Record<string, unknown>;
+    if (typeof pipeline.description !== "string") throw badRequest("Logstash pipeline requires a string [description]");
+    if (typeof pipeline.pipeline !== "string") throw badRequest("Logstash pipeline requires a string [pipeline]");
+    if (typeof pipeline.username !== "string") throw badRequest("Logstash pipeline requires a string [username]");
+    const lastModified = pipeline.last_modified;
+    if (typeof lastModified === "number") {
+      if (!Number.isFinite(lastModified)) throw badRequest("Logstash pipeline [last_modified] must be a valid date or millisecond timestamp");
+    } else if (typeof lastModified !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}(?:Z|[+-]\d{2}:?\d{2})$/u.test(lastModified)
+      || !Number.isFinite(Date.parse(lastModified))) {
+      throw badRequest("Logstash pipeline [last_modified] must use strict date-time format");
+    }
+    const metadata = pipeline.pipeline_metadata;
+    if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) throw badRequest("Logstash pipeline requires an object [pipeline_metadata]");
+    const pipelineMetadata = metadata as Record<string, unknown>;
+    if (typeof pipelineMetadata.type !== "string" || !(typeof pipelineMetadata.version === "string" || typeof pipelineMetadata.version === "number")) {
+      throw badRequest("Logstash pipeline [pipeline_metadata] requires string [type] and [version]");
+    }
+    const settings = pipeline.pipeline_settings;
+    if (!settings || typeof settings !== "object" || Array.isArray(settings)) throw badRequest("Logstash pipeline requires an object [pipeline_settings]");
+    const pipelineSettings = settings as Record<string, unknown>;
+    const requiredSettings: Record<string, "number" | "string"> = {
+      "pipeline.workers": "number",
+      "pipeline.batch.size": "number",
+      "pipeline.batch.delay": "number",
+      "queue.type": "string",
+      "queue.max_bytes": "string",
+      "queue.checkpoint.writes": "number",
+    };
+    for (const [setting, type] of Object.entries(requiredSettings)) {
+      const settingValue = pipelineSettings[setting];
+      if (typeof settingValue !== type || type === "number" && !Number.isFinite(settingValue)) {
+        throw badRequest(`Logstash pipeline [pipeline_settings] requires [${setting}] as a ${type}`);
+      }
+    }
+    if (Object.values(pipelineSettings).some((setting) => setting !== null && typeof setting === "object")) {
+      throw badRequest("Logstash pipeline settings must use flat dot-notation keys");
+    }
+    const definition: LogstashPipelineDefinition = {
+      description: pipeline.description,
+      last_modified: lastModified,
+      pipeline: pipeline.pipeline,
+      pipeline_metadata: { ...pipelineMetadata, type: pipelineMetadata.type as string, version: String(pipelineMetadata.version) },
+      pipeline_settings: { ...pipelineSettings },
+      username: pipeline.username,
+    };
+    await this.#mutex.runExclusive(async () => {
+      const event: StoreEvent = { type: "put-logstash-pipeline", name, pipeline: clone(definition) };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  getLogstashPipelines(name?: string): Record<string, LogstashPipelineDefinition> {
+    if (name !== undefined) {
+      if (!/^[A-Za-z_][A-Za-z0-9_-]*$/u.test(name)) throw badRequest("invalid Logstash pipeline ID");
+      const pipeline = this.#logstashPipelines.get(name);
+      if (!pipeline) throw notFound("resource_not_found_exception", `pipeline [${name}] not found`);
+      return { [name]: clone(pipeline) };
+    }
+    return Object.fromEntries([...this.#logstashPipelines].map(([id, pipeline]) => [id, clone(pipeline)]));
+  }
+
+  async deleteLogstashPipeline(name: string): Promise<void> {
+    if (!/^[A-Za-z_][A-Za-z0-9_-]*$/u.test(name)) throw badRequest("invalid Logstash pipeline ID");
+    await this.#mutex.runExclusive(async () => {
+      if (!this.#logstashPipelines.has(name)) throw notFound("resource_not_found_exception", `pipeline [${name}] not found`);
+      const event: StoreEvent = { type: "delete-logstash-pipeline", name };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  getLicenseInformation(): Record<string, unknown> {
+    const license = licenseInformation(this.#licenseState.license);
+    if (!license) throw notFound("license_exception", "license is not available");
+    return { license };
+  }
+
+  getXPackLicenseInformation(): Record<string, unknown> {
+    return xpackLicenseInformation(this.#licenseState.license);
+  }
+
+  getBasicLicenseStatus(): { eligible_to_start_basic: boolean } {
+    return { eligible_to_start_basic: this.#licenseState.license?.type !== "basic" };
+  }
+
+  getTrialLicenseStatus(): { eligible_to_start_trial: boolean } {
+    return { eligible_to_start_trial: !this.#licenseState.trialStarted };
+  }
+
+  async startBasicLicense(acknowledge: boolean): Promise<Record<string, unknown>> {
+    return this.#mutex.runExclusive(async () => {
+      const currentType = this.#licenseState.license?.type ?? "missing";
+      if (currentType === "basic") {
+        return { acknowledged: false, basic_was_started: false, type: currentType, error_message: "A basic license is already active." };
+      }
+      if (!acknowledge) {
+        return {
+          acknowledged: false,
+          basic_was_started: false,
+          type: currentType,
+          acknowledge: {
+            message: "Starting a basic license requires acknowledgement.",
+            license: ["The current license may provide features that are unavailable with a basic license."],
+          },
+        };
+      }
+      const state: LicenseState = { ...this.#licenseState, license: basicLicense() };
+      const event: StoreEvent = { type: "set-license-state", state };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { acknowledged: true, basic_was_started: true };
+    });
+  }
+
+  async startTrialLicense(acknowledge: boolean, type = "trial"): Promise<Record<string, unknown>> {
+    if (!new Set(["trial", "standard", "gold", "platinum", "enterprise"]).has(type)) {
+      throw badRequest("license trial [type] must be [trial], [standard], [gold], [platinum], or [enterprise]");
+    }
+    return this.#mutex.runExclusive(async () => {
+      const currentType = this.#licenseState.license?.type ?? "missing";
+      if (this.#licenseState.trialStarted) {
+        return { acknowledged: false, trial_was_started: false, type: currentType, error_message: "A trial can only be activated once per major product version." };
+      }
+      if (!acknowledge) {
+        return { acknowledged: false, trial_was_started: false, type: currentType, error_message: "Starting a trial requires [acknowledge=true]." };
+      }
+      const state: LicenseState = { license: trialLicense(Date.now(), type), trialStarted: true };
+      const event: StoreEvent = { type: "set-license-state", state };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { acknowledged: true, trial_was_started: true, type };
+    });
+  }
+
+  async updateLicense(value: unknown, acknowledge: boolean): Promise<Record<string, unknown>> {
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw badRequest("license update body must be an object");
+    const body = value as Record<string, unknown>;
+    const licenseInputs = Array.isArray(body.licenses) ? body.licenses : body.license === undefined ? [] : [body.license];
+    if (licenseInputs.length === 0) throw badRequest("license update body requires a [license] or [licenses] value");
+    const licenses: LicenseDefinition[] = licenseInputs.map(normalizeAndVerifyLicense);
+    return this.#mutex.runExclusive(async () => {
+      const now = Date.now();
+      const selected = [...licenses].sort((left, right) => {
+        const leftActive = left.expiry_date_in_millis < 0 || left.expiry_date_in_millis >= now ? 1 : 0;
+        const rightActive = right.expiry_date_in_millis < 0 || right.expiry_date_in_millis >= now ? 1 : 0;
+        return rightActive - leftActive || right.issue_date_in_millis - left.issue_date_in_millis;
+      })[0]!;
+      const selectedStatus = licenseStatus(selected, now);
+      if (selectedStatus === "invalid" || selectedStatus === "expired") {
+        return { acknowledged: false, license_status: selectedStatus };
+      }
+      const currentType = this.#licenseState.license?.type;
+      if (licenseRank(currentType) > licenseRank(selected.type) && !acknowledge) {
+        return {
+          acknowledged: false,
+          license_status: licenseStatus(selected),
+          acknowledge: {
+            message: "This license update requires acknowledgement.",
+            license: ["The new license provides fewer features than the current license."],
+          },
+        };
+      }
+      const state: LicenseState = {
+        license: selected,
+        trialStarted: this.#licenseState.trialStarted || selected.type === "trial",
+      };
+      const event: StoreEvent = { type: "set-license-state", state };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { acknowledged: true, license_status: "valid" };
+    });
+  }
+
+  async deleteLicense(): Promise<{ acknowledged: true }> {
+    return this.#mutex.runExclusive(async () => {
+      const state: LicenseState = { license: null, trialStarted: this.#licenseState.trialStarted };
+      const event: StoreEvent = { type: "set-license-state", state };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { acknowledged: true };
+    });
+  }
+
+  getIngestPipelines(patterns?: string): Record<string, IngestPipelineDefinition> {
+    const requested = patterns?.split(",").map((part) => part.trim()).filter(Boolean);
+    const entries = [...this.#ingestPipelines.entries()].filter(([name]) =>
+      !requested?.length || requested.includes("*") || requested.includes("_all") || requested.some((pattern) => wildcardMatch(pattern, name))
+    );
+    if (requested?.length && entries.length === 0 && requested.every((pattern) => !pattern.includes("*") && !pattern.includes("?"))) {
+      throw notFound("resource_not_found_exception", `pipeline [${requested.join(",")}] not found`);
+    }
+    return Object.fromEntries(entries.map(([name, pipeline]) => [name, clone(pipeline)]));
+  }
+
+  getIngestStatistics(): { pipelines: Record<string, Record<string, unknown>>; total: Record<string, number | string> } {
+    const pipelines: Record<string, Record<string, unknown>> = {};
+    const total = emptyRuntimeOperationStats();
+    for (const [name, definition] of this.#ingestPipelines) {
+      const runtime = this.#ingestPipelineStats.get(name) ?? {
+        ...emptyRuntimeOperationStats(),
+        processors: new Map<string, RuntimeOperationStats & { type: string }>(),
+      };
+      const processorStats = (definitions: Array<Record<string, unknown>>, prefix = ""): Array<Record<string, unknown>> =>
+        definitions.flatMap((processor, position) => {
+          const path = `${prefix}${position}`;
+          const type = Object.keys(processor).find((key) => !["ignore_failure", "on_failure", "tag", "if"].includes(key)) ?? "unknown";
+          const current = runtime.processors.get(path) ?? { ...emptyRuntimeOperationStats(), type };
+          const result: Array<Record<string, unknown>> = [{ type, stats: runtimeStatsResponse(current) }];
+          if (Array.isArray(processor.on_failure)) {
+            result.push(...processorStats(processor.on_failure as Array<Record<string, unknown>>, `${path}.on_failure.`));
+          }
+          return result;
+        });
+      total.count += runtime.count;
+      total.current += runtime.current;
+      total.failed += runtime.failed;
+      total.timeInMillis += runtime.timeInMillis;
+      pipelines[name] = { ...runtimeStatsResponse(runtime), processors: processorStats(definition.processors) };
+    }
+    return { pipelines, total: runtimeStatsResponse(total) };
+  }
+
+  async deleteIngestPipeline(name: string): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      if (!this.#ingestPipelines.has(name)) throw notFound("resource_not_found_exception", `pipeline [${name}] not found`);
+      const event: StoreEvent = { type: "delete-ingest-pipeline", name };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  simulateIngestPipeline(
+    name: string | undefined,
+    definition: IngestPipelineDefinition | undefined,
+    docs: Array<Record<string, unknown>>,
+  ): Array<Record<string, unknown>> {
+    const pipeline = definition ?? (name ? this.#ingestPipelines.get(name) : undefined);
+    if (!pipeline) throw notFound("pipeline_missing_exception", `pipeline [${name ?? ""}] does not exist`);
+    return docs.map((item) => {
+      const source = item._source !== undefined
+        ? item._source
+        : Object.fromEntries(Object.entries(item).filter(([key]) => !key.startsWith("_")));
+      if (source === null || typeof source !== "object" || Array.isArray(source)) {
+        return { doc: { _index: item._index ?? "_index", ...(item._id === undefined ? {} : { _id: item._id }), error: { type: "mapper_parsing_exception", reason: "document source must be an object" } } };
+      }
+      try {
+        const transformed = this.#runIngestPipeline(pipeline, source as DocumentSource);
+        return { doc: { _index: item._index ?? "_index", ...(item._id === undefined ? {} : { _id: item._id }), _version: "-3", _source: transformed } };
+      } catch (error) {
+        return {
+          doc: {
+            _index: item._index ?? "_index",
+            ...(item._id === undefined ? {} : { _id: item._id }),
+            error: { type: error instanceof ApiError ? error.type : "ingest_processor_exception", reason: error instanceof Error ? error.message : String(error) },
+          },
+        };
+      }
+    });
+  }
+
+  simulateIngest(
+    docs: Array<Record<string, unknown>>,
+    options: {
+      index?: string;
+      pipeline?: string;
+      pipelineSubstitutions?: Record<string, IngestPipelineDefinition>;
+      indexTemplateSubstitutions?: Record<string, IndexTemplateDefinition>;
+      componentTemplateSubstitutions?: Record<string, ComponentTemplateDefinition>;
+      mappingAddition?: Record<string, unknown>;
+      mergeType?: "index" | "template";
+    } = {},
+  ): Array<Record<string, unknown>> {
+    const templateSubstitutions = {
+      ...(options.indexTemplateSubstitutions ? { indexTemplates: options.indexTemplateSubstitutions } : {}),
+      ...(options.componentTemplateSubstitutions ? { componentTemplates: options.componentTemplateSubstitutions } : {}),
+    };
+    return docs.map((item) => {
+      const sourceValue = item._source;
+      const source = sourceValue !== null && typeof sourceValue === "object" && !Array.isArray(sourceValue)
+        ? clone(sourceValue as DocumentSource)
+        : {};
+      const id = typeof item._id === "string" || typeof item._id === "number" ? item._id : randomUUID();
+      const requestedIndex = typeof item._index === "string" ? item._index : options.index;
+      let responseIndex = requestedIndex ?? "_index";
+      const executedPipelines: string[] = [];
+      let effectiveMappings: Record<string, unknown> | undefined;
+      const fail = (error: unknown): Record<string, unknown> => ({
+        doc: {
+          _id: id,
+          _index: responseIndex,
+          _version: -3,
+          _source: source,
+          executed_pipelines: executedPipelines,
+          error: {
+            type: error instanceof ApiError ? error.type : "ingest_processor_exception",
+            reason: error instanceof Error ? error.message : String(error),
+          },
+          ...(effectiveMappings ? { effective_mapping: { _doc: effectiveMappings } } : {}),
+        },
+      });
+
+      if (sourceValue === null || typeof sourceValue !== "object" || Array.isArray(sourceValue)) {
+        return fail(badRequest("document source must be an object"));
+      }
+      if (!requestedIndex) return fail(badRequest("an index must be provided for each document or in the request path"));
+
+      try {
+        const concreteIndex = this.#writeIndexName(requestedIndex) ?? requestedIndex;
+        responseIndex = concreteIndex;
+        const state = this.#indices.get(concreteIndex);
+        const hasTemplateSubstitutions = Object.keys(options.indexTemplateSubstitutions ?? {}).length > 0
+          || Object.keys(options.componentTemplateSubstitutions ?? {}).length > 0;
+        const templateDefinition = hasTemplateSubstitutions || !state
+          ? this.#templateDefinition(concreteIndex, {}, undefined, templateSubstitutions)
+          : undefined;
+        const settings = state && !hasTemplateSubstitutions
+          ? state.metadata.settings
+          : templateDefinition?.settings ?? state?.metadata.settings ?? {};
+        const baseMappings = state && !hasTemplateSubstitutions
+          ? clone(state.metadata.mappings)
+          : clone(templateDefinition?.mappings ?? state?.metadata.mappings ?? { dynamic: true, properties: {} });
+        effectiveMappings = options.mappingAddition
+          ? mergeRecords(baseMappings, options.mappingAddition)
+          : baseMappings;
+
+        const runPipeline = (pipelineName: unknown): void => {
+          if (typeof pipelineName !== "string" || pipelineName === "_none") return;
+          const pipeline = options.pipelineSubstitutions?.[pipelineName] ?? this.#ingestPipelines.get(pipelineName);
+          if (!pipeline) throw notFound("pipeline_missing_exception", `pipeline [${pipelineName}] does not exist`);
+          executedPipelines.push(pipelineName);
+          const transformed = this.#runIngestPipeline(pipeline, source);
+          for (const key of Object.keys(source)) delete source[key];
+          Object.assign(source, transformed);
+        };
+
+        const defaultPipeline = options.pipeline ?? getSetting(settings, "index.default_pipeline");
+        runPipeline(defaultPipeline);
+        runPipeline(getSetting(settings, "index.final_pipeline"));
+
+        const inferred = inferMappings(effectiveMappings, source);
+        const normalizedVectors = normalizeDenseVectorMappings(inferred.mappings, source);
+        validateGeoPointMappings(normalizedVectors.mappings, source);
+        validateGeoShapeMappings(normalizedVectors.mappings, source);
+        validateCompletionMappings(normalizedVectors.mappings, source);
+        effectiveMappings = normalizedVectors.mappings;
+        return {
+          doc: null,
+          _id: id,
+          _index: responseIndex,
+          _version: -3,
+          _source: source,
+          executed_pipelines: executedPipelines,
+        };
+      } catch (error) {
+        return fail(error);
+      }
+    });
+  }
+
+  #runIngestPipeline(pipeline: IngestPipelineDefinition, source: DocumentSource, pipelineName?: string): DocumentSource {
+    const document = clone(source);
+    const runtime = pipelineName ? this.#ingestPipelineStats.get(pipelineName) ?? {
+      ...emptyRuntimeOperationStats(),
+      processors: new Map<string, RuntimeOperationStats & { type: string }>(),
+    } : undefined;
+    if (pipelineName && runtime) this.#ingestPipelineStats.set(pipelineName, runtime);
+    if (runtime) runtime.current += 1;
+    const start = performance.now();
+    let succeeded = false;
+    try {
+      try {
+        const result = this.#runIngestProcessors(document, pipeline.processors, runtime);
+        succeeded = true;
+        return result;
+      } catch (error) {
+        if (!pipeline.on_failure?.length) throw error;
+        const result = this.#runIngestProcessors(document, pipeline.on_failure, runtime, "on_failure.");
+        succeeded = true;
+        return result;
+      }
+    } finally {
+      if (runtime) {
+        runtime.count += 1;
+        if (!succeeded) runtime.failed += 1;
+        runtime.current = Math.max(0, runtime.current - 1);
+        runtime.timeInMillis += performance.now() - start;
+      }
+    }
+  }
+
+  #runIngestProcessors(
+    source: DocumentSource,
+    processors: Array<Record<string, unknown>>,
+    pipelineStats?: IngestPipelineRuntimeStats,
+    pathPrefix = "",
+  ): DocumentSource {
+    for (let position = 0; position < processors.length; position += 1) {
+      const processor = processors[position]!;
+      if (processor.if !== undefined && processor.if !== true && processor.if !== "true") {
+        if (processor.if === false || processor.if === "false") continue;
+        const condition = this.#resolvePainlessScript(processor.if);
+        const shouldRun = executePainlessScript(condition.source, {
+          context: "ingest",
+          params: condition.params,
+          document: source,
+          source,
+        });
+        if (typeof shouldRun !== "boolean") throw badRequest("ingest processor if scripts must return a boolean");
+        if (!shouldRun) continue;
+      }
+      const [name, rawConfig] = Object.entries(processor).find(([key]) => !["ignore_failure", "on_failure", "tag", "if"].includes(key)) ?? [];
+      const config = asAliasOptions(rawConfig);
+      if (!name || !config) throw badRequest("each ingest processor must contain a processor name and object configuration");
+      const processorPath = `${pathPrefix}${position}`;
+      const stats = pipelineStats?.processors.get(processorPath) ?? { ...emptyRuntimeOperationStats(), type: name };
+      if (pipelineStats) pipelineStats.processors.set(processorPath, stats);
+      stats.current += 1;
+      const start = performance.now();
+      try {
+        this.#runIngestProcessor(source, name, config);
+        stats.count += 1;
+      } catch (error) {
+        stats.failed += 1;
+        if (Array.isArray(processor.on_failure)) {
+          this.#runIngestProcessors(
+            source,
+            processor.on_failure.map((item) => asAliasOptions(item) ?? {}),
+            pipelineStats,
+            `${processorPath}.on_failure.`,
+          );
+        } else if (processor.ignore_failure !== true) {
+          throw error;
+        }
+      } finally {
+        stats.current = Math.max(0, stats.current - 1);
+        stats.timeInMillis += performance.now() - start;
+      }
+    }
+    return source;
+  }
+
+  #resolvePainlessScript(raw: unknown): { source: string; params: Record<string, unknown> } {
+    const definition = typeof raw === "string" ? { source: raw } : asAliasOptions(raw);
+    if (!definition) throw badRequest("ingest Painless script must be a source string or script object");
+    const stored = typeof definition.id === "string" ? this.#storedScripts.get(definition.id) : undefined;
+    if (typeof definition.id === "string" && !stored) throw notFound("resource_not_found_exception", `stored script [${definition.id}] not found`);
+    const language = typeof definition.lang === "string" ? definition.lang : stored?.lang ?? "painless";
+    if (language !== "painless" || stored && stored.lang !== "painless") throw badRequest(`ingest script language [${language}] is not supported`);
+    const source = typeof definition.source === "string" ? definition.source : typeof stored?.source === "string" ? stored.source : undefined;
+    if (!source) throw badRequest("ingest Painless script requires a source or stored script ID");
+    validatePainlessScript(source);
+    return { source, params: asAliasOptions(definition.params) ?? {} };
+  }
+
+  #runIngestProcessor(source: DocumentSource, name: string, config: Record<string, unknown>): void {
+    const field = typeof config.field === "string" ? config.field : undefined;
+    const value = field ? getFieldValue(source, field) : undefined;
+    const requiredField = (): string => {
+      if (!field) throw badRequest(`processor [${name}] requires a field`);
+      return field;
+    };
+    const fail = (reason: string): never => { throw new ApiError(400, "ingest_processor_exception", reason); };
+    if (name === "script") {
+      const script = this.#resolvePainlessScript(config.script ?? config);
+      executePainlessScript(script.source, { context: "ingest", params: script.params, document: source, source });
+    } else if (name === "enrich") {
+      const policyName = typeof config.policy_name === "string" ? config.policy_name : "";
+      const sourceField = typeof config.field === "string"
+        ? config.field.replace(/\{\{([^{}]+)\}\}/g, (_match, path: string) => String(getFieldValue(source, path.trim()) ?? ""))
+        : "";
+      const targetField = typeof config.target_field === "string"
+        ? config.target_field.replace(/\{\{([^{}]+)\}\}/g, (_match, path: string) => String(getFieldValue(source, path.trim()) ?? ""))
+        : "";
+      if (!policyName) return fail("processor [enrich] requires policy_name");
+      if (!sourceField) return fail("processor [enrich] requires field");
+      if (!targetField) return fail("processor [enrich] requires target_field");
+      const matchValue = getFieldValue(source, sourceField);
+      if (matchValue === undefined || matchValue === null) {
+        if (config.ignore_missing === true) return;
+        return fail(`field [${sourceField}] is null or missing`);
+      }
+      const policy = this.#enrichPolicies.get(policyName);
+      if (!policy) throw notFound("resource_not_found_exception", `enrich policy [${policyName}] not found`);
+      const maxMatches = config.max_matches === undefined ? 1 : Number(config.max_matches);
+      if (!Number.isSafeInteger(maxMatches) || maxMatches < 1 || maxMatches > 128) {
+        return fail("processor [enrich] max_matches must be an integer between 1 and 128");
+      }
+      const rawRelation = String(config.shape_relation ?? "INTERSECTS").toLowerCase();
+      if (!["intersects", "disjoint", "within", "contains"].includes(rawRelation)) {
+        return fail(`processor [enrich] has unsupported shape_relation [${rawRelation}]`);
+      }
+      const matches = this.lookupEnrichPolicy(policyName, matchValue, rawRelation as EnrichShapeRelation).slice(0, maxMatches);
+      if (matches.length === 0) return;
+      const enriched = matches.map((match) => {
+        const result: DocumentSource = {};
+        setFieldValue(result, policy.config.match_field, match.match_value);
+        for (const enrichField of policy.config.enrich_fields) {
+          const enrichedValue = match.enrich_values[enrichField];
+          if (enrichedValue !== undefined) setFieldValue(result, enrichField, enrichedValue);
+        }
+        return result;
+      });
+      const valueToWrite = maxMatches === 1 ? enriched[0]! : enriched;
+      const currentTarget = getFieldValue(source, targetField);
+      setFieldValue(source, targetField, config.override === false ? mergeEnrichFields(currentTarget, valueToWrite) : valueToWrite);
+    } else if (name === "grok") {
+      const target = requiredField();
+      if (value === undefined || value === null) {
+        if (config.ignore_missing === true) return;
+        return fail(`field [${target}] is null or missing`);
+      }
+      if (typeof value !== "string") return fail(`field [${target}] must be a string for processor [grok]`);
+      if (!Array.isArray(config.patterns) || config.patterns.length === 0 || !config.patterns.every((pattern) => typeof pattern === "string")) {
+        return fail("processor [grok] requires a non-empty patterns array");
+      }
+      const rawDefinitions = asAliasOptions(config.pattern_definitions) ?? {};
+      const patternDefinitions: Record<string, string> = {};
+      for (const [patternName, patternDefinition] of Object.entries(rawDefinitions)) {
+        if (typeof patternDefinition !== "string") return fail(`processor [grok] pattern definition [${patternName}] must be a string`);
+        patternDefinitions[patternName] = patternDefinition;
+      }
+      let extracted: Record<string, unknown> | undefined;
+      try {
+        extracted = extractGrokFields(config.patterns as string[], value, patternDefinitions);
+      } catch (error) {
+        return fail(error instanceof Error ? error.message : String(error));
+      }
+      if (!extracted) return fail(`field [${target}] did not match any grok pattern`);
+      const targetField = typeof config.target_field === "string" ? config.target_field : "";
+      if (targetField) {
+        const result: DocumentSource = {};
+        for (const [path, captured] of Object.entries(extracted)) setFieldValue(result, path, captured);
+        setFieldValue(source, targetField, result);
+      } else {
+        for (const [path, captured] of Object.entries(extracted)) setFieldValue(source, path, captured);
+      }
+    } else if (name === "set") {
+      const target = requiredField();
+      if (config.override === false && getFieldValue(source, target) !== undefined) return;
+      const rawValue = config.copy_from === undefined ? config.value : getFieldValue(source, String(config.copy_from));
+      if (rawValue === undefined) return fail(`processor [set] has no value for field [${target}]`);
+      const output = typeof rawValue === "string"
+        ? rawValue.replace(/\{\{([^{}]+)\}\}/g, (_match, path: string) => String(getFieldValue(source, path.trim()) ?? ""))
+        : rawValue;
+      setFieldValue(source, target, output);
+    } else if (name === "remove") {
+      const fields = Array.isArray(config.field) ? config.field.map(String) : [requiredField()];
+      for (const target of fields) {
+        if (!removeFieldValue(source, target) && config.ignore_missing !== true) return fail(`field [${target}] not present as part of path [${target}]`);
+      }
+    } else if (name === "rename") {
+      const target = requiredField();
+      if (value === undefined) {
+        if (config.ignore_missing !== true) return fail(`field [${target}] not present as part of path [${target}]`);
+        return;
+      }
+      const destination = String(config.target_field ?? "");
+      if (!destination) return fail("processor [rename] requires target_field");
+      removeFieldValue(source, target);
+      setFieldValue(source, destination, value);
+    } else if (name === "append") {
+      const target = requiredField();
+      const additions = Array.isArray(config.value) ? config.value : [config.value];
+      const current = getFieldValue(source, target);
+      setFieldValue(source, target, current === undefined ? additions : [...(Array.isArray(current) ? current : [current]), ...additions]);
+    } else if (name === "convert") {
+      const target = requiredField();
+      if (value === undefined) return fail(`field [${target}] not present as part of path [${target}]`);
+      const convert = (entry: unknown): unknown => {
+        const type = String(config.type ?? "");
+        if (type === "string") return String(entry);
+        if (type === "boolean") {
+          if (entry === true || entry === false) return entry;
+          if (entry === "true" || entry === "1" || entry === 1) return true;
+          if (entry === "false" || entry === "0" || entry === 0) return false;
+          return fail(`cannot convert [${String(entry)}] to boolean`);
+        }
+        if (["integer", "long", "float", "double"].includes(type)) {
+          const number = Number(entry);
+          if (!Number.isFinite(number)) return fail(`cannot convert [${String(entry)}] to ${type}`);
+          return type === "integer" || type === "long" ? Math.trunc(number) : number;
+        }
+        return fail(`unsupported convert type [${type}]`);
+      };
+      setFieldValue(source, target, Array.isArray(value) ? value.map(convert) : convert(value));
+    } else if (["lowercase", "uppercase", "trim"].includes(name)) {
+      const target = requiredField();
+      const transform = (entry: unknown): unknown => {
+        if (typeof entry !== "string") return entry;
+        if (name === "lowercase") return entry.toLowerCase();
+        if (name === "uppercase") return entry.toUpperCase();
+        return entry.trim();
+      };
+      if (value === undefined) return fail(`field [${target}] not present as part of path [${target}]`);
+      setFieldValue(source, target, Array.isArray(value) ? value.map(transform) : transform(value));
+    } else if (name === "gsub") {
+      const target = requiredField();
+      if (typeof value !== "string") return fail(`field [${target}] must be a string for processor [gsub]`);
+      const pattern = new RegExp(String(config.pattern ?? ""), "g");
+      setFieldValue(source, target, value.replace(pattern, String(config.replacement ?? "")));
+    } else if (name === "split") {
+      const target = requiredField();
+      if (typeof value !== "string") return fail(`field [${target}] must be a string for processor [split]`);
+      setFieldValue(source, String(config.target_field ?? target), value.split(String(config.separator ?? ",")));
+    } else if (name === "join") {
+      const target = requiredField();
+      if (!Array.isArray(value)) return fail(`field [${target}] must be an array for processor [join]`);
+      setFieldValue(source, String(config.target_field ?? target), value.join(String(config.separator ?? ",")));
+    } else if (name === "json") {
+      const target = requiredField();
+      if (typeof value !== "string") return fail(`field [${target}] must be a string for processor [json]`);
+      try { setFieldValue(source, String(config.target_field ?? target), JSON.parse(value) as unknown); }
+      catch { return fail(`field [${target}] does not contain valid JSON`); }
+    } else if (name === "date") {
+      const target = requiredField();
+      const timestamp = typeof value === "number" ? value : Date.parse(String(value));
+      if (!Number.isFinite(timestamp)) return fail(`field [${target}] could not be parsed as a date`);
+      setFieldValue(source, String(config.target_field ?? "@timestamp"), new Date(timestamp).toISOString());
+    } else if (name === "fail") {
+      return fail(String(config.message ?? "ingest pipeline processor failed"));
+    } else {
+      return fail(`unsupported ingest processor [${name}]`);
+    }
+  }
+
+  async createDataStream(name: string): Promise<DataStreamMetadata> {
+    assertDataStreamName(name);
+    return this.#mutex.runExclusive(async () => {
+      if (this.#resourceNameExists(name)) {
+        throw conflict("resource_already_exists_exception", `[${name}] already exists`);
+      }
+      const match = this.#matchingIndexTemplate(name);
+      if (!match || !match[1].data_stream) {
+        throw badRequest(`a matching index template with data_stream enabled is required for [${name}]`);
+      }
+      const [templateName, template] = match;
+      const streamConfig = template.data_stream!;
+      const definition = this.#templateDefinition(name, {});
+      const timestamp = streamConfig.timestamp_field;
+      const timestampField = typeof timestamp === "string"
+        ? timestamp
+        : (timestamp && typeof timestamp === "object" && "name" in timestamp ? String((timestamp as { name: unknown }).name) : "@timestamp");
+      const generation = 1;
+      const backingName = this.#dataStreamBackingIndexName(name, generation);
+      if (this.#resourceNameExists(backingName)) {
+        throw conflict("resource_already_exists_exception", `index [${backingName}] already exists`);
+      }
+      const aliases = clone(definition.aliases ?? {});
+      this.#assertDataStreamAliasesAvailable(name, aliases, backingName);
+      const backingIndex = this.#makeDataStreamBackingMetadata(backingName, definition);
+      const dataStream: DataStreamMetadata = {
+        name,
+        aliases,
+        timestampField,
+        generation,
+        indices: [backingName],
+        createdAt: new Date().toISOString(),
+        templateName,
+        hidden: streamConfig.hidden === true,
+        allowCustomRouting: streamConfig.allow_custom_routing === true,
+        settingsOverride: {},
+        mappingsOverride: {},
+        options: {},
+      };
+      const event: StoreEvent = { type: "put-data-stream", dataStream, backingIndex };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return clone(dataStream);
+    });
+  }
+
+  getDataStreams(
+    patterns?: string,
+    options: { allowNoMatch?: boolean; includeAliases?: boolean } = {},
+  ): DataStreamMetadata[] {
+    const requested = patterns?.split(",").map((part) => part.trim()).filter(Boolean);
+    const streams = [...this.#dataStreams.values()].filter((stream) =>
+      !requested?.length || requested.includes("*") || requested.includes("_all") || requested.some((pattern) =>
+        wildcardMatch(pattern, stream.name)
+        || options.includeAliases !== false && Object.keys(stream.aliases ?? {}).some((alias) => wildcardMatch(pattern, alias)))
+    );
+    if (!options.allowNoMatch && requested?.length && streams.length === 0 && requested.every((pattern) => !pattern.includes("*") && !pattern.includes("?"))) {
+      throw notFound("resource_not_found_exception", `no such data stream [${requested.join(",")}]`);
+    }
+    return streams.sort((left, right) => left.name.localeCompare(right.name)).map(clone);
+  }
+
+  async deleteDataStream(name: string): Promise<void> {
+    return this.#mutex.runExclusive(async () => {
+      const stream = this.#dataStreams.get(name);
+      if (!stream) throw notFound("resource_not_found_exception", `data stream [${name}] not found`);
+      const metadata = stream.indices.flatMap((index) => {
+        const state = this.#indices.get(index);
+        return state ? [state.metadata] : [];
+      });
+      const event: StoreEvent = { type: "delete-data-stream", name };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      for (const indexMetadata of metadata) await this.#shardDataStore.deleteIndex(indexMetadata);
+    });
+  }
+
+  async modifyDataStreams(actions: DataStreamModifyAction[]): Promise<void> {
+    return this.#mutex.runExclusive(async () => {
+      const originalStreams = this.#dataStreams;
+      const originalIndices = this.#indices;
+      const workingStreams = new Map([...originalStreams].map(([name, stream]) => [name, clone(stream)]));
+      const workingIndices = new Map([...originalIndices].map(([name, state]) => [name, clone(state.metadata)]));
+      const deletedIndices = new Map<string, IndexMetadata>();
+
+      for (const action of actions) {
+        if (!action.dataStream || !action.index) throw badRequest("data stream modify actions require [data_stream] and [index]");
+        const stream = workingStreams.get(action.dataStream);
+        if (!stream) throw notFound("resource_not_found_exception", `data stream [${action.dataStream}] not found`);
+        const metadata = workingIndices.get(action.index);
+        if (!metadata) throw notFound("index_not_found_exception", `no such index [${action.index}]`);
+        const position = stream.indices.indexOf(action.index);
+
+        if (action.action === "add_backing_index") {
+          if (position !== -1) throw badRequest(`index [${action.index}] is already a backing index of data stream [${stream.name}]`);
+          const owner = [...workingStreams.values()].find((candidate) => candidate.indices.includes(action.index));
+          if (owner) throw badRequest(`index [${action.index}] is already a backing index of data stream [${owner.name}]`);
+          stream.indices.push(action.index);
+          metadata.settings = { ...metadata.settings, "index.hidden": true };
+        } else {
+          if (position === -1) throw badRequest(`index [${action.index}] is not a backing index of data stream [${stream.name}]`);
+          if (position === stream.indices.length - 1) {
+            throw badRequest(`write index [${action.index}] cannot be removed from data stream [${stream.name}]`);
+          }
+          stream.indices.splice(position, 1);
+          if (action.action === "delete_backing_index") {
+            deletedIndices.set(action.index, metadata);
+            workingIndices.delete(action.index);
+          } else {
+            metadata.settings = { ...metadata.settings, "index.hidden": false };
+          }
+        }
+      }
+
+      const updatedDataStreams = [...workingStreams].flatMap(([name, stream]) => {
+        const current = originalStreams.get(name);
+        return current && JSON.stringify(current.indices) !== JSON.stringify(stream.indices) ? [stream] : [];
+      });
+      const updatedIndexNames = new Set([...workingIndices.keys()]);
+      const updatedIndices = [...updatedIndexNames].flatMap((name) => {
+        const current = originalIndices.get(name)?.metadata;
+        const metadata = workingIndices.get(name);
+        return current && metadata && JSON.stringify(current.settings) !== JSON.stringify(metadata.settings) ? [metadata] : [];
+      });
+      const removed = [...deletedIndices.values()];
+      if (updatedDataStreams.length === 0 && updatedIndices.length === 0 && removed.length === 0) return;
+      const event: StoreEvent = { type: "modify-data-streams", updatedDataStreams, updatedIndices, deletedIndices: removed };
+      await this.#eventLog.append(event);
+      await this.#applyCommittedEvent(event);
+    });
+  }
+
+  async updateDataStreamConfiguration(
+    patterns: string,
+    changes: DataStreamConfigurationUpdate,
+    dryRun = false,
+  ): Promise<DataStreamMetadata[]> {
+    return this.#mutex.runExclusive(async () => {
+      const streams = this.getDataStreams(patterns);
+      const updated: DataStreamMetadata[] = [];
+      for (const stream of streams) {
+        const next = clone(stream);
+        if (changes.settings) next.settingsOverride = mergeRecords(next.settingsOverride ?? {}, changes.settings);
+        if (changes.mappings) next.mappingsOverride = mergeRecords(next.mappingsOverride ?? {}, changes.mappings);
+        if (changes.options === null) next.options = {};
+        else if (changes.options) next.options = mergeRecords(next.options ?? {}, changes.options);
+        if (changes.lifecycle === null) delete next.lifecycle;
+        else if (changes.lifecycle) next.lifecycle = mergeRecords(next.lifecycle ?? {}, changes.lifecycle);
+        if (!dryRun) {
+          const event: StoreEvent = { type: "put-data-stream", dataStream: next };
+          await this.#eventLog.append(event);
+          this.#applyEvent(event);
+        }
+        updated.push(next);
+      }
+      return updated;
+    });
+  }
+
+  async rolloverDataStream(
+    name: string,
+    newIndex?: string,
+    dryRun = false,
+    conditions: Record<string, unknown> = {},
+  ): Promise<{ oldIndex: string; newIndex: string; rolledOver: boolean; conditions: Record<string, boolean> }> {
+    return this.#mutex.runExclusive(async () => {
+      const stream = this.#dataStreams.get(name);
+      if (!stream) throw notFound("resource_not_found_exception", `data stream [${name}] not found`);
+      const oldIndex = stream.indices.at(-1)!;
+      const current = this.#indices.get(oldIndex)!;
+      const conditionResults = rolloverConditions(current, conditions);
+      const rolledOver = Object.keys(conditionResults).length === 0 || Object.values(conditionResults).some(Boolean);
+      const generation = stream.generation + 1;
+      const backingName = newIndex ?? this.#dataStreamBackingIndexName(name, generation);
+      assertIndexName(backingName);
+      if (this.#indices.has(backingName)) throw conflict("resource_already_exists_exception", `index [${backingName}] already exists`);
+      if (!rolledOver || dryRun) return { oldIndex, newIndex: backingName, rolledOver, conditions: conditionResults };
+      const definition = this.#templateDefinition(name, {
+        settings: stream.settingsOverride ?? {},
+        mappings: stream.mappingsOverride ?? {},
+      });
+      const backingIndex = this.#makeDataStreamBackingMetadata(backingName, definition);
+      const updated: DataStreamMetadata = { ...stream, generation, indices: [...stream.indices, backingName] };
+      const event: StoreEvent = { type: "put-data-stream", dataStream: updated, backingIndex };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { oldIndex, newIndex: backingName, rolledOver: true, conditions: conditionResults };
+    });
+  }
+
+  async rolloverAlias(
+    alias: string,
+    newIndex?: string,
+    dryRun = false,
+    conditions: Record<string, unknown> = {},
+  ): Promise<{ oldIndex: string; newIndex: string; rolledOver: boolean; conditions: Record<string, boolean> }> {
+    return this.#mutex.runExclusive(async () => {
+      const targets = this.#aliasTargets(alias);
+      if (targets.length === 0) throw notFound("alias_not_found_exception", `alias [${alias}] not found`);
+      const writeTargets = targets.filter((state) => {
+        const options = asAliasOptions(state.metadata.aliases[alias]);
+        return options?.is_write_index === true;
+      });
+      const current = writeTargets.length === 1 ? writeTargets[0] : targets.length === 1 ? targets[0] : undefined;
+      if (!current) throw badRequest(`alias [${alias}] has multiple indices and requires one write index`);
+      const oldIndex = current.metadata.name;
+      const conditionResults = rolloverConditions(current, conditions);
+      const rolledOver = Object.keys(conditionResults).length === 0 || Object.values(conditionResults).some(Boolean);
+      const suffix = /^(.*?)-(\d+)$/.exec(oldIndex);
+      const generatedName = suffix ? `${suffix[1]}-${String(Number(suffix[2]) + 1).padStart(6, "0")}` : `${oldIndex}-000001`;
+      const backingName = newIndex ?? generatedName;
+      assertIndexName(backingName);
+      if (this.#indices.has(backingName)) throw conflict("resource_already_exists_exception", `index [${backingName}] already exists`);
+      if (!rolledOver || dryRun) return { oldIndex, newIndex: backingName, rolledOver, conditions: conditionResults };
+      const oldOptions = asAliasOptions(current.metadata.aliases[alias]) ?? {};
+      const oldMetadata: IndexMetadata = {
+        ...current.metadata,
+        aliases: { ...current.metadata.aliases, [alias]: { ...oldOptions, is_write_index: false } },
+      };
+      const definition = this.#templateDefinition(backingName, { aliases: { [alias]: { is_write_index: true } } });
+      const newMetadata = this.#makeIndexMetadata(backingName, definition);
+      const event: StoreEvent = { type: "rollover-alias", oldMetadata, newMetadata };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { oldIndex, newIndex: backingName, rolledOver: true, conditions: conditionResults };
+    });
+  }
+
+  dataStreamStats(patterns?: string): Array<{ dataStream: string; backingIndices: number; maximumTimestamp: number; storeSizeBytes: number }> {
+    return this.getDataStreams(patterns).map((stream) => {
+      let maximumTimestamp = 0;
+      let storeSizeBytes = 0;
+      for (const indexName of stream.indices) {
+        const state = this.#indices.get(indexName);
+        if (!state) continue;
+        for (const document of documentsForIndex(state)) {
+          storeSizeBytes += Buffer.byteLength(JSON.stringify(document.source));
+          const value = document.source[stream.timestampField];
+          const timestamp = typeof value === "number" ? value : typeof value === "string" ? Date.parse(value) : Number.NaN;
+          if (Number.isFinite(timestamp)) maximumTimestamp = Math.max(maximumTimestamp, timestamp);
+        }
+      }
+      return { dataStream: stream.name, backingIndices: stream.indices.length, maximumTimestamp, storeSizeBytes };
+    });
+  }
+
+  #dataStreamBackingIndexName(name: string, generation: number): string {
+    const day = new Date().toISOString().slice(0, 10).replaceAll("-", ".");
+    return `.ds-${name}-${day}-${String(generation).padStart(6, "0")}`;
+  }
+
+  #makeIndexMetadata(name: string, definition: IndexDefinition): IndexMetadata {
+    const metadata: IndexMetadata = {
+      name,
+      uuid: randomUUID(),
+      createdAt: new Date().toISOString(),
+      state: "open",
+      settings: indexSettingsWithDefaults(definition.settings),
+      mappings: clone(definition.mappings ?? { dynamic: true, properties: {} }),
+      aliases: clone(definition.aliases ?? {}),
+    };
+    primaryShardCount(metadata);
+    return metadata;
+  }
+
+  async putIndexTemplate(name: string, template: IndexTemplateDefinition): Promise<void> {
+    assertIndexName(name);
+    if (!Array.isArray(template.index_patterns) || template.index_patterns.length === 0) {
+      throw badRequest("index template requires at least one index pattern");
+    }
+    await this.#mutex.runExclusive(async () => {
+      const event: StoreEvent = { type: "put-index-template", name, template: clone(template) };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async putLegacyIndexTemplate(
+    name: string,
+    template: LegacyIndexTemplateDefinition,
+    options: { create?: boolean; order?: number } = {},
+  ): Promise<void> {
+    assertIndexName(name);
+    if (!template || typeof template !== "object" || !Array.isArray(template.index_patterns)
+      || template.index_patterns.length === 0
+      || template.index_patterns.some((pattern) => typeof pattern !== "string" || pattern.length === 0)) {
+      throw badRequest("legacy index template requires at least one non-empty index pattern");
+    }
+    const order = options.order ?? template.order ?? 0;
+    if (!Number.isSafeInteger(order)) throw badRequest("legacy index template [order] must be an integer");
+    await this.#mutex.runExclusive(async () => {
+      if (options.create && this.#legacyIndexTemplates.has(name)) {
+        throw conflict("resource_already_exists_exception", `index template [${name}] already exists`);
+      }
+      const storedTemplate: LegacyIndexTemplateDefinition = { ...clone(template), order };
+      const event: StoreEvent = { type: "put-legacy-index-template", name, template: storedTemplate };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  getLegacyIndexTemplates(name?: string): Array<{ name: string; template: LegacyIndexTemplateDefinition }> {
+    const patterns = name?.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    const templates = [...this.#legacyIndexTemplates.entries()].filter(([templateName]) =>
+      !patterns?.length || patterns.some((pattern) => pattern === "_all" || wildcardMatch(pattern, templateName)));
+    if (name && templates.length === 0 && !patterns?.some((pattern) => pattern.includes("*") || pattern.includes("?") || pattern === "_all")) {
+      throw notFound("resource_not_found_exception", `index template [${name}] not found`);
+    }
+    return templates.map(([templateName, template]) => ({ name: templateName, template: clone(template) }));
+  }
+
+  async deleteLegacyIndexTemplate(name: string): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      if (!this.#legacyIndexTemplates.has(name)) {
+        throw notFound("resource_not_found_exception", `index template [${name}] not found`);
+      }
+      const event: StoreEvent = { type: "delete-legacy-index-template", name };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  getIndexTemplates(name?: string): Array<{ name: string; index_template: IndexTemplateDefinition }> {
+    const templates = [...this.#indexTemplates.entries()].filter(([templateName]) => !name || wildcardMatch(name, templateName));
+    if (name && templates.length === 0 && !name.includes("*") && !name.includes("?")) {
+      throw notFound("resource_not_found_exception", `index template [${name}] not found`);
+    }
+    return templates.map(([templateName, template]) => ({ name: templateName, index_template: clone(template) }));
+  }
+
+  async deleteIndexTemplate(name: string): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      if (!this.#indexTemplates.has(name)) throw notFound("resource_not_found_exception", `index template [${name}] not found`);
+      const event: StoreEvent = { type: "delete-index-template", name };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  async putComponentTemplate(name: string, template: ComponentTemplateDefinition): Promise<void> {
+    assertIndexName(name);
+    if (!template || typeof template.template !== "object") throw badRequest("component template requires a template definition");
+    await this.#mutex.runExclusive(async () => {
+      const event: StoreEvent = { type: "put-component-template", name, template: clone(template) };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  getComponentTemplates(name?: string): Array<{ name: string; component_template: ComponentTemplateDefinition }> {
+    const templates = [...this.#componentTemplates.entries()].filter(([templateName]) => !name || wildcardMatch(name, templateName));
+    if (name && templates.length === 0 && !name.includes("*") && !name.includes("?")) {
+      throw notFound("resource_not_found_exception", `component template [${name}] not found`);
+    }
+    return templates.map(([templateName, template]) => ({ name: templateName, component_template: clone(template) }));
+  }
+
+  async deleteComponentTemplate(name: string): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      if (!this.#componentTemplates.has(name)) throw notFound("resource_not_found_exception", `component template [${name}] not found`);
+      const event: StoreEvent = { type: "delete-component-template", name };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+    });
+  }
+
+  simulateIndexTemplate(indexName: string, templateName?: string, request: IndexDefinition = {}): IndexDefinition {
+    if (templateName && !this.#indexTemplates.has(templateName)) {
+      throw notFound("resource_not_found_exception", `index template [${templateName}] not found`);
+    }
+    return this.#templateDefinition(indexName, request, templateName);
+  }
+
+  listIndices(patterns?: string): IndexMetadata[] {
+    const requested = patterns?.split(",").map((part) => part.trim()).filter(Boolean);
+    const names = [...this.#indices.keys()].filter((name) => {
+      if (!requested?.length || requested.includes("*") || requested.includes("_all")) return true;
+      return requested.some((pattern) => {
+        const expression = new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".")}$`);
+        const state = this.#indices.get(name)!;
+        return expression.test(name) || Object.keys(state.metadata.aliases).some((alias) => expression.test(alias));
+      });
+    });
+    for (const stream of this.#dataStreams.values()) {
+      if (!requested?.length || requested.includes("*") || requested.includes("_all") || requested.some((pattern) =>
+        wildcardMatch(pattern, stream.name) || Object.keys(stream.aliases ?? {}).some((alias) => wildcardMatch(pattern, alias)))) {
+        names.push(...stream.indices);
+      }
+    }
+    if (requested?.length && names.length === 0 && requested.every((pattern) => !pattern.includes("*") && !pattern.includes("?"))) {
+      throw notFound("index_not_found_exception", `no such index [${requested.join(",")}]`);
+    }
+    return [...new Set(names)].sort().map((name) => clone(this.#indices.get(name)!.metadata));
+  }
+
+  async indexDocument(
+    indexName: string,
+    id: string | undefined,
+    source: unknown,
+    options: WriteOptions = {},
+  ): Promise<WriteResult> {
+    assertIndexName(indexName);
+    assertSource(source);
+    const documentId = id || randomUUID();
+    return this.#mutex.runExclusive(async () => {
+      const dataStreamTarget = this.#writeDataStreamName(indexName) !== undefined;
+      const writeOptions = dataStreamTarget && !options.opType ? { ...options, opType: "create" as const } : options;
+      return retryStalePrimaryProposal(() => this.#putDocumentUnlocked(indexName, documentId, source, writeOptions));
+    });
+  }
+
+  async #createIndexUnlocked(name: string, definition: IndexDefinition): Promise<IndexMetadata> {
+    assertIndexName(name);
+    if (this.#resourceNameExists(name)) throw conflict("resource_already_exists_exception", `index [${name}] already exists`);
+    const resolved = this.#templateDefinition(name, definition);
+    const aliases = clone(resolved.aliases ?? {});
+    this.#assertIndexAliasesAvailable(name, aliases);
+    const metadata: IndexMetadata = {
+      name,
+      uuid: randomUUID(),
+      createdAt: new Date().toISOString(),
+      state: "open",
+      settings: indexSettingsWithDefaults(resolved.settings),
+      mappings: clone(resolved.mappings ?? { dynamic: true, properties: {} }),
+      aliases,
+    };
+    primaryShardCount(metadata);
+    const event: StoreEvent = { type: "create-index", metadata };
+    await this.#eventLog.append(event);
+    this.#applyEvent(event);
+    return clone(metadata);
+  }
+
+  #aliasTargets(alias: string): IndexState[] {
+    return [...this.#indices.values()].filter((state) => alias in state.metadata.aliases);
+  }
+
+  #resourceNameExists(name: string): boolean {
+    return this.#indices.has(name)
+      || this.#dataStreams.has(name)
+      || this.#aliasTargets(name).length > 0
+      || this.#dataStreamAliasTargets(name).length > 0;
+  }
+
+  #assertIndexAliasesAvailable(indexName: string, aliases: Record<string, unknown>): void {
+    for (const alias of Object.keys(aliases)) {
+      assertIndexName(alias);
+      if (alias === indexName || this.#indices.has(alias) || this.#dataStreams.has(alias)) {
+        throw conflict("resource_already_exists_exception", `alias [${alias}] conflicts with an existing index or data stream`);
+      }
+      if (this.#dataStreamAliasTargets(alias).length > 0) {
+        throw badRequest(`alias [${alias}] cannot point to both indices and data streams`);
+      }
+    }
+  }
+
+  #assertDataStreamAliasesAvailable(dataStreamName: string, aliases: Record<string, unknown>, backingIndexName: string): void {
+    for (const [alias, value] of Object.entries(aliases)) {
+      assertIndexName(alias);
+      if (alias === dataStreamName || alias === backingIndexName || this.#indices.has(alias) || this.#dataStreams.has(alias)) {
+        throw conflict("resource_already_exists_exception", `alias [${alias}] conflicts with an existing index or data stream`);
+      }
+      if (this.#aliasTargets(alias).length > 0) {
+        throw badRequest(`alias [${alias}] cannot point to both indices and data streams`);
+      }
+      const options = asAliasOptions(value);
+      if (!options) throw badRequest(`data stream alias [${alias}] must be an object`);
+      const unsupported = Object.keys(options).find((key) => !["is_hidden", "is_write_index"].includes(key));
+      if (unsupported) throw badRequest(`data stream aliases do not support [${unsupported}]`);
+      for (const key of ["is_hidden", "is_write_index"] as const) {
+        if (options[key] !== undefined && typeof options[key] !== "boolean") {
+          throw badRequest(`data stream alias option [${key}] must be a boolean`);
+        }
+      }
+      if (options.is_write_index === true && this.#dataStreamAliasTargets(alias).some((stream) =>
+        asAliasOptions(stream.aliases[alias])?.is_write_index === true)) {
+        throw badRequest(`data stream alias [${alias}] can have only one write data stream`);
+      }
+    }
+  }
+
+  #makeDataStreamBackingMetadata(name: string, definition: IndexDefinition): IndexMetadata {
+    const backingDefinition = { ...definition };
+    delete backingDefinition.aliases;
+    return this.#makeIndexMetadata(name, backingDefinition);
+  }
+
+  #dataStreamAliasTargets(alias: string): DataStreamMetadata[] {
+    return [...this.#dataStreams.values()].filter((stream) => Object.hasOwn(stream.aliases ?? {}, alias));
+  }
+
+  #readIndexNames(name: string): string[] {
+    const dataStream = this.#dataStreams.get(name);
+    if (dataStream) return [...dataStream.indices].reverse();
+    const streamTargets = this.#dataStreamAliasTargets(name);
+    if (streamTargets.length === 1) return [...streamTargets[0]!.indices].reverse();
+    if (streamTargets.length > 1) throw badRequest(`data stream alias [${name}] resolves to multiple data streams; specify a data stream`);
+    if (this.#indices.has(name)) return [name];
+    const targets = this.#aliasTargets(name);
+    if (targets.length === 1) return [targets[0]!.metadata.name];
+    if (targets.length > 1) throw badRequest(`alias [${name}] resolves to multiple indices; specify an index`);
+    throw notFound("index_not_found_exception", `no such index [${name}]`);
+  }
+
+  #readIndexName(name: string): string {
+    return this.#readIndexNames(name)[0]!;
+  }
+
+  #writeDataStreamName(name: string): string | undefined {
+    if (this.#dataStreams.has(name)) return name;
+    const targets = this.#dataStreamAliasTargets(name);
+    if (targets.length === 0) return undefined;
+    const writeTargets = targets.filter((stream) => asAliasOptions(stream.aliases[name])?.is_write_index === true);
+    if (writeTargets.length !== 1) {
+      throw badRequest(`data stream alias [${name}] requires exactly one write data stream`);
+    }
+    return writeTargets[0]!.name;
+  }
+
+  #writeIndexName(name: string): string | undefined {
+    const dataStreamName = this.#writeDataStreamName(name);
+    const dataStream = dataStreamName ? this.#dataStreams.get(dataStreamName) : undefined;
+    if (dataStream) return dataStream.indices.at(-1);
+    if (this.#indices.has(name)) return name;
+    const targets = this.#aliasTargets(name);
+    if (targets.length === 0) return undefined;
+    if (targets.length === 1) return targets[0]!.metadata.name;
+    const writeTargets = targets.filter((state) => {
+      const options = state.metadata.aliases[name];
+      return options !== null && typeof options === "object" && (options as Record<string, unknown>).is_write_index === true;
+    });
+    if (writeTargets.length === 1) return writeTargets[0]!.metadata.name;
+    throw badRequest(`alias [${name}] has multiple indices and requires one write index`);
+  }
+
+  async #putDocumentUnlocked(
+    indexName: string,
+    documentId: string,
+    source: unknown,
+    options: WriteOptions,
+    internalCopy?: { version: number; indexedAt: string },
+  ): Promise<WriteResult> {
+    const dataStreamName = this.#writeDataStreamName(indexName);
+    let targetName = dataStreamName
+      ? this.#dataStreams.get(dataStreamName)?.indices.at(-1)
+      : this.#writeIndexName(indexName);
+    if (!targetName) {
+      await this.#createIndexUnlocked(indexName, {});
+      targetName = indexName;
+    }
+    let state = this.#indices.get(targetName)!;
+    if (internalCopy) this.#assertIndexOpen(state);
+    else this.#assertIndexWritable(state);
+    let documentSource = clone(source as DocumentSource);
+    const requestedPipeline = options.pipeline === "_none"
+      ? undefined
+      : options.pipeline ?? getSetting(state.metadata.settings, "index.default_pipeline");
+    if (!internalCopy && typeof requestedPipeline === "string" && requestedPipeline !== "_none") {
+      const pipeline = this.#ingestPipelines.get(requestedPipeline);
+      if (!pipeline) throw notFound("pipeline_missing_exception", `pipeline [${requestedPipeline}] does not exist`);
+      documentSource = this.#runIngestPipeline(pipeline, documentSource, requestedPipeline);
+    }
+    const finalPipeline = getSetting(state.metadata.settings, "index.final_pipeline");
+    if (!internalCopy && typeof finalPipeline === "string" && finalPipeline !== "_none") {
+      const pipeline = this.#ingestPipelines.get(finalPipeline);
+      if (!pipeline) throw notFound("pipeline_missing_exception", `pipeline [${finalPipeline}] does not exist`);
+      documentSource = this.#runIngestPipeline(pipeline, documentSource, finalPipeline);
+    }
+    const dataStream = dataStreamName ? this.#dataStreams.get(dataStreamName) : undefined;
+    if (dataStream) {
+      if (options.opType !== "create") throw badRequest(`data stream [${dataStream.name}] only supports create operations`);
+      const timestampValue = documentSource[dataStream.timestampField];
+      const validTimestamp = typeof timestampValue === "number"
+        ? Number.isFinite(timestampValue)
+        : typeof timestampValue === "string" && Number.isFinite(Date.parse(timestampValue));
+      if (!validTimestamp) throw badRequest(`data stream document is missing a valid [${dataStream.timestampField}] timestamp`);
+      if (options.routing !== undefined && !dataStream.allowCustomRouting) throw badRequest(`data stream [${dataStream.name}] does not allow custom routing`);
+    }
+    const writeShard = shardFor(state, documentId, options.routing);
+    const inferred = inferMappings(state.metadata.mappings, documentSource);
+    const normalizedVectors = normalizeDenseVectorMappings(inferred.mappings, documentSource);
+    validateGeoPointMappings(normalizedVectors.mappings, documentSource);
+    validateGeoShapeMappings(normalizedVectors.mappings, documentSource);
+    validateCompletionMappings(normalizedVectors.mappings, documentSource);
+    if (inferred.changed || normalizedVectors.changed) {
+      const metadata: IndexMetadata = { ...state.metadata, mappings: normalizedVectors.mappings };
+      const mappingEvent: StoreEvent = { type: "update-index-metadata", metadata, documentShardId: writeShard.id };
+      await this.#eventLog.append(mappingEvent);
+      this.#applyEvent(mappingEvent);
+      state = this.#indices.get(targetName)!;
+    }
+    const shard = state.shards[writeShard.id]!;
+    const previous = shard.documents.get(documentId);
+    if (options.opType === "create" && previous) {
+      throw conflict("version_conflict_engine_exception", `document [${documentId}] already exists`);
+    }
+    const document: StoredDocument = {
+      id: documentId,
+      shardId: shard.id,
+      source: documentSource,
+      version: internalCopy?.version ?? (previous?.version ?? 0) + 1,
+      seqNo: shard.nextSeqNo,
+      primaryTerm: previous?.primaryTerm ?? shard.primaryTerm,
+      indexedAt: internalCopy?.indexedAt ?? new Date().toISOString(),
+    };
+    if (options.routing !== undefined) document.routing = options.routing;
+    const event: StoreEvent = { type: "put-document", index: targetName, document };
+    await this.#eventLog.append(event);
+    this.#applyEvent(event);
+    await this.#persistShardEvent(event);
+    return {
+      _index: targetName,
+      _id: documentId,
+      _version: document.version,
+      result: previous ? "updated" : "created",
+      _seq_no: document.seqNo,
+      _primary_term: document.primaryTerm,
+    };
+  }
+
+  getDocument(indexName: string, id: string, routing?: string): DocumentResult {
+    const targets = this.#readIndexNames(indexName);
+    let targetName: string | undefined;
+    let state: IndexState | undefined;
+    let document: StoredDocument | undefined;
+    for (const target of targets) {
+      const candidate = this.#indices.get(target);
+      if (!candidate) continue;
+      this.#assertIndexReadable(candidate);
+      const shard = shardContainingDocument(candidate, id, routing);
+      const found = shard?.documents.get(id);
+      if (found) {
+        targetName = target;
+        state = candidate;
+        document = found;
+        break;
+      }
+    }
+    if (!targetName || !state || !document) throw notFound("document_missing_exception", `document [${id}] not found`);
+    return {
+      _index: targetName,
+      _id: id,
+      _version: document.version,
+      result: "updated",
+      _seq_no: document.seqNo,
+      _primary_term: document.primaryTerm,
+      _source: sourceForHit(
+        document.source,
+        undefined,
+        state.metadata.mappings,
+        shouldExcludeVectorSource(state.metadata.settings),
+      ) ?? {},
+    };
+  }
+
+  getTermVectors(
+    indexName: string,
+    id?: string,
+    artificialDocument?: DocumentSource,
+    options: TermVectorOptions = {},
+  ): Record<string, unknown> {
+    if (id === undefined && artificialDocument === undefined) {
+      throw badRequest("term vectors require a document ID or an artificial document");
+    }
+    if (artificialDocument !== undefined) assertSource(artificialDocument);
+    const targets = this.#readIndexNames(indexName);
+    let target: IndexState | undefined;
+    let storedDocument: StoredDocument | undefined;
+    let selectedShard: IndexShardState | undefined;
+    for (const targetName of targets) {
+      const candidate = this.#indices.get(targetName);
+      if (!candidate) continue;
+      this.#assertIndexReadable(candidate);
+      const routing = options.routing === undefined
+        ? undefined
+        : Array.isArray(options.routing) ? options.routing.join(",") : options.routing;
+      const shard = shardFor(candidate, id ?? "", routing);
+      const stored = id === undefined ? undefined : shard?.documents.get(id);
+      if (stored) {
+        target = candidate;
+        storedDocument = stored;
+        selectedShard = shard;
+        break;
+      }
+      if (!target) {
+        target = candidate;
+        selectedShard = shard;
+      }
+    }
+    if (!target || !selectedShard) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
+    const source = artificialDocument ?? storedDocument?.source ?? {};
+    const startedAt = performance.now();
+    const termVectors = buildTermVectors(source, [...selectedShard.documents.values()], target.metadata, options);
+    return {
+      _index: target.metadata.name,
+      ...(id === undefined ? {} : { _id: id }),
+      _version: artificialDocument !== undefined ? 0 : storedDocument?.version ?? 0,
+      found: artificialDocument !== undefined || storedDocument !== undefined,
+      took: Math.max(0, Math.floor(performance.now() - startedAt)),
+      term_vectors: termVectors,
+    };
+  }
+
+  documentsMatchingQuery(patterns: string, query: unknown, routing?: string): QueryDocumentSnapshot[] {
+    const result: QueryDocumentSnapshot[] = [];
+    const resolveGeoShape = this.#createGeoShapeResolver();
+    for (const metadata of this.listIndices(patterns)) {
+      const state = this.#indices.get(metadata.name);
+      if (!state) continue;
+      this.#assertIndexReadable(state);
+      const documents = shardsForIndex(state, routing).flatMap((shard) => [...shard.documents.values()]);
+      for (const document of documents) {
+        if (!matchesQuery(document.source, document.id, query, documents, metadata.mappings, {
+          mappings: metadata.mappings,
+          settings: metadata.settings,
+          ...(this.#loadedSynonymSetsByIndex.has(metadata.name)
+            ? { synonymSets: this.#loadedSynonymSetsByIndex.get(metadata.name)! }
+            : {}),
+          resolveGeoShape,
+        })) continue;
+        result.push({
+          _index: metadata.name,
+          _id: document.id,
+          _source: clone(document.source),
+          ...(document.routing === undefined ? {} : { _routing: document.routing }),
+        });
+      }
+    }
+    return result;
+  }
+
+  async deleteDocument(indexName: string, id: string, routing?: string): Promise<DeleteResult> {
+    return this.#mutex.runExclusive(() => retryStalePrimaryProposal(async () => {
+      const targets = this.#readIndexNames(indexName);
+      for (const target of targets) {
+        const state = this.#indices.get(target);
+        if (state) this.#assertIndexWritable(state);
+      }
+      const targetName = targets.find((target) => {
+        const state = this.#indices.get(target);
+        return state ? shardContainingDocument(state, id, routing)?.documents.has(id) : false;
+      });
+      const state = targetName ? this.#indices.get(targetName) : undefined;
+      const shard = state ? shardContainingDocument(state, id, routing) : undefined;
+      const previous = shard?.documents.get(id);
+      if (!targetName || !state || !previous) throw notFound("document_missing_exception", `document [${id}] not found`);
+      const seqNo = shard!.nextSeqNo;
+      const event: StoreEvent = { type: "delete-document", index: targetName, id, seqNo, shardId: shard!.id };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      await this.#persistShardEvent(event);
+      return {
+        _index: targetName,
+        _id: id,
+        _version: previous.version + 1,
+        result: "deleted",
+        _seq_no: seqNo,
+        _primary_term: previous.primaryTerm,
+      };
+    }));
+  }
+
+  async updateDocument(indexName: string, id: string, partial: unknown, routing?: string): Promise<WriteResult> {
+    assertSource(partial);
+    return this.#mutex.runExclusive(() => retryStalePrimaryProposal(async () => {
+      const targets = this.#readIndexNames(indexName);
+      for (const target of targets) {
+        const state = this.#indices.get(target);
+        if (state) this.#assertIndexWritable(state);
+      }
+      const targetName = targets.find((target) => {
+        const state = this.#indices.get(target);
+        return state ? shardContainingDocument(state, id, routing)?.documents.has(id) : false;
+      });
+      const state = targetName ? this.#indices.get(targetName) : undefined;
+      const currentShard = state ? shardContainingDocument(state, id, routing) : undefined;
+      const current = currentShard?.documents.get(id);
+      if (!targetName || !state || !current) {
+        throw notFound("document_missing_exception", `document [${id}] not found`);
+      }
+      return this.#putDocumentUnlocked(targetName, id, mergeObjects(current.source, partial), routing === undefined ? {} : { routing });
+    }));
+  }
+
+  #resolveQueryRuleClause(value: unknown): unknown {
+    if (Array.isArray(value)) return value.map((entry) => this.#resolveQueryRuleClause(entry));
+    const clause = objectRecord(value);
+    if (!clause) return value;
+    const rawRuleOptions = objectRecord(clause.rule);
+    if (rawRuleOptions && (Object.hasOwn(rawRuleOptions, "ruleset_ids")
+      || Object.hasOwn(rawRuleOptions, "ruleset_id")
+      || Object.hasOwn(rawRuleOptions, "match_criteria")
+      || Object.hasOwn(rawRuleOptions, "organic"))) {
+      const options = rawRuleOptions;
+      const rawRulesetIds = options.ruleset_ids ?? (options.ruleset_id === undefined ? undefined : [options.ruleset_id]);
+      if (!Array.isArray(rawRulesetIds) || rawRulesetIds.length === 0
+        || !rawRulesetIds.every((id) => typeof id === "string" && id.length > 0)) {
+        throw badRequest("rule query requires a non-empty [ruleset_ids] array");
+      }
+      if (rawRulesetIds.length > 10) throw badRequest("rule query supports at most [10] rulesets");
+      const rulesetIds = [...new Set(rawRulesetIds as string[])];
+      if (rulesetIds.length !== rawRulesetIds.length) throw badRequest("rule query [ruleset_ids] must be unique");
+      const matchCriteria = objectRecord(options.match_criteria);
+      if (!matchCriteria) throw badRequest("rule query requires a [match_criteria] object");
+      if (objectRecord(options.organic) === undefined) throw badRequest("rule query requires an [organic] query object");
+      const pinnedDocs: Array<{ _id: string; _index?: string }> = [];
+      const excludedDocs: Array<{ _id: string; _index?: string }> = [];
+      const pinnedKeys = new Set<string>();
+      const excludedKeys = new Set<string>();
+      for (const rulesetId of rulesetIds) {
+        const rules = this.#queryRuleSets.get(rulesetId);
+        if (!rules) throw notFound("resource_not_found_exception", `query ruleset [${rulesetId}] not found`);
+        for (const rule of orderQueryRules(rules)) {
+          if (!queryRuleMatches(rule, matchCriteria)) continue;
+          const target = rule.type === "exclude" ? excludedDocs : pinnedDocs;
+          const keys = rule.type === "exclude" ? excludedKeys : pinnedKeys;
+          const actionDocuments: Array<{ _id: string; _index?: string }> = rule.actions.ids?.map((_id) => ({ _id })) ?? rule.actions.docs ?? [];
+          for (const document of actionDocuments) {
+            const key = `${document._index ?? ""}\u0000${document._id}`;
+            if (keys.has(key)) continue;
+            keys.add(key);
+            target.push({ _id: document._id, ...(document._index === undefined ? {} : { _index: document._index }) });
+          }
+        }
+      }
+      return {
+        __query_rules: {
+          organic: this.#resolveQueryRuleClause(options.organic),
+          pinned_docs: pinnedDocs.slice(0, 100),
+          excluded_docs: excludedDocs,
+          ...(options.boost === undefined ? {} : { boost: options.boost }),
+        },
+      };
+    }
+    return Object.fromEntries(Object.entries(clause).map(([key, entry]) => [key, this.#resolveQueryRuleClause(entry)]));
+  }
+
+  #prepareSearchRequest(request: SearchRequest): SearchRequest {
+    if (request.retriever !== undefined) {
+      if (request.query !== undefined) throw badRequest("search requests cannot specify both [query] and [retriever]");
+      const retriever = objectRecord(request.retriever);
+      const ruleRetriever = objectRecord(retriever?.rule);
+      if (!ruleRetriever) throw badRequest("the search request uses an unsupported retriever");
+      const wrappedRetriever = objectRecord(ruleRetriever.retriever);
+      const standardRetriever = objectRecord(wrappedRetriever?.standard);
+      if (!standardRetriever) throw badRequest("rule retriever requires a [standard] organic retriever");
+      const prepared = { ...request };
+      delete prepared.retriever;
+      request = {
+        ...prepared,
+        query: {
+          rule: {
+            ruleset_ids: ruleRetriever.ruleset_ids,
+            match_criteria: ruleRetriever.match_criteria,
+            organic: standardRetriever.query ?? { match_all: {} },
+          },
+        },
+      };
+    }
+    if (request.query !== undefined) request = { ...request, query: this.#resolveQueryRuleClause(request.query) };
+    return request;
+  }
+
+  evaluateKnnSearchSettings(
+    patterns: string,
+    request: Record<string, unknown>,
+    options: { ignoreUnavailable?: boolean; allowNoIndices?: boolean; expandWildcards?: string } = {},
+  ): Record<string, unknown> {
+    if (this.getEffectiveClusterSetting("search.knn_eval.enabled") === false) {
+      throw badRequest("kNN evaluation is disabled by the [search.knn_eval.enabled] cluster setting");
+    }
+    const allowedRequestFields = new Set(["field", "k", "query_source", "baseline", "knn_settings", "allow_exact_baseline"]);
+    const unsupportedRequestField = Object.keys(request).find((field) => !allowedRequestFields.has(field));
+    if (unsupportedRequestField) throw badRequest(`unknown kNN evaluation request field [${unsupportedRequestField}]`);
+    if (typeof request.field !== "string" || request.field.trim().length === 0) throw badRequest("kNN evaluation requires a non-empty [field]");
+    if (typeof request.k !== "number" || !Number.isSafeInteger(request.k) || request.k < 1 || request.k > 1_000) {
+      throw badRequest("kNN evaluation [k] must be an integer between [1] and [1000]");
+    }
+    const field = request.field;
+    const k = request.k;
+    const allowExact = request.allow_exact_baseline === true;
+    if (request.allow_exact_baseline !== undefined && typeof request.allow_exact_baseline !== "boolean") {
+      throw badRequest("kNN evaluation [allow_exact_baseline] must be a boolean");
+    }
+
+    const selectors = patterns.split(",").map((selector) => selector.trim()).filter(Boolean);
+    if (selectors.length === 0) throw badRequest("kNN evaluation requires an index expression");
+    const wildcardOptions = (options.expandWildcards ?? "open").split(",").map((value) => value.trim()).filter(Boolean);
+    if (wildcardOptions.length === 0) throw badRequest("[expand_wildcards] must not be empty");
+    const supportedWildcardOptions = new Set(["all", "open", "closed", "hidden", "none"]);
+    if (wildcardOptions.some((value) => !supportedWildcardOptions.has(value))) {
+      throw badRequest("[expand_wildcards] must contain [all], [open], [closed], [hidden], or [none]");
+    }
+    if (wildcardOptions.includes("none") && wildcardOptions.length > 1) {
+      throw badRequest("[expand_wildcards] cannot combine [none] with other values");
+    }
+    if (wildcardOptions.includes("hidden") && !wildcardOptions.some((value) => value === "all" || value === "open" || value === "closed")) {
+      throw badRequest("[expand_wildcards] [hidden] must be combined with [open], [closed], or [all]");
+    }
+    const includeOpen = wildcardOptions.includes("all") || wildcardOptions.includes("open");
+    const includeClosed = wildcardOptions.includes("all") || wildcardOptions.includes("closed");
+    const includeHidden = wildcardOptions.includes("all") || wildcardOptions.includes("hidden");
+    const selectedNames = new Set<string>();
+    for (const selector of selectors) {
+      let selected: IndexMetadata[];
+      try {
+        selected = this.listIndices(selector);
+      } catch (error) {
+        if (options.ignoreUnavailable && error instanceof ApiError && error.statusCode === 404) continue;
+        throw error;
+      }
+      const wildcard = selector === "_all" || selector.includes("*") || selector.includes("?");
+      if (wildcard && wildcardOptions.includes("none")) throw badRequest("wildcard expressions are not accepted when [expand_wildcards] is [none]");
+      const matched = wildcard ? selected.filter((metadata) => {
+        const hidden = getSetting(metadata.settings, "index.hidden") === true || getSetting(metadata.settings, "index.hidden") === "true";
+        return (metadata.state === "open" ? includeOpen : includeClosed) && (!hidden || includeHidden);
+      }) : selected;
+      if (wildcard && options.allowNoIndices === false && matched.length === 0) {
+        throw notFound("index_not_found_exception", `wildcard expression [${selector}] did not match any eligible indices`);
+      }
+      for (const metadata of matched) {
+        if (metadata.state === "closed") {
+          if (options.ignoreUnavailable) continue;
+          throw new ApiError(400, "index_closed_exception", `index [${metadata.name}] is closed`);
+        }
+        selectedNames.add(metadata.name);
+      }
+    }
+    if (selectedNames.size === 0) throw notFound("index_not_found_exception", `no open indices matched [${patterns}]`);
+
+    const indexStates: IndexState[] = [...selectedNames].sort().flatMap((name) => {
+      const state = this.#indices.get(name);
+      return state ? [state] : [];
+    });
+    if (indexStates.length === 0) throw notFound("index_not_found_exception", `no open indices matched [${patterns}]`);
+
+    const fieldConfigurations: Array<{ state: IndexState; dimensions: number; elementType: string; similarity: string }> = [];
+    for (const state of indexStates) {
+      this.#assertIndexReadable(state);
+      const enabled = getSetting(state.metadata.settings, "index.knn_eval.enabled");
+      if (enabled === false || enabled === "false") {
+        throw badRequest(`kNN evaluation is disabled for index [${state.metadata.name}] by [index.knn_eval.enabled]`);
+      }
+      const { mapping, multiField } = mappingAtPath(state.metadata.mappings, field);
+      if (!mapping || mapping.type !== "dense_vector" || multiField) {
+        throw badRequest(`field [${field}] must be a top-level [dense_vector] field on index [${state.metadata.name}]`);
+      }
+      if (nestedAncestorForField(state.metadata.mappings, field)) {
+        throw badRequest(`field [${field}] must not be inside a nested object`);
+      }
+      const indexOptions = objectRecord(mapping.index_options);
+      if (indexOptions?.type !== "bbq_disk") {
+        throw badRequest(`field [${field}] on index [${state.metadata.name}] must use [index_options.type: bbq_disk]`);
+      }
+      const dimensions = Number(mapping.dims);
+      const elementType = String(mapping.element_type ?? "float");
+      const similarity = String(mapping.similarity ?? (elementType === "bit" ? "l2_norm" : "cosine"));
+      if (!Number.isSafeInteger(dimensions) || dimensions <= 0) throw badRequest(`field [${field}] has invalid dense_vector dimensions`);
+      if (fieldConfigurations.length > 0) {
+        const first = fieldConfigurations[0]!;
+        if (first.dimensions !== dimensions || first.elementType !== elementType || first.similarity !== similarity) {
+          throw badRequest(`field [${field}] must have compatible vector mappings across all selected indices`);
+        }
+      }
+      fieldConfigurations.push({ state, dimensions, elementType, similarity });
+    }
+
+    const vectorDocuments: KnnEvalVectorDocument[] = [];
+    for (const { state, dimensions, elementType } of fieldConfigurations) {
+      for (const shard of state.shards) {
+        for (const document of shard.documents.values()) {
+          const vector = denseVectorValues(getFieldValue(document.source, field), elementType);
+          if (!vector || vector.length !== (elementType === "bit" ? dimensions / 8 : dimensions)) continue;
+          vectorDocuments.push({
+            key: `${state.metadata.name}\u0000${shard.id}\u0000${document.id}`,
+            index: state.metadata.name,
+            shard: shard.id,
+            id: document.id,
+            vector,
+          });
+        }
+      }
+    }
+    if (vectorDocuments.length === 0) throw badRequest(`field [${field}] contains no indexed vectors`);
+    const firstConfiguration = fieldConfigurations[0]!;
+
+    const source = objectRecord(request.query_source);
+    if (!source) throw badRequest("kNN evaluation requires a [query_source] object");
+    const queryVectors: Array<{ id: string; vector: number[] }> = [];
+    let sourceType: "docs" | "vectors";
+    if (source.from === "docs") {
+      if (Object.keys(source).some((key) => key !== "from" && key !== "size" && key !== "seed")) {
+        throw badRequest("kNN evaluation [docs] query source accepts [from], [size], and [seed]");
+      }
+      if (typeof source.size !== "number" || !Number.isSafeInteger(source.size) || source.size < 1 || source.size > 1_000) {
+        throw badRequest("kNN evaluation [query_source.size] must be an integer between [1] and [1000]");
+      }
+      if (source.seed !== undefined && (typeof source.seed !== "number" || !Number.isFinite(source.seed))) {
+        throw badRequest("kNN evaluation [query_source.seed] must be a finite number");
+      }
+      sourceType = "docs";
+      const seed = source.seed === undefined ? randomUUID() : String(source.seed);
+      const sampledDocuments = vectorDocuments
+        .map((document) => ({ document, order: createHash("sha256").update(`${seed}\u0000${document.key}`).digest("hex") }))
+        .sort((left, right) => left.order.localeCompare(right.order))
+        .slice(0, source.size);
+      for (const { document } of sampledDocuments) queryVectors.push({ id: `${document.index}:${document.shard}:${document.id}`, vector: document.vector });
+    } else if (source.from === "vectors") {
+      if (Object.keys(source).some((key) => key !== "from" && key !== "vectors")) {
+        throw badRequest("kNN evaluation [vectors] query source accepts [from] and [vectors]");
+      }
+      if (!Array.isArray(source.vectors) || source.vectors.length < 1 || source.vectors.length > 1_000) {
+        throw badRequest("kNN evaluation [query_source.vectors] must contain between [1] and [1000] vectors");
+      }
+      sourceType = "vectors";
+      const ids = new Set<string>();
+      for (const rawVector of source.vectors) {
+        const item = objectRecord(rawVector);
+        if (!item || Object.keys(item).some((key) => key !== "id" && key !== "query_vector")
+          || typeof item.id !== "string" || item.id.length === 0) {
+          throw badRequest("each kNN evaluation query vector requires a unique [id] and [query_vector]");
+        }
+        if (ids.has(item.id)) throw badRequest(`duplicate kNN evaluation query vector id [${item.id}]`);
+        ids.add(item.id);
+        const vector = denseVectorValues(item.query_vector, firstConfiguration.elementType);
+        if (!vector || vector.length !== (firstConfiguration.elementType === "bit" ? firstConfiguration.dimensions / 8 : firstConfiguration.dimensions)) {
+          throw badRequest(`query vector [${item.id}] must contain [${firstConfiguration.dimensions}] values`);
+        }
+        queryVectors.push({ id: item.id, vector });
+      }
+    } else {
+      throw badRequest("kNN evaluation [query_source.from] must be [docs] or [vectors]");
+    }
+    if (queryVectors.length === 0) throw badRequest("kNN evaluation query source produced no vectors");
+
+    const rawCandidates = request.knn_settings;
+    if (!Array.isArray(rawCandidates) || rawCandidates.length < 1 || rawCandidates.length > 32) {
+      throw badRequest("kNN evaluation [knn_settings] must contain between [1] and [32] settings");
+    }
+    const rawBaseline = request.baseline;
+    const baseline = rawBaseline === undefined
+      ? { visitPercentage: 20, rescoreOversample: 100 }
+      : normalizeKnnEvalSettings(rawBaseline, k, { baseline: true, allowExact });
+    const settings = rawCandidates.map((entry) => normalizeKnnEvalSettings(entry, k, { baseline: false, allowExact: false }));
+    if (new Set(settings.map((entry) => JSON.stringify(entry))).size !== settings.length) {
+      throw badRequest("kNN evaluation [knn_settings] entries must be unique");
+    }
+    if (baseline.exact === true && vectorDocuments.length * queryVectors.length > 100_000_000) {
+      throw badRequest("exact kNN evaluation baseline exceeds the limit of [100000000] vector comparisons");
+    }
+
+    const searchCandidates = (
+      vector: number[],
+      queryId: string,
+      searchSettings: KnnEvalSettings,
+    ): { hits: Array<{ key: string; score: number }>; vectorOps: number } => {
+      const totalVectors = vectorDocuments.length;
+      let visitCount: number;
+      if (searchSettings.exact === true) visitCount = totalVectors;
+      else if (searchSettings.numCandidates !== undefined) visitCount = Math.min(totalVectors, searchSettings.numCandidates);
+      else {
+        const percentage = searchSettings.visitPercentage ?? 0;
+        visitCount = percentage === 0
+          ? Math.min(totalVectors, Math.max(k, Math.ceil(Math.sqrt(totalVectors) * 4)))
+          : Math.min(totalVectors, Math.max(k, Math.ceil(totalVectors * percentage / 100)));
+      }
+      const seed = `${queryId}\u0000${searchSettings.visitPercentage ?? "auto"}\u0000${searchSettings.numCandidates ?? "auto"}`;
+      const visited = searchSettings.exact === true
+        ? vectorDocuments
+        : vectorDocuments
+          .map((document) => ({ document, order: createHash("sha256").update(`${seed}\u0000${document.key}`).digest("hex") }))
+          .sort((left, right) => left.order.localeCompare(right.order))
+          .slice(0, visitCount)
+          .map(({ document }) => document);
+      const hits = visited.flatMap((document) => {
+        const score = vectorSimilarity(vector, document.vector, firstConfiguration.similarity, firstConfiguration.elementType, firstConfiguration.dimensions);
+        return score ? [{ key: document.key, score: score.score, exactScore: score.score }] : [];
+      });
+      if (searchSettings.exact !== true && hits.length > 1) {
+        const minScore = Math.min(...hits.map((hit) => hit.score));
+        const maxScore = Math.max(...hits.map((hit) => hit.score));
+        for (const hit of hits) {
+          const normalized = maxScore === minScore ? 1 : (hit.score - minScore) / (maxScore - minScore);
+          hit.score = Math.round(normalized * 255) / 255;
+        }
+        const rescoreWindow = searchSettings.rescoreOversample === undefined
+          ? 0
+          : Math.min(hits.length, 10_000, Math.ceil(k * searchSettings.rescoreOversample));
+        const rescoreKeys = new Set([...hits]
+          .sort((left, right) => right.score - left.score || left.key.localeCompare(right.key))
+          .slice(0, rescoreWindow)
+          .map(({ key }) => key));
+        for (const hit of hits) if (rescoreKeys.has(hit.key)) hit.score = hit.exactScore;
+      }
+      const rankedHits = hits
+        .sort((left, right) => right.score - left.score || left.key.localeCompare(right.key))
+        .slice(0, k)
+        .map(({ key, score }) => ({ key, score }));
+      return { hits: rankedHits, vectorOps: visited.length };
+    };
+
+    const baselineStart = performance.now();
+    const baselineHits = new Map<string, Array<{ key: string; score: number }>>();
+    const failures: Record<string, { error: { type: string; reason: string } }> = {};
+    let baselineVectorOps = 0;
+    for (const query of queryVectors) {
+      const result = searchCandidates(query.vector, query.id, baseline);
+      baselineVectorOps += result.vectorOps;
+      if (result.hits.length < k) {
+        failures[query.id] = { error: { type: "illegal_argument_exception", reason: `baseline returned fewer than [${k}] hits` } };
+      } else baselineHits.set(query.id, result.hits);
+    }
+    const baselineTookMs = Math.max(0, Number((performance.now() - baselineStart).toFixed(3)));
+
+    const results = settings.map((entry) => {
+      const startedAt = performance.now();
+      let vectorOps = 0;
+      let includedQueries = 0;
+      let excludedQueries = 0;
+      let recallTotal = 0;
+      for (const query of queryVectors) {
+        const reference = baselineHits.get(query.id);
+        if (!reference) continue;
+        const result = searchCandidates(query.vector, query.id, entry);
+        vectorOps += result.vectorOps;
+        const cutoff = reference.at(-1)!.score;
+        if (entry.rescoreOversample !== undefined && result.hits.some((hit) => hit.score > cutoff + 1e-12)) {
+          excludedQueries += 1;
+          continue;
+        }
+        const referenceKeys = new Set(reference.map(({ key }) => key));
+        const found = result.hits.filter(({ key }) => referenceKeys.has(key)).length;
+        recallTotal += found / k;
+        includedQueries += 1;
+      }
+      const tookMs = Math.max(0, Number((performance.now() - startedAt).toFixed(3)));
+      return {
+        knn_settings: reportedKnnEvalSettings(entry, k),
+        recall: includedQueries === 0 ? null : recallTotal / includedQueries,
+        included_queries: includedQueries,
+        excluded_queries: excludedQueries,
+        took_ms: tookMs,
+        vector_ops: vectorOps,
+      };
+    });
+
+    return {
+      query_source: { from: sourceType },
+      baseline: reportedKnnEvalSettings(baseline, k),
+      baseline_took_ms: baselineTookMs,
+      baseline_vector_ops: baselineVectorOps,
+      baseline_vector_ops_kind: baseline.exact === true ? "full_precision_scan" : "quantized_visit_plus_rescore",
+      results,
+      failures,
+    };
+  }
+
+  search(patterns: string | undefined, request: SearchRequest = {}): SearchResult {
+    request = this.#prepareSearchRequest(request);
+    if (request.pit !== undefined && request.scroll !== undefined) throw badRequest("a search request cannot use both point in time and scroll");
+    if (request.pit !== undefined) {
+      if (request.routing !== undefined) throw badRequest("search requests with a point in time must not specify routing");
+      if (patterns !== undefined) throw badRequest("search requests with a point in time must not specify an index");
+      const id = request.pit?.id;
+      if (typeof id !== "string" || id.length === 0) throw badRequest("point-in-time search requires a pit.id");
+      const now = Date.now();
+      this.#prunePointInTimes(now);
+      const pointInTime = this.#pointInTimes.get(id);
+      if (!pointInTime) throw new ApiError(404, "search_context_missing_exception", `No search context found for id [${id}]`);
+      for (const snapshot of pointInTime.indices) {
+        this.#assertIndexReadable(this.#indices.get(snapshot.metadata.name) ?? snapshot);
+      }
+      if (request.pit.keep_alive !== undefined) {
+        pointInTime.expiresAt = now + searchContextKeepAliveMilliseconds(request.pit.keep_alive);
+      }
+      const resolveGeoShape = this.#createGeoShapeResolver();
+      const result = searchIndices(searchStatesForIndices(pointInTime.indices, pointInTime.routing, this.#loadedSynonymSetsByIndex), request, this.#storedScripts, resolveGeoShape);
+      result.pit_id = id;
+      return result;
+    }
+    const metadata = this.listIndices(patterns);
+    const states = metadata.flatMap((item) => {
+      const state = this.#indices.get(item.name);
+      return state ? [state] : [];
+    });
+    for (const state of states) this.#assertIndexReadable(state);
+    const resolveGeoShape = this.#createGeoShapeResolver();
+    if (request.scroll === undefined) return searchIndices(searchStatesForIndices(states, request.routing, this.#loadedSynonymSetsByIndex), request, this.#storedScripts, resolveGeoShape);
+
+    const ttl = searchContextKeepAliveMilliseconds(request.scroll);
+    const snapshot = states.map((state) => clone(state));
+    const result = searchIndices(searchStatesForIndices(snapshot, request.routing, this.#loadedSynonymSetsByIndex), request, this.#storedScripts, resolveGeoShape);
+    const fromValue = Number(request.from ?? 0);
+    const sizeValue = Number(request.size ?? 10);
+    const from = Number.isFinite(fromValue) ? Math.max(0, Math.floor(fromValue)) : 0;
+    const pageSize = Number.isFinite(sizeValue) ? Math.min(10_000, Math.max(0, Math.floor(sizeValue))) : 10;
+    const scrollRequest = { ...request };
+    delete scrollRequest.scroll;
+    delete scrollRequest.from;
+    const id = randomUUID();
+    this.#scrolls.set(id, {
+      indices: snapshot,
+      request: scrollRequest,
+      position: from + result.hits.hits.length,
+      pageSize,
+      expiresAt: Date.now() + ttl,
+    });
+    result._scroll_id = id;
+    return result;
+  }
+
+  #createGeoShapeResolver(): NonNullable<import("./analysis.js").SynonymAnalysisContext["resolveGeoShape"]> {
+    const cache = new Map<string, GeoShapeGeometry>();
+    return (reference) => {
+      const cacheKey = JSON.stringify([reference.index, reference.id, reference.path, reference.routing ?? null]);
+      const cached = cache.get(cacheKey);
+      if (cached) return cached;
+      const document = this.getDocument(reference.index, reference.id, reference.routing);
+      const value = getFieldValue(document._source, reference.path);
+      if (value === undefined || value === null) {
+        throw notFound("document_missing_exception", `indexed geo_shape document [${reference.id}] has no value for field [${reference.path}]`);
+      }
+      const mapping = mappingAtPath(this.getIndex(document._index).mappings, reference.path).mapping;
+      if (mapping?.type !== "geo_shape") throw badRequest(`indexed geo_shape field [${reference.path}] is not mapped as [geo_shape]`);
+      const shape = parseGeoShape(value, {
+        coerce: mapping.coerce === true,
+        ignoreZ: mapping.ignore_z_value !== false,
+      });
+      cache.set(cacheKey, shape);
+      return shape;
+    };
+  }
+
+  scroll(id: string, keepAlive: unknown = "1d"): SearchResult {
+    const now = Date.now();
+    this.#pruneScrolls(now);
+    const context = this.#scrolls.get(id);
+    if (!context) throw new ApiError(404, "search_context_missing_exception", `No search context found for id [${id}]`);
+    for (const snapshot of context.indices) {
+      this.#assertIndexReadable(this.#indices.get(snapshot.metadata.name) ?? snapshot);
+    }
+    context.expiresAt = now + searchContextKeepAliveMilliseconds(keepAlive);
+    const result = searchIndices(searchStatesForIndices(context.indices, context.request.routing, this.#loadedSynonymSetsByIndex), {
+      ...context.request,
+      from: context.position,
+      size: context.pageSize,
+    }, this.#storedScripts, this.#createGeoShapeResolver());
+    context.position += result.hits.hits.length;
+    result._scroll_id = id;
+    return result;
+  }
+
+  clearScroll(ids?: unknown): { succeeded: boolean; num_freed: number } {
+    this.#pruneScrolls();
+    if (ids === undefined || ids === "_all") {
+      const numFreed = this.#scrolls.size;
+      this.#scrolls.clear();
+      return { succeeded: true, num_freed: numFreed };
+    }
+    const requested = Array.isArray(ids) ? ids : [ids];
+    if (!requested.every((id) => typeof id === "string")) throw badRequest("scroll_id must be a string or an array of strings");
+    let numFreed = 0;
+    for (const id of requested as string[]) {
+      if (this.#scrolls.delete(id)) numFreed += 1;
+    }
+    return { succeeded: numFreed > 0, num_freed: numFreed };
+  }
+
+  async submitAsyncSearch(
+    patterns: string | undefined,
+    request: SearchRequest,
+    options: { waitForCompletionTimeout?: unknown; keepAlive?: unknown; keepOnCompletion?: boolean } = {},
+  ): Promise<Record<string, unknown>> {
+    if (request.scroll !== undefined) throw badRequest("async search does not support scroll");
+    this.#pruneAsyncSearches();
+    const waitMilliseconds = asyncSearchWaitMilliseconds(options.waitForCompletionTimeout, 1_000);
+    const keepAliveMilliseconds = searchContextKeepAliveMilliseconds(options.keepAlive ?? "5d");
+    const startTime = Date.now();
+    const id = randomUUID();
+    const context: AsyncSearchContext = {
+      id,
+      patterns,
+      request: structuredClone(request),
+      startTime,
+      expiresAt: startTime + keepAliveMilliseconds,
+      state: "running",
+      completion: Promise.resolve(),
+    };
+    this.#asyncSearches.set(id, context);
+    context.completion = new Promise<void>((resolve) => {
+      setImmediate(() => {
+        if (this.#asyncSearches.get(id) !== context) {
+          resolve();
+          return;
+        }
+        try {
+          context.response = this.search(patterns, context.request);
+          context.completionStatus = 200;
+          context.state = "completed";
+        } catch (error) {
+          context.completionStatus = error instanceof ApiError ? error.statusCode : 500;
+          context.error = {
+            type: error instanceof ApiError ? error.type : "internal_server_error",
+            reason: error instanceof Error ? error.message : String(error),
+          };
+          context.state = "failed";
+        }
+        context.completionTime = Date.now();
+        resolve();
+      });
+    });
+
+    let waitExpired = waitMilliseconds === 0;
+    if (waitMilliseconds < 0) {
+      await context.completion;
+    } else if (waitMilliseconds > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        context.completion,
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, waitMilliseconds); }),
+      ]);
+      if (timer !== undefined) clearTimeout(timer);
+      waitExpired = context.state === "running"
+        || (context.completionTime !== undefined && context.completionTime - startTime > waitMilliseconds);
+    }
+
+    if (context.state !== "running" && !options.keepOnCompletion && !waitExpired) {
+      this.#asyncSearches.delete(id);
+      return this.#asyncSearchDocument(context, false);
+    }
+    return this.#asyncSearchDocument(context, true);
+  }
+
+  async getAsyncSearch(
+    id: string,
+    options: { keepAlive?: unknown; waitForCompletionTimeout?: unknown; returnIntermediateResults?: boolean } = {},
+  ): Promise<Record<string, unknown>> {
+    const context = this.#requireAsyncSearch(id);
+    if (options.keepAlive !== undefined) context.expiresAt = Date.now() + searchContextKeepAliveMilliseconds(options.keepAlive);
+    const waitMilliseconds = asyncSearchWaitMilliseconds(options.waitForCompletionTimeout, 0);
+    if (waitMilliseconds < 0) await context.completion;
+    else if (waitMilliseconds > 0 && context.state === "running") {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        context.completion,
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, waitMilliseconds); }),
+      ]);
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    const result = this.#asyncSearchDocument(context, true);
+    if (context.state === "running" && options.returnIntermediateResults === false) result.response = emptySearchResult();
+    return result;
+  }
+
+  getAsyncSearchStatus(id: string, keepAlive: unknown = "5d"): Record<string, unknown> {
+    const context = this.#requireAsyncSearch(id);
+    context.expiresAt = Date.now() + searchContextKeepAliveMilliseconds(keepAlive);
+    return this.#asyncSearchStatus(context, true);
+  }
+
+  deleteAsyncSearch(id: string): { acknowledged: boolean } {
+    this.#pruneAsyncSearches();
+    return { acknowledged: this.#asyncSearches.delete(id) };
+  }
+
+  #requireAsyncSearch(id: string): AsyncSearchContext {
+    this.#pruneAsyncSearches();
+    const context = this.#asyncSearches.get(id);
+    if (!context) throw notFound("resource_not_found_exception", `async search [${id}] not found`);
+    return context;
+  }
+
+  #asyncSearchStatus(context: AsyncSearchContext, includeId: boolean): Record<string, unknown> {
+    return {
+      ...(includeId ? { id: context.id } : {}),
+      is_partial: context.state !== "completed",
+      is_running: context.state === "running",
+      start_time_in_millis: context.startTime,
+      expiration_time_in_millis: context.expiresAt,
+      ...(context.completionTime === undefined ? {} : { completion_time_in_millis: context.completionTime }),
+      ...(context.completionStatus === undefined ? {} : { completion_status: context.completionStatus }),
+      ...(context.error === undefined ? {} : { error: context.error }),
+      _shards: context.response?._shards ?? emptySearchResult()._shards,
+    };
+  }
+
+  #asyncSearchDocument(context: AsyncSearchContext, includeId: boolean): Record<string, unknown> {
+    return {
+      ...this.#asyncSearchStatus(context, includeId),
+      response: context.response ?? emptySearchResult(),
+    };
+  }
+
+  termsEnum(patterns: string, request: Record<string, unknown>): Record<string, unknown> {
+    const field = typeof request.field === "string" ? request.field : "";
+    if (!field) throw badRequest("terms_enum requires a field");
+    const prefix = request.string === undefined ? "" : request.string;
+    if (typeof prefix !== "string") throw badRequest("terms_enum string must be a string");
+    if (Buffer.byteLength(prefix, "utf8") > 32_766) throw badRequest("terms_enum string exceeds the maximum UTF-8 term length");
+    const sizeValue = Number(request.size ?? 10);
+    if (!Number.isFinite(sizeValue) || sizeValue < 0) throw badRequest("terms_enum size must be a non-negative number");
+    const size = Math.floor(sizeValue);
+    const caseInsensitive = request.case_insensitive === true;
+    const searchAfter = request.search_after;
+    if (searchAfter !== undefined && typeof searchAfter !== "string") throw badRequest("terms_enum search_after must be a string");
+    const timeout = request.timeout === undefined
+      ? 1_000
+      : request.timeout === "-1" || request.timeout === -1
+        ? -1
+        : request.timeout === "0" || request.timeout === 0
+          ? 0
+          : durationMilliseconds(request.timeout);
+    if (timeout === undefined || timeout < -1) throw badRequest(`invalid terms_enum timeout [${String(request.timeout)}]`);
+
+    const startedAt = performance.now();
+    const metadata = this.listIndices(patterns);
+    const terms = new Set<string>();
+    const resolveGeoShape = this.#createGeoShapeResolver();
+    let successful = 0;
+    const totalShards = metadata.reduce((sum, item) => sum + primaryShardCount(item), 0);
+    let complete = true;
+    for (const item of metadata) {
+      const state = this.#indices.get(item.name);
+      if (!state) continue;
+      this.#assertIndexReadable(state);
+      const documents = documentsForIndex(state);
+      if (request.index_filter !== undefined && !documents.some((document) => matchesQuery(
+        document.source,
+        document.id,
+        request.index_filter,
+        documents,
+        state.metadata.mappings,
+        {
+          mappings: state.metadata.mappings,
+          settings: state.metadata.settings,
+          ...(this.#loadedSynonymSetsByIndex.has(state.metadata.name)
+            ? { synonymSets: this.#loadedSynonymSetsByIndex.get(state.metadata.name)! }
+            : {}),
+          resolveGeoShape,
+        },
+      ))) continue;
+      successful += state.shards.length;
+
+      const { mapping, multiField } = mappingAtPath(state.metadata.mappings, field);
+      const fieldIndices = state.shards.map((shard) => shard.invertedIndex.fields.get(field));
+      let available: string[] = [];
+      if (mapping?.index === false) continue;
+      if (mapping?.type === "keyword" || mapping?.type === "constant_keyword" || mapping?.type === "wildcard") {
+        if (fieldIndices.some(Boolean)) {
+          const encodedTerms = new Set(fieldIndices.flatMap((fieldIndex) => [...(fieldIndex?.exactPostings.keys() ?? [])]));
+          available = [...encodedTerms].flatMap((encoded) => {
+            try {
+              const value = JSON.parse(encoded) as unknown;
+              return typeof value === "string" ? [value] : [];
+            } catch { return []; }
+          });
+        } else if (multiField) {
+          const sourceField = field.split(".").slice(0, -1).join(".");
+          available = documents.flatMap((document) => flattenValues(getFieldValue(document.source, sourceField)))
+            .filter((value): value is string => typeof value === "string");
+        }
+      } else {
+        available = [...new Set(fieldIndices.flatMap((fieldIndex) => [...(fieldIndex?.postings.keys() ?? [])]))];
+      }
+      const normalizedPrefix = caseInsensitive ? prefix.toLocaleLowerCase() : prefix;
+      for (const term of available) {
+        if (timeout > 0 && performance.now() - startedAt >= timeout) {
+          complete = false;
+          break;
+        }
+        const normalizedTerm = caseInsensitive ? term.toLocaleLowerCase() : term;
+        if (normalizedTerm.startsWith(normalizedPrefix) && (searchAfter === undefined || term > searchAfter)) terms.add(term);
+      }
+      if (!complete) break;
+    }
+    const sortedTerms = [...terms].sort((left, right) => left < right ? -1 : left > right ? 1 : 0);
+    if (timeout > 0 && performance.now() - startedAt >= timeout) complete = false;
+    return {
+      _shards: { total: totalShards, successful, failed: 0 },
+      terms: sortedTerms.slice(0, size),
+      complete,
+    };
+  }
+
+  openPointInTime(
+    patterns: string | undefined,
+    keepAlive: unknown,
+    ignoreUnavailable = false,
+    routing?: string,
+  ): { id: string; _shards: { total: number; successful: number; failed: number } } {
+    const ttl = searchContextKeepAliveMilliseconds(keepAlive);
+    this.#prunePointInTimes();
+    let metadata: IndexMetadata[];
+    try {
+      metadata = this.listIndices(patterns);
+    } catch (error) {
+      if (!ignoreUnavailable || !(error instanceof ApiError) || error.statusCode !== 404) throw error;
+      metadata = [];
+    }
+    const indices: IndexState[] = [];
+    for (const item of metadata) {
+      const state = this.#indices.get(item.name);
+      if (!state) continue;
+      try {
+        this.#assertIndexReadable(state);
+        indices.push(clone(state));
+      } catch (error) {
+        if (!ignoreUnavailable) throw error;
+      }
+    }
+    if (indices.length === 0 && !ignoreUnavailable) throw notFound("index_not_found_exception", "no open indices were resolved for the point in time");
+    const id = randomUUID();
+    this.#pointInTimes.set(id, { indices, ...(routing === undefined ? {} : { routing }), expiresAt: Date.now() + ttl });
+    const shardCount = searchStatesForIndices(indices, routing).length;
+    return { id, _shards: { total: shardCount, successful: shardCount, failed: 0 } };
+  }
+
+  closePointInTime(id: string): { succeeded: boolean; num_freed: number } {
+    this.#prunePointInTimes();
+    const pointInTime = this.#pointInTimes.get(id);
+    if (!pointInTime) return { succeeded: false, num_freed: 0 };
+    this.#pointInTimes.delete(id);
+    return { succeeded: true, num_freed: searchStatesForIndices(pointInTime.indices, pointInTime.routing).length };
+  }
+
+  #prunePointInTimes(now = Date.now()): void {
+    for (const [id, pointInTime] of this.#pointInTimes) {
+      if (pointInTime.expiresAt <= now) this.#pointInTimes.delete(id);
+    }
+  }
+
+  #pruneScrolls(now = Date.now()): void {
+    for (const [id, context] of this.#scrolls) {
+      if (context.expiresAt <= now) this.#scrolls.delete(id);
+    }
+  }
+
+  #pruneAsyncSearches(now = Date.now()): void {
+    for (const [id, context] of this.#asyncSearches) {
+      if (context.expiresAt <= now) this.#asyncSearches.delete(id);
+    }
+  }
+
+  count(patterns: string | undefined, query: unknown = { match_all: {} }, routing?: string): number {
+    const metadata = this.listIndices(patterns);
+    let count = 0;
+    const resolveGeoShape = this.#createGeoShapeResolver();
+    for (const item of metadata) {
+      const state = this.#indices.get(item.name);
+      if (!state) continue;
+      this.#assertIndexReadable(state);
+      const documents = shardsForIndex(state, routing).flatMap((shard) => [...shard.documents.values()]);
+      count += documents.filter((document) => matchesQuery(document.source, document.id, query, documents, item.mappings, {
+        mappings: item.mappings,
+        settings: item.settings,
+        ...(this.#loadedSynonymSetsByIndex.has(item.name)
+          ? { synonymSets: this.#loadedSynonymSetsByIndex.get(item.name)! }
+          : {}),
+        resolveGeoShape,
+      })).length;
+    }
+    return count;
+  }
+
+  indexStats(patterns?: string): Array<{ metadata: IndexMetadata; documentCount: number; storeBytes: number }> {
+    return this.listIndices(patterns).map((metadata) => {
+      const state = this.#indices.get(metadata.name)!;
+      let storeBytes = 0;
+      const documents = documentsForIndex(state);
+      for (const document of documents) storeBytes += Buffer.byteLength(JSON.stringify(document.source));
+      return { metadata, documentCount: documents.length, storeBytes };
+    });
+  }
+
+  indexDiskUsage(indices: IndexMetadata[]): { totalShards: number; indices: Record<string, Record<string, unknown>> } {
+    const response: Record<string, Record<string, unknown>> = {};
+    let totalShards = 0;
+    const formatBytes = (value: number): string => {
+      if (value < 1024) return `${value}b`;
+      const units = ["kb", "mb", "gb", "tb"];
+      let amount = value;
+      let unit = -1;
+      do {
+        amount /= 1024;
+        unit += 1;
+      } while (amount >= 1024 && unit < units.length - 1);
+      const rounded = Number(amount.toFixed(1));
+      return `${rounded}${units[unit]}`;
+    };
+    const fieldMetrics = (storedBytes: number): Record<string, unknown> => ({
+      total: formatBytes(storedBytes),
+      total_in_bytes: storedBytes,
+      inverted_index: { total: "0b", total_in_bytes: 0 },
+      stored_fields: formatBytes(storedBytes),
+      stored_fields_in_bytes: storedBytes,
+      doc_values: "0b",
+      doc_values_in_bytes: 0,
+      doc_values_skipper: "0b",
+      doc_values_skipper_in_bytes: 0,
+      points: "0b",
+      points_in_bytes: 0,
+      norms: "0b",
+      norms_in_bytes: 0,
+      term_vectors: "0b",
+      term_vectors_in_bytes: 0,
+      knn_vectors: "0b",
+      knn_vectors_in_bytes: 0,
+    });
+
+    for (const metadata of indices) {
+      const state = this.#indices.get(metadata.name);
+      if (!state) continue;
+      this.#assertIndexReadable(state);
+      totalShards += primaryShardCount(metadata);
+      const fieldBytes = new Map<string, number>([["_id", 0], ["_source", 0]]);
+      const addField = (name: string, value: number): void => {
+        fieldBytes.set(name, (fieldBytes.get(name) ?? 0) + value);
+      };
+      const visitMappings = (mapping: Record<string, unknown>, prefix = ""): void => {
+        const properties = asAliasOptions(mapping.properties) ?? {};
+        for (const [name, rawDefinition] of Object.entries(properties)) {
+          const definition = asAliasOptions(rawDefinition) ?? {};
+          const path = prefix ? `${prefix}.${name}` : name;
+          fieldBytes.set(path, fieldBytes.get(path) ?? 0);
+          visitMappings(definition, path);
+          const multiFields = asAliasOptions(definition.fields) ?? {};
+          for (const multiField of Object.keys(multiFields)) fieldBytes.set(`${path}.${multiField}`, fieldBytes.get(`${path}.${multiField}`) ?? 0);
+        }
+      };
+      visitMappings(metadata.mappings);
+
+      let storeBytes = 0;
+      const visitSource = (value: unknown, prefix: string): void => {
+        if (Array.isArray(value)) {
+          if (value.some((entry) => entry !== null && typeof entry === "object" && !Array.isArray(entry))) {
+            for (const entry of value) visitSource(entry, prefix);
+          } else if (prefix) {
+            addField(prefix, Buffer.byteLength(JSON.stringify(value)));
+          }
+          return;
+        }
+        if (value !== null && typeof value === "object") {
+          const entries = Object.entries(value as Record<string, unknown>);
+          if (entries.length === 0 && prefix) addField(prefix, 2);
+          for (const [name, entry] of entries) visitSource(entry, prefix ? `${prefix}.${name}` : name);
+          return;
+        }
+        if (prefix) addField(prefix, Buffer.byteLength(JSON.stringify(value)));
+      };
+      for (const document of documentsForIndex(state)) {
+        const sourceBytes = Buffer.byteLength(JSON.stringify(document.source));
+        storeBytes += sourceBytes;
+        addField("_source", sourceBytes);
+        addField("_id", Buffer.byteLength(document.id));
+        visitSource(document.source, "");
+      }
+      const totalFieldBytes = [...fieldBytes.values()].reduce((sum, value) => sum + value, 0);
+      response[metadata.name] = {
+        store_size: formatBytes(storeBytes),
+        store_size_in_bytes: storeBytes,
+        all_fields: fieldMetrics(totalFieldBytes),
+        fields: Object.fromEntries([...fieldBytes.entries()].sort(([left], [right]) => left.localeCompare(right))
+          .map(([field, bytes]) => [field, fieldMetrics(bytes)])),
+      };
+    }
+    return { totalShards, indices: response };
+  }
+
+  shardStats(indexName: string, shardId: number): { documentCount: number; storeBytes: number } {
+    const state = this.#indices.get(indexName);
+    if (!state) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
+    const shard = state.shards[shardId];
+    if (!shard) throw badRequest(`index [${indexName}] does not have shard [${shardId}]`);
+    let storeBytes = 0;
+    for (const document of shard.documents.values()) {
+      storeBytes += Buffer.byteLength(JSON.stringify(document.source));
+    }
+    return { documentCount: shard.documents.size, storeBytes };
+  }
+
+  async deleteByQuery(patterns: string, query: unknown, routing?: string): Promise<Record<string, unknown>> {
+    const startedAt = performance.now();
+    const resolveGeoShape = this.#createGeoShapeResolver();
+    return this.#mutex.runExclusive(async () => {
+      let deleted = 0;
+      for (const metadata of this.listIndices(patterns)) {
+        const state = this.#indices.get(metadata.name);
+        if (!state) continue;
+        this.#assertIndexReadable(state);
+        this.#assertIndexWritable(state);
+        const documents = shardsForIndex(state, routing).flatMap((shard) => [...shard.documents.values()]);
+        for (const document of documents) {
+          if (!matchesQuery(document.source, document.id, query, documents, metadata.mappings, {
+            mappings: metadata.mappings,
+            settings: metadata.settings,
+            ...(this.#loadedSynonymSetsByIndex.has(metadata.name)
+              ? { synonymSets: this.#loadedSynonymSetsByIndex.get(metadata.name)! }
+              : {}),
+            resolveGeoShape,
+          })) continue;
+          const shard = shardFor(state, document.id, document.routing);
+          const event: StoreEvent = {
+            type: "delete-document",
+            index: metadata.name,
+            id: document.id,
+            seqNo: shard.nextSeqNo,
+            shardId: shard.id,
+          };
+          await this.#eventLog.append(event);
+          this.#applyEvent(event);
+          await this.#persistShardEvent(event);
+          deleted += 1;
+        }
+      }
+      return {
+        took: Math.max(0, Math.floor(performance.now() - startedAt)),
+        timed_out: false,
+        total: deleted,
+        deleted,
+        batches: Math.ceil(deleted / 1_000),
+        version_conflicts: 0,
+        noops: 0,
+        retries: { bulk: 0, search: 0 },
+        throttled_millis: 0,
+        failures: [],
+      };
+    });
+  }
+
+  async updateByQuery(patterns: string, query: unknown, partial: unknown, routing?: string): Promise<Record<string, unknown>> {
+    assertSource(partial);
+    const startedAt = performance.now();
+    const resolveGeoShape = this.#createGeoShapeResolver();
+    return this.#mutex.runExclusive(async () => {
+      let updated = 0;
+      for (const metadata of this.listIndices(patterns)) {
+        const state = this.#indices.get(metadata.name);
+        if (!state) continue;
+        this.#assertIndexReadable(state);
+        this.#assertIndexWritable(state);
+        const documents = shardsForIndex(state, routing).flatMap((shard) => [...shard.documents.values()]);
+        for (const document of documents) {
+          if (!matchesQuery(document.source, document.id, query, documents, metadata.mappings, {
+            mappings: metadata.mappings,
+            settings: metadata.settings,
+            ...(this.#loadedSynonymSetsByIndex.has(metadata.name)
+              ? { synonymSets: this.#loadedSynonymSetsByIndex.get(metadata.name)! }
+              : {}),
+            resolveGeoShape,
+          })) continue;
+          await this.#putDocumentUnlocked(metadata.name, document.id, mergeObjects(document.source, partial), document.routing === undefined ? {} : { routing: document.routing });
+          updated += 1;
+        }
+      }
+      return {
+        took: Math.max(0, Math.floor(performance.now() - startedAt)),
+        timed_out: false,
+        total: updated,
+        updated,
+        deleted: 0,
+        batches: Math.ceil(updated / 1_000),
+        version_conflicts: 0,
+        noops: 0,
+        retries: { bulk: 0, search: 0 },
+        throttled_millis: 0,
+        failures: [],
+      };
+    });
+  }
+
+  async reindex(
+    sourcePattern: string,
+    destination: string,
+    query?: unknown,
+    opType: "index" | "create" = "index",
+    pipeline?: string,
+  ): Promise<Record<string, unknown>> {
+    const startedAt = performance.now();
+    const sources = this.listIndices(sourcePattern);
+    const documents = sources.flatMap((metadata) => {
+      const state = this.#indices.get(metadata.name);
+      return state ? documentsForIndex(state).map((document) => ({ metadata, document })) : [];
+    });
+    let created = 0;
+    let updated = 0;
+    let total = 0;
+    const resolveGeoShape = this.#createGeoShapeResolver();
+    for (const { metadata, document } of documents) {
+      const sourceState = this.#indices.get(metadata.name);
+      if (sourceState) this.#assertIndexReadable(sourceState);
+      const sourceDocuments = sourceState ? documentsForIndex(sourceState) : [];
+      if (query && !matchesQuery(document.source, document.id, query, sourceDocuments, sourceState?.metadata.mappings, sourceState ? {
+        mappings: sourceState.metadata.mappings,
+        settings: sourceState.metadata.settings,
+        ...(this.#loadedSynonymSetsByIndex.has(sourceState.metadata.name)
+          ? { synonymSets: this.#loadedSynonymSetsByIndex.get(sourceState.metadata.name)! }
+          : {}),
+        resolveGeoShape,
+      } : {})) continue;
+      total += 1;
+      const result = await this.indexDocument(destination, document.id, document.source, {
+        opType,
+        ...(pipeline === undefined ? {} : { pipeline }),
+        ...(document.routing === undefined ? {} : { routing: document.routing }),
+      });
+      if (result.result === "created") created += 1;
+      else updated += 1;
+    }
+    return {
+      took: Math.max(0, Math.floor(performance.now() - startedAt)),
+      timed_out: false,
+      total,
+      updated,
+      created,
+      deleted: 0,
+      batches: Math.ceil(total / 1_000),
+      version_conflicts: 0,
+      noops: 0,
+      retries: { bulk: 0, search: 0 },
+      throttled_millis: 0,
+      requests_per_second: -1,
+      failures: [],
+    };
+  }
+
+  health(patterns?: string, activeDataNodes = 1): ClusterHealth {
+    const indices = patterns ? this.listIndices(patterns) : this.listIndices();
+    const openIndices = indices.filter((metadata) => metadata.state === "open");
+    const activeCopiesPerShard = Math.max(0, activeDataNodes);
+    const primaryShards = openIndices.reduce((sum, metadata) => sum + primaryShardCount(metadata), 0);
+    const totalShards = openIndices.reduce((sum, metadata) => sum + primaryShardCount(metadata) * (1 + replicaCount(metadata)), 0);
+    const activeShards = openIndices.reduce((sum, metadata) => {
+      const copies = Math.min(1 + replicaCount(metadata), activeCopiesPerShard);
+      return sum + primaryShardCount(metadata) * copies;
+    }, 0);
+    const activePrimaryShards = activeCopiesPerShard > 0 ? primaryShards : 0;
+    const unassignedShards = totalShards - activeShards;
+    const unassignedPrimaryShards = primaryShards - activePrimaryShards;
+    return {
+      cluster_name: this.clusterName,
+      status: unassignedPrimaryShards > 0 ? "red" : unassignedShards > 0 ? "yellow" : "green",
+      timed_out: false,
+      number_of_nodes: 1,
+      number_of_data_nodes: activeDataNodes,
+      active_primary_shards: activePrimaryShards,
+      active_shards: activeShards,
+      relocating_shards: 0,
+      initializing_shards: 0,
+      unassigned_shards: unassignedShards,
+      delayed_unassigned_shards: 0,
+      number_of_pending_tasks: 0,
+      number_of_in_flight_fetch: 0,
+      task_max_waiting_in_queue_millis: 0,
+      active_shards_percent_as_number: totalShards === 0 ? 100 : activeShards / totalShards * 100,
+    };
+  }
+
+  async close(): Promise<void> {
+    await this.#mutex.runExclusive(async () => undefined);
+  }
+}
