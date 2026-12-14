@@ -1,0 +1,102 @@
+# Elasticsearch TypeScript
+
+An independent search server for Node.js, written in TypeScript. It implements Elasticsearch 9.6-compatible REST APIs with its own search engine and durable local storage. Data stays on disk across restarts.
+
+The package version is 0.1.0. API coverage is growing; the API inventory shows the current status for each endpoint.
+
+## Quick start
+
+Requirements: Node.js 22.15 or newer and npm.
+
+Clone the repository, install dependencies, build the server, and choose a password for the built-in elastic user:
+
+    git clone https://github.com/Lakehouse-Typescript/elasticsearch-typescript.git
+    cd elasticsearch-typescript
+    npm ci
+    npm run build
+    export ELASTICSEARCH_PASSWORD='choose-a-local-password'
+    npm start -- --data ./data --host 127.0.0.1 --port 9200
+
+A new data directory starts with security and HTTPS enabled. The server creates local certificates under ./data/security/. Trust the HTTP certificate when you connect:
+
+    curl --cacert ./data/security/http/http-ca.crt \
+      -u "elastic:$ELASTICSEARCH_PASSWORD" \
+      https://127.0.0.1:9200/
+
+If ELASTICSEARCH_PASSWORD is not set on first startup, the server creates a password and prints it once. Save it for later requests. Use --http-tls false for local HTTP development.
+
+## Create and search data
+
+Create an index and add a document:
+
+    curl --cacert ./data/security/http/http-ca.crt \
+      -u "elastic:$ELASTICSEARCH_PASSWORD" \
+      -X PUT https://127.0.0.1:9200/products
+
+    curl --cacert ./data/security/http/http-ca.crt \
+      -u "elastic:$ELASTICSEARCH_PASSWORD" \
+      -H 'content-type: application/json' \
+      -X PUT https://127.0.0.1:9200/products/_doc/1 \
+      -d '{"name":"Trail shoe","category":"running","price":89}'
+
+Search with Query DSL:
+
+    curl --cacert ./data/security/http/http-ca.crt \
+      -u "elastic:$ELASTICSEARCH_PASSWORD" \
+      -H 'content-type: application/json' \
+      -X POST https://127.0.0.1:9200/products/_search \
+      -d '{"query":{"match":{"name":"trail shoe"}}}'
+
+ES|QL is available through the query endpoint:
+
+    curl --cacert ./data/security/http/http-ca.crt \
+      -u "elastic:$ELASTICSEARCH_PASSWORD" \
+      -H 'content-type: application/json' \
+      -X POST https://127.0.0.1:9200/_query \
+      -d '{"query":"FROM products | KEEP name, price | SORT price DESC"}'
+
+## Feature areas
+
+The server includes search and Query DSL, ES|QL and EQL, vector and geo queries, index and data-stream management, snapshots, lifecycle policies, security, cluster operations, analytics integrations, TypeScript tree-ensemble model inference, and provider-backed inference endpoints. See the [feature overview](docs/feature-overview.md) for details.
+
+## Run multiple nodes
+
+Give each node its own data directory and HTTP and transport ports. For a multi-node cluster, configure a shared transport CA and a separate certificate and key for each node. Each certificate needs the node's advertised transport address in its subject alternative names and server and client authentication usages.
+
+    npm start -- --data ./data/node-1 --cluster-name search --node-name node-1 --port 9200 --transport-port 9300 \
+      --transport-tls-certificate ./certs/node-1.crt \
+      --transport-tls-private-key ./certs/node-1.key \
+      --transport-tls-ca ./certs/cluster-ca.crt
+
+    npm start -- --data ./data/node-2 --cluster-name search --node-name node-2 --port 9201 --transport-port 9301 \
+      --transport-tls-certificate ./certs/node-2.crt \
+      --transport-tls-private-key ./certs/node-2.key \
+      --transport-tls-ca ./certs/cluster-ca.crt \
+      --discovery-seed-hosts 127.0.0.1:9300
+
+Use --transport-host to set the bind address. Use --transport-advertise-host and --http-advertise-host to publish addresses that other machines can reach. Use --path-repo to configure shared filesystem snapshot roots.
+
+## Snapshots
+
+The default snapshot repository root is ./data/repositories. Additional filesystem roots can be set with --path-repo. A repository location stays inside one configured root.
+
+    curl --cacert ./data/security/http/http-ca.crt \
+      -u "elastic:$ELASTICSEARCH_PASSWORD" \
+      -H 'content-type: application/json' \
+      -X PUT https://127.0.0.1:9200/_snapshot/local-backup \
+      -d '{"type":"fs","settings":{"location":"daily"}}'
+
+    curl --cacert ./data/security/http/http-ca.crt \
+      -u "elastic:$ELASTICSEARCH_PASSWORD" \
+      -X PUT 'https://127.0.0.1:9200/_snapshot/local-backup/before-upgrade?wait_for_completion=true'
+
+## Compatibility and documentation
+
+The [Elasticsearch API Specification](https://github.com/elastic/elasticsearch-specification) is the reference for endpoint names and request and response shapes. The [API inventory](docs/api-inventory.md) lists endpoint status, and the [roadmap](ROADMAP.md) shows planned work.
+
+## Build and package
+
+    npm ci
+    npm run build
+    npm run typecheck
+    npm pack --dry-run
