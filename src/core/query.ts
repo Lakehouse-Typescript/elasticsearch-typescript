@@ -3428,6 +3428,85 @@ function runAggregations(
       ...(children ? runAggregations(children, bucketDocs, allDocuments, context, resolveFieldValue, includeShardAggregationState, executionScope, childNestedPath) : {}),
     });
 
+    if (type === "nested") {
+      const path = typeof options.path === "string" ? options.path : "";
+      if (!path) throw badRequest(`[nested] aggregation [${name}] requires a [path]`);
+      const unsupported = Object.keys(options).find((key) => key !== "path");
+      if (unsupported) throw badRequest(`[nested] aggregation does not support [${unsupported}]`);
+      if (currentNestedPath !== null && !path.startsWith(`${currentNestedPath}.`)) {
+        throw badRequest(`[nested] aggregation path [${path}] must be below the current nested path [${currentNestedPath}]`);
+      }
+      const nestedDocumentsForAggregation = new Set<StoredDocument>();
+      for (const document of documents) {
+        const currentScope = executionScope.nestedScopes.get(document);
+        const root = currentScope?.root ?? document;
+        const mappings = aggregationMappingsForDocument(root, executionScope);
+        if (fieldMapping(mappings, path)?.type !== "nested") continue;
+        const candidates = nestedCandidates(root, path, mappings);
+        for (const candidate of candidates) {
+          if (currentScope && !nestedIdentityHasPrefix(candidate.identity, currentScope.identity)) continue;
+          nestedDocumentsForAggregation.add(nestedAggregationDocument(root, path, candidate, executionScope, mappings));
+        }
+      }
+      results[name] = withChildren({ doc_count: nestedDocumentsForAggregation.size }, [...nestedDocumentsForAggregation], path);
+      continue;
+    }
+
+    if (type === "reverse_nested") {
+      const unsupported = Object.keys(options).find((key) => key !== "path");
+      if (unsupported) throw badRequest(`[reverse_nested] aggregation does not support [${unsupported}]`);
+      if (currentNestedPath === null) throw badRequest(`[reverse_nested] aggregation [${name}] must be defined inside a [nested] aggregation`);
+      if (options.path !== undefined && typeof options.path !== "string") {
+        throw badRequest(`[reverse_nested] aggregation [${name}] [path] must be a string`);
+      }
+      const targetPath = options.path === undefined ? null : options.path;
+      if (targetPath === "") throw badRequest(`[reverse_nested] aggregation [${name}] [path] must be a non-empty string`);
+      if (targetPath !== null && !currentNestedPath.startsWith(`${targetPath}.`)) {
+        throw badRequest(`[reverse_nested] path [${targetPath}] must be an ancestor nested path of [${currentNestedPath}]`);
+      }
+      if (targetPath !== null) {
+        const nestedMappings = allDocuments.map((document) => aggregationMappingsForDocument(document, executionScope))
+          .filter((mappings): mappings is Record<string, unknown> => fieldMapping(mappings, currentNestedPath)?.type === "nested");
+        if (nestedMappings.some((mappings) => fieldMapping(mappings, targetPath)?.type !== "nested")) {
+          throw badRequest(`[reverse_nested] path [${targetPath}] is not a nested ancestor of [${currentNestedPath}]`);
+        }
+      }
+      const parentDocuments = new Set<StoredDocument>();
+      for (const document of documents) {
+        const nestedScope = executionScope.nestedScopes.get(document);
+        if (!nestedScope) continue;
+        const parent = targetPath === null ? nestedScope.root : nestedScope.ancestors.get(targetPath);
+        if (parent) parentDocuments.add(parent);
+      }
+      results[name] = withChildren({ doc_count: parentDocuments.size }, [...parentDocuments], targetPath);
+      continue;
+    }
+
+    if (type === "children") {
+      const unsupported = Object.keys(options).find((key) => key !== "type");
+      if (unsupported) throw badRequest(`[children] aggregation does not support [${unsupported}]`);
+      const childType = typeof options.type === "string" ? options.type : "";
+      if (!childType) throw badRequest(`[children] aggregation [${name}] requires a [type]`);
+      const childDocuments = new Set<StoredDocument>();
+      for (const parent of documents) {
+        const mappings = aggregationMappingsForDocument(parent, executionScope);
+        const childrenForParent = parentJoinChildrenForAggregation(
+          childType,
+          [parent],
+          allDocuments,
+          mappings,
+          (left, right) => {
+            const leftIndex = aggregationIndexForDocument(left, executionScope);
+            const rightIndex = aggregationIndexForDocument(right, executionScope);
+            return leftIndex === undefined || rightIndex === undefined || leftIndex === rightIndex;
+          },
+        );
+        childrenForParent.forEach((child) => childDocuments.add(child));
+      }
+      results[name] = withChildren({ doc_count: childDocuments.size }, [...childDocuments]);
+      continue;
+    }
+
     if (type === "terms") {
       const buckets = new Map<string, { key: unknown; documents: StoredDocument[] }>();
       for (const document of documents) {
@@ -3750,7 +3829,26 @@ function runAggregations(
         hits: {
           total: { value: documents.length, relation: "eq" },
           max_score: null,
-          hits: documents.slice(0, size).map((document) => ({ _id: document.id, _score: null, _source: structuredClone(document.source) })),
+          hits: documents.slice(0, size).map((document) => {
+            const nestedScope = executionScope.nestedScopes.get(document);
+            const mappings = aggregationMappingsForDocument(document, executionScope);
+            const hit: Record<string, unknown> = { _id: document.id, _score: null };
+            const indexName = aggregationIndexForDocument(document, executionScope);
+            if (indexName) hit._index = indexName;
+            if (nestedScope) hit._nested = nestedScope.identity;
+            const source = sourceForHit(
+              nestedScope?.source ?? document.source,
+              options._source === undefined ? true : options._source as SearchRequest["_source"],
+              mappings,
+            );
+            if (source !== undefined) hit._source = source;
+            if (options.version === true) hit._version = document.version;
+            if (options.seq_no_primary_term === true) {
+              hit._seq_no = document.seqNo;
+              hit._primary_term = document.primaryTerm;
+            }
+            return hit;
+          }),
         },
       };
       continue;
@@ -3777,7 +3875,7 @@ export function supportsAggregationShardReduction(definitions: Record<string, un
   const supportedTypes = new Set([
     "terms", "value_count", "sum", "avg", "min", "max", "stats", "extended_stats", "cardinality",
     "percentiles", "range", "date_range", "composite", "histogram", "date_histogram", "filter", "filters",
-    "global", "missing", "top_hits",
+    "global", "missing", "top_hits", "nested", "reverse_nested", "children",
   ]);
   for (const rawDefinition of Object.values(definitions)) {
     const parsed = aggregationDefinition(rawDefinition);
@@ -3794,6 +3892,9 @@ export function supportsAggregationShardReduction(definitions: Record<string, un
           || !asObject(rawSourceOptions)) return false;
       }
     }
+    if (parsed.type === "nested" && (typeof parsed.options.path !== "string" || parsed.options.path.length === 0)) return false;
+    if (parsed.type === "reverse_nested" && parsed.options.path !== undefined && typeof parsed.options.path !== "string") return false;
+    if (parsed.type === "children" && (typeof parsed.options.type !== "string" || parsed.options.type.length === 0)) return false;
   }
   return true;
 }
@@ -4025,7 +4126,8 @@ export function reduceAggregations(
       results[name] = { buckets };
       continue;
     }
-    if (type === "filter" || type === "global" || type === "missing") {
+    if (type === "filter" || type === "global" || type === "missing"
+      || type === "nested" || type === "reverse_nested" || type === "children") {
       results[name] = {
         doc_count: partials.reduce((sum, partial) => sum + finiteNumber(partial.doc_count), 0),
         ...(children ? reduceAggregations(children, partials) : {}),
@@ -4551,6 +4653,7 @@ export function searchIndices(
   const runtimeMappingsByIndex = new Map<string, Record<string, unknown>>();
   const allDocuments: StoredDocument[] = [];
   const aggregationMappingsByDocument = new WeakMap<object, Record<string, unknown>>();
+  const aggregationIndexByDocument = new WeakMap<StoredDocument, string>();
   const hasAggregations = request.aggs !== undefined || request.aggregations !== undefined;
   const pureKnnRequest = !hasRuntimeMappings
     && !hasAggregations
@@ -4565,11 +4668,13 @@ export function searchIndices(
     const scriptContext = analysisContext(index, mappings, storedScripts, resolveGeoShape, searchNow);
     const documents = [...index.documents.values()].map((document) => {
       aggregationMappingsByDocument.set(document, index.metadata.mappings);
+      aggregationIndexByDocument.set(document, index.metadata.name);
       const prepared = {
         ...document,
         source: hasRuntimeMappings ? runtimeSourceForDocument(document, runtimeMappings, mappings, scriptContext) : document.source,
       };
       aggregationMappingsByDocument.set(prepared, mappings);
+      aggregationIndexByDocument.set(prepared, index.metadata.name);
       return prepared;
     });
     runtimeDocumentsByIndex.set(key, documents);
@@ -4877,6 +4982,7 @@ export function searchIndices(
       const index = indicesByName.get(candidate.index);
       const mappings = runtimeMappingsByIndex.get(`${candidate.index}\u0000${candidate.shardId}`) ?? index?.metadata.mappings;
       if (mappings) aggregationMappingsByDocument.set(document, mappings);
+      aggregationIndexByDocument.set(document, candidate.index);
       return document;
     });
     const resolveAggregationFieldValue: AggregationFieldValueResolver = (document, field) =>
@@ -4884,7 +4990,12 @@ export function searchIndices(
     result.aggregations = runAggregations(aggregationDefinitions, aggregationDocuments, allDocuments, {
       now: searchNow,
       ...(resolveGeoShape ? { resolveGeoShape } : {}),
-    }, resolveAggregationFieldValue, includeShardAggregationState);
+    }, resolveAggregationFieldValue, includeShardAggregationState, {
+      nestedScopes: new WeakMap<StoredDocument, NestedAggregationDocumentScope>(),
+      nestedDocumentsByRoot: new WeakMap<StoredDocument, Map<string, StoredDocument>>(),
+      mappingsByDocument: aggregationMappingsByDocument,
+      indexByDocument: aggregationIndexByDocument,
+    });
   }
   return result;
 }

@@ -88,7 +88,7 @@ GET/HEAD requests for a document, `/_source`, and `/_mget` resolve indices, sing
 
 Multi-search, multi-search template, and Fleet search routes use the shard coordinator for requests supported by the distributed search path, preserving each response's position in the request batch. Cursor searches apply `search_after` on each shard and merge the next page at the coordinator.
 
-Distributed searches merge `terms`, metric, range, date-range, composite, histogram, date-histogram, filter, filters, global, missing, and top-hits aggregations. The coordinator combines child buckets and metrics, applies final bucket ordering and paging, and retains exact shard state for averages, cardinality, and percentiles.
+Distributed searches merge `terms`, metric, range, date-range, composite, histogram, date-histogram, filter, filters, global, missing, top-hits, nested, reverse-nested, and parent-to-child aggregations. Nested aggregations collect mapped nested documents at the requested path, while reverse-nested aggregations return to root documents or a nested ancestor and count each parent once per bucket. Children aggregations collect routed child relations from matching parent buckets. The coordinator combines child buckets and metrics, applies final bucket ordering and paging, and retains exact shard state for averages, cardinality, and percentiles.
 
 Peer recovery snapshots read from the assigned source store after validating its sequence, then install the recovered shard into the target's durable store.
 
