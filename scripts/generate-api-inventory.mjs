@@ -12,6 +12,15 @@ const specification = JSON.parse(await readFile(resolve(inputPath), "utf8"));
 const methods = ["get", "put", "post", "delete", "patch", "head"];
 
 function coreRoute(method, path) {
+  if (path === "/_encryption/_reset" && method === "POST") return true;
+  if ([
+    "/_security/saml/prepare",
+    "/_security/saml/authenticate",
+    "/_security/saml/logout",
+    "/_security/saml/invalidate",
+    "/_security/saml/complete_logout",
+  ].includes(path) && method === "POST") return true;
+  if (path === "/_security/saml/metadata/{realm_name}" && method === "GET") return true;
   if (path === "/_dangling" && method === "GET") return true;
   if (path === "/_dangling/{index_uuid}" && ["POST", "DELETE"].includes(method)) return true;
   if (path === "/_ccr/stats" && method === "GET") return true;
@@ -30,6 +39,7 @@ function coreRoute(method, path) {
   if (path === "/_inference/{inference_id}" && ["GET", "POST", "PUT", "DELETE"].includes(method)) return true;
   if (path === "/_inference/{inference_id}/_update" && method === "PUT") return true;
   if (path === "/_inference/{task_type}/_all" && method === "GET") return true;
+  if (path === "/_inference/{task_type}/{ai21_inference_id}" && method === "PUT") return true;
   if (path === "/_inference/{task_type}/{custom_inference_id}" && method === "PUT") return true;
   if (path === "/_inference/{task_type}/{mistral_inference_id}" && method === "PUT") return true;
   if (path === "/_inference/{task_type}/{llama_inference_id}" && method === "PUT") return true;
@@ -39,16 +49,25 @@ function coreRoute(method, path) {
   if (path === "/_inference/{task_type}/{cohere_inference_id}" && method === "PUT") return true;
   if (path === "/_inference/{task_type}/{anthropic_inference_id}" && method === "PUT") return true;
   if (path === "/_inference/{task_type}/{amazonbedrock_inference_id}" && method === "PUT") return true;
+  if (path === "/_inference/{task_type}/{amazonsagemaker_inference_id}" && method === "PUT") return true;
+  if (path === "/_inference/{task_type}/{azureaistudio_inference_id}" && method === "PUT") return true;
   if (path === "/_inference/{task_type}/{azureopenai_inference_id}" && method === "PUT") return true;
   if (path === "/_inference/{task_type}/{deepseek_inference_id}" && method === "PUT") return true;
   if (path === "/_inference/{task_type}/{huggingface_inference_id}" && method === "PUT") return true;
+  if (path === "/_inference/{task_type}/{openshiftai_inference_id}" && method === "PUT") return true;
   if (path === "/_inference/{task_type}/{googleaistudio_inference_id}" && method === "PUT") return true;
+  if (path === "/_inference/{task_type}/{googlevertexai_inference_id}" && method === "PUT") return true;
+  if (path === "/_inference/{task_type}/{contextualai_inference_id}" && method === "PUT") return true;
+  if (path === "/_inference/{task_type}/{elasticsearch_inference_id}" && method === "PUT") return true;
+  if (path === "/_inference/{task_type}/{elser_inference_id}" && method === "PUT") return true;
+  if (path === "/_inference/{task_type}/{alibabacloud_inference_id}" && method === "PUT") return true;
+  if (path === "/_inference/{task_type}/{watsonx_inference_id}" && method === "PUT") return true;
   if (["/_inference/{task_type}/{fireworksai_inference_id}", "/_inference/{task_type}/{groq_inference_id}",
     "/_inference/{task_type}/{nvidia_inference_id}"].includes(path) && method === "PUT") return true;
   if (path === "/_inference/chat_completion/{inference_id}" && method === "POST") return true;
   if (path === "/_inference/{task_type}/{inference_id}" && ["GET", "POST", "PUT", "DELETE"].includes(method)) return true;
   if (path === "/_inference/{task_type}/{inference_id}/_update" && method === "PUT") return true;
-  if (["completion", "embedding", "rerank", "sparse_embedding", "text_embedding"].some((taskType) =>
+  if (["completion", "embedding", "rerank", "sparse_embedding", "text_embedding", "decision", "document_extraction"].some((taskType) =>
     path === `/_inference/${taskType}/{inference_id}`) && method === "POST") return true;
   if (path === "/_inference/chat_completion/{inference_id}/_stream" && method === "POST") return true;
   if (path === "/_inference/completion/{inference_id}/_stream" && method === "POST") return true;
@@ -79,6 +98,9 @@ function coreRoute(method, path) {
   if (path === "/_query_rules/{ruleset_id}/_test" && method === "POST") return true;
   if (path === "/_security/role_mapping" && method === "GET") return true;
   if (path === "/_security/role_mapping/{name}" && ["GET", "PUT", "POST", "DELETE"].includes(method)) return true;
+  if (path === "/_security/delegate_pki" && method === "POST") return true;
+  if (["/_security/enroll/kibana", "/_security/enroll/node"].includes(path) && method === "GET") return true;
+  if (["/_security/oidc/authenticate", "/_security/oidc/logout", "/_security/oidc/prepare"].includes(path) && method === "POST") return true;
   if (path === "/_security/settings" && ["GET", "PUT"].includes(method)) return true;
   if (path === "/_security/service" && method === "GET") return true;
   if (path === "/_security/service/{namespace}" && method === "GET") return true;

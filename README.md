@@ -14,6 +14,8 @@ Install the server globally, choose a password for the built-in elastic user, an
     export ELASTICSEARCH_PASSWORD='choose-a-local-password'
     elasticsearch-ts --data ./data --host 127.0.0.1 --port 9200
 
+Run `elasticsearch-ts --help` to list options or `elasticsearch-ts --version` to check the installed version.
+
 The server creates local certificates and prints the CA path at startup. Trust that CA when connecting over HTTPS:
 
     curl --cacert ./data/security/http/http-ca.crt \
@@ -77,11 +79,20 @@ ES|QL is available through the query endpoint:
       -X POST https://127.0.0.1:9200/_query \
       -d '{"query":"FROM products | KEEP name, price | SORT price DESC"}'
 
+See [search behavior](docs/search-behavior.md) for permissions, search contexts, and ES|QL limits.
+
 ## Feature areas
 
-The server includes search and Query DSL, ES|QL and EQL, vector and geo queries, index and data-stream management, snapshots, lifecycle policies, security, cluster operations, analytics integrations, GeoIP and IP location enrichment, TypeScript tree-ensemble model inference, and provider-backed inference endpoints. See the [feature overview](docs/feature-overview.md) for details.
+The server includes search and Query DSL, ES|QL and EQL with S3 data federation, vector and geo queries, index and data-stream management, snapshots, lifecycle policies, native security, PKI token delegation, SAML and OpenID Connect authentication, Kibana and node enrollment, cluster operations, analytics integrations, GeoIP and IP location enrichment, TypeScript tree-ensemble model inference, and provider-backed inference endpoints. See the [feature overview](docs/feature-overview.md) for details.
 
 GeoIP and IP location processors can use local MMDB files or automatically downloaded databases. Secure provider credentials belong in the [secure settings keystore](docs/secure-settings.md); endpoint overrides are available through `ELASTICSEARCH_TS_GEOIP_DOWNLOADER_ENDPOINT`, `ELASTICSEARCH_TS_MAXMIND_ENDPOINT`, and `ELASTICSEARCH_TS_IPINFO_ENDPOINT`.
+
+Elastic inference endpoints support decision inference, document extraction, text and multimodal dense embeddings, sparse embeddings, reranking, completion, and chat completion with tool calls, reasoning settings, prompt caching, and streaming. Configure the service URL and raw authorization header in the server environment:
+
+    export ELASTICSEARCH_TS_ELASTIC_INFERENCE_URL='https://inference.example.com'
+    export ELASTICSEARCH_TS_ELASTIC_INFERENCE_AUTHORIZATION='ApiKey <encoded-token>'
+
+The endpoint stores its model ID and task settings locally. The URL and authorization header are read from the environment for each inference request.
 
 ## Run multiple nodes
 

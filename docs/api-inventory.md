@@ -1,6 +1,6 @@
 # Elasticsearch 9.6 API inventory
 
-This inventory is generated from the Elasticsearch API Specification. It contains 877 operations across 45 API groups; 848 operation paths currently have core HTTP routes. The route-status field tracks each API path as implementation grows, while request semantics and response compatibility expand with each feature area.
+This inventory is generated from the Elasticsearch API Specification. It contains 877 operations across 45 API groups; all 877 operation paths currently have core HTTP routes. The route-status field tracks each API path as implementation grows, while request semantics and response compatibility expand with each feature area.
 
 ## Coverage by API group
 
@@ -22,7 +22,7 @@ This inventory is generated from the Elasticsearch API Specification. It contain
 | health_report | 2 | 2 |
 | ilm | 12 | 12 |
 | indices | 104 | 104 |
-| inference | 51 | 36 |
+| inference | 51 | 51 |
 | info | 1 | 1 |
 | ingest | 22 | 22 |
 | license | 8 | 8 |
@@ -40,7 +40,7 @@ This inventory is generated from the Elasticsearch API Specification. It contain
 | search | 57 | 57 |
 | search_application | 7 | 7 |
 | searchable_snapshots | 7 | 7 |
-| security | 101 | 88 |
+| security | 101 | 101 |
 | slm | 10 | 10 |
 | snapshot | 18 | 18 |
 | sql | 8 | 8 |
@@ -413,22 +413,22 @@ This inventory is generated from the Elasticsearch API Specification. It contain
 | Core route in place | PUT | `/_inference/{inference_id}` | inference | Create an inference endpoint |
 | Core route in place | PUT | `/_inference/{inference_id}/_update` | inference | Update an inference endpoint |
 | Core route in place | GET | `/_inference/{task_type}/_all` | inference | Get an inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{ai21_inference_id}` | inference | Create a AI21 inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{alibabacloud_inference_id}` | inference | Create an AlibabaCloud AI Search inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{ai21_inference_id}` | inference | Create a AI21 inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{alibabacloud_inference_id}` | inference | Create an AlibabaCloud AI Search inference endpoint |
 | Core route in place | PUT | `/_inference/{task_type}/{amazonbedrock_inference_id}` | inference | Create an Amazon Bedrock inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{amazonsagemaker_inference_id}` | inference | Create an Amazon SageMaker inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{amazonsagemaker_inference_id}` | inference | Create an Amazon SageMaker inference endpoint |
 | Core route in place | PUT | `/_inference/{task_type}/{anthropic_inference_id}` | inference | Create an Anthropic inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{azureaistudio_inference_id}` | inference | Create an Azure AI studio inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{azureaistudio_inference_id}` | inference | Create an Azure AI studio inference endpoint |
 | Core route in place | PUT | `/_inference/{task_type}/{azureopenai_inference_id}` | inference | Create an Azure OpenAI inference endpoint |
 | Core route in place | PUT | `/_inference/{task_type}/{cohere_inference_id}` | inference | Create a Cohere inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{contextualai_inference_id}` | inference | Create an Contextual AI inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{contextualai_inference_id}` | inference | Create an Contextual AI inference endpoint |
 | Core route in place | PUT | `/_inference/{task_type}/{custom_inference_id}` | inference | Create a custom inference endpoint |
 | Core route in place | PUT | `/_inference/{task_type}/{deepseek_inference_id}` | inference | Create a DeepSeek inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{elasticsearch_inference_id}` | inference | Create an Elasticsearch inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{elser_inference_id}` | inference | Create an ELSER inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{elasticsearch_inference_id}` | inference | Create an Elasticsearch inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{elser_inference_id}` | inference | Create an ELSER inference endpoint |
 | Core route in place | PUT | `/_inference/{task_type}/{fireworksai_inference_id}` | inference | Create a Fireworks AI inference endpoint |
 | Core route in place | PUT | `/_inference/{task_type}/{googleaistudio_inference_id}` | inference | Create an Google AI Studio inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{googlevertexai_inference_id}` | inference | Create a Google Vertex AI inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{googlevertexai_inference_id}` | inference | Create a Google Vertex AI inference endpoint |
 | Core route in place | PUT | `/_inference/{task_type}/{groq_inference_id}` | inference | Create a Groq inference endpoint |
 | Core route in place | PUT | `/_inference/{task_type}/{huggingface_inference_id}` | inference | Create a Hugging Face inference endpoint |
 | Core route in place | DELETE | `/_inference/{task_type}/{inference_id}` | inference | Delete an inference endpoint |
@@ -441,15 +441,15 @@ This inventory is generated from the Elasticsearch API Specification. It contain
 | Core route in place | PUT | `/_inference/{task_type}/{mistral_inference_id}` | inference | Create a Mistral inference endpoint |
 | Core route in place | PUT | `/_inference/{task_type}/{nvidia_inference_id}` | inference | Create an Nvidia inference endpoint |
 | Core route in place | PUT | `/_inference/{task_type}/{openai_inference_id}` | inference | Create an OpenAI inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{openshiftai_inference_id}` | inference | Create an OpenShift AI inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{openshiftai_inference_id}` | inference | Create an OpenShift AI inference endpoint |
 | Core route in place | PUT | `/_inference/{task_type}/{voyageai_inference_id}` | inference | Create a VoyageAI inference endpoint |
-| On roadmap | PUT | `/_inference/{task_type}/{watsonx_inference_id}` | inference | Create a Watsonx inference endpoint |
+| Core route in place | PUT | `/_inference/{task_type}/{watsonx_inference_id}` | inference | Create a Watsonx inference endpoint |
 | Core route in place | POST | `/_inference/chat_completion/{inference_id}` | inference | Perform non-streaming chat completion inference on the service |
 | Core route in place | POST | `/_inference/chat_completion/{inference_id}/_stream` | inference | Perform streaming chat completion inference on the service |
 | Core route in place | POST | `/_inference/completion/{inference_id}` | inference | Perform completion inference on the service |
 | Core route in place | POST | `/_inference/completion/{inference_id}/_stream` | inference | Perform streaming completion inference on the service |
-| On roadmap | POST | `/_inference/decision/{inference_id}` | inference | Perform decision inference on the service |
-| On roadmap | POST | `/_inference/document_extraction/{inference_id}` | inference | Perform document extraction inference on the service |
+| Core route in place | POST | `/_inference/decision/{inference_id}` | inference | Perform decision inference on the service |
+| Core route in place | POST | `/_inference/document_extraction/{inference_id}` | inference | Perform document extraction inference on the service |
 | Core route in place | POST | `/_inference/embedding/{inference_id}` | inference | Perform dense embedding inference on the service |
 | Core route in place | POST | `/_inference/rerank/{inference_id}` | inference | Perform reranking inference on the service |
 | Core route in place | POST | `/_inference/sparse_embedding/{inference_id}` | inference | Perform sparse embedding inference on the service |
@@ -733,7 +733,7 @@ This inventory is generated from the Elasticsearch API Specification. It contain
 | Core route in place | POST | `/_snapshot/{repository}/{snapshot}/_mount` | searchable_snapshots | Mount a snapshot |
 | Core route in place | POST | `/{index}/_searchable_snapshots/cache/clear` | searchable_snapshots | Clear the searchable snapshots shared cache |
 | Core route in place | GET | `/{index}/_searchable_snapshots/stats` | searchable_snapshots | Get searchable snapshot statistics |
-| On roadmap | POST | `/_encryption/_reset` | security | Reset the project encryption key |
+| Core route in place | POST | `/_encryption/_reset` | security | Reset the project encryption key |
 | Core route in place | GET | `/_security/_authenticate` | security | Authenticate a user |
 | Core route in place | GET | `/_security/_query/api_key` | security | Find API keys with a query |
 | Core route in place | POST | `/_security/_query/api_key` | security | Find API keys with a query |
@@ -753,14 +753,14 @@ This inventory is generated from the Elasticsearch API Specification. It contain
 | Core route in place | POST | `/_security/api_key/grant` | security | Grant an API key |
 | Core route in place | POST | `/_security/cross_cluster/api_key` | security | Create a cross-cluster API key |
 | Core route in place | PUT | `/_security/cross_cluster/api_key/{id}` | security | Update a cross-cluster API key |
-| On roadmap | POST | `/_security/delegate_pki` | security | Delegate PKI authentication |
-| On roadmap | GET | `/_security/enroll/kibana` | security | Enroll Kibana |
-| On roadmap | GET | `/_security/enroll/node` | security | Enroll a node |
+| Core route in place | POST | `/_security/delegate_pki` | security | Delegate PKI authentication |
+| Core route in place | GET | `/_security/enroll/kibana` | security | Enroll Kibana |
+| Core route in place | GET | `/_security/enroll/node` | security | Enroll a node |
 | Core route in place | DELETE | `/_security/oauth2/token` | security | Invalidate a token |
 | Core route in place | POST | `/_security/oauth2/token` | security | Get a token |
-| On roadmap | POST | `/_security/oidc/authenticate` | security | Authenticate OpenID Connect |
-| On roadmap | POST | `/_security/oidc/logout` | security | Logout of OpenID Connect |
-| On roadmap | POST | `/_security/oidc/prepare` | security | Prepare OpenID connect authentication |
+| Core route in place | POST | `/_security/oidc/authenticate` | security | Authenticate OpenID Connect |
+| Core route in place | POST | `/_security/oidc/logout` | security | Logout of OpenID Connect |
+| Core route in place | POST | `/_security/oidc/prepare` | security | Prepare OpenID connect authentication |
 | Core route in place | GET | `/_security/privilege` | security | Get application privileges |
 | Core route in place | POST | `/_security/privilege` | security | Create or update application privileges |
 | Core route in place | PUT | `/_security/privilege` | security | Create or update application privileges |
@@ -795,12 +795,12 @@ This inventory is generated from the Elasticsearch API Specification. It contain
 | Core route in place | POST | `/_security/role/{name}` | security | Create or update roles |
 | Core route in place | PUT | `/_security/role/{name}` | security | Create or update roles |
 | Core route in place | POST | `/_security/role/{name}/_clear_cache` | security | Clear the roles cache |
-| On roadmap | POST | `/_security/saml/authenticate` | security | Authenticate SAML |
-| On roadmap | POST | `/_security/saml/complete_logout` | security | Logout of SAML completely |
-| On roadmap | POST | `/_security/saml/invalidate` | security | Invalidate SAML |
-| On roadmap | POST | `/_security/saml/logout` | security | Logout of SAML |
-| On roadmap | GET | `/_security/saml/metadata/{realm_name}` | security | Create SAML service provider metadata |
-| On roadmap | POST | `/_security/saml/prepare` | security | Prepare SAML authentication |
+| Core route in place | POST | `/_security/saml/authenticate` | security | Authenticate SAML |
+| Core route in place | POST | `/_security/saml/complete_logout` | security | Logout of SAML completely |
+| Core route in place | POST | `/_security/saml/invalidate` | security | Invalidate SAML |
+| Core route in place | POST | `/_security/saml/logout` | security | Logout of SAML |
+| Core route in place | GET | `/_security/saml/metadata/{realm_name}` | security | Create SAML service provider metadata |
+| Core route in place | POST | `/_security/saml/prepare` | security | Prepare SAML authentication |
 | Core route in place | GET | `/_security/service` | security | Get service accounts |
 | Core route in place | GET | `/_security/service/{namespace}` | security | Get service accounts |
 | Core route in place | DELETE | `/_security/service/{namespace}/{service}` | security | Delete user-managed service accounts |

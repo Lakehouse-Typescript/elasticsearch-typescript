@@ -25,6 +25,29 @@ The writer creates the configuration directory as needed and stores the keystore
 
 GeoIP provider credentials use `ingest.geoip.downloader.maxmind.license_key` and `ingest.ip_location.downloader.ipinfo.token`. MaxMind account IDs are stored with the database configuration; keep license keys and IPinfo tokens in this keystore.
 
+OpenID Connect realm client secrets use setting names such as `xpack.security.authc.realms.oidc.example.rp.client_secret`.
+
+## ES|QL S3 data sources
+
+Static S3 data source credentials are encrypted at rest with the node's inference encryption key. Data source API responses redact credential values, and encryption-key resets re-encrypt stored data source settings while resetting inference endpoints.
+
+The server uses `dataPath/inference-secrets.key` for this encryption key. Keep the data directory protected and include it in the node's protected backups.
+
+Custom S3-compatible endpoints use the node setting `esql.external.allowed_endpoint_hosts`. Add trusted `host:port` patterns in `elasticsearch.yml`:
+
+~~~yaml
+esql:
+  external:
+    allowed_endpoint_hosts:
+      - "objects.internal.example:9000"
+~~~
+
+## SAML realm credentials
+
+SAML realm signing and encryption credentials support PEM, PKCS#12, and JKS files. Resolve each file path from the configuration directory. Configure an encryption credential to publish service-provider encryption metadata and decrypt encrypted assertions and attributes. PEM keys use `signing.secure_key_passphrase` or `encryption.secure_key_passphrase` for encrypted private keys. Keystore credentials use `signing.keystore.secure_password` or `encryption.keystore.secure_password`, with the corresponding `secure_key_password` setting when the private-key password is distinct.
+
+Keystore aliases can be selected with `signing.keystore.alias` and `encryption.keystore.alias`. The `keystore.type` setting accepts `jks` or `PKCS12` and can be inferred from `.p12`, `.pfx`, or `.pkcs12` file extensions. Configure `signing.saml_messages` with `AuthnRequest`, `LogoutRequest`, and `LogoutResponse` to choose which outbound SAML messages use the signing credential. Configure `exclude_roles` with role names that should be omitted from SAML role mappings.
+
 Reload settings on a selected node:
 
 ~~~http
