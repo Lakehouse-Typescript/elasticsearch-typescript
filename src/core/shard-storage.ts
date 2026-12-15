@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, mkdir, open, readFile, readdir, rename, rm, stat, truncate, unlink } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, readdir, rename, rm, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { primaryShardCount } from "./routing.js";
 import type { IndexMetadata, StoredDocument, StoreEvent } from "./types.js";
+import { appendDurableLine, readCompleteLogLines } from "./durable-log.js";
 
 export interface ShardSnapshot {
   schemaVersion: 1;
@@ -198,13 +199,7 @@ export class ShardDataStore {
       throw new Error(`shard [${metadata.name}][${shardId}] expected sequence number [${state.lastSequenceNumber + 1}] but received [${sequenceNumber}]`);
     }
     await mkdir(dirname(state.translogPath), { recursive: true });
-    const file = await open(state.translogPath, "a", 0o600);
-    try {
-      await file.writeFile(`${JSON.stringify(event)}\n`, "utf8");
-      await file.sync();
-    } finally {
-      await file.close();
-    }
+    await appendDurableLine(state.translogPath, JSON.stringify(event));
     state.lastSequenceNumber = sequenceNumber;
     applyDocumentEvent(state.documents, event);
     return true;
@@ -349,42 +344,24 @@ export class ShardDataStore {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    let contents: string;
-    try {
-      contents = await readFile(state.translogPath, "utf8");
-      await chmod(state.translogPath, 0o600);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      state.loaded = true;
-      return state;
-    }
-    const hasPartialTail = contents.length > 0 && !contents.endsWith("\n");
-    const lines = contents.split("\n");
-    const completeLines = hasPartialTail ? lines.slice(0, -1) : lines;
-    for (let lineNumber = 0; lineNumber < completeLines.length; lineNumber += 1) {
-      const line = completeLines[lineNumber];
-      if (!line) continue;
+    await readCompleteLogLines(state.translogPath, (line, lineNumber) => {
+      if (!line) return;
       let event: StoreEvent;
       try {
         event = JSON.parse(line) as StoreEvent;
       } catch (error) {
-        throw new Error(`Invalid shard translog entry [${state.translogPath}:${lineNumber + 1}]`, { cause: error });
+        throw new Error(`Invalid shard translog entry [${state.translogPath}:${lineNumber}]`, { cause: error });
       }
       assertShardEvent(event, metadata, shardId);
       const sequenceNumber = eventSequenceNumber(event);
-      if (sequenceNumber < state.snapshotSequenceNumber) continue;
+      if (sequenceNumber < state.snapshotSequenceNumber) return;
       if (sequenceNumber !== state.lastSequenceNumber + 1) {
         throw new Error(`Invalid shard translog sequence [${sequenceNumber}] in [${state.translogPath}]`);
       }
       state.lastSequenceNumber = sequenceNumber;
       applyDocumentEvent(state.documents, event);
       state.pendingEvents.push(event);
-    }
-    if (hasPartialTail) {
-      const lastNewline = contents.lastIndexOf("\n");
-      const completeBytes = Buffer.byteLength(contents.slice(0, lastNewline + 1), "utf8");
-      await truncate(state.translogPath, completeBytes);
-    }
+    });
     state.loaded = true;
     return state;
   }

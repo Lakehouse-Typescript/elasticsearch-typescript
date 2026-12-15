@@ -1,8 +1,15 @@
 import { performance } from "node:perf_hooks";
 import { isIP } from "node:net";
+import { createHash } from "node:crypto";
 import { badRequest, notFound } from "./errors.js";
+import { chunkEsqlValue, validateEsqlChunkingSettings } from "./esql-chunking.js";
+import type { EsqlFederationTable } from "./esql-federation.js";
+import { evaluateEsqlMultivalueCall, isEsqlMultivalueFunction, validateEsqlMultivaluePattern } from "./esql-multivalue.js";
 import { compileGrokPattern } from "./grok.js";
 import type { ElasticsearchEngine } from "./engine.js";
+import { compileSafeRegex } from "./safe-regex.js";
+import { compileQueryLuceneRegex } from "./lucene-regex.js";
+import { safePathSegments, setOwnValue, setSafePathValue } from "./safe-path.js";
 
 export interface EsqlColumn {
   name: string;
@@ -18,6 +25,7 @@ export interface EsqlResult {
   all_columns?: EsqlColumn[];
   profile?: Record<string, unknown>;
   _clusters?: Record<string, unknown>;
+  warnings?: string[];
 }
 
 export interface EsqlExecutionOptions {
@@ -25,10 +33,13 @@ export interface EsqlExecutionOptions {
   filter?: unknown;
   profile?: boolean;
   includeExecutionMetadata?: boolean;
+  timeZone?: string;
   queryName?: string;
   includeFrozen?: boolean;
   allowPartialResults?: boolean;
   maxRows?: number;
+  maxFillNullFields?: number;
+  loadDataset?: (name: string, maxRows: number) => Promise<EsqlFederationTable | undefined>;
 }
 
 interface EsqlTable {
@@ -38,11 +49,26 @@ interface EsqlTable {
   totalRows?: number;
 }
 
+interface EsqlRangeValue {
+  __esqlRange: true;
+  type: "date_range" | "double_range";
+  from: number;
+  to: number;
+}
+
+interface EsqlTimeSpan {
+  __esqlTimeSpan: true;
+  type: "date_period" | "time_duration";
+  count: number;
+  unit: "year" | "quarter" | "month" | "week" | "day" | "hour" | "minute" | "second" | "millisecond";
+}
+
 type Expr =
   | { kind: "literal"; value: unknown }
   | { kind: "field"; name: string }
   | { kind: "star" }
   | { kind: "list"; values: Expr[] }
+  | { kind: "map"; entries: Array<{ key: string; value: Expr }> }
   | { kind: "unary"; operator: string; value: Expr }
   | { kind: "binary"; operator: string; left: Expr; right: Expr }
   | { kind: "between"; value: Expr; lower: Expr; upper: Expr; not: boolean }
@@ -53,11 +79,47 @@ type Expr =
 
 interface ExpressionParseState {
   anonymousParameter: number;
+  queryNow?: number;
+  timeZone?: string;
+  timestampType?: string;
 }
 
 interface ExprToken {
   kind: "word" | "identifier" | "string" | "number" | "symbol" | "parameter" | "identifier_parameter";
   value: string;
+}
+
+function parseEsqlTimeSpan(value: unknown, expectedType?: EsqlTimeSpan["type"]): EsqlTimeSpan | null {
+  if (value !== null && typeof value === "object" && !Array.isArray(value)
+    && (value as Partial<EsqlTimeSpan>).__esqlTimeSpan === true) {
+    const span = value as EsqlTimeSpan;
+    return expectedType === undefined || span.type === expectedType ? span : null;
+  }
+  if (typeof value !== "string") return null;
+  const match = /^\s*([+-]?\d+)\s*([a-z]+)\s*$/i.exec(value);
+  if (!match) return null;
+  const count = Number(match[1]);
+  if (!Number.isSafeInteger(count)) return null;
+  const alias = match[2]!.toLowerCase();
+  const dateUnits: Record<string, EsqlTimeSpan["unit"]> = {
+    y: "year", yr: "year", year: "year", years: "year",
+    q: "quarter", quarter: "quarter", quarters: "quarter",
+    mo: "month", month: "month", months: "month",
+    w: "week", week: "week", weeks: "week",
+    d: "day", day: "day", days: "day",
+  };
+  const durationUnits: Record<string, EsqlTimeSpan["unit"]> = {
+    h: "hour", hour: "hour", hours: "hour",
+    m: "minute", min: "minute", minute: "minute", minutes: "minute",
+    s: "second", sec: "second", second: "second", seconds: "second",
+    ms: "millisecond", millisecond: "millisecond", milliseconds: "millisecond",
+  };
+  const dateUnit = dateUnits[alias];
+  const durationUnit = durationUnits[alias];
+  const type = dateUnit ? "date_period" : durationUnit ? "time_duration" : undefined;
+  const unit = dateUnit ?? durationUnit;
+  if (!type || !unit || expectedType !== undefined && expectedType !== type) return null;
+  return { __esqlTimeSpan: true, type, count, unit };
 }
 
 function tokenizeExpression(value: string): ExprToken[] {
@@ -147,7 +209,7 @@ function tokenizeExpression(value: string): ExprToken[] {
       position += 2;
       continue;
     }
-    if ("(),[].+-*/%<>=:;".includes(character)) {
+    if ("(),[]{}.+-*/%<>=:;".includes(character)) {
       tokens.push({ kind: "symbol", value: character });
       position += 1;
       continue;
@@ -242,6 +304,7 @@ class ExpressionParser {
       }
       return { kind: "list", values };
     }
+    if (this.#consumeSymbol("{")) return this.#map();
     const token = this.#take();
     if (token.kind === "number") return { kind: "literal", value: Number(token.value) };
     if (token.kind === "string") return { kind: "literal", value: token.value };
@@ -270,6 +333,38 @@ class ExpressionParser {
     return { kind: "field", name };
   }
 
+  #map(): Expr {
+    const entries: Array<{ key: string; value: Expr }> = [];
+    if (this.#consumeSymbol("}")) return { kind: "map", entries };
+    do {
+      const key = this.#take();
+      if (key.kind !== "string" && key.kind !== "word" && key.kind !== "identifier") {
+        throw badRequest("ES|QL map keys must be string literals");
+      }
+      this.#expectSymbol(":");
+      entries.push({ key: key.value, value: this.#expression(0) });
+    } while (this.#consumeSymbol(","));
+    this.#expectSymbol("}");
+    return { kind: "map", entries };
+  }
+
+  #timeSpanLiteral(): Expr | undefined {
+    let position = this.#position;
+    let sign = "";
+    const signToken = this.#tokens[position];
+    if (signToken?.kind === "symbol" && (signToken.value === "+" || signToken.value === "-")) {
+      sign = signToken.value;
+      position += 1;
+    }
+    const amount = this.#tokens[position];
+    const unit = this.#tokens[position + 1];
+    if (amount?.kind !== "number" || unit?.kind !== "word") return undefined;
+    const span = parseEsqlTimeSpan(`${sign}${amount.value}${unit.value}`);
+    if (!span) throw badRequest(`ES|QL TRANGE contains an invalid time span [${sign}${amount.value} ${unit.value}]`);
+    this.#position = position + 2;
+    return { kind: "literal", value: span };
+  }
+
   #call(name: string): Expr {
     const args: Expr[] = [];
     const upper = name.toUpperCase();
@@ -288,10 +383,19 @@ class ExpressionParser {
         this.#take();
         args.push(interval, { kind: "literal", value: unit.value });
         this.#expectSymbol(",");
+        args.push(this.#expression(0));
       } else if (this.#consumeSymbol(",")) args.push(interval, this.#expression(0));
       else throw badRequest("ES|QL DATE_TRUNC requires an interval and a date field");
       while (this.#consumeSymbol(",")) args.push(this.#expression(0));
       this.#expectSymbol(")");
+      return { kind: "call", name, args };
+    }
+    if (upper === "TRANGE") {
+      if (!this.#consumeSymbol(")")) {
+        args.push(this.#timeSpanLiteral() ?? this.#expression(0));
+        while (this.#consumeSymbol(",")) args.push(this.#expression(0));
+        this.#expectSymbol(")");
+      }
       return { kind: "call", name, args };
     }
     if (!this.#consumeSymbol(")")) {
@@ -460,46 +564,1126 @@ function castValue(value: unknown, target: string): unknown {
       const date = value instanceof Date ? value : new Date(String(value));
       return Number.isNaN(date.getTime()) ? null : date.toISOString();
     }
+    case "date_nanos": {
+      return toDateNanosValue(value, "UTC");
+    }
+    case "ip":
+      return typeof value === "string" ? canonicalIp(value) ?? null : null;
+    case "version":
+      return toVersionValue(value);
+    case "date_period":
+      return parseEsqlTimeSpan(value, "date_period");
+    case "time_duration":
+      return parseEsqlTimeSpan(value, "time_duration");
     default:
       throw badRequest(`ES|QL cannot cast values to [${target}]`);
   }
 }
 
+function toVersionValue(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (Array.isArray(value)) return value.map(toVersionValue);
+  if (typeof value !== "string") throw badRequest("ES|QL TO_VERSION requires a keyword, text, or version argument");
+  return value;
+}
+
 function regexForLike(pattern: string, wildcard = false): RegExp {
   const source = [...pattern].map((character) => {
-    if (character === "%") return ".*";
-    if (character === "_") return ".";
+    if (!wildcard && character === "%") return ".*";
+    if (!wildcard && character === "_") return ".";
     if (wildcard && character === "*") return ".*";
     if (wildcard && character === "?") return ".";
     return ".+^${}()|[]\\".includes(character) ? `\\${character}` : character;
   }).join("");
-  return new RegExp(`^${source}$`, "s");
+  return compileSafeRegex(`^${source}$`, "su", "LIKE pattern");
+}
+
+function stringIndexStart(length: number, start: number): number {
+  const position = Math.trunc(start);
+  if (position > 0) return Math.min(Math.max(position - 1, 0), length);
+  if (position < 0) return Math.min(Math.max(length + position, 0), length);
+  return 0;
+}
+
+function jsonPathTokens(path: string): Array<string | number> | undefined {
+  const source = path.trim();
+  if (source.length === 0) return undefined;
+  let position = source.startsWith("$") ? 1 : 0;
+  const tokens: Array<string | number> = [];
+  while (position < source.length) {
+    if (source[position] === ".") {
+      position += 1;
+      const start = position;
+      while (position < source.length && source[position] !== "." && source[position] !== "[") position += 1;
+      const key = source.slice(start, position);
+      if (!/^[A-Za-z0-9_$-]+$/.test(key)) return undefined;
+      tokens.push(key);
+      continue;
+    }
+    if (source[position] === "[") {
+      position += 1;
+      while (/\s/.test(source[position] ?? "")) position += 1;
+      const quote = source[position];
+      if (quote === "'" || quote === '"') {
+        position += 1;
+        let key = "";
+        let closed = false;
+        while (position < source.length) {
+          const character = source[position++]!;
+          if (character === quote) {
+            closed = true;
+            break;
+          }
+          if (character !== "\\") {
+            key += character;
+            continue;
+          }
+          if (position >= source.length) return undefined;
+          const escaped = source[position++]!;
+          if (escaped === "u") {
+            const hex = source.slice(position, position + 4);
+            if (!/^[0-9A-Fa-f]{4}$/.test(hex)) return undefined;
+            key += String.fromCharCode(parseInt(hex, 16));
+            position += 4;
+          } else key += ({ n: "\n", r: "\r", t: "\t", b: "\b", f: "\f" } as Record<string, string>)[escaped] ?? escaped;
+        }
+        if (!closed) return undefined;
+        while (/\s/.test(source[position] ?? "")) position += 1;
+        if (source[position] !== "]") return undefined;
+        position += 1;
+        tokens.push(key);
+        continue;
+      }
+      const start = position;
+      while (/[0-9]/.test(source[position] ?? "")) position += 1;
+      if (position === start) return undefined;
+      const index = Number(source.slice(start, position));
+      while (/\s/.test(source[position] ?? "")) position += 1;
+      if (source[position] !== "]") return undefined;
+      position += 1;
+      tokens.push(index);
+      continue;
+    }
+    if (position === 0) {
+      const start = position;
+      while (position < source.length && source[position] !== "." && source[position] !== "[") position += 1;
+      const key = source.slice(start, position);
+      if (!/^[A-Za-z0-9_$-]+$/.test(key)) return undefined;
+      tokens.push(key);
+      continue;
+    }
+    return undefined;
+  }
+  return tokens;
+}
+
+function jsonExtractValue(root: unknown, tokens: Array<string | number>): unknown {
+  let value = root;
+  for (const token of tokens) {
+    if (typeof token === "number") {
+      if (!Array.isArray(value) || token >= value.length) return undefined;
+      value = value[token];
+    } else {
+      if (value === null || typeof value !== "object" || Array.isArray(value) || !Object.hasOwn(value, token)) return undefined;
+      value = (value as Record<string, unknown>)[token];
+    }
+  }
+  return value;
+}
+
+function flattenedScalarValues(value: unknown): string[] {
+  if (Array.isArray(value)) return value.flatMap(flattenedScalarValues);
+  if (value === null || value === undefined || typeof value === "object") return [];
+  return [String(value)];
+}
+
+function extractFlattenedField(root: unknown, path: string): unknown {
+  if (root === null || typeof root !== "object" || Array.isArray(root) || path.includes("[") || path.includes("]")) return null;
+  const matches: string[] = [];
+  const visit = (value: unknown, prefix: string): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item, prefix);
+      return;
+    }
+    if (value === null || typeof value !== "object") {
+      if (prefix === path) matches.push(...flattenedScalarValues(value));
+      return;
+    }
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      const childPath = prefix ? `${prefix}.${key}` : key;
+      if (childPath === path) matches.push(...flattenedScalarValues(child));
+      if (child !== null && typeof child === "object") visit(child, childPath);
+    }
+  };
+  visit(root, "");
+  const unique = [...new Set(matches)].sort((left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right)));
+  return unique.length === 0 ? null : unique.length === 1 ? unique[0] : unique;
+}
+
+function finiteMathResult(value: number): number | null {
+  return Number.isFinite(value) ? value : null;
+}
+
+function roundNumber(value: unknown, decimalPlaces: unknown): number | null {
+  if (value == null || decimalPlaces == null) return null;
+  const number = Number(value);
+  if (Number.isNaN(number)) return 0;
+  if (!Number.isFinite(number)) return number;
+  if (!Number.isInteger(decimalPlaces)) throw badRequest("ES|QL ROUND decimal places must be a whole number");
+
+  const scale = 10 ** Number(decimalPlaces);
+  if (scale === 0 || number === 0) return 0;
+  if (!Number.isFinite(scale)) return number;
+  const scaled = number * scale;
+  if (!Number.isFinite(scaled)) return number;
+  const sign = scaled >= 0 ? 1 : -1;
+  return Math.round(Math.abs(scaled)) / scale * sign;
+}
+
+function scalb(value: number, scaleFactor: number): number | null {
+  if (!Number.isInteger(scaleFactor)) throw badRequest("ES|QL SCALB scale factor must be a whole number");
+  if (!Number.isSafeInteger(scaleFactor) || scaleFactor < -2_147_483_648 || scaleFactor > 2_147_483_647) return null;
+  let result = value;
+  let remaining = scaleFactor;
+  while (remaining > 1023) {
+    result *= 2 ** 1023;
+    remaining -= 1023;
+    if (!Number.isFinite(result)) return null;
+  }
+  while (remaining < -1022) {
+    result *= 2 ** -1022;
+    remaining += 1022;
+    if (result === 0) return result;
+  }
+  return finiteMathResult(result * 2 ** remaining);
+}
+
+function roundTo(value: unknown, points: unknown[]): unknown {
+  if (value == null) return null;
+  if (points.length === 0) throw badRequest("ES|QL ROUND_TO requires at least one rounding point");
+  if (points.some((point) => point == null)) throw badRequest("ES|QL ROUND_TO rounding points must be non-null constants");
+
+  const toComparable = (item: unknown): number | null => {
+    if (typeof item === "number") return item;
+    if (item instanceof Date) return item.getTime();
+    if (typeof item === "string") {
+      const timestamp = Date.parse(item);
+      return Number.isFinite(timestamp) ? timestamp : null;
+    }
+    return null;
+  };
+  const target = toComparable(value);
+  if (target === null) throw badRequest("ES|QL ROUND_TO input must be numeric or a date");
+  const normalized = points.map((point) => ({ value: point, comparable: toComparable(point) }));
+  if (normalized.some((point) => point.comparable === null)) {
+    throw badRequest("ES|QL ROUND_TO rounding points must be numeric or dates");
+  }
+  normalized.sort((left, right) => left.comparable! - right.comparable!);
+  let rounded = normalized[0]!.value;
+  for (const point of normalized) {
+    if (point.comparable! > target) break;
+    rounded = point.value;
+  }
+  return rounded;
+}
+
+function compareConditionalValues(left: unknown, right: unknown): number {
+  if (typeof left === "number" && typeof right === "number") return left < right ? -1 : left > right ? 1 : 0;
+  if (typeof left === "boolean" && typeof right === "boolean") return Number(left) - Number(right);
+  if (typeof left === "string" && typeof right === "string") return Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8"));
+  throw badRequest("ES|QL conditional function arguments must have matching scalar types");
+}
+
+function conditionalExtreme(name: string, values: unknown[], greatest: boolean): unknown {
+  if (values.some((value) => value === null || value === undefined)) return null;
+  if (values.some(Array.isArray)) throw badRequest(`ES|QL ${name} requires single-valued arguments`);
+  return values.slice(1).reduce((current, value) => {
+    const comparison = compareConditionalValues(current, value);
+    return greatest ? (comparison >= 0 ? current : value) : (comparison <= 0 ? current : value);
+  }, values[0]);
+}
+
+function dateValue(value: unknown): Date | null {
+  if (value === null || value === undefined) return null;
+  const result = value instanceof Date ? new Date(value.getTime()) : new Date(String(value));
+  return Number.isNaN(result.getTime()) ? null : result;
+}
+
+function parseRangeDate(value: unknown): number | null {
+  if (value === null || value === undefined || typeof value === "boolean") return null;
+  const date = value instanceof Date ? new Date(value.getTime())
+    : typeof value === "number" ? new Date(value) : new Date(String(value));
+  if (Number.isNaN(date.getTime())) return null;
+  if (typeof value === "string") {
+    const isoDate = /^(\d{4})-(\d{2})-(\d{2})(?:$|T)/.exec(value);
+    if (isoDate) {
+      const calendarDate = new Date(0);
+      calendarDate.setUTCFullYear(Number(isoDate[1]), Number(isoDate[2]) - 1, Number(isoDate[3]));
+      if (calendarDate.getUTCFullYear() !== Number(isoDate[1]) || calendarDate.getUTCMonth() + 1 !== Number(isoDate[2])
+        || calendarDate.getUTCDate() !== Number(isoDate[3])) return null;
+    }
+  }
+  return date.getTime();
+}
+
+function epochNanoseconds(value: unknown, timeZone: string): bigint | null {
+  if (value === null || value === undefined || typeof value === "boolean") return null;
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) return null;
+    return BigInt(value) * 1_000_000n;
+  }
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : BigInt(value.getTime()) * 1_000_000n;
+  if (typeof value !== "string") return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?)?(Z|[+-]\d{2}:?\d{2})?$/i.exec(value);
+  if (match) {
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const hour = Number(match[4] ?? 0);
+    const minute = Number(match[5] ?? 0);
+    const second = Number(match[6] ?? 0);
+    const fraction = match[7] ?? "";
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return null;
+    const local = new Date(0);
+    local.setUTCFullYear(year, month - 1, day);
+    local.setUTCHours(hour, minute, second, Number(fraction.padEnd(3, "0").slice(0, 3) || 0));
+    if (local.getUTCFullYear() !== year || local.getUTCMonth() !== month - 1 || local.getUTCDate() !== day) return null;
+    const zone = match[8];
+    let offset = 0;
+    if (zone && zone.toUpperCase() !== "Z") {
+      const offsetMatch = /^([+-])(\d{2}):?(\d{2})$/.exec(zone)!;
+      const minutes = Number(offsetMatch[2]) * 60 + Number(offsetMatch[3]);
+      if (Number(offsetMatch[2]) > 18 || Number(offsetMatch[3]) > 59
+        || Number(offsetMatch[2]) === 18 && Number(offsetMatch[3]) !== 0) return null;
+      offset = (offsetMatch[1] === "+" ? 1 : -1) * minutes * 60_000;
+    }
+    const milliseconds = zone
+      ? local.getTime() - offset
+      : zonedLocalDateTimeToEpoch(local, timeZone);
+    const submillisecondNanoseconds = BigInt(fraction.padEnd(9, "0").slice(3) || "0");
+    return BigInt(milliseconds) * 1_000_000n + submillisecondNanoseconds;
+  }
+  const milliseconds = Date.parse(value);
+  return Number.isNaN(milliseconds) ? null : BigInt(milliseconds) * 1_000_000n;
+}
+
+function floorDivide(value: bigint, divisor: bigint): bigint {
+  const quotient = value / divisor;
+  return value < 0n && value % divisor !== 0n ? quotient - 1n : quotient;
+}
+
+function timestampToEpochNanoseconds(value: unknown, timeZone: string, timestampType: string | undefined): bigint | null {
+  const parsed = epochNanoseconds(value, timeZone);
+  if (parsed === null || timestampType === "date_nanos") return parsed;
+  return floorDivide(parsed, 1_000_000n) * 1_000_000n;
+}
+
+function nextDouble(value: number): number {
+  if (Number.isNaN(value) || value === Number.POSITIVE_INFINITY) return value;
+  if (value === 0) return Number.MIN_VALUE;
+  const bytes = new ArrayBuffer(8);
+  const view = new DataView(bytes);
+  view.setFloat64(0, value, false);
+  const bits = view.getBigUint64(0, false);
+  view.setBigUint64(0, value > 0 ? bits + 1n : bits - 1n, false);
+  return view.getFloat64(0, false);
+}
+
+function rangeBound(value: unknown, type: EsqlRangeValue["type"]): number | null {
+  if (type === "date_range") return parseRangeDate(value);
+  if (typeof value === "number") return Number.isNaN(value) ? null : value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const number = Number(value);
+    return Number.isNaN(number) ? null : number;
+  }
+  return null;
+}
+
+function rangeValue(value: unknown, type: EsqlRangeValue["type"]): EsqlRangeValue | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "object" && !Array.isArray(value)) {
+    const candidate = value as Record<string, unknown>;
+    if (candidate.__esqlRange === true && candidate.type === type
+      && typeof candidate.from === "number" && typeof candidate.to === "number"
+      && candidate.from < candidate.to) return candidate as unknown as EsqlRangeValue;
+    const lowerKey = Object.hasOwn(candidate, "from") ? "from"
+      : Object.hasOwn(candidate, "gte") ? "gte" : Object.hasOwn(candidate, "gt") ? "gt" : undefined;
+    const upperKey = Object.hasOwn(candidate, "to") ? "to"
+      : Object.hasOwn(candidate, "lt") ? "lt" : Object.hasOwn(candidate, "lte") ? "lte" : undefined;
+    let from = lowerKey === undefined ? Number.NEGATIVE_INFINITY : rangeBound(candidate[lowerKey], type);
+    let to = upperKey === undefined ? Number.POSITIVE_INFINITY : rangeBound(candidate[upperKey], type);
+    if (from === null || to === null) return null;
+    const lowerExclusive = lowerKey === "gt" || candidate.include_lower === false;
+    const upperInclusive = upperKey === "lte" || candidate.include_upper === true;
+    if (type === "date_range") {
+      if (lowerExclusive) from += 1;
+      if (upperInclusive) to += 1;
+    } else {
+      if (lowerExclusive) from = nextDouble(from);
+      if (upperInclusive) to = nextDouble(to);
+    }
+    return from < to ? { __esqlRange: true, type, from, to } : null;
+  }
+  if (typeof value !== "string") return null;
+  const bounds = value.split("..");
+  if (bounds.length !== 2 || bounds.some((bound) => bound.length === 0)) return null;
+  const from = rangeBound(bounds[0], type);
+  const to = rangeBound(bounds[1], type);
+  return from !== null && to !== null && from < to ? { __esqlRange: true, type, from, to } : null;
+}
+
+function rangePoint(value: unknown, type: EsqlRangeValue["type"]): number | null {
+  if (type === "date_range") return parseRangeDate(value);
+  return typeof value === "number" && !Number.isNaN(value) ? value : null;
+}
+
+function javaDoubleString(value: number): string {
+  if (value === Number.POSITIVE_INFINITY) return "Infinity";
+  if (value === Number.NEGATIVE_INFINITY) return "-Infinity";
+  if (Object.is(value, -0)) return "-0.0";
+  const absolute = Math.abs(value);
+  let rendered = String(value);
+  if (absolute !== 0 && (absolute < 1e-3 || absolute >= 1e7)) {
+    if (!/[eE]/.test(rendered)) {
+      const [integer, fraction = ""] = rendered.split(".");
+      const digits = `${integer}${fraction}`.replace(/^-/, "");
+      const first = digits.search(/[1-9]/);
+      const exponent = Number(integer) === 0 ? -(fraction.search(/[1-9]/) + 1) : integer!.replace(/^-/, "").length - 1;
+      const significant = digits.slice(first).replace(/0+$/, "");
+      rendered = `${value < 0 ? "-" : ""}${significant[0]}.${significant.slice(1) || "0"}E${exponent}`;
+    } else {
+      const [mantissa, exponent] = rendered.toLowerCase().split("e");
+      const normalizedMantissa = mantissa!.includes(".") ? mantissa! : `${mantissa}.0`;
+      rendered = `${normalizedMantissa}E${Number(exponent)}`;
+    }
+  } else if (!rendered.includes(".") && !/[eE]/.test(rendered)) rendered += ".0";
+  return rendered;
+}
+
+function formatEsqlRange(value: unknown, type: EsqlRangeValue["type"], timeZone = "UTC"): string | null {
+  const range = rangeValue(value, type);
+  if (!range) return null;
+  const format = type === "date_range"
+    ? (bound: number) => Number.isFinite(bound) ? formatEsqlDateValue(bound, "date", timeZone) ?? "" : ""
+    : javaDoubleString;
+  return `${format(range.from)}..${format(range.to)}`;
+}
+
+function formatEsqlTimeSpan(value: unknown, type: EsqlTimeSpan["type"]): string | null {
+  const span = parseEsqlTimeSpan(value, type);
+  if (!span) return null;
+  const unit = Math.abs(span.count) === 1 ? span.unit : `${span.unit}s`;
+  return `${span.count} ${unit}`;
+}
+
+function dateRangeResultBound(bound: number): string | null {
+  return Number.isFinite(bound) && Number.isFinite(new Date(bound).getTime()) ? new Date(bound).toISOString() : null;
+}
+
+function asEsqlRange(value: unknown): EsqlRangeValue | null {
+  if (value !== null && typeof value === "object" && !Array.isArray(value)
+    && (value as Partial<EsqlRangeValue>).__esqlRange === true) {
+    return value as EsqlRangeValue;
+  }
+  return rangeValue(value, "date_range") ?? rangeValue(value, "double_range");
+}
+
+function esqlScalarRangeType(value: unknown): EsqlRangeValue["type"] | null {
+  if (typeof value === "number") return "double_range";
+  if (typeof value === "string" && parseRangeDate(value) !== null) return "date_range";
+  return null;
+}
+
+function addCalendarMonths(value: Date, months: number): Date {
+  const monthIndex = value.getUTCFullYear() * 12 + value.getUTCMonth() + months;
+  const year = Math.floor(monthIndex / 12);
+  const month = ((monthIndex % 12) + 12) % 12;
+  const lastDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  const result = new Date(0);
+  result.setUTCFullYear(year, month, Math.min(value.getUTCDate(), lastDay));
+  result.setUTCHours(value.getUTCHours(), value.getUTCMinutes(), value.getUTCSeconds(), value.getUTCMilliseconds());
+  return result;
+}
+
+function fullMonthsBetween(start: Date, end: Date): number {
+  if (start.getTime() > end.getTime()) return -fullMonthsBetween(end, start);
+  let months = (end.getUTCFullYear() - start.getUTCFullYear()) * 12 + end.getUTCMonth() - start.getUTCMonth();
+  if (addCalendarMonths(start, months).getTime() > end.getTime()) months -= 1;
+  return months;
+}
+
+function dateDiff(unitValue: unknown, startValue: unknown, endValue: unknown): number | null {
+  if ([unitValue, startValue, endValue].some((value) => value === null || value === undefined)) return null;
+  if (typeof unitValue !== "string") throw badRequest("ES|QL DATE_DIFF unit must be a string");
+  const start = dateValue(startValue);
+  const end = dateValue(endValue);
+  if (!start || !end) return null;
+  const unit = unitValue.toLowerCase();
+  const aliases: Record<string, string> = {
+    year: "year", years: "year", yy: "year", yyyy: "year",
+    quarter: "quarter", quarters: "quarter", qq: "quarter", q: "quarter",
+    month: "month", months: "month", mm: "month", m: "month",
+    dayofyear: "day", dy: "day", y: "day", day: "day", days: "day", dd: "day", d: "day",
+    week: "week", weeks: "week", wk: "week", ww: "week", weekday: "day", weekdays: "day", dw: "day",
+    hour: "hour", hours: "hour", hh: "hour", minute: "minute", minutes: "minute", mi: "minute", n: "minute",
+    second: "second", seconds: "second", ss: "second", s: "second",
+    millisecond: "millisecond", milliseconds: "millisecond", ms: "millisecond",
+    microsecond: "microsecond", microseconds: "microsecond", mcs: "microsecond",
+    nanosecond: "nanosecond", nanoseconds: "nanosecond", ns: "nanosecond",
+  };
+  const normalized = aliases[unit];
+  if (!normalized) throw badRequest(`ES|QL DATE_DIFF received an unsupported date part [${unitValue}]`);
+  if (normalized === "year" || normalized === "quarter" || normalized === "month") {
+    const months = fullMonthsBetween(start, end);
+    return normalized === "month" ? months : normalized === "quarter" ? Math.trunc(months / 3) : Math.trunc(months / 12);
+  }
+  const divisor: Record<string, number> = {
+    week: 7 * 86_400_000,
+    day: 86_400_000,
+    hour: 3_600_000,
+    minute: 60_000,
+    second: 1_000,
+    millisecond: 1,
+    microsecond: 0.001,
+    nanosecond: 0.000001,
+  };
+  return Math.trunc((end.getTime() - start.getTime()) / divisor[normalized]!);
+}
+
+function javaDatePatternTokens(pattern: string, apiName = "ES|QL"): Array<{ token: string; literal: boolean }> {
+  const tokens: Array<{ token: string; literal: boolean }> = [];
+  for (let position = 0; position < pattern.length;) {
+    if (pattern[position] === "'") {
+      if (pattern[position + 1] === "'") {
+        tokens.push({ token: "'", literal: true });
+        position += 2;
+        continue;
+      }
+      position += 1;
+      let literal = "";
+      let closed = false;
+      while (position < pattern.length) {
+        if (pattern[position] === "'" && pattern[position + 1] === "'") {
+          literal += "'";
+          position += 2;
+        } else if (pattern[position] === "'") {
+          position += 1;
+          closed = true;
+          break;
+        } else literal += pattern[position++]!;
+      }
+      if (!closed) throw badRequest(`${apiName} date pattern contains an unterminated quote`);
+      tokens.push({ token: literal, literal: true });
+      continue;
+    }
+    const character = pattern[position]!;
+    if (!/[A-Za-z]/.test(character)) {
+      tokens.push({ token: character, literal: true });
+      position += 1;
+      continue;
+    }
+    let end = position + 1;
+    while (pattern[end] === character) end += 1;
+    tokens.push({ token: pattern.slice(position, end), literal: false });
+    position = end;
+  }
+  return tokens;
+}
+
+function padDatePart(value: number, width: number): string {
+  return String(value).padStart(width, "0");
+}
+
+export function formatJavaDate(value: Date, patternValue: unknown, apiName = "ES|QL"): string {
+  const pattern = patternValue == null ? "yyyy-MM-dd'T'HH:mm:ss.SSSX" : String(patternValue);
+  if (pattern.toLowerCase() === "epoch_millis") return String(value.getTime());
+  if (pattern.toLowerCase() === "epoch_second") return String(Math.floor(value.getTime() / 1_000));
+  const namedFormats: Record<string, string> = {
+    iso8601: "yyyy-MM-dd'T'HH:mm:ss.SSSX",
+    strict_date_optional_time: "yyyy-MM-dd'T'HH:mm:ss.SSSX",
+    strict_date_optional_time_nanos: "yyyy-MM-dd'T'HH:mm:ss.SSSX",
+    strict_date_time: "yyyy-MM-dd'T'HH:mm:ss.SSSX",
+    date_optional_time: "yyyy-MM-dd'T'HH:mm:ss.SSSX",
+    date_time: "yyyy-MM-dd'T'HH:mm:ss.SSSX",
+    strict_date: "yyyy-MM-dd",
+    date: "yyyy-MM-dd",
+  };
+  const selected = namedFormats[pattern.toLowerCase()] ?? pattern;
+  const date = value;
+  const dayOfYear = Math.floor((Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()) - Date.UTC(date.getUTCFullYear(), 0, 1)) / 86_400_000) + 1;
+  const weekday = new Intl.DateTimeFormat("en-US", { weekday: "long", timeZone: "UTC" }).format(date);
+  const monthName = new Intl.DateTimeFormat("en-US", { month: "long", timeZone: "UTC" }).format(date);
+  const shortMonthName = new Intl.DateTimeFormat("en-US", { month: "short", timeZone: "UTC" }).format(date);
+  const shortWeekday = new Intl.DateTimeFormat("en-US", { weekday: "short", timeZone: "UTC" }).format(date);
+  const parts: Record<string, number> = {
+    y: date.getUTCFullYear(), u: date.getUTCFullYear(), M: date.getUTCMonth() + 1, L: date.getUTCMonth() + 1,
+    d: date.getUTCDate(), D: dayOfYear, H: date.getUTCHours(), k: date.getUTCHours() || 24,
+    K: date.getUTCHours() % 12, h: date.getUTCHours() % 12 || 12, m: date.getUTCMinutes(), s: date.getUTCSeconds(),
+  };
+  return javaDatePatternTokens(selected, apiName).map(({ token, literal }) => {
+    if (literal) return token;
+    const symbol = token[0]!;
+    const width = token.length;
+    if (["y", "u"].includes(symbol)) return width === 2 ? padDatePart(parts[symbol]! % 100, 2) : padDatePart(parts[symbol]!, width);
+    if (["M", "L"].includes(symbol)) return width >= 4 ? monthName : width === 3 ? shortMonthName : padDatePart(parts[symbol]!, width);
+    if (symbol === "E") return width >= 4 ? weekday : shortWeekday;
+    if (["H", "k", "K", "h", "m", "s", "d", "D"].includes(symbol)) return padDatePart(parts[symbol]!, width);
+    if (symbol === "S") return padDatePart(date.getUTCMilliseconds(), 3).slice(0, width).padEnd(width, "0");
+    if (symbol === "a") return date.getUTCHours() < 12 ? "AM" : "PM";
+    if (["X", "x", "Z", "O", "z"].includes(symbol)) return symbol === "x" && width === 1 ? "+00" : symbol === "Z" && width < 4 ? "+0000" : symbol === "z" ? "UTC" : "Z";
+    if (symbol === "G") return "AD";
+    if (["e", "c"].includes(symbol)) return width >= 3 ? (width === 3 ? shortWeekday : weekday) : padDatePart((date.getUTCDay() + 6) % 7 + 1, width);
+    throw badRequest(`${apiName} date pattern contains unsupported field [${token}]`);
+  }).join("");
+}
+
+const dateTimePartsFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function dateTimePartsFormatter(timeZone: string): Intl.DateTimeFormat {
+  let formatter = dateTimePartsFormatters.get(timeZone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+    });
+    dateTimePartsFormatters.set(timeZone, formatter);
+  }
+  return formatter;
+}
+
+function timeZoneOffsetMilliseconds(timestamp: number, timeZone: string): number {
+  const fixedOffset = /^(?:Z|([+-])(\d{2}):?(\d{2}))$/i.exec(timeZone);
+  if (fixedOffset) {
+    if (!fixedOffset[1]) return 0;
+    const minutes = Number(fixedOffset[2]) * 60 + Number(fixedOffset[3]);
+    return (fixedOffset[1] === "+" ? 1 : -1) * minutes * 60_000;
+  }
+  const date = new Date(timestamp);
+  const fields = dateTimePartsFormatter(timeZone).formatToParts(date);
+  const values = Object.fromEntries(fields.map((field) => [field.type, field.value]));
+  const localAsUtc = Date.UTC(Number(values.year), Number(values.month) - 1, Number(values.day), Number(values.hour), Number(values.minute), Number(values.second));
+  return localAsUtc - Math.floor(timestamp / 1_000) * 1_000;
+}
+
+function zonedLocalDateTimeToEpoch(localDateTime: Date, timeZone: string, preferredOffset?: number): number {
+  const localAsUtc = localDateTime.getTime();
+  if (!Number.isFinite(localAsUtc)) throw badRequest("ES|QL TRANGE date period is outside the supported range");
+  const offsets = new Set<number>();
+  for (const probe of [localAsUtc - 36 * 60 * 60_000, localAsUtc, localAsUtc + 36 * 60 * 60_000]) {
+    offsets.add(timeZoneOffsetMilliseconds(probe, timeZone));
+  }
+  const candidates = [...offsets].map((offset) => localAsUtc - offset);
+  const exact = candidates.filter((candidate) => candidate + timeZoneOffsetMilliseconds(candidate, timeZone) === localAsUtc);
+  if (preferredOffset !== undefined) {
+    const preferred = exact.find((candidate) => timeZoneOffsetMilliseconds(candidate, timeZone) === preferredOffset);
+    if (preferred !== undefined) return preferred;
+  }
+  if (exact.length > 0) return Math.min(...exact);
+  const localValues = candidates.map((candidate) => ({
+    candidate,
+    local: candidate + timeZoneOffsetMilliseconds(candidate, timeZone),
+  }));
+  const afterGap = localValues.filter((value) => value.local > localAsUtc).sort((left, right) => left.local - right.local)[0];
+  if (afterGap) return afterGap.candidate;
+  return localValues.sort((left, right) => right.local - left.local)[0]!.candidate;
+}
+
+function subtractDatePeriod(queryNow: number, span: EsqlTimeSpan, timeZone: string): number {
+  const offset = timeZoneOffsetMilliseconds(queryNow, timeZone);
+  const local = new Date(queryNow + offset);
+  if (span.unit === "year" || span.unit === "quarter" || span.unit === "month") {
+    const monthCount = span.count * (span.unit === "year" ? 12 : span.unit === "quarter" ? 3 : 1);
+    if (!Number.isSafeInteger(monthCount)) throw badRequest("ES|QL TRANGE date period is outside the supported range");
+    const adjusted = addCalendarMonths(local, -monthCount);
+    return zonedLocalDateTimeToEpoch(adjusted, timeZone, offset);
+  }
+  const dayCount = span.count * (span.unit === "week" ? 7 : 1);
+  if (!Number.isSafeInteger(dayCount)) throw badRequest("ES|QL TRANGE date period is outside the supported range");
+  local.setUTCDate(local.getUTCDate() - dayCount);
+  return zonedLocalDateTimeToEpoch(local, timeZone, offset);
+}
+
+function trangeBoundNanoseconds(value: unknown, type: string, timeZone: string, timestampType?: string): bigint | null {
+  let parsed: bigint | null;
+  if (type === "long") {
+    if (typeof value !== "number" || !Number.isSafeInteger(value)) return null;
+    parsed = BigInt(value) * 1_000_000n;
+  } else if (type === "date_nanos") {
+    if (typeof value === "bigint") parsed = value;
+    else if (typeof value === "number") parsed = Number.isSafeInteger(value) ? BigInt(value) : null;
+    else parsed = epochNanoseconds(value, timeZone);
+  } else parsed = epochNanoseconds(value, timeZone);
+  if (parsed === null) return null;
+  return timestampType === "date" || type === "date" || type === "keyword"
+    ? floorDivide(parsed, 1_000_000n) * 1_000_000n
+    : parsed;
+}
+
+function formatEsqlDateValue(value: unknown, type: "date" | "date_nanos", timeZone: string): string | null {
+  const nanos = typeof value === "bigint" ? value : epochNanoseconds(value, "UTC");
+  if (nanos === null) return null;
+  const milliseconds = floorDivide(nanos, 1_000_000n);
+  const date = new Date(Number(milliseconds));
+  if (!Number.isFinite(date.getTime())) return null;
+  const parts = Object.fromEntries(dateTimePartsFormatter(timeZone).formatToParts(date).map((part) => [part.type, part.value]));
+  const offset = timeZoneOffsetMilliseconds(Number(milliseconds), timeZone);
+  const offsetMinutes = Math.trunc(Math.abs(offset) / 60_000);
+  const zone = offset === 0 ? "Z"
+    : `${offset < 0 ? "-" : "+"}${String(Math.floor(offsetMinutes / 60)).padStart(2, "0")}:${String(offsetMinutes % 60).padStart(2, "0")}`;
+  const millisecondFraction = String(date.getUTCMilliseconds()).padStart(3, "0");
+  const nanosecondRemainder = nanos - milliseconds * 1_000_000n;
+  const fraction = type === "date_nanos"
+    ? `${millisecondFraction}${String(nanosecondRemainder).padStart(6, "0")}`
+    : millisecondFraction;
+  return `${String(parts.year).padStart(4, "0")}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}.${fraction}${zone}`;
+}
+
+function toDateNanosValue(value: unknown, timeZone: string): bigint | null {
+  if (value === null || value === undefined || typeof value === "boolean") return null;
+  const maximum = 9_223_372_036_854_775_807n;
+  let nanos: bigint | null;
+  if (typeof value === "bigint") nanos = value;
+  else if (typeof value === "number") {
+    if (!Number.isFinite(value) || value < 0 || value >= 9_223_372_036_854_775_808) return null;
+    nanos = BigInt(Math.trunc(value));
+  } else nanos = epochNanoseconds(value, timeZone);
+  return nanos !== null && nanos >= 0n && nanos <= maximum ? nanos : null;
+}
+
+function toDateTimeValue(value: unknown, timeZone: string): string | null {
+  if (typeof value === "number") {
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? null : date.toISOString();
+  }
+  const nanos = epochNanoseconds(value, timeZone);
+  if (nanos === null) return null;
+  const date = new Date(Number(floorDivide(nanos, 1_000_000n)));
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function evaluateTrange(
+  values: unknown[],
+  valueTypes: string[],
+  timestampValue: unknown,
+  options: ExpressionEvaluationOptions,
+): boolean | null {
+  if (timestampValue === null || timestampValue === undefined) return null;
+  const timeZone = options.timeZone ?? "UTC";
+  const timestamp = timestampToEpochNanoseconds(timestampValue, timeZone, options.timestampType);
+  if (timestamp === null) return null;
+  if (values.length === 1) {
+    const span = parseEsqlTimeSpan(values[0]);
+    if (!span || span.count < 0) throw badRequest("ES|QL TRANGE requires a non-negative date_period or time_duration");
+    const queryNow = options.queryNow ?? Date.now();
+    const end = BigInt(queryNow) * 1_000_000n;
+    let startMilliseconds: number;
+    if (span.type === "date_period") startMilliseconds = subtractDatePeriod(queryNow, span, timeZone);
+    else {
+      const unitMilliseconds: Partial<Record<EsqlTimeSpan["unit"], number>> = {
+        hour: 3_600_000, minute: 60_000, second: 1_000, millisecond: 1,
+      };
+      const multiplier = unitMilliseconds[span.unit];
+      if (multiplier === undefined) throw badRequest("ES|QL TRANGE contains an invalid time duration");
+      startMilliseconds = queryNow - span.count * multiplier;
+    }
+    if (!Number.isFinite(startMilliseconds) || !Number.isSafeInteger(startMilliseconds)) {
+      throw badRequest("ES|QL TRANGE time span is outside the supported range");
+    }
+    const start = BigInt(startMilliseconds) * 1_000_000n;
+    return timestamp > start && timestamp <= end;
+  }
+  const type = valueTypes[0];
+  const start = trangeBoundNanoseconds(values[0], type ?? "", timeZone, options.timestampType);
+  const end = trangeBoundNanoseconds(values[1], type ?? "", timeZone, options.timestampType);
+  if (start === null || end === null || start >= end) return null;
+  return timestamp > start && timestamp <= end;
+}
+
+function parseJavaDate(value: string, patternValue: unknown, optionsValue?: unknown): Date | null {
+  const options = optionsValue !== null && typeof optionsValue === "object" && !Array.isArray(optionsValue)
+    ? optionsValue as Record<string, unknown>
+    : {};
+  const timeZone = typeof options.time_zone === "string" ? options.time_zone : "UTC";
+  const locale = typeof options.locale === "string" ? options.locale : "en-US";
+  try {
+    new Intl.DateTimeFormat(locale, { timeZone });
+  } catch {
+    throw badRequest("ES|QL DATE_PARSE options contain an invalid locale or time_zone");
+  }
+  const pattern = patternValue == null ? "strict_date_optional_time" : String(patternValue);
+  const named = ["iso8601", "strict_date_optional_time", "strict_date_optional_time_nanos", "strict_date_time", "date_optional_time", "date_time"];
+  if (named.includes(pattern.toLowerCase())) {
+    if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(value)) {
+      const parsed = new Date(value);
+      return Number.isNaN(parsed.getTime()) ? null : parsed;
+    }
+    const localMatch = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?)?$/.exec(value);
+    if (!localMatch) return null;
+    const local = new Date(0);
+    local.setUTCFullYear(Number(localMatch[1]), Number(localMatch[2]) - 1, Number(localMatch[3]));
+    local.setUTCHours(Number(localMatch[4] ?? 0), Number(localMatch[5] ?? 0), Number(localMatch[6] ?? 0), Number((localMatch[7] ?? "").padEnd(3, "0").slice(0, 3) || 0));
+    if (local.getUTCFullYear() !== Number(localMatch[1]) || local.getUTCMonth() !== Number(localMatch[2]) - 1
+      || local.getUTCDate() !== Number(localMatch[3]) || local.getUTCHours() > 23 || local.getUTCMinutes() > 59 || local.getUTCSeconds() > 59) return null;
+    const timestamp = local.getTime() - timeZoneOffsetMilliseconds(local.getTime(), timeZone);
+    return new Date(timestamp);
+  }
+  const tokens = javaDatePatternTokens(pattern);
+  const captures: Array<{ token: string; group: string }> = [];
+  let source = "^";
+  let groupNumber = 0;
+  for (const entry of tokens) {
+    if (entry.literal) {
+      source += entry.token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      continue;
+    }
+    const symbol = entry.token[0]!;
+    const width = entry.token.length;
+    let fragment: string;
+    if (["y", "u"].includes(symbol)) fragment = width === 2 ? "\\d{2}" : width === 1 ? "\\d{1,4}" : `\\d{${width}}`;
+    else if (["M", "L"].includes(symbol)) fragment = width >= 3 ? "[\\p{L}.]+" : width === 1 ? "\\d{1,2}" : "\\d{2}";
+    else if (["d", "H", "h", "k", "K", "m", "s"].includes(symbol)) fragment = width === 1 ? "\\d{1,2}" : "\\d{2}";
+    else if (symbol === "S") fragment = `\\d{1,${Math.max(1, width)}}`;
+    else if (["X", "x", "Z", "O"].includes(symbol)) fragment = "Z|[+-]\\d{2}:?\\d{2}";
+    else if (symbol === "a") fragment = "AM|PM|am|pm";
+    else throw badRequest(`ES|QL date pattern contains unsupported parse field [${entry.token}]`);
+    const group = `f${groupNumber++}`;
+    source += `(?<${group}>${fragment})`;
+    captures.push({ token: entry.token, group });
+  }
+  source += "$";
+  const match = compileSafeRegex(source, "u", "date pattern").exec(value);
+  if (!match?.groups) return null;
+  const fields: Record<"y" | "M" | "d" | "H" | "h" | "k" | "K" | "m" | "s" | "S", number> = {
+    y: 1970, M: 1, d: 1, H: 0, h: 12, k: 0, K: 0, m: 0, s: 0, S: 0,
+  };
+  let offsetText: string | undefined;
+  let isPm = false;
+  for (const capture of captures) {
+    const raw = match.groups[capture.group]!;
+    const symbol = capture.token[0]!;
+    const width = capture.token.length;
+    if (["X", "x", "Z", "O"].includes(symbol)) offsetText = raw;
+    else if (symbol === "a") isPm = raw.toLowerCase() === "pm";
+    else if (["M", "L"] .includes(symbol) && width >= 3) {
+      const names = Array.from({ length: 12 }, (_, month) => [month + 1, new Intl.DateTimeFormat(locale, { month: width === 3 ? "short" : "long", timeZone: "UTC" }).format(new Date(Date.UTC(2024, month, 1)))] as const);
+      const found = names.find(([, name]) => name.toLowerCase().replace(/\\.$/, "") === raw.toLowerCase().replace(/\\.$/, ""));
+      if (!found) return null;
+      fields.M = found[0];
+    } else {
+      const value = Number(raw);
+      if (["y", "u"].includes(symbol)) fields.y = width === 2 ? 2000 + value : value;
+      else if (["M", "L"].includes(symbol)) fields.M = value;
+      else if (symbol === "d") fields.d = value;
+      else if (["H", "h", "k", "K"].includes(symbol)) fields[symbol as "H" | "h" | "k" | "K"] = value;
+      else if (symbol === "m") fields.m = value;
+      else if (symbol === "s") fields.s = value;
+      else if (symbol === "S") fields.S = Number((raw + "000").slice(0, 3));
+    }
+  }
+  let hour = fields.H;
+  if (captures.some(({ token }) => token[0] === "h")) hour = fields.h % 12 + (isPm ? 12 : 0);
+  else if (captures.some(({ token }) => token[0] === "k")) hour = fields.k % 24;
+  else if (captures.some(({ token }) => token[0] === "K")) hour = fields.K + (isPm ? 12 : 0);
+  if (fields.M < 1 || fields.M > 12 || fields.d < 1 || fields.d > 31 || hour < 0 || hour > 23 || fields.m > 59 || fields.s > 59) return null;
+  const local = new Date(0);
+  local.setUTCFullYear(fields.y, fields.M - 1, fields.d);
+  local.setUTCHours(hour, fields.m, fields.s, fields.S);
+  if (local.getUTCFullYear() !== fields.y || local.getUTCMonth() !== fields.M - 1 || local.getUTCDate() !== fields.d) return null;
+  if (offsetText) {
+    const offsetMatch = /^([+-])(\d{2}):?(\d{2})$/.exec(offsetText);
+    if (!offsetMatch) return local;
+    const offset = (Number(offsetMatch[2]) * 60 + Number(offsetMatch[3])) * 60_000 * (offsetMatch[1] === "+" ? 1 : -1);
+    return new Date(local.getTime() - offset);
+  }
+  let timestamp = local.getTime() - timeZoneOffsetMilliseconds(local.getTime(), timeZone);
+  timestamp = local.getTime() - timeZoneOffsetMilliseconds(timestamp, timeZone);
+  const result = new Date(timestamp);
+  return Number.isNaN(result.getTime()) ? null : result;
+}
+
+function validateDateCall(expression: Extract<Expr, { kind: "call" }>): void {
+  const name = expression.name.toUpperCase();
+  const exact: Record<string, number[]> = {
+    DATE_DIFF: [3], DATE_EXTRACT: [2], DAY: [1], DAY_NAME: [1], HOUR: [1], MONTH: [1], MONTH_NAME: [1], YEAR: [1],
+    TO_DATEPERIOD: [1], TO_TIMEDURATION: [1], TO_DATE_NANOS: [1],
+  };
+  if (exact[name] && !exact[name]!.includes(expression.args.length)) {
+    throw badRequest(`ES|QL ${name} has an invalid number of arguments`);
+  }
+  if (["TO_DATEPERIOD", "TO_TIMEDURATION"].includes(name) && !isConstantExpression(expression.args[0]!)) {
+    throw badRequest(`ES|QL ${name} requires a constant time span`);
+  }
+  if (name === "DATE_FORMAT" && ![1, 2].includes(expression.args.length)) {
+    throw badRequest("ES|QL DATE_FORMAT requires one or two arguments");
+  }
+  if (name === "DATE_PARSE") {
+    if (![1, 2, 3].includes(expression.args.length)) throw badRequest("ES|QL DATE_PARSE requires one to three arguments");
+    const optionsIndex = expression.args.length === 2 && expression.args[1]?.kind === "map" ? 1 : expression.args.length === 3 ? 2 : -1;
+    if (optionsIndex >= 0) {
+      const options = expression.args[optionsIndex]!;
+      if (options.kind !== "map" || !isConstantExpression(options)) throw badRequest("ES|QL DATE_PARSE options must be a constant map");
+      for (const entry of options.entries) {
+        if (!["time_zone", "locale"].includes(entry.key)) throw badRequest(`ES|QL DATE_PARSE does not support option [${entry.key}]`);
+        const value = constantExpressionValue(entry.value);
+        if (!value.constant || (value.value !== null && typeof value.value !== "string")) {
+          throw badRequest(`ES|QL DATE_PARSE option [${entry.key}] must be a constant string`);
+        }
+      }
+    }
+  }
+}
+
+function validateToVersionCall(expression: Extract<Expr, { kind: "call" }>, columns?: EsqlColumn[]): void {
+  const name = expression.name.toUpperCase();
+  if (name !== "TO_VERSION" && name !== "TO_VER") return;
+  if (expression.args.length !== 1) throw badRequest(`ES|QL ${name} requires one argument`);
+  if (!columns) return;
+  const type = inferredExpressionType(expression.args[0]!, columns);
+  if (!["keyword", "text", "version", "null"].includes(type)) {
+    throw badRequest(`ES|QL ${name} requires a keyword, text, or version argument`);
+  }
 }
 
 function evaluateCall(name: string, args: unknown[]): unknown {
   const values = args.map((value) => value instanceof Date ? value.toISOString() : value);
   const upper = name.toUpperCase();
+  if (isEsqlMultivalueFunction(upper)) return evaluateEsqlMultivalueCall(upper, values);
   switch (upper) {
+    case "TO_VERSION":
+    case "TO_VER":
+      return toVersionValue(values[0]);
+    case "CHUNK":
+      if (values.length < 1 || values.length > 2) throw badRequest("ES|QL CHUNK requires one or two arguments");
+      return chunkEsqlValue(values[0], values.length === 2, values[1]);
     case "COALESCE":
     case "IFNULL":
       return values.find((value) => value !== null && value !== undefined) ?? null;
     case "CASE":
       return truth(values[0]) ? (values[1] ?? null) : (values[2] ?? null);
+    case "GREATEST":
+      return conditionalExtreme(upper, values, true);
+    case "LEAST":
+      return conditionalExtreme(upper, values, false);
+    case "CLAMP_MIN":
+      if (values.length !== 2) throw badRequest("ES|QL CLAMP_MIN requires two arguments");
+      return values.some((value) => value == null) ? null
+        : compareConditionalValues(values[0], values[1]) < 0 ? values[1] : values[0];
+    case "CLAMP_MAX":
+      if (values.length !== 2) throw badRequest("ES|QL CLAMP_MAX requires two arguments");
+      return values.some((value) => value == null) ? null
+        : compareConditionalValues(values[0], values[1]) > 0 ? values[1] : values[0];
+    case "CLAMP": {
+      if (values.length !== 3) throw badRequest("ES|QL CLAMP requires three arguments");
+      if (values.some((value) => value == null)) return null;
+      const raised = compareConditionalValues(values[0], values[1]) < 0 ? values[1] : values[0];
+      return compareConditionalValues(raised, values[2]) > 0 ? values[2] : raised;
+    }
     case "CONCAT":
       return values.some((value) => value === null || value === undefined) ? null : values.map(String).join("");
-    case "LOWER": return values[0] == null ? null : String(values[0]).toLowerCase();
-    case "UPPER": return values[0] == null ? null : String(values[0]).toUpperCase();
+    case "LOWER":
+    case "TO_LOWER": return values[0] == null ? null : String(values[0]).toLowerCase();
+    case "UPPER":
+    case "TO_UPPER": return values[0] == null ? null : String(values[0]).toUpperCase();
     case "TRIM": return values[0] == null ? null : String(values[0]).trim();
+    case "LTRIM": return values[0] == null ? null : String(values[0]).trimStart();
+    case "RTRIM": return values[0] == null ? null : String(values[0]).trimEnd();
     case "LENGTH":
-    case "STRLEN": return values[0] == null ? null : String(values[0]).length;
+    case "STRLEN": return values[0] == null ? null : Array.from(String(values[0])).length;
+    case "BYTE_LENGTH": return values[0] == null ? null : Buffer.byteLength(String(values[0]), "utf8");
+    case "BIT_LENGTH": return values[0] == null ? null : Buffer.byteLength(String(values[0]), "utf8") * 8;
+    case "LEFT": {
+      if (values[0] == null || values[1] == null) return null;
+      return Array.from(String(values[0])).slice(0, Math.max(0, Math.trunc(Number(values[1])))).join("");
+    }
+    case "RIGHT": {
+      if (values[0] == null || values[1] == null) return null;
+      const characters = Array.from(String(values[0]));
+      return characters.slice(Math.max(characters.length - Math.trunc(Number(values[1])), 0)).join("");
+    }
+    case "SUBSTRING": {
+      if (values[0] == null || values[1] == null) return null;
+      if (values.length > 2 && values[2] == null) return null;
+      const characters = Array.from(String(values[0]));
+      const start = stringIndexStart(characters.length, Number(values[1]));
+      const length = values[2] == null ? characters.length : Math.trunc(Number(values[2]));
+      if (length < 0) throw badRequest(`ES|QL SUBSTRING length cannot be negative, found [${length}]`);
+      return characters.slice(start, start + length).join("");
+    }
+    case "LOCATE": {
+      if (values[0] == null || values[1] == null || (values.length > 2 && values[2] == null)) return null;
+      const characters = Array.from(String(values[0]));
+      const start = stringIndexStart(characters.length, Number(values[2] ?? 0));
+      const offset = characters.slice(start).join("").indexOf(String(values[1]));
+      return offset < 0 ? 0 : start + Array.from(characters.slice(start).join("").slice(0, offset)).length + 1;
+    }
+    case "REVERSE": return values[0] == null ? null : Array.from(String(values[0])).reverse().join("");
+    case "REPEAT": {
+      if (values[0] == null || values[1] == null) return null;
+      const count = Math.trunc(Number(values[1]));
+      if (count < 0) throw badRequest(`ES|QL REPEAT number cannot be negative, found [${count}]`);
+      if (!Number.isSafeInteger(count) || Buffer.byteLength(String(values[0]), "utf8") * count > 1_048_576) {
+        throw badRequest("ES|QL REPEAT cannot create strings longer than [1048576] bytes");
+      }
+      return String(values[0]).repeat(count);
+    }
+    case "SPACE": {
+      if (values[0] == null) return null;
+      const count = Math.trunc(Number(values[0]));
+      if (count < 0) throw badRequest(`ES|QL SPACE number cannot be negative, found [${count}]`);
+      if (!Number.isSafeInteger(count) || count > 1_048_576) {
+        throw badRequest("ES|QL SPACE cannot create strings longer than [1048576] bytes");
+      }
+      return " ".repeat(count);
+    }
+    case "SPLIT": {
+      if (values[0] == null || values[1] == null) return null;
+      const delimiter = String(values[1]);
+      if (Buffer.byteLength(delimiter, "utf8") !== 1) throw badRequest("ES|QL SPLIT delimiter must be single byte");
+      return String(values[0]).split(delimiter);
+    }
+    case "FIELD_EXTRACT": {
+      if (values[0] == null || values[1] == null) return null;
+      let root = values[0];
+      if (typeof root === "string") {
+        try {
+          root = JSON.parse(root);
+        } catch {
+          return null;
+        }
+      }
+      return extractFlattenedField(root, String(values[1]));
+    }
+    case "JSON_EXTRACT": {
+      if (values[0] == null || values[1] == null) return null;
+      let root = values[0];
+      if (typeof root === "string") {
+        try {
+          root = JSON.parse(root);
+        } catch {
+          return null;
+        }
+      }
+      const tokens = jsonPathTokens(String(values[1]));
+      if (!tokens) return null;
+      const value = jsonExtractValue(root, tokens);
+      if (value == null) return null;
+      return typeof value === "string" ? value : typeof value === "number" || typeof value === "boolean" ? String(value) : JSON.stringify(value);
+    }
+    case "JSON_STRING": {
+      if (values.length < 2 || values.length % 2 !== 0) return null;
+      const object: Record<string, unknown> = Object.create(null);
+      for (let position = 0; position < values.length; position += 2) {
+        const key = values[position];
+        if (key == null) return null;
+        if (typeof key !== "string") throw badRequest("ES|QL JSON_STRING keys must be strings");
+        const value = values[position + 1];
+        const render = (item: unknown): unknown => item == null ? null
+          : typeof item === "number" || typeof item === "boolean" ? item : String(item);
+        object[key] = Array.isArray(value) ? value.flat(Infinity).map(render) : render(value);
+      }
+      return JSON.stringify(object);
+    }
+    case "HASH": {
+      if (values[0] == null || values[1] == null) return null;
+      const requested = String(values[0]).toLowerCase().replace(/[-_]/g, "");
+      const algorithm = requested === "sha" ? "sha1" : requested;
+      if (!["md5", "sha1", "sha224", "sha256", "sha384", "sha512"].includes(algorithm)) return null;
+      try {
+        return createHash(algorithm).update(String(values[1]), "utf8").digest("hex");
+      } catch {
+        return null;
+      }
+    }
+    case "REPLACE": {
+      if (values[0] == null || values[1] == null || values[2] == null) return null;
+      try {
+        const replaced = String(values[0]).replace(compileSafeRegex(String(values[1]), "gu"), String(values[2]));
+        return Buffer.byteLength(replaced, "utf8") > 1_048_576 ? null : replaced;
+      } catch {
+        return null;
+      }
+    }
+    case "TO_BASE64": return values[0] == null ? null : Buffer.from(String(values[0]), "utf8").toString("base64");
+    case "FROM_BASE64": {
+      if (values[0] == null) return null;
+      const encoded = String(values[0]);
+      const decoded = Buffer.from(encoded, "base64");
+      if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2,3})?$/.test(encoded)
+        || decoded.toString("base64").replace(/=+$/, "") !== encoded.replace(/=+$/, "")) {
+        return null;
+      }
+      try {
+        return new TextDecoder("utf-8", { fatal: true }).decode(decoded);
+      } catch {
+        return null;
+      }
+    }
+    case "URL_DECODE": {
+      if (values[0] == null) return null;
+      try {
+        return decodeURIComponent(String(values[0]).replace(/\+/g, " "));
+      } catch {
+        return null;
+      }
+    }
+    case "URL_ENCODE":
+    case "URL_ENCODE_COMPONENT": {
+      if (values[0] == null) return null;
+      const encoded = encodeURIComponent(String(values[0])).replace(/[!'()*]/g, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
+      return upper === "URL_ENCODE" ? encoded.replace(/%20/g, "+") : encoded;
+    }
+    case "MD5":
+    case "SHA1":
+    case "SHA256": {
+      if (values[0] == null) return null;
+      const algorithm = upper === "MD5" ? "md5" : upper === "SHA1" ? "sha1" : "sha256";
+      return createHash(algorithm).update(String(values[0]), "utf8").digest("hex");
+    }
     case "ABS": return values[0] == null ? null : Math.abs(Number(values[0]));
-    case "ROUND": return values[0] == null ? null : Number(Number(values[0]).toFixed(Number(values[1] ?? 0)));
+    case "ACOS": return values[0] == null ? null : finiteMathResult(Math.acos(Number(values[0])));
+    case "ACOSH": return values[0] == null ? null : finiteMathResult(Math.acosh(Number(values[0])));
+    case "ASIN": return values[0] == null ? null : finiteMathResult(Math.asin(Number(values[0])));
+    case "ASINH": return values[0] == null ? null : finiteMathResult(Math.asinh(Number(values[0])));
+    case "ATAN": return values[0] == null ? null : finiteMathResult(Math.atan(Number(values[0])));
+    case "ATAN2": return values[0] == null || values[1] == null ? null : finiteMathResult(Math.atan2(Number(values[0]), Number(values[1])));
+    case "ATANH": return values[0] == null ? null : finiteMathResult(Math.atanh(Number(values[0])));
+    case "CBRT": return values[0] == null ? null : finiteMathResult(Math.cbrt(Number(values[0])));
+    case "ROUND": return roundNumber(values[0], values.length > 1 ? values[1] : 0);
     case "FLOOR": return values[0] == null ? null : Math.floor(Number(values[0]));
     case "CEIL":
     case "CEILING": return values[0] == null ? null : Math.ceil(Number(values[0]));
     case "SQRT": return values[0] == null ? null : Math.sqrt(Number(values[0]));
     case "POW":
     case "POWER": return values.some((value) => value == null) ? null : Number(values[0]) ** Number(values[1]);
+    case "COPY_SIGN": {
+      if (values[0] == null || values[1] == null) return null;
+      const magnitude = Math.abs(Number(values[0]));
+      const sign = Number(values[1]);
+      return sign < 0 || Object.is(sign, -0) ? -magnitude : magnitude;
+    }
+    case "COS": return values[0] == null ? null : finiteMathResult(Math.cos(Number(values[0])));
+    case "COSH": return values[0] == null ? null : finiteMathResult(Math.cosh(Number(values[0])));
+    case "E": return Math.E;
+    case "EXP": return values[0] == null ? null : finiteMathResult(Math.exp(Number(values[0])));
+    case "HYPOT": return values[0] == null || values[1] == null ? null : finiteMathResult(Math.hypot(Number(values[0]), Number(values[1])));
+    case "LOG": {
+      if (values.some((value) => value == null)) return null;
+      const number = Number(values.length > 1 ? values[1] : values[0]);
+      if (values.length === 1) return number <= 0 ? null : finiteMathResult(Math.log(number));
+      const base = Number(values[0]);
+      if (base <= 0 || number <= 0 || base === 1) return null;
+      return finiteMathResult(Math.log10(number) / Math.log10(base));
+    }
+    case "LOG10": return values[0] == null || Number(values[0]) <= 0 ? null : finiteMathResult(Math.log10(Number(values[0])));
+    case "PI": return Math.PI;
+    case "ROUND_TO": return roundTo(values[0], values.slice(1));
+    case "SCALB": return values[0] == null || values[1] == null ? null : scalb(Number(values[0]), Number(values[1]));
+    case "SIGNUM": return values[0] == null ? null : Math.sign(Number(values[0]));
+    case "SIN": return values[0] == null ? null : finiteMathResult(Math.sin(Number(values[0])));
+    case "SINH": return values[0] == null ? null : finiteMathResult(Math.sinh(Number(values[0])));
+    case "TAN": return values[0] == null ? null : finiteMathResult(Math.tan(Number(values[0])));
+    case "TANH": return values[0] == null ? null : finiteMathResult(Math.tanh(Number(values[0])));
+    case "TAU": return 2 * Math.PI;
     case "TO_STRING": return values[0] == null ? null : String(values[0]);
     case "TO_INTEGER":
     case "TO_LONG": return values[0] == null || !Number.isFinite(Number(values[0])) ? null : Math.trunc(Number(values[0]));
@@ -508,6 +1692,76 @@ function evaluateCall(name: string, args: unknown[]): unknown {
     case "TO_BOOLEAN": return castValue(values[0], "boolean");
     case "TO_DATETIME":
     case "TO_DATE": return castValue(values[0], "date");
+    case "TO_DATE_NANOS": {
+      return toDateNanosValue(values[0], "UTC");
+    }
+    case "TO_DATEPERIOD": return parseEsqlTimeSpan(values[0], "date_period");
+    case "TO_TIMEDURATION": return parseEsqlTimeSpan(values[0], "time_duration");
+    case "TO_DATE_RANGE":
+    case "TO_DATERANGE": return rangeValue(values[0], "date_range");
+    case "TO_DOUBLE_RANGE":
+    case "TO_DOUBLERANGE": return rangeValue(values[0], "double_range");
+    case "TO_RANGE": {
+      if (values[0] == null || values[1] == null) return null;
+      if (typeof values[0] === "number" && typeof values[1] === "number") {
+        const from = values[0];
+        const to = values[1];
+        return !Number.isNaN(from) && !Number.isNaN(to) && from < to ? { __esqlRange: true, type: "double_range", from, to } : null;
+      }
+      const from = parseRangeDate(values[0]);
+      const to = parseRangeDate(values[1]);
+      return from !== null && to !== null && from < to ? { __esqlRange: true, type: "date_range", from, to } : null;
+    }
+    case "RANGE_MIN":
+    case "RANGE_MAX": {
+      if (values[0] == null) return null;
+      const range = asEsqlRange(values[0]);
+      if (!range) return null;
+      const bound = upper === "RANGE_MIN" ? range.from : range.to;
+      return range.type === "date_range" ? dateRangeResultBound(bound) : bound;
+    }
+    case "RANGE_WITHIN":
+    case "RANGE_CONTAINS": {
+      if (values[0] == null || values[1] == null) return null;
+      const container = upper === "RANGE_WITHIN" ? asEsqlRange(values[1]) : asEsqlRange(values[0]);
+      if (!container) return null;
+      const candidate = upper === "RANGE_WITHIN" ? values[0] : values[1];
+      const candidateRange = asEsqlRange(candidate);
+      if (candidateRange) {
+        if (candidateRange.type !== container.type) return null;
+        return candidateRange.from >= container.from && candidateRange.to <= container.to;
+      }
+      const point = rangePoint(candidate, container.type);
+      return point === null ? null : point >= container.from && point < container.to;
+    }
+    case "RANGE_INTERSECTS": {
+      if (values[0] == null || values[1] == null) return null;
+      const leftRange = asEsqlRange(values[0]);
+      const rightRange = asEsqlRange(values[1]);
+      const type = leftRange?.type ?? rightRange?.type ?? esqlScalarRangeType(values[0]) ?? esqlScalarRangeType(values[1]);
+      if (!type) return null;
+      if ((leftRange && leftRange.type !== type) || (rightRange && rightRange.type !== type)) return null;
+      const leftPoint = leftRange ? null : rangePoint(values[0], type);
+      const rightPoint = rightRange ? null : rangePoint(values[1], type);
+      if (!leftRange && leftPoint === null || !rightRange && rightPoint === null) return null;
+      if (leftRange && rightRange) return leftRange.from < rightRange.to && rightRange.from < leftRange.to;
+      if (leftRange) return rightPoint! >= leftRange.from && rightPoint! < leftRange.to;
+      if (rightRange) return leftPoint! >= rightRange.from && leftPoint! < rightRange.to;
+      return leftPoint === rightPoint;
+    }
+    case "TO_IP": {
+      if (values[0] == null) return null;
+      if (typeof values[0] !== "string") throw badRequest("ES|QL TO_IP value must be a string");
+      return canonicalIp(values[0]) ?? null;
+    }
+    case "IP_PREFIX": return ipPrefix(values[0], values[1], values[2]);
+    case "CIDR_MATCH": {
+      if (values.some((value) => value === null || value === undefined)) return null;
+      if (typeof values[0] !== "string") throw badRequest("ES|QL CIDR_MATCH address must be an IP value");
+      if (values.slice(1).some((value) => typeof value !== "string")) throw badRequest("ES|QL CIDR_MATCH blocks must be strings");
+      if (!ipToBigInt(values[0])) return null;
+      return values.slice(1).some((block) => cidrContains(values[0] as string, block as string));
+    }
     case "STARTS_WITH": return values[0] == null || values[1] == null ? null : String(values[0]).startsWith(String(values[1]));
     case "ENDS_WITH": return values[0] == null || values[1] == null ? null : String(values[0]).endsWith(String(values[1]));
     case "CONTAINS":
@@ -545,15 +1799,51 @@ function evaluateCall(name: string, args: unknown[]): unknown {
     }
     case "DATE_EXTRACT": {
       const unit = String(values[0] ?? "").toLowerCase();
-      const date = new Date(String(values[1]));
-      if (Number.isNaN(date.getTime())) return null;
+      const date = dateValue(values[1]);
+      if (!date) return null;
       const units: Record<string, number> = {
-        year: date.getUTCFullYear(), years: date.getUTCFullYear(), month: date.getUTCMonth() + 1, months: date.getUTCMonth() + 1,
-        day: date.getUTCDate(), days: date.getUTCDate(), hour: date.getUTCHours(), hours: date.getUTCHours(),
-        minute: date.getUTCMinutes(), minutes: date.getUTCMinutes(), second: date.getUTCSeconds(), seconds: date.getUTCSeconds(),
-        day_of_week: (date.getUTCDay() + 6) % 7 + 1, day_of_year: Math.floor((date.getTime() - Date.UTC(date.getUTCFullYear(), 0, 1)) / 86_400_000) + 1,
+        year: date.getUTCFullYear(), years: date.getUTCFullYear(), year_of_era: date.getUTCFullYear(),
+        quarter: Math.floor(date.getUTCMonth() / 3) + 1, quarter_of_year: Math.floor(date.getUTCMonth() / 3) + 1,
+        month: date.getUTCMonth() + 1, months: date.getUTCMonth() + 1, month_of_year: date.getUTCMonth() + 1,
+        day: date.getUTCDate(), days: date.getUTCDate(), day_of_month: date.getUTCDate(),
+        hour: date.getUTCHours(), hours: date.getUTCHours(), hour_of_day: date.getUTCHours(),
+        minute: date.getUTCMinutes(), minutes: date.getUTCMinutes(), minute_of_hour: date.getUTCMinutes(),
+        second: date.getUTCSeconds(), seconds: date.getUTCSeconds(), second_of_minute: date.getUTCSeconds(),
+        millisecond_of_second: date.getUTCMilliseconds(),
+        day_of_week: (date.getUTCDay() + 6) % 7 + 1,
+        day_of_year: Math.floor((date.getTime() - Date.UTC(date.getUTCFullYear(), 0, 1)) / 86_400_000) + 1,
       };
       return units[unit] ?? null;
+    }
+    case "DATE_DIFF": return dateDiff(values[0], values[1], values[2]);
+    case "DATE_FORMAT": {
+      const pattern = values.length > 1 ? values[0] : null;
+      const date = dateValue(values[values.length - 1]);
+      if (!date || pattern === null && values.length > 1) return null;
+      return formatJavaDate(date, pattern);
+    }
+    case "DATE_PARSE": {
+      const secondIsOptions = values.length === 2 && values[1] !== null && typeof values[1] === "object" && !Array.isArray(values[1]);
+      const pattern = values.length === 1 || secondIsOptions ? null : values[0];
+      const dateText = String(values[values.length === 1 || secondIsOptions ? 0 : 1] ?? "");
+      const options = secondIsOptions ? values[1] : values.length === 3 ? values[2] : undefined;
+      if (!dateText || pattern === null && values.length > 1 && !secondIsOptions) return null;
+      return parseJavaDate(dateText, pattern, options)?.toISOString() ?? null;
+    }
+    case "DAY": return dateValue(values[0])?.getUTCDate() ?? null;
+    case "HOUR": return dateValue(values[0])?.getUTCHours() ?? null;
+    case "MONTH": {
+      const date = dateValue(values[0]);
+      return date ? date.getUTCMonth() + 1 : null;
+    }
+    case "YEAR": return dateValue(values[0])?.getUTCFullYear() ?? null;
+    case "DAY_NAME": {
+      const date = dateValue(values[0]);
+      return date ? new Intl.DateTimeFormat("en-US", { weekday: "long", timeZone: "UTC" }).format(date) : null;
+    }
+    case "MONTH_NAME": {
+      const date = dateValue(values[0]);
+      return date ? new Intl.DateTimeFormat("en-US", { month: "long", timeZone: "UTC" }).format(date) : null;
     }
     default:
       throw badRequest(`ES|QL function [${name}] is not supported`);
@@ -563,6 +1853,20 @@ function evaluateCall(name: string, args: unknown[]): unknown {
 interface ExpressionEvaluationOptions {
   eql?: boolean;
   caseSensitive?: boolean;
+  queryNow?: number;
+  timeZone?: string;
+  timestampType?: string;
+  columns?: EsqlColumn[];
+}
+
+function evaluationOptions(state: ExpressionParseState, columns?: EsqlColumn[]): ExpressionEvaluationOptions {
+  const timestampType = columns?.find((column) => column.name === "@timestamp")?.type ?? state.timestampType;
+  return {
+    ...(state.queryNow === undefined ? {} : { queryNow: state.queryNow }),
+    ...(state.timeZone === undefined ? {} : { timeZone: state.timeZone }),
+    ...(timestampType === undefined ? {} : { timestampType }),
+    ...(columns === undefined ? {} : { columns }),
+  };
 }
 
 function expressionValues(value: unknown): unknown[] {
@@ -586,13 +1890,8 @@ function eqlPatternMatch(value: unknown, pattern: unknown, kind: "like" | "regex
   const text = String(value);
   const expression = kind === "like"
     ? regexForLike(caseSensitive ? String(pattern) : String(pattern).toLocaleLowerCase(), true)
-    : (() => {
-      try {
-        return new RegExp("^(?:" + String(pattern) + ")$", caseSensitive ? "" : "i");
-      } catch {
-        throw badRequest("EQL regex pattern is invalid");
-      }
-    })();
+    : caseSensitive ? compileQueryLuceneRegex(String(pattern))
+      : compileSafeRegex("^(?:" + String(pattern) + ")$", "iu", "EQL regex pattern");
   return expression.test(kind === "like" && !caseSensitive ? text.toLocaleLowerCase() : text);
 }
 
@@ -633,6 +1932,201 @@ function cidrContains(address: string, range: string): boolean {
   if (!Number.isInteger(prefix) || prefix < 0 || prefix > network.bits) return false;
   const mask = prefix === 0 ? 0n : ((1n << BigInt(prefix)) - 1n) << BigInt(network.bits - prefix);
   return (network.value & mask) === (target.value & mask);
+}
+
+function canonicalIp(address: string): string | undefined {
+  const parsed = ipToBigInt(address);
+  if (!parsed) return undefined;
+  return canonicalIpValue(parsed.version, parsed.value);
+}
+
+function ipPrefix(address: unknown, ipv4Length: unknown, ipv6Length: unknown): string | null {
+  if ([address, ipv4Length, ipv6Length].some((value) => value === null || value === undefined)) return null;
+  if (typeof ipv4Length !== "number" || !Number.isInteger(ipv4Length) || ipv4Length < 0 || ipv4Length > 32) {
+    throw badRequest(`ES|QL IP_PREFIX IPv4 prefix length must be an integer from 0 to 32, found [${ipv4Length}]`);
+  }
+  if (typeof ipv6Length !== "number" || !Number.isInteger(ipv6Length) || ipv6Length < 0 || ipv6Length > 128) {
+    throw badRequest(`ES|QL IP_PREFIX IPv6 prefix length must be an integer from 0 to 128, found [${ipv6Length}]`);
+  }
+  if (typeof address !== "string") throw badRequest("ES|QL IP_PREFIX address must be an IP value");
+  const parsed = ipToBigInt(address);
+  if (!parsed) return null;
+  const prefix = parsed.version === 4 ? ipv4Length : ipv6Length;
+  const mask = prefix === 0 ? 0n : ((1n << BigInt(prefix)) - 1n) << BigInt(parsed.bits - prefix);
+  return canonicalIpValue(parsed.version, parsed.value & mask);
+}
+
+function canonicalIpValue(version: 4 | 6, value: bigint): string {
+  if (version === 4) return [24n, 16n, 8n, 0n].map((shift) => Number((value >> shift) & 0xffn)).join(".");
+  const groups = Array.from({ length: 8 }, (_, index) => ((value >> BigInt((7 - index) * 16)) & 0xffffn).toString(16));
+  let bestStart = -1;
+  let bestLength = 0;
+  for (let position = 0; position < groups.length;) {
+    if (groups[position] !== "0") {
+      position += 1;
+      continue;
+    }
+    const start = position;
+    while (groups[position] === "0") position += 1;
+    const length = position - start;
+    if (length > bestLength) {
+      bestStart = start;
+      bestLength = length;
+    }
+  }
+  if (bestLength < 2) return groups.join(":");
+  const left = groups.slice(0, bestStart).join(":");
+  const right = groups.slice(bestStart + bestLength).join(":");
+  return `${left}::${right}`;
+}
+
+function validateIpCall(expression: Extract<Expr, { kind: "call" }>): void {
+  const name = expression.name.toUpperCase();
+  if (name === "CIDR_MATCH" && expression.args.length < 2) {
+    throw badRequest("ES|QL CIDR_MATCH requires an IP and at least one CIDR block");
+  }
+  if (name === "IP_PREFIX" && expression.args.length !== 3) {
+    throw badRequest("ES|QL IP_PREFIX requires an IP and IPv4 and IPv6 prefix lengths");
+  }
+  if (name === "TO_IP" && expression.args.length !== 1) {
+    throw badRequest("ES|QL TO_IP requires one argument");
+  }
+}
+
+function validateRangeCall(expression: Extract<Expr, { kind: "call" }>, columns?: EsqlColumn[]): void {
+  const name = expression.name.toUpperCase();
+  if (name === "TRANGE") {
+    if (![1, 2].includes(expression.args.length)) throw badRequest("ES|QL TRANGE requires one or two arguments");
+    if (expression.args.some((argument) => !isConstantExpression(argument))) {
+      throw badRequest("ES|QL TRANGE bounds must be constant");
+    }
+    const types = expression.args.map((argument) => inferredExpressionType(argument, columns ?? []));
+    if (expression.args.length === 1) {
+      const type = types[0]!;
+      if (!["date_period", "time_duration", "keyword", "text"].includes(type)) {
+        throw badRequest("ES|QL TRANGE requires a date_period or time_duration argument");
+      }
+      const span = parseEsqlTimeSpan(evaluate(expression.args[0]!, {}));
+      if (!span || span.count < 0) throw badRequest("ES|QL TRANGE requires a non-negative date_period or time_duration argument");
+    } else {
+      const supported = ["date", "date_nanos", "keyword", "long"];
+      if (!supported.includes(types[0]!) || types[0] !== types[1]) {
+        throw badRequest("ES|QL TRANGE requires two matching date, keyword, or long bounds");
+      }
+      const values = expression.args.map((argument) => evaluate(argument, {}));
+      const start = trangeBoundNanoseconds(values[0], types[0]!, "UTC");
+      const end = trangeBoundNanoseconds(values[1], types[1]!, "UTC");
+      if (start === null || end === null) throw badRequest("ES|QL TRANGE bounds must be valid dates or epoch milliseconds");
+      if (start >= end) throw badRequest("ES|QL TRANGE start time must be before end time");
+    }
+    if (!columns) return;
+    const timestamp = columns.find((column) => column.name === "@timestamp");
+    if (!timestamp) throw badRequest("ES|QL TRANGE requires an [@timestamp] field");
+    if (!["date", "date_nanos"].includes(timestamp.type)) throw badRequest("ES|QL TRANGE requires [@timestamp] to be a date field");
+    return;
+  }
+  const exact: Record<string, number> = {
+    TO_DATEPERIOD: 1, TO_TIMEDURATION: 1, TO_DATE_NANOS: 1,
+    TO_DATE_RANGE: 1, TO_DATERANGE: 1, TO_DOUBLE_RANGE: 1, TO_DOUBLERANGE: 1,
+    TO_RANGE: 2, RANGE_MIN: 1, RANGE_MAX: 1,
+    RANGE_CONTAINS: 2, RANGE_INTERSECTS: 2, RANGE_WITHIN: 2,
+  };
+  const expectedCount = exact[name];
+  if (expectedCount === undefined) return;
+  if (expression.args.length !== expectedCount) throw badRequest(`ES|QL ${name} requires ${expectedCount} argument${expectedCount === 1 ? "" : "s"}`);
+  if (name === "TO_DATEPERIOD" || name === "TO_TIMEDURATION") {
+    const argument = expression.args[0]!;
+    const expectedType = name === "TO_DATEPERIOD" ? "date_period" : "time_duration";
+    if (!isConstantExpression(argument)) throw badRequest(`ES|QL ${name} requires a constant time span`);
+    if (!parseEsqlTimeSpan(evaluate(argument, {}), expectedType)) throw badRequest(`ES|QL ${name} requires a valid ${expectedType} value`);
+    return;
+  }
+  if (name === "TO_DATE_NANOS") {
+    const type = inferredExpressionType(expression.args[0]!, columns ?? []);
+    if (!["date", "date_nanos", "double", "keyword", "long", "text", "unsigned_long"].includes(type)) {
+      throw badRequest("ES|QL TO_DATE_NANOS requires a date, date_nanos, double, keyword, long, text, or unsigned_long argument");
+    }
+    return;
+  }
+  if (!columns) return;
+  const types = expression.args.map((argument) => inferredExpressionType(argument, columns));
+  const numeric = (type: string): boolean => ["integer", "long", "double", "float"].includes(type);
+  const dateFamily = (type: string): boolean => type === "date" || type === "date_range";
+  const numericFamily = (type: string): boolean => type === "double_range" || numeric(type);
+  const compatibleScalars = (left: string, right: string): boolean => left === "null" || right === "null"
+    || dateFamily(left) && dateFamily(right) || numericFamily(left) && numericFamily(right);
+  if (name === "TO_DATEPERIOD") {
+    if (!["date_period", "keyword", "text"].includes(types[0]!) || !isConstantExpression(expression.args[0]!)) {
+      throw badRequest("ES|QL TO_DATEPERIOD requires a constant date_period, keyword, or text argument");
+    }
+  } else if (name === "TO_TIMEDURATION") {
+    if (!["time_duration", "keyword", "text"].includes(types[0]!) || !isConstantExpression(expression.args[0]!)) {
+      throw badRequest("ES|QL TO_TIMEDURATION requires a constant time_duration, keyword, or text argument");
+    }
+  } else if (name === "TO_DATE_RANGE" || name === "TO_DATERANGE") {
+    if (!["date_range", "keyword", "text", "null"].includes(types[0]!)) throw badRequest(`ES|QL ${name} requires a date_range, keyword, or text argument`);
+  } else if (name === "TO_DOUBLE_RANGE" || name === "TO_DOUBLERANGE") {
+    if (!["double_range", "keyword", "text", "null"].includes(types[0]!)) throw badRequest(`ES|QL ${name} requires a double_range, keyword, or text argument`);
+  } else if (name === "TO_RANGE") {
+    const datePair = types.every((type) => type === "null" || type === "date") && types.includes("date");
+    const numericPair = types.every((type) => type === "null" || numeric(type)) && types.some(numeric);
+    if (!datePair && !numericPair) {
+      throw badRequest("ES|QL TO_RANGE requires matching date or numeric arguments");
+    }
+  } else if (name === "RANGE_MIN" || name === "RANGE_MAX") {
+    if (!["date_range", "double_range"].includes(types[0]!)) throw badRequest(`ES|QL ${name} requires a date_range or double_range argument`);
+  } else if (name === "RANGE_CONTAINS") {
+    if (!["date_range", "double_range", "null"].includes(types[0]!) || !compatibleScalars(types[0]!, types[1]!)) {
+      throw badRequest("ES|QL RANGE_CONTAINS requires a range followed by a matching date, number, or range");
+    }
+  } else if (name === "RANGE_WITHIN") {
+    if (!["date_range", "double_range", "null"].includes(types[1]!) || !compatibleScalars(types[0]!, types[1]!)) {
+      throw badRequest("ES|QL RANGE_WITHIN requires a date or number followed by a matching range");
+    }
+  } else if (name === "RANGE_INTERSECTS" && !compatibleScalars(types[0]!, types[1]!)) {
+    throw badRequest("ES|QL RANGE_INTERSECTS requires matching date or numeric arguments");
+  }
+}
+
+function validateRangeExpressionTypes(expression: Expr, columns: EsqlColumn[]): void {
+  switch (expression.kind) {
+    case "call":
+      validateRangeCall(expression, columns);
+      validateToVersionCall(expression, columns);
+      expression.args.forEach((argument) => validateRangeExpressionTypes(argument, columns));
+      break;
+    case "list":
+      expression.values.forEach((value) => validateRangeExpressionTypes(value, columns));
+      break;
+    case "map":
+      expression.entries.forEach((entry) => validateRangeExpressionTypes(entry.value, columns));
+      break;
+    case "unary":
+    case "cast":
+    case "is_null":
+      validateRangeExpressionTypes(expression.value, columns);
+      break;
+    case "binary":
+      validateRangeExpressionTypes(expression.left, columns);
+      validateRangeExpressionTypes(expression.right, columns);
+      break;
+    case "between":
+      validateRangeExpressionTypes(expression.value, columns);
+      validateRangeExpressionTypes(expression.lower, columns);
+      validateRangeExpressionTypes(expression.upper, columns);
+      break;
+    case "case":
+      expression.branches.forEach((branch) => {
+        validateRangeExpressionTypes(branch.when, columns);
+        validateRangeExpressionTypes(branch.then, columns);
+      });
+      if (expression.otherwise) validateRangeExpressionTypes(expression.otherwise, columns);
+      break;
+    case "literal":
+    case "field":
+    case "star":
+      break;
+  }
 }
 
 function evaluateEqlCall(name: string, values: unknown[], caseSensitive: boolean): unknown {
@@ -718,7 +2212,18 @@ function evaluate(
     case "field": return fieldValue(row, expression.name);
     case "star": return expression;
     case "list": return expression.values.map((value) => evaluate(value, row, options));
-    case "cast": return castValue(evaluate(expression.value, row, options), expression.target);
+    case "map": {
+      const value: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+      for (const entry of expression.entries) value[entry.key] = evaluate(entry.value, row, options);
+      return value;
+    }
+    case "cast": {
+      const value = evaluate(expression.value, row, options);
+      const target = expression.target.toLowerCase();
+      if (target === "date" || target === "datetime") return toDateTimeValue(value, options.timeZone ?? "UTC");
+      if (target === "date_nanos") return toDateNanosValue(value, options.timeZone ?? "UTC");
+      return castValue(value, expression.target);
+    }
     case "case": {
       for (const branch of expression.branches) if (truth(evaluate(branch.when, row, options))) return evaluate(branch.then, row, options);
       return expression.otherwise ? evaluate(expression.otherwise, row, options) : null;
@@ -773,8 +2278,8 @@ function evaluate(
             && eqlPatternMatch(leftValue, pattern, "like", caseSensitive)));
         return operator.startsWith("NOT ") ? !matched : matched;
       }
-      if (operator === "LIKE") return regexForLike(String(right)).test(String(left));
-      if (operator === "NOT LIKE") return !regexForLike(String(right)).test(String(left));
+      if (operator === "LIKE") return regexForLike(String(right), true).test(String(left));
+      if (operator === "NOT LIKE") return !regexForLike(String(right), true).test(String(left));
       if (options.eql && ["RLIKE", "REGEX", "REGEX~", "NOT REGEX", "NOT REGEX~"].includes(operator)) {
         const patterns = expressionValues(right);
         const caseSensitive = !operator.endsWith("~") && (options.caseSensitive ?? true);
@@ -783,7 +2288,7 @@ function evaluate(
             && eqlPatternMatch(leftValue, pattern, "regex", caseSensitive)));
         return operator.startsWith("NOT ") ? !matched : matched;
       }
-      if (operator === "RLIKE") return new RegExp(String(right)).test(String(left));
+      if (operator === "RLIKE") return compileQueryLuceneRegex(String(right)).test(String(left));
       if (operator === "IN" || operator === "NOT IN") {
         const values = Array.isArray(right) ? right : [right];
         const found = values.some((entry) => entry !== null && compare(left, entry) === 0);
@@ -809,7 +2314,23 @@ function evaluate(
       return expression.not ? value !== null && value !== undefined : value === null || value === undefined;
     }
     case "call": {
+      const upper = expression.name.toUpperCase();
+      if (upper === "NOW") return new Date(options.queryNow ?? Date.now());
+      if (upper === "TO_VERSION" || upper === "TO_VER") {
+        validateToVersionCall(expression, options.columns ?? []);
+        return toVersionValue(evaluate(expression.args[0]!, row, options));
+      }
+      if (upper === "TO_DATE_NANOS") {
+        return toDateNanosValue(evaluate(expression.args[0]!, row, options), options.timeZone ?? "UTC");
+      }
+      if (upper === "TO_DATETIME" || upper === "TO_DATE") {
+        return toDateTimeValue(evaluate(expression.args[0]!, row, options), options.timeZone ?? "UTC");
+      }
       const values = expression.args.map((argument) => evaluate(argument, row, options));
+      if (upper === "TRANGE") {
+        const types = expression.args.map((argument) => inferredExpressionType(argument, options.columns ?? []));
+        return evaluateTrange(values, types, fieldValue(row, "@timestamp"), options);
+      }
       return options.eql
         ? evaluateEqlCall(expression.name, values, options.caseSensitive ?? true)
         : evaluateCall(expression.name, values);
@@ -817,11 +2338,253 @@ function evaluate(
   }
 }
 
-function parseExpression(value: string, params: unknown, state: ExpressionParseState = { anonymousParameter: 0 }): Expr {
-  return new ExpressionParser(value, params, state).parse();
+function constantExpressionValue(expression: Expr): { constant: boolean; value?: unknown } {
+  if (expression.kind === "literal") return { constant: true, value: expression.value };
+  if (expression.kind === "list") {
+    const values = expression.values.map(constantExpressionValue);
+    if (values.some((item) => !item.constant)) return { constant: false };
+    return { constant: true, value: values.map((item) => item.value) };
+  }
+  if (expression.kind === "unary" && (expression.operator === "+" || expression.operator === "-")) {
+    const value = constantExpressionValue(expression.value);
+    if (value.constant && typeof value.value === "number") {
+      return { constant: true, value: expression.operator === "-" ? -value.value : value.value };
+    }
+  }
+  return { constant: false };
 }
 
-function normalizeEqlOptionalFields(condition: string): string {
+function isConstantExpression(expression: Expr): boolean {
+  switch (expression.kind) {
+    case "literal": return true;
+    case "list": return expression.values.every(isConstantExpression);
+    case "map": return expression.entries.every((entry) => isConstantExpression(entry.value));
+    case "unary":
+    case "cast":
+    case "is_null": return isConstantExpression(expression.value);
+    case "binary": return isConstantExpression(expression.left) && isConstantExpression(expression.right);
+    case "between": return isConstantExpression(expression.value) && isConstantExpression(expression.lower) && isConstantExpression(expression.upper);
+    case "call": return expression.name.toUpperCase() !== "NOW" && expression.args.every(isConstantExpression);
+    case "case": return expression.branches.every((branch) => isConstantExpression(branch.when) && isConstantExpression(branch.then))
+      && (!expression.otherwise || isConstantExpression(expression.otherwise));
+    case "field":
+    case "star": return false;
+  }
+}
+
+function validateMathCall(expression: Extract<Expr, { kind: "call" }>): void {
+  const name = expression.name.toUpperCase();
+  const unary = ["ACOS", "ACOSH", "ASIN", "ASINH", "ATAN", "ATANH", "CBRT", "COS", "COSH", "EXP", "LOG10", "SIGNUM", "SIN", "SINH", "TAN", "TANH"];
+  const binary = ["ATAN2", "COPY_SIGN", "HYPOT", "SCALB"];
+  if (unary.includes(name) && expression.args.length !== 1) {
+    throw badRequest(`ES|QL ${name} requires one argument`);
+  }
+  if (binary.includes(name) && expression.args.length !== 2) {
+    throw badRequest(`ES|QL ${name} requires two arguments`);
+  }
+  if (["E", "PI", "TAU"].includes(name) && expression.args.length !== 0) {
+    throw badRequest(`ES|QL ${name} does not accept arguments`);
+  }
+  if (name === "LOG" && (expression.args.length < 1 || expression.args.length > 2)) {
+    throw badRequest("ES|QL LOG requires one or two arguments");
+  }
+  if (name === "ROUND_TO") {
+    if (expression.args.length < 2) throw badRequest("ES|QL ROUND_TO requires a value and at least one rounding point");
+    if (expression.args.slice(1).some((point) => !isConstantExpression(point))) {
+      throw badRequest("ES|QL ROUND_TO rounding points must be constant");
+    }
+  }
+}
+
+function validateMultivalueCall(expression: Extract<Expr, { kind: "call" }>): void {
+  const name = expression.name.toUpperCase();
+  if (!isEsqlMultivalueFunction(name)) return;
+  const arities: Record<string, number[]> = {
+    MV_APPEND: [2],
+    MV_AVG: [1],
+    MV_CONCAT: [2],
+    MV_CONTAINS: [2],
+    MV_COUNT: [1],
+    MV_DEDUPE: [1],
+    MV_DIFFERENCE: [2],
+    MV_FIRST: [1],
+    MV_GREATER: [2, 3],
+    MV_IN_RANGE: [3, 4],
+    MV_INTERSECTION: [2],
+    MV_INTERSECTS: [2],
+    MV_LAST: [1],
+    MV_LESS: [2, 3],
+    MV_LIKE: [2],
+    MV_MAX: [1],
+    MV_MEDIAN: [1],
+    MV_MEDIAN_ABSOLUTE_DEVIATION: [1],
+    MV_MIN: [1],
+    MV_PERCENTILE: [2],
+    MV_PSERIES_WEIGHTED_SUM: [2],
+    MV_RLIKE: [2],
+    MV_SLICE: [2, 3],
+    MV_SORT: [1, 2],
+    MV_SUM: [1],
+    MV_UNION: [2],
+    MV_ZIP: [2, 3],
+  };
+  if (!arities[name]!.includes(expression.args.length)) {
+    throw badRequest(`ES|QL ${name} has an invalid number of arguments`);
+  }
+
+  const constantMap = (index: number, allowedKeys: string[]): void => {
+    const map = expression.args[index];
+    if (!map || map.kind !== "map") throw badRequest(`ES|QL ${name} options must be a constant map`);
+    for (const entry of map.entries) {
+      if (!allowedKeys.includes(entry.key)) throw badRequest(`ES|QL ${name} does not support option [${entry.key}]`);
+      const value = constantExpressionValue(entry.value);
+      if (!value.constant || typeof value.value !== "boolean") {
+        throw badRequest(`ES|QL ${name} option [${entry.key}] must be a constant boolean`);
+      }
+    }
+  };
+  if (["MV_GREATER", "MV_LESS"].includes(name) && expression.args.length === 3) constantMap(2, ["include_bound"]);
+  if (name === "MV_IN_RANGE" && expression.args.length === 4) constantMap(3, ["include_lower", "include_upper"]);
+  if (name === "MV_SORT" && expression.args.length === 2) {
+    if (!isConstantExpression(expression.args[1]!)) throw badRequest("ES|QL MV_SORT order must be constant");
+    const order = evaluate(expression.args[1]!, {});
+    if (typeof order !== "string" || !["ASC", "DESC"].includes(order.toUpperCase())) {
+      throw badRequest("ES|QL MV_SORT order must be ASC or DESC");
+    }
+  }
+  if (name === "MV_PSERIES_WEIGHTED_SUM") {
+    if (!isConstantExpression(expression.args[1]!)) throw badRequest("ES|QL MV_PSERIES_WEIGHTED_SUM p must be constant");
+    const p = evaluate(expression.args[1]!, {});
+    if (p != null && typeof p !== "number") throw badRequest("ES|QL MV_PSERIES_WEIGHTED_SUM p must be numeric");
+  }
+  if (["MV_LIKE", "MV_RLIKE"].includes(name)) {
+    if (!isConstantExpression(expression.args[1]!)) throw badRequest(`ES|QL ${name} pattern must be constant`);
+    const pattern = evaluate(expression.args[1]!, {});
+    if (pattern != null && typeof pattern !== "string") throw badRequest(`ES|QL ${name} pattern must be a string`);
+    if (typeof pattern === "string") validateEsqlMultivaluePattern(name, pattern);
+  }
+}
+
+function validateConditionalCall(expression: Extract<Expr, { kind: "call" }>): void {
+  const name = expression.name.toUpperCase();
+  if (name === "CLAMP" && expression.args.length !== 3) throw badRequest("ES|QL CLAMP requires three arguments");
+  if (["CLAMP_MIN", "CLAMP_MAX"].includes(name) && expression.args.length !== 2) {
+    throw badRequest(`ES|QL ${name} requires two arguments`);
+  }
+  if (["GREATEST", "LEAST"].includes(name) && expression.args.length < 1) {
+    throw badRequest(`ES|QL ${name} requires at least one argument`);
+  }
+}
+
+function validateChunkCall(expression: Extract<Expr, { kind: "call" }>): void {
+  if (expression.name.toUpperCase() !== "CHUNK") return;
+  if (expression.args.length < 1 || expression.args.length > 2) {
+    throw badRequest("ES|QL CHUNK requires one or two arguments");
+  }
+  if (expression.args.length === 1) return;
+
+  const settingsExpression = expression.args[1]!;
+  if (settingsExpression.kind !== "map") throw badRequest("ES|QL CHUNK settings must be a constant map");
+  const settings: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const entry of settingsExpression.entries) {
+    const value = constantExpressionValue(entry.value);
+    if (!value.constant) throw badRequest(`ES|QL CHUNK setting [${entry.key}] must be constant`);
+    settings[entry.key] = value.value;
+  }
+  validateEsqlChunkingSettings(true, settings);
+}
+
+function validateChunkCalls(expression: Expr): void {
+  switch (expression.kind) {
+    case "call":
+      validateChunkCall(expression);
+      validateToVersionCall(expression);
+      validateMathCall(expression);
+      validateMultivalueCall(expression);
+      validateConditionalCall(expression);
+      validateDateCall(expression);
+      validateIpCall(expression);
+      validateRangeCall(expression);
+      expression.args.forEach(validateChunkCalls);
+      break;
+    case "list":
+      expression.values.forEach(validateChunkCalls);
+      break;
+    case "map":
+      expression.entries.forEach((entry) => validateChunkCalls(entry.value));
+      break;
+    case "unary":
+    case "cast":
+    case "is_null":
+      validateChunkCalls(expression.value);
+      break;
+    case "binary":
+      validateChunkCalls(expression.left);
+      validateChunkCalls(expression.right);
+      break;
+    case "between":
+      validateChunkCalls(expression.value);
+      validateChunkCalls(expression.lower);
+      validateChunkCalls(expression.upper);
+      break;
+    case "case":
+      expression.branches.forEach((branch) => {
+        validateChunkCalls(branch.when);
+        validateChunkCalls(branch.then);
+      });
+      if (expression.otherwise) validateChunkCalls(expression.otherwise);
+      break;
+    case "literal":
+    case "field":
+    case "star":
+      break;
+  }
+}
+
+function parseExpression(value: string, params: unknown, state: ExpressionParseState = { anonymousParameter: 0 }): Expr {
+  const expression = new ExpressionParser(value, params, state).parse();
+  validateChunkCalls(expression);
+  return expression;
+}
+
+export interface EqlFieldReference {
+  name: string;
+  optional: boolean;
+}
+
+function eqlOptionalFieldAt(value: string, start: number): { name: string; end: number } | undefined {
+  const segments: string[] = [];
+  let position = start;
+  while (position < value.length) {
+    if (value[position] === "`") {
+      position += 1;
+      let segment = "";
+      let closed = false;
+      while (position < value.length) {
+        if (value[position] === "`" && value[position + 1] === "`") {
+          segment += "`";
+          position += 2;
+        } else if (value[position] === "`") {
+          position += 1;
+          closed = true;
+          break;
+        } else segment += value[position++]!;
+      }
+      if (!closed) return undefined;
+      segments.push(segment);
+    } else {
+      const match = /^[A-Za-z0-9_]+/.exec(value.slice(position));
+      if (!match) return undefined;
+      segments.push(match[0]);
+      position += match[0].length;
+    }
+    if (value[position] !== ".") break;
+    position += 1;
+  }
+  return segments.length > 0 ? { name: segments.join("."), end: position } : undefined;
+}
+
+function normalizeEqlOptionalFields(condition: string, optionalFields?: Map<string, number>): string {
   let result = "";
   let quote = "";
   for (let position = 0; position < condition.length; position += 1) {
@@ -854,19 +2617,122 @@ function normalizeEqlOptionalFields(condition: string): string {
       result += character;
       continue;
     }
-    if (character === "?" && (/[A-Za-z0-9_]/.test(condition[position + 1] ?? "")
-      || condition[position + 1] === String.fromCharCode(96))) continue;
+    if (character === "?") {
+      const optionalField = eqlOptionalFieldAt(condition, position + 1);
+      if (optionalField) {
+        if (optionalFields) optionalFields.set(optionalField.name, (optionalFields.get(optionalField.name) ?? 0) + 1);
+        result += condition.slice(position + 1, optionalField.end);
+        position = optionalField.end - 1;
+        continue;
+      }
+    }
     result += character;
   }
   return result;
 }
 
+function expressionHasEqlField(expression: Expr): boolean {
+  switch (expression.kind) {
+    case "field": return true;
+    case "list": return expression.values.some(expressionHasEqlField);
+    case "map": return expression.entries.some((entry) => expressionHasEqlField(entry.value));
+    case "unary":
+    case "cast":
+    case "is_null": return expressionHasEqlField(expression.value);
+    case "binary": return expressionHasEqlField(expression.left) || expressionHasEqlField(expression.right);
+    case "between": return expressionHasEqlField(expression.value)
+      || expressionHasEqlField(expression.lower) || expressionHasEqlField(expression.upper);
+    case "case": return expression.branches.some((branch) => expressionHasEqlField(branch.when) || expressionHasEqlField(branch.then))
+      || Boolean(expression.otherwise && expressionHasEqlField(expression.otherwise));
+    case "call": return expression.args.some(expressionHasEqlField);
+    case "literal":
+    case "star": return false;
+  }
+}
+
+function validateEqlFieldComparisons(expression: Expr): void {
+  const comparisons = new Set([
+    "==", "!=", "<>", "<", "<=", ">", ">=", ":", "IN", "IN~", "NOT IN", "NOT IN~",
+    "LIKE", "LIKE~", "NOT LIKE", "NOT LIKE~", "RLIKE", "REGEX", "REGEX~", "NOT REGEX", "NOT REGEX~",
+  ]);
+  switch (expression.kind) {
+    case "binary":
+      if (comparisons.has(expression.operator.toUpperCase())
+        && expressionHasEqlField(expression.left) && expressionHasEqlField(expression.right)) {
+        throw badRequest("EQL comparison operators cannot compare one field with another field");
+      }
+      validateEqlFieldComparisons(expression.left);
+      validateEqlFieldComparisons(expression.right);
+      break;
+    case "list": expression.values.forEach(validateEqlFieldComparisons); break;
+    case "map": expression.entries.forEach((entry) => validateEqlFieldComparisons(entry.value)); break;
+    case "unary":
+    case "cast":
+    case "is_null": validateEqlFieldComparisons(expression.value); break;
+    case "between":
+      if (expressionHasEqlField(expression.value)
+        && (expressionHasEqlField(expression.lower) || expressionHasEqlField(expression.upper))) {
+        throw badRequest("EQL comparison operators cannot compare one field with another field");
+      }
+      validateEqlFieldComparisons(expression.value);
+      validateEqlFieldComparisons(expression.lower);
+      validateEqlFieldComparisons(expression.upper);
+      break;
+    case "case":
+      expression.branches.forEach((branch) => {
+        validateEqlFieldComparisons(branch.when);
+        validateEqlFieldComparisons(branch.then);
+      });
+      if (expression.otherwise) validateEqlFieldComparisons(expression.otherwise);
+      break;
+    case "call": expression.args.forEach(validateEqlFieldComparisons); break;
+    case "literal":
+    case "field":
+    case "star": break;
+  }
+}
+
+function parseEqlCondition(condition: string): { expression: Expr; references: EqlFieldReference[] } {
+  const optionalFields = new Map<string, number>();
+  const expression = parseExpression(normalizeEqlOptionalFields(condition, optionalFields), undefined);
+  validateEqlFieldComparisons(expression);
+  const names = new Map<string, number>();
+  const collect = (value: Expr): void => {
+    switch (value.kind) {
+      case "field": names.set(value.name, (names.get(value.name) ?? 0) + 1); break;
+      case "list": value.values.forEach(collect); break;
+      case "map": value.entries.forEach((entry) => collect(entry.value)); break;
+      case "unary":
+      case "cast":
+      case "is_null": collect(value.value); break;
+      case "binary": collect(value.left); collect(value.right); break;
+      case "between": collect(value.value); collect(value.lower); collect(value.upper); break;
+      case "case":
+        value.branches.forEach((branch) => { collect(branch.when); collect(branch.then); });
+        if (value.otherwise) collect(value.otherwise);
+        break;
+      case "call": value.args.forEach(collect); break;
+      case "literal":
+      case "star": break;
+    }
+  };
+  collect(expression);
+  return {
+    expression,
+    references: [...names].map(([name, count]) => ({ name, optional: optionalFields.get(name) === count })),
+  };
+}
+
+export function eqlFieldReferences(condition: string): EqlFieldReference[] {
+  return parseEqlCondition(condition).references;
+}
+
 export function evaluateEqlWhere(condition: string, source: Record<string, unknown>, caseSensitive = true): boolean {
-  const expression = parseExpression(normalizeEqlOptionalFields(condition), undefined);
+  const { expression } = parseEqlCondition(condition);
   return truth(evaluate(expression, source, { eql: true, caseSensitive }));
 }
 
-function splitTopLevel(value: string, separator: string): string[] {
+function splitTopLevel(value: string, separator: string, preserveEmpty = false): string[] {
   const parts: string[] = [];
   let start = 0;
   let depth = 0;
@@ -891,8 +2757,8 @@ function splitTopLevel(value: string, separator: string): string[] {
       quote = "\"\"\"";
       position += 2;
     } else if (character === "'" || character === "\"" || character === "`") quote = character;
-    else if (character === "(" || character === "[") depth += 1;
-    else if (character === ")" || character === "]") depth -= 1;
+    else if (character === "(" || character === "[" || character === "{") depth += 1;
+    else if (character === ")" || character === "]" || character === "}") depth -= 1;
     else if (depth === 0 && value.startsWith(separator, position)) {
       parts.push(value.slice(start, position).trim());
       start = position + separator.length;
@@ -900,7 +2766,7 @@ function splitTopLevel(value: string, separator: string): string[] {
     }
   }
   parts.push(value.slice(start).trim());
-  return parts.filter(Boolean);
+  return preserveEmpty ? parts : parts.filter(Boolean);
 }
 
 function findTopLevelKeyword(value: string, keyword: string): number {
@@ -926,8 +2792,8 @@ function findTopLevelKeyword(value: string, keyword: string): number {
       quote = "\"\"\"";
       position += 2;
     } else if (character === "'" || character === "\"" || character === "`") quote = character;
-    else if (character === "(" || character === "[") depth += 1;
-    else if (character === ")" || character === "]") depth -= 1;
+    else if (character === "(" || character === "[" || character === "{") depth += 1;
+    else if (character === ")" || character === "]" || character === "}") depth -= 1;
     else if (depth === 0 && value.slice(position, position + keyword.length).toUpperCase() === keyword
       && (position === 0 || !/[A-Za-z0-9_]/.test(value[position - 1]!))
       && (position + keyword.length === value.length || !/[A-Za-z0-9_]/.test(value[position + keyword.length]!))) return position;
@@ -958,7 +2824,12 @@ function expressionName(expression: Expr): string {
 
 function inferredExpressionType(expression: Expr, columns: EsqlColumn[]): string {
   if (expression.kind === "field") return columns.find((column) => column.name === expression.name)?.type ?? "keyword";
+  if (expression.kind === "map") return "unsupported";
+  if (expression.kind === "list") return expression.values.length === 0 ? "null" : inferredExpressionType(expression.values[0]!, columns);
   if (expression.kind === "literal") {
+    if (expression.value !== null && typeof expression.value === "object" && (expression.value as Partial<EsqlTimeSpan>).__esqlTimeSpan === true) {
+      return (expression.value as EsqlTimeSpan).type;
+    }
     if (typeof expression.value === "boolean") return "boolean";
     if (typeof expression.value === "number") return Number.isInteger(expression.value) ? "long" : "double";
     return expression.value === null ? "null" : "keyword";
@@ -971,11 +2842,48 @@ function inferredExpressionType(expression: Expr, columns: EsqlColumn[]): string
   if (expression.kind === "case") return expression.branches.length > 0 ? inferredExpressionType(expression.branches[0]!.then, columns) : "null";
   if (expression.kind === "call") {
     const upper = expression.name.toUpperCase();
-    if (["LENGTH", "STRLEN", "COUNT", "COUNT_DISTINCT", "DATE_EXTRACT", "TO_INTEGER", "TO_LONG"].includes(upper)) return "long";
-    if (["ABS", "AVG", "SUM", "ROUND", "FLOOR", "CEIL", "CEILING", "SQRT", "POW", "POWER", "TO_DOUBLE", "TO_FLOAT"].includes(upper)) return "double";
-    if (["NOW", "TO_DATETIME", "TO_DATE", "DATE_TRUNC"].includes(upper)) return "date";
-    if (["STARTS_WITH", "ENDS_WITH", "CONTAINS", "MATCH", "MATCH_PHRASE"].includes(upper)) return "boolean";
-    if (["LOWER", "UPPER", "TRIM", "CONCAT", "TO_STRING", "COALESCE", "IFNULL"].includes(upper)) return expression.args.length > 0 ? inferredExpressionType(expression.args[0]!, columns) : "keyword";
+    if (isEsqlMultivalueFunction(upper)) {
+      if (["MV_GREATER", "MV_IN_RANGE", "MV_INTERSECTS", "MV_LESS", "MV_LIKE", "MV_RLIKE", "MV_CONTAINS"].includes(upper)) return "boolean";
+      if (upper === "MV_COUNT") return "integer";
+      if (["MV_AVG", "MV_PSERIES_WEIGHTED_SUM"].includes(upper)) return "double";
+      if (upper === "MV_CONCAT" || upper === "MV_ZIP") return "keyword";
+      return expression.args.length > 0 ? inferredExpressionType(expression.args[0]!, columns) : "keyword";
+    }
+    if (["CLAMP", "CLAMP_MIN", "CLAMP_MAX", "GREATEST", "LEAST"].includes(upper)) {
+      return expression.args.length > 0 ? inferredExpressionType(expression.args[0]!, columns) : "keyword";
+    }
+    if (["LENGTH", "STRLEN", "BYTE_LENGTH", "BIT_LENGTH", "LOCATE"].includes(upper)) return "integer";
+    if (["COUNT", "COUNT_DISTINCT", "DATE_EXTRACT", "DAY", "HOUR", "MONTH", "YEAR", "TO_LONG"].includes(upper)) return "long";
+    if (upper === "DATE_DIFF") return "integer";
+    if (upper === "TO_INTEGER") return "integer";
+    if (["ABS", "ACOS", "ACOSH", "ASIN", "ASINH", "ATAN", "ATAN2", "ATANH", "AVG", "CBRT", "COS", "COSH", "E", "EXP", "FLOOR", "CEIL", "CEILING", "HYPOT", "LOG", "LOG10", "PI", "POW", "POWER", "SCALB", "SIGNUM", "SIN", "SINH", "SQRT", "TAU", "TAN", "TANH", "SUM", "TO_DOUBLE", "TO_FLOAT"].includes(upper)) return "double";
+    if (upper === "ROUND") return expression.args.length > 0 ? inferredExpressionType(expression.args[0]!, columns) : "double";
+    if (upper === "COPY_SIGN") return expression.args.length > 0 ? inferredExpressionType(expression.args[0]!, columns) : "double";
+    if (upper === "ROUND_TO") return expression.args.length > 0 ? inferredExpressionType(expression.args[0]!, columns) : "double";
+    if (upper === "TO_DATE_NANOS") return "date_nanos";
+    if (upper === "TO_VERSION" || upper === "TO_VER") return "version";
+    if (["NOW", "TO_DATETIME", "TO_DATE", "DATE_TRUNC", "DATE_PARSE"].includes(upper)) return "date";
+    if (upper === "TO_DATEPERIOD") return "date_period";
+    if (upper === "TO_TIMEDURATION") return "time_duration";
+    if (upper === "TRANGE") return "boolean";
+    if (["TO_DATE_RANGE", "TO_DATERANGE"].includes(upper)) return "date_range";
+    if (["TO_DOUBLE_RANGE", "TO_DOUBLERANGE"].includes(upper)) return "double_range";
+    if (upper === "TO_RANGE") {
+      const fromType = expression.args[0] ? inferredExpressionType(expression.args[0], columns) : "null";
+      const toType = expression.args[1] ? inferredExpressionType(expression.args[1], columns) : "null";
+      if (fromType === "null" && toType === "null") return "null";
+      return fromType === "date" || fromType === "null" && toType === "date"
+        ? "date_range" : "double_range";
+    }
+    if (["RANGE_MIN", "RANGE_MAX"].includes(upper)) {
+      const rangeType = expression.args[0] ? inferredExpressionType(expression.args[0], columns) : "null";
+      return rangeType === "date_range" ? "date" : "double";
+    }
+    if (["RANGE_CONTAINS", "RANGE_INTERSECTS", "RANGE_WITHIN"].includes(upper)) return "boolean";
+    if (["TO_IP", "IP_PREFIX"].includes(upper)) return "ip";
+    if (["STARTS_WITH", "ENDS_WITH", "CONTAINS", "MATCH", "MATCH_PHRASE", "CIDR_MATCH"].includes(upper)) return "boolean";
+    if (["CHUNK", "DATE_FORMAT", "DAY_NAME", "MONTH_NAME", "LOWER", "UPPER", "TO_LOWER", "TO_UPPER", "TRIM", "LTRIM", "RTRIM", "LEFT", "RIGHT", "SUBSTRING", "REVERSE", "REPEAT", "SPACE", "SPLIT", "FIELD_EXTRACT", "JSON_EXTRACT", "JSON_STRING", "TO_BASE64", "FROM_BASE64", "URL_DECODE", "URL_ENCODE", "URL_ENCODE_COMPONENT", "HASH", "REPLACE", "MD5", "SHA1", "SHA256"].includes(upper)) return "keyword";
+    if (["CONCAT", "TO_STRING", "COALESCE", "IFNULL"].includes(upper)) return expression.args.length > 0 ? inferredExpressionType(expression.args[0]!, columns) : "keyword";
     if (upper === "CASE") return expression.args.length > 1 ? inferredExpressionType(expression.args[1]!, columns) : "keyword";
   }
   return "keyword";
@@ -1005,9 +2913,9 @@ function mappingFieldTypes(mappings: Record<string, unknown>): Map<string, strin
 }
 
 function normalizedFieldType(type: string): string {
-  if (["byte", "short", "integer", "unsigned_long"].includes(type)) return "integer";
+  if (["byte", "short", "integer"].includes(type)) return "integer";
   if (["float", "half_float", "scaled_float"].includes(type)) return "double";
-  if (["constant_keyword", "wildcard", "text"].includes(type)) return "keyword";
+  if (["constant_keyword", "wildcard"].includes(type)) return "keyword";
   return type;
 }
 
@@ -1015,9 +2923,201 @@ function sourceField(source: Record<string, unknown>, name: string): unknown {
   return fieldValue(source, name);
 }
 
+function serializeEsqlValue(value: unknown, type: string, timeZone = "UTC"): unknown {
+  if (type === "date_range" || type === "double_range") return formatEsqlRange(value, type, timeZone);
+  if (type === "date_period" || type === "time_duration") return formatEsqlTimeSpan(value, type);
+  if (type === "date") return formatEsqlDateValue(value, "date", timeZone);
+  if (type === "date_nanos") return formatEsqlDateValue(value, "date_nanos", timeZone);
+  return value;
+}
+
 function projectWildcard(columns: EsqlColumn[], pattern: string): EsqlColumn[] {
-  const regex = regexForLike(pattern.replaceAll("*", "%").replaceAll("?", "_"));
+  const regex = regexForLike(pattern, true);
   return columns.filter((column) => regex.test(column.name));
+}
+
+interface EsqlFillNullStage {
+  mode: "default" | "explicit" | "noop";
+  value?: unknown;
+  targets: string[];
+}
+
+interface EsqlFillNullTarget {
+  column: EsqlColumn;
+  explicitlyTargeted: boolean;
+}
+
+function parseFillNullStage(argument: string, params: unknown, state: ExpressionParseState): EsqlFillNullStage {
+  let onPosition = -1;
+  let searchPosition = 0;
+  while (searchPosition <= argument.length - 2) {
+    const relativePosition = findTopLevelKeyword(argument.slice(searchPosition), "ON");
+    if (relativePosition < 0) break;
+    const position = searchPosition + relativePosition;
+    if (/\s/.test(argument[position - 1] ?? "") && /\s/.test(argument[position + 2] ?? "")) {
+      onPosition = position;
+      break;
+    }
+    searchPosition = position + 2;
+  }
+  if (onPosition < 0) throw badRequest("ES|QL FILLNULL requires a fill value and target columns separated by [ON]");
+  const fillText = argument.slice(0, onPosition).trim();
+  const targetText = argument.slice(onPosition + 2).trim();
+  if (!fillText || !targetText) throw badRequest("ES|QL FILLNULL requires a fill value and at least one target column");
+
+  const targets = splitTopLevel(targetText, ",", true).map(unquoteIdentifier);
+  if (targets.length === 0 || targets.some((target) => target.length === 0)) {
+    throw badRequest("ES|QL FILLNULL requires at least one target column");
+  }
+  if (fillText.toUpperCase() === "DEFAULT") return { mode: "default", targets };
+  if (fillText.toUpperCase() === "NULL") return { mode: "noop", targets };
+
+  const expression = parseExpression(fillText, params, state);
+  const constant = constantExpressionValue(expression);
+  if (!constant.constant || expression.kind === "list") {
+    throw badRequest("ES|QL FILLNULL fill value must be a literal or query parameter");
+  }
+  if (constant.value === null) {
+    throw badRequest("ES|QL FILLNULL query parameters cannot resolve to NULL; use the NULL keyword for a no-op");
+  }
+  if (Array.isArray(constant.value)) return { mode: "explicit", value: constant.value, targets };
+  if (typeof constant.value !== "string" && typeof constant.value !== "number" && typeof constant.value !== "boolean") {
+    throw badRequest("ES|QL FILLNULL fill value must be a number, string, boolean, or query parameter");
+  }
+  return { mode: "explicit", value: constant.value, targets };
+}
+
+function resolveFillNullTargets(table: EsqlTable, targetNames: string[]): EsqlFillNullTarget[] {
+  const selected = new Map<string, boolean>();
+  for (const name of targetNames) {
+    if (name === "*") {
+      for (const column of table.columns) {
+        if (!column.name.startsWith("_") && !selected.has(column.name)) selected.set(column.name, false);
+      }
+      continue;
+    }
+    if (name.includes("*") || name.includes("?")) {
+      const matching = table.columns.filter((column) => esqlFieldMatches(name, column.name));
+      if (matching.length === 0) assertColumnExists(table.columns, name);
+      for (const column of matching) selected.set(column.name, true);
+      continue;
+    }
+    assertColumnExists(table.columns, name);
+    selected.set(name, true);
+  }
+  return table.columns.flatMap((column) => selected.has(column.name)
+    ? [{ column, explicitlyTargeted: selected.get(column.name)! }]
+    : []);
+}
+
+function defaultFillNullValue(type: string): { fillable: boolean; value?: unknown } {
+  switch (normalizedFieldType(type)) {
+    case "integer":
+    case "long":
+    case "unsigned_long":
+    case "double": return { fillable: true, value: 0 };
+    case "keyword":
+    case "text": return { fillable: true, value: "" };
+    case "boolean": return { fillable: true, value: false };
+    default: return { fillable: false };
+  }
+}
+
+function fillNullValueForType(value: unknown, type: string, state: ExpressionParseState): { fillable: boolean; value?: unknown } {
+  const normalized = normalizedFieldType(type);
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return { fillable: false };
+    if (normalized === "integer") {
+      return Number.isInteger(value) && value >= -2_147_483_648 && value <= 2_147_483_647
+        ? { fillable: true, value } : { fillable: false };
+    }
+    if (normalized === "long") {
+      return Number.isSafeInteger(value) ? { fillable: true, value } : { fillable: false };
+    }
+    if (normalized === "unsigned_long") {
+      return Number.isSafeInteger(value) && value >= 0 ? { fillable: true, value } : { fillable: false };
+    }
+    if (normalized === "double") return { fillable: true, value };
+    return { fillable: false };
+  }
+  if (typeof value === "boolean") return normalized === "boolean" ? { fillable: true, value } : { fillable: false };
+  if (typeof value !== "string") return { fillable: false };
+  if (normalized === "keyword" || normalized === "text") return { fillable: true, value };
+  if (normalized === "boolean") {
+    if (/^true$/i.test(value)) return { fillable: true, value: true };
+    if (/^false$/i.test(value)) return { fillable: true, value: false };
+    return { fillable: false };
+  }
+  if (normalized === "date" || normalized === "datetime") {
+    const converted = toDateTimeValue(value, state.timeZone ?? "UTC");
+    return converted === null ? { fillable: false } : { fillable: true, value: converted };
+  }
+  if (normalized === "date_nanos") {
+    const converted = toDateNanosValue(value, state.timeZone ?? "UTC");
+    return converted === null ? { fillable: false } : { fillable: true, value: converted };
+  }
+  if (normalized === "ip") {
+    const converted = canonicalIp(value);
+    return converted === undefined ? { fillable: false } : { fillable: true, value: converted };
+  }
+  if (normalized === "version") {
+    return { fillable: true, value };
+  }
+  return { fillable: false };
+}
+
+function applyFillNullStage(table: EsqlTable, stage: EsqlFillNullStage, state: ExpressionParseState): { table: EsqlTable; warnings: string[] } {
+  const targets = resolveFillNullTargets(table, stage.targets);
+  for (const target of targets) {
+    if (target.column.type === "unsupported" && target.explicitlyTargeted) {
+      throw badRequest(`ES|QL field [${target.column.name}] has an unsupported type`);
+    }
+  }
+  if (stage.mode === "noop") return { table, warnings: [] };
+  if (Array.isArray(stage.value)) {
+    return { table, warnings: [`multi_value:${stage.value.length}`] };
+  }
+  const unfillable: string[] = [];
+  for (const target of targets) {
+    if (target.column.type === "unsupported") {
+      unfillable.push(target.column.name);
+      continue;
+    }
+    const fill = stage.mode === "default"
+      ? defaultFillNullValue(target.column.type)
+      : fillNullValueForType(stage.value, target.column.type, state);
+    if (!fill.fillable) {
+      unfillable.push(target.column.name);
+      continue;
+    }
+    for (const row of table.rows) {
+      if (sourceField(row, target.column.name) === null || sourceField(row, target.column.name) === undefined) {
+        row[target.column.name] = fill.value;
+      }
+    }
+  }
+  return { table, warnings: unfillable.length > 0 ? [`unfillable:${stage.mode}:${unfillable.join("\u0000")}`] : [] };
+}
+
+function warningLocation(query: string, position: number): string {
+  const before = query.slice(0, position);
+  const line = before.split("\n").length;
+  const column = position - before.lastIndexOf("\n");
+  return `Line ${line}:${column}: `;
+}
+
+function formatFillNullWarning(query: string, position: number, value: string): string {
+  const location = warningLocation(query, position);
+  if (value.startsWith("multi_value:")) {
+    return `${location}[FILLNULL] fill value must be a single value, found [${value.slice("multi_value:".length)}] values; no columns were filled`;
+  }
+  const [, mode = "explicit", names = ""] = value.match(/^unfillable:(default|explicit):(.*)$/s) ?? [];
+  const fields = names.split("\u0000").filter(Boolean);
+  const shown = fields.slice(0, 10);
+  const suffix = fields.length > 10 ? `; only the first 10 of ${fields.length} fields are shown` : "";
+  return mode === "default"
+    ? `${location}[FILLNULL] the following fields have no default fill value for their type and were left unchanged: [${shown.join(", ")}]; provide an explicit value${suffix}`
+    : `${location}[FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [${shown.join(", ")}]${suffix}`;
 }
 
 function parseExpressionAlias(value: string, params: unknown, state?: ExpressionParseState): { expression: Expr; name: string; type: string } {
@@ -1026,11 +3126,16 @@ function parseExpressionAlias(value: string, params: unknown, state?: Expression
   return { expression: parsed, name: alias ?? expressionName(parsed), type: inferredExpressionType(parsed, []) };
 }
 
-function splitPipeline(value: string): string[] {
-  const stages: string[] = [];
+function splitPipelineParts(value: string): Array<{ text: string; position: number }> {
+  const stages: Array<{ text: string; position: number }> = [];
   let start = 0;
   let depth = 0;
   let quote = "";
+  const pushStage = (end: number): void => {
+    const raw = value.slice(start, end);
+    const leadingWhitespace = raw.length - raw.trimStart().length;
+    stages.push({ text: raw.trim(), position: start + leadingWhitespace });
+  };
   for (let position = 0; position < value.length; position += 1) {
     const character = value[position]!;
     if (quote) {
@@ -1051,16 +3156,20 @@ function splitPipeline(value: string): string[] {
       quote = "\"\"\"";
       position += 2;
     } else if (character === "'" || character === "\"" || character === "`") quote = character;
-    else if (character === "(" || character === "[") depth += 1;
-    else if (character === ")" || character === "]") depth -= 1;
+    else if (character === "(" || character === "[" || character === "{") depth += 1;
+    else if (character === ")" || character === "]" || character === "}") depth -= 1;
     else if (character === "|" && depth === 0 && value[position - 1] !== "|" && value[position + 1] !== "|") {
-      stages.push(value.slice(start, position).trim());
+      pushStage(position);
       start = position + 1;
     }
   }
-  stages.push(value.slice(start).trim());
-  if (stages.some((stage) => stage.length === 0)) throw badRequest("ES|QL pipelines cannot contain an empty command");
+  pushStage(value.length);
+  if (stages.some((stage) => stage.text.length === 0)) throw badRequest("ES|QL pipelines cannot contain an empty command");
   return stages;
+}
+
+function splitPipeline(value: string): string[] {
+  return splitPipelineParts(value).map((stage) => stage.text);
 }
 
 function parseNamedExpression(value: string, params: unknown, state: ExpressionParseState): { name: string; expression: Expr } {
@@ -1125,8 +3234,15 @@ function fetchFromTable(
     });
     shards ??= result._shards;
     total = result.hits.total.value;
+    if (total > maxRows) throw badRequest(`ES|QL source [${pattern}] exceeds the maximum row count [${maxRows}]`);
     for (const hit of result.hits.hits) {
       const row: Record<string, unknown> = { ...(hit._source ?? {}) };
+      for (const column of columns) {
+        if (column.type === "date_range" || column.type === "double_range") {
+          const value = sourceField(row, column.name);
+          if (value !== undefined) assignFieldValue(row, column.name, rangeValue(value, column.type));
+        }
+      }
       if (metadataFields.includes("_id")) row._id = hit._id;
       if (metadataFields.includes("_index")) row._index = hit._index;
       if (metadataFields.includes("_score")) row._score = hit._score;
@@ -1138,7 +3254,62 @@ function fetchFromTable(
     if (!lastHit?.sort || result.hits.hits.length < pageSize) break;
     searchAfter = lastHit.sort;
   }
+  if (total > maxRows) throw badRequest(`ES|QL source [${pattern}] exceeds the maximum row count [${maxRows}]`);
   return { columns, rows, ...(shards ? { shards } : {}), totalRows: Number.isFinite(total) ? total : rows.length };
+}
+
+async function fetchFromSources(
+  engine: ElasticsearchEngine,
+  indices: string[],
+  metadataFields: string[],
+  filter: unknown,
+  maxRows: number,
+  loadDataset?: EsqlExecutionOptions["loadDataset"],
+): Promise<EsqlTable> {
+  const sources: EsqlTable[] = [];
+  for (const index of indices) {
+    const dataset = await loadDataset?.(index, maxRows);
+    if (!dataset) {
+      sources.push(fetchFromTable(engine, [index], metadataFields, filter, maxRows));
+      continue;
+    }
+    if (dataset.rows.length > maxRows) throw badRequest(`ES|QL source [${index}] exceeds the maximum row count [${maxRows}]`);
+    const columns = new Map(dataset.columns.map((column) => [column.name, column.type]));
+    for (const field of metadataFields) {
+      columns.set(field, field === "_score" ? "double" : field === "_version" ? "long" : "keyword");
+    }
+    const rows = dataset.rows.slice(0, maxRows).map((source) => {
+      const row = { ...source };
+      for (const field of metadataFields) row[field] = field === "_index" ? index : null;
+      return row;
+    });
+    sources.push({
+      columns: [...columns].map(([name, type]) => ({ name, type })),
+      rows,
+      totalRows: rows.length,
+    });
+  }
+  const columnTypes = new Map<string, string>();
+  const rows: Array<Record<string, unknown>> = [];
+  let totalRows = 0;
+  let shards: EsqlTable["shards"];
+  for (const source of sources) {
+    for (const column of source.columns) {
+      if (!columnTypes.has(column.name)) columnTypes.set(column.name, column.type);
+    }
+    if (totalRows + (source.totalRows ?? source.rows.length) > maxRows) {
+      throw badRequest(`ES|QL sources exceed the maximum row count [${maxRows}]`);
+    }
+    for (const row of source.rows) rows.push(row);
+    totalRows += source.totalRows ?? source.rows.length;
+    shards ??= source.shards;
+  }
+  return {
+    columns: [...columnTypes].map(([name, type]) => ({ name, type })),
+    rows,
+    ...(shards ? { shards } : {}),
+    totalRows: Math.min(totalRows, maxRows),
+  };
 }
 
 interface ParsedLookupJoin {
@@ -1185,18 +3356,12 @@ function rowJoinKey(row: Record<string, unknown>, fields: string[]): string | un
 }
 
 function assignFieldValue(row: Record<string, unknown>, name: string, value: unknown): void {
+  safePathSegments(name);
   if (Object.hasOwn(row, name)) {
-    row[name] = value;
+    setOwnValue(row, name, value);
     return;
   }
-  const segments = name.split(".");
-  let current = row;
-  for (const segment of segments.slice(0, -1)) {
-    const nested = current[segment];
-    if (nested === null || typeof nested !== "object" || Array.isArray(nested)) current[segment] = {};
-    current = current[segment] as Record<string, unknown>;
-  }
-  current[segments.at(-1)!] = value;
+  setSafePathValue(row, name, value);
 }
 
 function expressionFieldNames(expression: Expr): Set<string> {
@@ -1205,6 +3370,7 @@ function expressionFieldNames(expression: Expr): Set<string> {
     switch (item.kind) {
       case "field": fields.add(item.name); break;
       case "list": item.values.forEach(visit); break;
+      case "map": item.entries.forEach((entry) => visit(entry.value)); break;
       case "unary":
       case "cast":
       case "is_null": visit(item.value); break;
@@ -1234,6 +3400,7 @@ function applyLookupJoin(
   table: EsqlTable,
   parsed: ParsedLookupJoin,
   maxRows: number,
+  options: ExpressionEvaluationOptions = {},
 ): EsqlTable {
   const { index, fields, condition } = parsed;
   const lookupIndices = engine.listIndices(index);
@@ -1304,7 +3471,7 @@ function applyLookupJoin(
         comparisons += 1;
         if (comparisons > maxComparisons) throw badRequest(`ES|QL LOOKUP JOIN condition exceeds the comparison limit [${maxComparisons}]`);
         const combined = mergedLookupRow(row, lookupRow, lookup.columns);
-        if (!truth(evaluate(condition, combined))) continue;
+        if (!truth(evaluate(condition, combined, options))) continue;
         if (rows.length >= maxRows) throw badRequest(`ES|QL LOOKUP JOIN result exceeds the maximum row count [${maxRows}]`);
         rows.push(combined);
         matched = true;
@@ -1411,7 +3578,7 @@ function compileDissectPattern(pattern: string): { expression: RegExp; captures:
     position = end + 1;
   }
   source += "$";
-  return { expression: new RegExp(source), captures };
+  return { expression: compileSafeRegex(source, "u", "DISSECT pattern"), captures };
 }
 
 function applyTextPattern(table: EsqlTable, command: string, argument: string): EsqlTable {
@@ -1456,6 +3623,8 @@ function applyTextPattern(table: EsqlTable, command: string, argument: string): 
 }
 
 function commandParts(stage: string): { command: string; argument: string } {
+  const inlineStats = stage.match(/^INLINE\s+STATS(?:\s+([\s\S]*))?$/i);
+  if (inlineStats) return { command: "INLINE STATS", argument: inlineStats[1]?.trim() ?? "" };
   const lookupJoin = stage.match(/^LOOKUP\s+JOIN(?:\s+([\s\S]*))?$/i);
   if (lookupJoin) return { command: "LOOKUP JOIN", argument: lookupJoin[1]?.trim() ?? "" };
   const match = stage.match(/^([A-Za-z_]+)(?:\s+([\s\S]*))?$/);
@@ -1522,6 +3691,9 @@ function assertExpressionFields(expression: Expr, columns: EsqlColumn[]): void {
     case "list":
       expression.values.forEach((value) => assertExpressionFields(value, columns));
       break;
+    case "map":
+      expression.entries.forEach((entry) => assertExpressionFields(entry.value, columns));
+      break;
     case "unary":
     case "cast":
       assertExpressionFields(expression.value, columns);
@@ -1539,6 +3711,9 @@ function assertExpressionFields(expression: Expr, columns: EsqlColumn[]): void {
       assertExpressionFields(expression.value, columns);
       break;
     case "call":
+      validateChunkCall(expression);
+      validateRangeCall(expression, columns);
+      validateToVersionCall(expression, columns);
       expression.args.forEach((value) => assertExpressionFields(value, columns));
       break;
     case "case":
@@ -1554,11 +3729,24 @@ function assertExpressionFields(expression: Expr, columns: EsqlColumn[]): void {
   }
 }
 
+function parseSampleProbability(argument: string, params: unknown, state: ExpressionParseState): number {
+  const expression = parseExpression(argument, params, state);
+  if (!isConstantExpression(expression)) {
+    throw badRequest("ES|QL SAMPLE probability must be a constant number between 0 and 1");
+  }
+  const probability = evaluate(expression, {}, evaluationOptions(state, []));
+  if (typeof probability !== "number" || !Number.isFinite(probability) || probability <= 0 || probability >= 1) {
+    throw badRequest("ES|QL SAMPLE probability must be a constant number between 0 and 1");
+  }
+  return probability;
+}
+
 function applySimpleStage(table: EsqlTable, command: string, argument: string, params: unknown, state: ExpressionParseState): EsqlTable {
   if (command === "WHERE") {
     const expression = parseExpression(argument, params, state);
     assertExpressionFields(expression, table.columns);
-    table.rows = table.rows.filter((row) => truth(evaluate(expression, row)));
+    const options = evaluationOptions(state, table.columns);
+    table.rows = table.rows.filter((row) => truth(evaluate(expression, row, options)));
     return table;
   }
   if (command === "EVAL" || command === "ROW") {
@@ -1566,16 +3754,22 @@ function applySimpleStage(table: EsqlTable, command: string, argument: string, p
     if (expressions.length === 0) throw badRequest(`ES|QL ${command} requires at least one expression`);
     if (command === "ROW") {
       const row: Record<string, unknown> = {};
-      for (const item of expressions) row[item.name] = evaluate(item.expression, row);
+      const columns: EsqlColumn[] = [];
+      for (const item of expressions) {
+        validateRangeExpressionTypes(item.expression, columns);
+        row[item.name] = evaluate(item.expression, row, evaluationOptions(state, columns));
+        columns.push({ name: item.name, type: inferredExpressionType(item.expression, columns) });
+      }
       return {
-        columns: expressions.map((item) => ({ name: item.name, type: inferredExpressionType(item.expression, []) })),
+        columns,
         rows: [row],
       };
     }
     for (const item of expressions) {
       assertExpressionFields(item.expression, table.columns);
       const type = inferredExpressionType(item.expression, table.columns);
-      for (const row of table.rows) row[item.name] = evaluate(item.expression, row);
+      const options = evaluationOptions(state, table.columns);
+      for (const row of table.rows) row[item.name] = evaluate(item.expression, row, options);
       const existing = table.columns.find((column) => column.name === item.name);
       if (existing) existing.type = type;
       else table.columns.push({ name: item.name, type });
@@ -1628,10 +3822,11 @@ function applySimpleStage(table: EsqlTable, command: string, argument: string, p
   if (command === "SORT" || command === "ORDER") {
     const sortItems = splitTopLevel(argument, ",").map((item) => parseSortItem(item, params, state));
     for (const item of sortItems) assertExpressionFields(item.expression, table.columns);
+    const options = evaluationOptions(state, table.columns);
     table.rows.sort((left, right) => {
       for (const item of sortItems) {
-        const leftValue = evaluate(item.expression, left);
-        const rightValue = evaluate(item.expression, right);
+        const leftValue = evaluate(item.expression, left, options);
+        const rightValue = evaluate(item.expression, right, options);
         if (leftValue == null || rightValue == null) {
           if (leftValue == null && rightValue == null) continue;
           const nullFirst = item.nullsFirst ?? item.descending;
@@ -1645,10 +3840,15 @@ function applySimpleStage(table: EsqlTable, command: string, argument: string, p
     return table;
   }
   if (command === "LIMIT") {
-    const value = evaluate(parseExpression(argument, params, state), {});
+    const value = evaluate(parseExpression(argument, params, state), {}, evaluationOptions(state, table.columns));
     const limit = Number(value);
     if (!Number.isSafeInteger(limit) || limit < 0) throw badRequest("ES|QL LIMIT must be a non-negative integer");
     table.rows = table.rows.slice(0, limit);
+    return table;
+  }
+  if (command === "SAMPLE") {
+    const probability = parseSampleProbability(argument, params, state);
+    table.rows = table.rows.filter(() => Math.random() < probability);
     return table;
   }
   if (command === "MV_EXPAND") {
@@ -1731,94 +3931,280 @@ interface AggregateProjection {
   expression: Expr;
   operation: string;
   argument?: Expr;
+  filter?: Expr;
   type: string;
 }
 
-function parseStatsStage(table: EsqlTable, argument: string, params: unknown, state: ExpressionParseState): EsqlTable {
+function parseStatsStage(table: EsqlTable, argument: string, params: unknown, state: ExpressionParseState, validateFields = true): EsqlTable {
+  return parseInlineStatsStage(table, argument, params, state, validateFields, "stats");
+}
+
+interface InlineStatsAggregate {
+  expression: Extract<Expr, { kind: "call" }>;
+  operation: string;
+  argument?: Expr;
+  type: string;
+}
+
+interface InlineStatsMetric {
+  name: string;
+  expression: Expr;
+  filter?: Expr;
+  aggregates: InlineStatsAggregate[];
+  type: string;
+}
+
+function inlineStatsMetricType(expression: Expr, columns: EsqlColumn[], aggregates: Map<Expr, InlineStatsAggregate>): string {
+  const aggregate = aggregates.get(expression);
+  if (aggregate) return aggregate.type;
+  if (expression.kind === "case") {
+    return expression.branches.length > 0
+      ? inlineStatsMetricType(expression.branches[0]!.then, columns, aggregates)
+      : expression.otherwise ? inlineStatsMetricType(expression.otherwise, columns, aggregates) : "null";
+  }
+  if (expression.kind === "call") {
+    const name = expression.name.toUpperCase();
+    if (["ROUND", "ROUND_TO", "ABS", "ACOS", "ACOSH", "ASIN", "ASINH", "ATAN", "ATAN2", "ATANH", "CBRT", "CEIL", "CEILING", "COS", "COSH", "E", "EXP", "FLOOR", "HYPOT", "LOG", "LOG10", "PI", "POWER", "ROUND", "SCALB", "SIGNUM", "SIN", "SINH", "SQRT", "TAU", "TAN", "TANH", "TRUNC"].includes(name)) return "double";
+    if (["TO_INTEGER", "TO_LONG"].includes(name)) return "long";
+    if (["COALESCE", "IFNULL"].includes(name) && expression.args.length > 0) {
+      return inlineStatsMetricType(expression.args[0]!, columns, aggregates);
+    }
+  }
+  return inferredExpressionType(expression, columns);
+}
+
+function parseInlineStatsStage(
+  table: EsqlTable,
+  argument: string,
+  params: unknown,
+  state: ExpressionParseState,
+  validateFields = true,
+  outputMode: "inline" | "stats" = "inline",
+): EsqlTable {
   const byPosition = findTopLevelKeyword(argument, "BY");
   const metricText = (byPosition < 0 ? argument : argument.slice(0, byPosition)).trim();
   const groupText = byPosition < 0 ? "" : argument.slice(byPosition + 2).trim();
   const groups = groupText ? splitTopLevel(groupText, ",").map((part) => {
-    const { expression: source, alias } = splitAlias(part);
-    const expression = parseExpression(source, params, state);
-    assertExpressionFields(expression, table.columns);
-    return { expression, name: alias ?? expressionName(expression), type: inferredExpressionType(expression, table.columns) };
-  }) : [];
-  const metrics: AggregateProjection[] = splitTopLevel(metricText, ",").map((part) => {
     const named = parseNamedExpression(part, params, state);
     const expression = named.expression;
-    if (expression.kind !== "call") throw badRequest("ES|QL STATS expressions must use an aggregate function");
-    const operation = expression.name.toUpperCase();
-    const argumentExpression = expression.args[0];
-    const supported = ["COUNT", "COUNT_DISTINCT", "SUM", "AVG", "MIN", "MAX", "MEDIAN", "VALUES"];
-    if (!supported.includes(operation)) throw badRequest(`ES|QL aggregate [${operation}] is not supported`);
-    if (operation !== "COUNT" && (!argumentExpression || argumentExpression.kind === "star")) {
-      throw badRequest(`ES|QL aggregate [${operation}] requires a field`);
+    if (validateFields) assertExpressionFields(expression, table.columns);
+    return { expression, name: named.name, type: inferredExpressionType(expression, table.columns) };
+  }) : [];
+  const supportedAggregates = new Set(["COUNT", "COUNT_DISTINCT", "SUM", "AVG", "MIN", "MAX", "MEDIAN", "VALUES"]);
+  const metrics: InlineStatsMetric[] = splitTopLevel(metricText, ",").map((part) => {
+    const wherePosition = findTopLevelKeyword(part, "WHERE");
+    const projectionText = (wherePosition < 0 ? part : part.slice(0, wherePosition)).trim();
+    const filterText = wherePosition < 0 ? "" : part.slice(wherePosition + "WHERE".length).trim();
+    if (!projectionText) throw badRequest("ES|QL INLINE STATS requires an aggregate expression");
+    if (wherePosition >= 0 && !filterText) throw badRequest("ES|QL INLINE STATS aggregate WHERE requires a condition");
+    const named = parseNamedExpression(projectionText, params, state);
+    const filter = filterText ? parseExpression(filterText, params, state) : undefined;
+    if (validateFields) {
+      assertExpressionFields(named.expression, table.columns);
+      if (filter) assertExpressionFields(filter, table.columns);
     }
-    if (expression.args.length > 1) throw badRequest(`ES|QL aggregate [${operation}] accepts one argument`);
-    if (argumentExpression && argumentExpression.kind !== "star") assertExpressionFields(argumentExpression, table.columns);
-    const type = operation === "COUNT" || operation === "COUNT_DISTINCT" ? "long"
-      : operation === "AVG" || operation === "SUM" ? "double"
-        : operation === "VALUES" ? "keyword"
-          : inferredExpressionType(argumentExpression!, table.columns);
-    return { name: named.name, expression, operation, ...(argumentExpression ? { argument: argumentExpression } : {}), type };
+    const aggregates: InlineStatsAggregate[] = [];
+    const visit = (expression: Expr, insideAggregate = false): void => {
+      if (expression.kind === "call") {
+        const operation = expression.name.toUpperCase();
+        if (supportedAggregates.has(operation)) {
+          if (insideAggregate) throw badRequest("ES|QL INLINE STATS does not allow nested aggregate functions");
+          const valueExpression = expression.args[0];
+          if (operation !== "COUNT" && (!valueExpression || valueExpression.kind === "star")) {
+            throw badRequest(`ES|QL aggregate [${operation}] requires a field`);
+          }
+          if (expression.args.length > 1) throw badRequest(`ES|QL aggregate [${operation}] accepts one argument`);
+          if (valueExpression?.kind === "star" && operation !== "COUNT") throw badRequest(`ES|QL aggregate [${operation}] requires a field`);
+          const type = operation === "COUNT" || operation === "COUNT_DISTINCT" ? "long"
+            : operation === "AVG" || operation === "SUM" ? "double"
+              : operation === "VALUES" ? "keyword"
+                : valueExpression ? inferredExpressionType(valueExpression, table.columns) : "long";
+          aggregates.push({ expression, operation, ...(valueExpression ? { argument: valueExpression } : {}), type });
+          for (const child of expression.args) visit(child, true);
+          return;
+        }
+        expression.args.forEach((child) => visit(child, insideAggregate));
+        return;
+      }
+      switch (expression.kind) {
+        case "list": expression.values.forEach((child) => visit(child, insideAggregate)); break;
+        case "map": expression.entries.forEach((entry) => visit(entry.value, insideAggregate)); break;
+        case "unary":
+        case "cast":
+        case "is_null": visit(expression.value, insideAggregate); break;
+        case "binary": visit(expression.left, insideAggregate); visit(expression.right, insideAggregate); break;
+        case "between": visit(expression.value, insideAggregate); visit(expression.lower, insideAggregate); visit(expression.upper, insideAggregate); break;
+        case "case":
+          for (const branch of expression.branches) { visit(branch.when, insideAggregate); visit(branch.then, insideAggregate); }
+          if (expression.otherwise) visit(expression.otherwise, insideAggregate);
+          break;
+        case "literal":
+        case "field":
+        case "star": break;
+      }
+    };
+    visit(named.expression);
+    if (aggregates.length === 0) throw badRequest("ES|QL INLINE STATS expressions must use an aggregate function");
+    const aggregateTypes = new Map<Expr, InlineStatsAggregate>(aggregates.map((item) => [item.expression, item]));
+    return {
+      name: named.name,
+      expression: named.expression,
+      ...(filter ? { filter } : {}),
+      aggregates,
+      type: inlineStatsMetricType(named.expression, table.columns, aggregateTypes),
+    };
   });
-  if (groups.length === 0 && metrics.length === 0) throw badRequest("ES|QL STATS requires an aggregate or BY field");
+  if (metrics.length === 0) throw badRequest(`ES|QL ${outputMode === "stats" ? "STATS" : "INLINE STATS"} requires at least one aggregate`);
+
+  const options = evaluationOptions(state, table.columns);
   const grouped = new Map<string, { keys: unknown[]; rows: Array<Record<string, unknown>> }>();
   if (groups.length === 0) grouped.set("[]", { keys: [], rows: [] });
   for (const row of table.rows) {
-    const keys = groups.map((group) => evaluate(group.expression, row));
+    const keys = groups.map((group) => evaluate(group.expression, row, options));
     const key = JSON.stringify(keys.map((value) => value === undefined ? { __undefined: true } : value));
     const bucket = grouped.get(key) ?? { keys, rows: [] };
     bucket.rows.push(row);
     grouped.set(key, bucket);
   }
-  const rows = [...grouped.values()].map(({ keys, rows: bucketRows }) => {
-    const result: Record<string, unknown> = {};
-    groups.forEach((group, position) => { result[group.name] = keys[position]; });
+
+  const columns = outputMode === "stats" ? [] : table.columns.map((column) => ({ ...column }));
+  const addOrReplaceColumn = (name: string, type: string): void => {
+    const existing = columns.find((column) => column.name === name);
+    if (existing) existing.type = type;
+    else columns.push({ name, type });
+  };
+  if (outputMode === "stats") {
+    for (const group of groups) addOrReplaceColumn(group.name, group.type);
+    for (const metric of metrics) addOrReplaceColumn(metric.name, metric.type);
+  } else {
+    for (const metric of metrics) addOrReplaceColumn(metric.name, metric.type);
+    for (const group of groups) addOrReplaceColumn(group.name, group.type);
+  }
+
+  const outputRows: Array<Record<string, unknown>> = [];
+  for (const { keys, rows } of grouped.values()) {
+    const metricResults = new Map<string, unknown>();
     for (const metric of metrics) {
-      const values = metric.operation === "COUNT" && metric.argument?.kind === "star"
-        ? bucketRows.map(() => 1)
-        : bucketRows.map((row) => metric.argument ? evaluate(metric.argument, row) : 1)
-          .filter((value) => value !== null && value !== undefined);
-      const numeric = values.map(Number).filter(Number.isFinite);
-      if (metric.operation === "COUNT") result[metric.name] = values.length;
-      else if (metric.operation === "COUNT_DISTINCT") result[metric.name] = new Set(values.map((value) => JSON.stringify(value))).size;
-      else if (metric.operation === "SUM") result[metric.name] = numeric.length ? numeric.reduce((sum, value) => sum + value, 0) : null;
-      else if (metric.operation === "AVG") result[metric.name] = numeric.length ? numeric.reduce((sum, value) => sum + value, 0) / numeric.length : null;
-      else if (metric.operation === "MIN") result[metric.name] = values.length ? values.reduce((left, right) => compare(left, right) <= 0 ? left : right) : null;
-      else if (metric.operation === "MAX") result[metric.name] = values.length ? values.reduce((left, right) => compare(left, right) >= 0 ? left : right) : null;
-      else if (metric.operation === "MEDIAN") {
-        numeric.sort((left, right) => left - right);
-        const middle = Math.floor(numeric.length / 2);
-        result[metric.name] = numeric.length === 0 ? null : numeric.length % 2 === 0
-          ? (numeric[middle - 1]! + numeric[middle]!) / 2
-          : numeric[middle];
-      } else {
-        const unique = new Map(values.map((value) => [JSON.stringify(value), value]));
-        result[metric.name] = [...unique.values()];
+      const aggregateRows = metric.filter ? rows.filter((row) => truth(evaluate(metric.filter!, row, options))) : rows;
+      const aggregateValues = new Map<Expr, unknown>();
+      for (const aggregate of metric.aggregates) {
+        const values = aggregate.operation === "COUNT" && aggregate.argument?.kind === "star"
+          ? aggregateRows.map(() => 1)
+          : aggregateRows.map((row) => aggregate.argument ? evaluate(aggregate.argument, row, options) : 1)
+            .filter((value) => value !== null && value !== undefined);
+        const numeric = values.map(Number).filter(Number.isFinite);
+        let value: unknown;
+        if (aggregate.operation === "COUNT") value = values.length;
+        else if (aggregate.operation === "COUNT_DISTINCT") value = new Set(values.map((item) => JSON.stringify(item))).size;
+        else if (aggregate.operation === "SUM") value = numeric.length ? numeric.reduce((sum, item) => sum + item, 0) : null;
+        else if (aggregate.operation === "AVG") value = numeric.length ? numeric.reduce((sum, item) => sum + item, 0) / numeric.length : null;
+        else if (aggregate.operation === "MIN") value = values.length ? values.reduce((left, right) => compare(left, right) <= 0 ? left : right) : null;
+        else if (aggregate.operation === "MAX") value = values.length ? values.reduce((left, right) => compare(left, right) >= 0 ? left : right) : null;
+        else if (aggregate.operation === "MEDIAN") {
+          numeric.sort((left, right) => left - right);
+          const middle = Math.floor(numeric.length / 2);
+          value = numeric.length === 0 ? null : numeric.length % 2 === 0
+            ? (numeric[middle - 1]! + numeric[middle]!) / 2
+            : numeric[middle];
+        } else {
+          const unique = new Map(values.map((item) => [JSON.stringify(item), item]));
+          value = [...unique.values()];
+        }
+        aggregateValues.set(aggregate.expression, value);
+      }
+      const resultExpression = replaceInlineStatsAggregates(metric.expression, aggregateValues);
+      const value = evaluate(resultExpression, rows[0] ?? {}, options);
+      metricResults.set(metric.name, value);
+    }
+    if (outputMode === "stats") {
+      const result: Record<string, unknown> = {};
+      groups.forEach((group, position) => { result[group.name] = keys[position]; });
+      for (const metric of metrics) result[metric.name] = metricResults.get(metric.name);
+      outputRows.push(result);
+    } else {
+      for (const metric of metrics) {
+        for (const row of rows) row[metric.name] = metricResults.get(metric.name);
+      }
+      for (let position = 0; position < groups.length; position += 1) {
+        const group = groups[position]!;
+        for (const row of rows) row[group.name] = keys[position];
       }
     }
-    return result;
-  });
-  return {
-    columns: [
-      ...groups.map(({ name, type }) => ({ name, type })),
-      ...metrics.map(({ name, type }) => ({ name, type })),
-    ],
-    rows,
-  };
+  }
+  return { ...table, columns, rows: outputMode === "stats" ? outputRows : table.rows };
 }
 
-function parseQuery(query: string): { sourceCommand: string; stages: Array<{ command: string; argument: string }> } {
-  const parts = splitPipeline(query);
-  const source = commandParts(parts[0]!);
+function replaceInlineStatsAggregates(expression: Expr, values: Map<Expr, unknown>): Expr {
+  const aggregateValue = values.get(expression);
+  if (values.has(expression)) return { kind: "literal", value: aggregateValue };
+  switch (expression.kind) {
+    case "list": return { kind: "list", values: expression.values.map((item) => replaceInlineStatsAggregates(item, values)) };
+    case "map": return { kind: "map", entries: expression.entries.map((entry) => ({ key: entry.key, value: replaceInlineStatsAggregates(entry.value, values) })) };
+    case "unary": return { ...expression, value: replaceInlineStatsAggregates(expression.value, values) };
+    case "binary": return { ...expression, left: replaceInlineStatsAggregates(expression.left, values), right: replaceInlineStatsAggregates(expression.right, values) };
+    case "between": return { ...expression, value: replaceInlineStatsAggregates(expression.value, values), lower: replaceInlineStatsAggregates(expression.lower, values), upper: replaceInlineStatsAggregates(expression.upper, values) };
+    case "is_null": return { ...expression, value: replaceInlineStatsAggregates(expression.value, values) };
+    case "cast": return { ...expression, value: replaceInlineStatsAggregates(expression.value, values) };
+    case "call": return { ...expression, args: expression.args.map((item) => replaceInlineStatsAggregates(item, values)) };
+    case "case": return {
+      ...expression,
+      branches: expression.branches.map((branch) => ({ when: replaceInlineStatsAggregates(branch.when, values), then: replaceInlineStatsAggregates(branch.then, values) })),
+      ...(expression.otherwise ? { otherwise: replaceInlineStatsAggregates(expression.otherwise, values) } : {}),
+    };
+    case "literal":
+    case "field":
+    case "star": return expression;
+  }
+}
+
+function validateEsqlTimeZone(timeZone: string): void {
+  const fixedOffset = /^(?:Z|([+-])(\d{2}):?(\d{2}))$/i.exec(timeZone);
+  if (fixedOffset) {
+    if (fixedOffset[1] && (Number(fixedOffset[2]) > 18 || Number(fixedOffset[3]) > 59
+      || Number(fixedOffset[2]) === 18 && Number(fixedOffset[3]) !== 0)) {
+      throw badRequest("ES|QL [time_zone] must be a valid UTC offset or timezone ID");
+    }
+    return;
+  }
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone });
+  } catch {
+    throw badRequest("ES|QL [time_zone] must be a valid UTC offset or timezone ID");
+  }
+}
+
+function parseQueryDirectives(query: string): { queryText: string; timeZone?: string } {
+  const parts = splitTopLevel(query, ";");
+  let position = 0;
+  let timeZone: string | undefined;
+  while (parts[position]?.toUpperCase().startsWith("SET ")) {
+    const directive = commandParts(parts[position]!);
+    const separator = directive.argument.indexOf("=");
+    if (separator < 0) throw badRequest("ES|QL SET requires a setting assignment");
+    const setting = unquoteIdentifier(directive.argument.slice(0, separator)).toLowerCase();
+    if (setting !== "time_zone") throw badRequest(`ES|QL SET does not support setting [${setting}]`);
+    const valueExpression = parseExpression(directive.argument.slice(separator + 1), undefined);
+    const value = constantExpressionValue(valueExpression);
+    if (!value.constant || typeof value.value !== "string") throw badRequest("ES|QL SET time_zone requires a constant string");
+    validateEsqlTimeZone(value.value);
+    timeZone = value.value;
+    position += 1;
+  }
+  const queryText = parts.slice(position).join(";").replace(/;\s*$/, "").trim();
+  if (!queryText) throw badRequest("ES|QL query must start with FROM or ROW");
+  return { queryText, ...(timeZone === undefined ? {} : { timeZone }) };
+}
+
+function parseQuery(query: string): { queryText: string; sourceCommand: string; stages: Array<{ command: string; argument: string; sourcePosition: number }>; timeZone?: string } {
+  const directives = parseQueryDirectives(query);
+  const parts = splitPipelineParts(directives.queryText);
+  const source = commandParts(parts[0]!.text);
   if (source.command !== "FROM" && source.command !== "ROW") throw badRequest("ES|QL queries must start with FROM or ROW");
-  const stages = parts.slice(1).map(commandParts);
+  const stages = parts.slice(1).map((part) => ({ ...commandParts(part.text), sourcePosition: part.position }));
   if (stages.some(({ command }) => command === "FROM" || command === "ROW")) {
     throw badRequest("ES|QL FROM and ROW commands can only appear at the start of a query");
   }
-  return { sourceCommand: parts[0]!, stages };
+  return { queryText: directives.queryText, sourceCommand: parts[0]!.text, stages, ...(directives.timeZone === undefined ? {} : { timeZone: directives.timeZone }) };
 }
 
 export function validateEsqlQuerySyntax(query: string): void {
@@ -1833,7 +4219,9 @@ export function validateEsqlQuerySyntax(query: string): void {
     else if (stage.command === "EVAL") {
       for (const expression of splitTopLevel(stage.argument, ",")) parseNamedExpression(expression, undefined, state);
     } else if (stage.command === "STATS") {
-      parseStatsStage({ columns: [], rows: [] }, stage.argument, undefined, state);
+      parseStatsStage({ columns: [], rows: [] }, stage.argument, undefined, state, false);
+    } else if (stage.command === "INLINE STATS") {
+      parseInlineStatsStage({ columns: [], rows: [] }, stage.argument, undefined, state, false);
     } else if (stage.command === "DISSECT" || stage.command === "GROK") {
       const input = parseTextPatternInput(stage.command, stage.argument);
       if (stage.command === "DISSECT") compileDissectPattern(input.pattern);
@@ -1845,6 +4233,8 @@ export function validateEsqlQuerySyntax(query: string): void {
     } else if (stage.command === "SORT" || stage.command === "ORDER") {
       for (const expression of splitTopLevel(stage.argument, ",")) parseSortItem(expression, undefined, state);
     } else if (stage.command === "LIMIT") parseExpression(stage.argument, undefined, state);
+    else if (stage.command === "SAMPLE") parseExpression(stage.argument, undefined, state);
+    else if (stage.command === "FILLNULL") parseFillNullStage(stage.argument, undefined, state);
     else if (["KEEP", "DROP", "MV_EXPAND"].includes(stage.command)) {
       if (!stage.argument) throw badRequest(`ES|QL ${stage.command} requires a field`);
     } else if (stage.command === "RENAME") {
@@ -1868,19 +4258,29 @@ function expandEsqlViews(engine: ElasticsearchEngine, query: string): string {
   throw badRequest("ES|QL views exceed the maximum expansion depth");
 }
 
-export function executeEsql(
+export async function executeEsql(
   engine: ElasticsearchEngine,
   query: string,
   options: EsqlExecutionOptions = {},
-): EsqlResult {
+): Promise<EsqlResult> {
   if (typeof query !== "string" || query.trim().length === 0) throw badRequest("ES|QL request requires a non-empty [query]");
   const started = performance.now();
-  const expandedQuery = expandEsqlViews(engine, query);
-  const { sourceCommand, stages } = parseQuery(expandedQuery);
+  const queryNow = Date.now();
+  const initialQuery = parseQuery(query);
+  const expandedQuery = expandEsqlViews(engine, initialQuery.queryText);
+  const expanded = parseQuery(expandedQuery);
+  const sourceCommand = expanded.sourceCommand;
+  const stages = expanded.stages;
   const source = commandParts(sourceCommand);
-  const state: ExpressionParseState = { anonymousParameter: 0 };
-  const maxRows = options.maxRows ?? 100_000;
+  const timeZone = initialQuery.timeZone ?? expanded.timeZone ?? options.timeZone ?? "UTC";
+  validateEsqlTimeZone(timeZone);
+  const state: ExpressionParseState = { anonymousParameter: 0, queryNow, timeZone };
+  const maxRows = options.maxRows ?? 1_000_000;
   if (!Number.isSafeInteger(maxRows) || maxRows < 1 || maxRows > 1_000_000) throw badRequest("ES|QL maximum row count must be between 1 and 1000000");
+  const maxFillNullFields = options.maxFillNullFields ?? 1_000;
+  if (!Number.isSafeInteger(maxFillNullFields) || maxFillNullFields < 1 || maxFillNullFields > 10_000) {
+    throw badRequest("ES|QL maximum FILLNULL field count must be between 1 and 10000");
+  }
   let table: EsqlTable;
   let indexPatterns: string[] = [];
   if (source.command === "ROW") {
@@ -1888,18 +4288,34 @@ export function executeEsql(
   } else {
     const { indices, metadata } = parseFromCommand(source.argument);
     indexPatterns = indices;
-    table = fetchFromTable(engine, indices, metadata, options.filter, maxRows);
+    table = await fetchFromSources(engine, indices, metadata, options.filter, maxRows, options.loadDataset);
   }
+  const timestampType = table.columns.find((column) => column.name === "@timestamp")?.type;
+  if (timestampType !== undefined) state.timestampType = timestampType;
   const profileStages: Array<{ command: string; took: number }> = [];
+  const fillNullWarnings: string[] = [];
+  let fillNullTargetCount = 0;
   for (const stage of stages) {
     const stageStarted = performance.now();
     if (stage.command === "STATS") table = parseStatsStage(table, stage.argument, options.params, state);
+    else if (stage.command === "INLINE STATS") table = parseInlineStatsStage(table, stage.argument, options.params, state);
     else if (stage.command === "LOOKUP JOIN") {
       const lookup = parseLookupJoin(stage.argument, options.params, state);
       indexPatterns.push(lookup.index);
-      table = applyLookupJoin(engine, table, lookup, maxRows);
+      table = applyLookupJoin(engine, table, lookup, maxRows, evaluationOptions(state, table.columns));
     }
     else if (stage.command === "ENRICH") table = applyEnrichStage(engine, table, stage.argument);
+    else if (stage.command === "FILLNULL") {
+      const parsedFillNull = parseFillNullStage(stage.argument, options.params, state);
+      const targets = resolveFillNullTargets(table, parsedFillNull.targets);
+      fillNullTargetCount += targets.length;
+      if (fillNullTargetCount > maxFillNullFields) {
+        throw badRequest(`ES|QL query exceeds [esql.query.max_fillnull_fields] limit of [${maxFillNullFields}] fields`);
+      }
+      const filled = applyFillNullStage(table, parsedFillNull, state);
+      table = filled.table;
+      fillNullWarnings.push(...filled.warnings.map((warning) => formatFillNullWarning(expandedQuery, stage.sourcePosition, warning)));
+    }
     else table = applySimpleStage(table, stage.command, stage.argument, options.params, state);
     profileStages.push({ command: stage.command, took: Math.max(0, Math.round(performance.now() - stageStarted)) });
   }
@@ -1909,7 +4325,8 @@ export function executeEsql(
     is_partial: false,
     ...(table.shards ? { _shards: table.shards } : {}),
     columns: table.columns,
-    values: table.rows.map((row) => table.columns.map((column) => sourceField(row, column.name) ?? null)),
+    values: table.rows.map((row) => table.columns.map((column) => serializeEsqlValue(sourceField(row, column.name) ?? null, column.type, timeZone))),
+    ...(fillNullWarnings.length > 0 ? { warnings: fillNullWarnings } : {}),
     ...(options.profile ? { profile: { query: expandedQuery, took, stages: profileStages } } : {}),
     ...(options.includeExecutionMetadata ? {
       _clusters: {

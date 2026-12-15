@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { statfsSync } from "node:fs";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { arch as osArch, availableParallelism, freemem, loadavg, release, totalmem, type as osType } from "node:os";
@@ -10,11 +10,11 @@ import { StringDecoder } from "node:string_decoder";
 import { ApiError } from "./errors.js";
 import { AsyncMutex } from "./mutex.js";
 import { handleElasticsearchTransportConnection, type InboundTransportIndexMetadata } from "./inbound-transport.js";
-import { EMPTY_EVENT_LOG_HASH, type EventLogEntry } from "./storage.js";
+import { EventLogCheckpointDecoder, EMPTY_EVENT_LOG_HASH, type EventLogCheckpoint, type EventLogEntry } from "./storage.js";
 import type { ShardAllocationAssignment, ShardPrimaryTermUpdate, StoreEvent } from "./types.js";
 
 const HEARTBEAT_INTERVAL_MS = 1_000;
-const PEER_TIMEOUT_MS = 5_000;
+const PEER_TIMEOUT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 1_500;
 const MAX_MESSAGE_BYTES = 128 * 1024 * 1024;
 const SOCKET_TIMEOUT_MS = 30_000;
@@ -35,6 +35,7 @@ export interface ClusterNodeInfo {
   logHash: string;
   lastLogPosition: number;
   lastLogHash: string;
+  inferenceEncryptionKeyId?: string;
   roles: string[];
   metrics?: ClusterNodeMetrics;
 }
@@ -50,6 +51,9 @@ export interface ReplicationLogAdapter {
   committedPosition(): number;
   committedHash(): string;
   read(sequence: number): EventLogEntry | undefined;
+  checkpointPosition(): number;
+  readCheckpointChunk(position: number, offset: number, length: number): Promise<{ bytes: Buffer; total: number; hash: string } | undefined>;
+  installCheckpoint(checkpoint: EventLogCheckpoint): Promise<void>;
   prepare(entry: EventLogEntry): Promise<void>;
   appendProposed(event: StoreEvent, expectedPosition: number, expectedHash: string): Promise<number>;
   commit(position: number): Promise<void>;
@@ -60,6 +64,14 @@ export interface DataReplicationRequirement {
   primaryAssigned: boolean;
   primaryNodeId?: string;
   nodeIds: string[];
+}
+
+export interface InferenceEncryptionKeyProvider {
+  getState(): { key: Buffer; generationId?: string };
+  hasPendingRotation(): boolean;
+  stage(generationId: string, key: Buffer): Promise<void>;
+  abort(generationId: string): Promise<void>;
+  install(generationId: string | undefined, key: Buffer): Promise<void>;
 }
 
 export interface ClusterNodeMetrics {
@@ -156,6 +168,8 @@ interface MembershipResponse {
   voting_config_exclusions: VotingConfigExclusion[];
   sender: ClusterNodeInfo;
   nodes: ClusterNodeInfo[];
+  inference_encryption_key?: string;
+  inference_key_generation_id?: string;
   error?: string;
 }
 
@@ -185,7 +199,8 @@ interface VoteResponse {
 }
 
 interface ReplicationRequest {
-  type: "replicate-event" | "propose-event" | "read-event" | "commit-events" | "abort-events";
+  type: "replicate-event" | "propose-event" | "read-event" | "read-checkpoint" | "commit-events" | "abort-events"
+    | "stage-inference-key" | "abort-inference-key" | "install-inference-key";
   cluster_name: string;
   cluster_uuid?: string;
   term: number;
@@ -195,6 +210,9 @@ interface ReplicationRequest {
   commit_hash?: string;
   entry?: EventLogEntry;
   event?: StoreEvent;
+  key_generation_id?: string;
+  inference_key?: string;
+  checkpoint_offset?: number;
 }
 
 interface ReplicationResponse {
@@ -209,6 +227,13 @@ interface ReplicationResponse {
   entry_hash?: string;
   proposed_sequence?: number;
   entry?: EventLogEntry;
+  key_generation_id?: string;
+  inference_key?: string;
+  checkpoint_position?: number;
+  checkpoint_hash?: string;
+  checkpoint_size?: number;
+  checkpoint_offset?: number;
+  checkpoint_data?: string;
   error?: string;
   error_type?: string;
   status_code?: number;
@@ -278,6 +303,8 @@ function isNodeInfo(value: unknown): value is ClusterNodeInfo {
     && node.lastLogPosition >= node.logPosition
     && typeof node.lastLogHash === "string"
     && /^[a-f0-9]{64}$/.test(node.lastLogHash)
+    && (node.inferenceEncryptionKeyId === undefined
+      || typeof node.inferenceEncryptionKeyId === "string" && /^[a-f0-9]{64}$/.test(node.inferenceEncryptionKeyId))
     && (node.lastLogPosition !== node.logPosition || node.lastLogHash === node.logHash)
     && Array.isArray(node.roles)
     && node.roles.every((role) => typeof role === "string")
@@ -476,6 +503,12 @@ function isStoreEvent(value: unknown): value is StoreEvent {
       && Number.isSafeInteger(record.shardId) && (record.shardId as number) >= 0
       && typeof record.id === "string" && record.id.length > 0;
   }
+  if (type === "reset-inference-encryption") {
+    const record = value as { keyRotationId?: unknown; keyGenerationId?: unknown };
+    const legacyRotation = typeof record.keyRotationId === "string" && /^[A-Za-z0-9_-]{43}$/.test(record.keyRotationId);
+    const keyGeneration = typeof record.keyGenerationId === "string" && /^[0-9a-f-]{36}$/i.test(record.keyGenerationId);
+    return legacyRotation !== keyGeneration;
+  }
   if (type === "set-inference-region-policy") {
     const policy = (value as { policy?: unknown }).policy;
     if (policy === null || typeof policy !== "object" || Array.isArray(policy)) return false;
@@ -511,7 +544,8 @@ function isStoreEvent(value: unknown): value is StoreEvent {
     "delete-stored-script", "update-cluster-settings", "put-document", "delete-document", "advance-shard-sequence",
     "put-security-user", "delete-security-user", "put-security-role", "delete-security-role",
     "put-security-api-key", "invalidate-security-api-keys", "set-security-internal-token",
-    "put-inference-endpoint", "delete-inference-endpoint",
+    "put-inference-endpoint", "delete-inference-endpoint", "reset-inference-encryption",
+    "put-esql-resource",
     "put-ml-trained-model", "delete-ml-trained-model", "put-ml-trained-model-alias", "delete-ml-trained-model-alias",
     "clear-ml-trained-model-cache", "put-ccr-auto-follow-pattern", "delete-ccr-auto-follow-pattern",
     "set-ccr-auto-follow-pattern-active", "create-ccr-follower-index", "put-ccr-follower", "delete-ccr-follower",
@@ -552,6 +586,11 @@ function isReplicationResponse(value: unknown): value is ReplicationResponse {
     && (response.proposed_sequence === undefined || (Number.isSafeInteger(response.proposed_sequence) && response.proposed_sequence >= 0))
     && (response.error_type === undefined || typeof response.error_type === "string")
     && (response.status_code === undefined || (Number.isSafeInteger(response.status_code) && response.status_code >= 400 && response.status_code <= 599))
+    && (response.checkpoint_position === undefined || Number.isSafeInteger(response.checkpoint_position) && response.checkpoint_position > 0)
+    && (response.checkpoint_hash === undefined || typeof response.checkpoint_hash === "string" && /^[a-f0-9]{64}$/.test(response.checkpoint_hash))
+    && (response.checkpoint_size === undefined || Number.isSafeInteger(response.checkpoint_size) && response.checkpoint_size > 0)
+    && (response.checkpoint_offset === undefined || Number.isSafeInteger(response.checkpoint_offset) && response.checkpoint_offset >= 0)
+    && (response.checkpoint_data === undefined || typeof response.checkpoint_data === "string" && response.checkpoint_data.length <= 700_000)
     && (response.entry === undefined || isEventLogEntry(response.entry));
 }
 
@@ -761,6 +800,9 @@ async function sendMembershipRequest(
     || !Array.isArray(value.voting_config_exclusions)
     || value.voting_config_exclusions.some((exclusion) => !isVotingConfigExclusion(exclusion))
     || !isNodeInfo(value.sender)
+    || value.inference_encryption_key !== undefined
+      && (typeof value.inference_encryption_key !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(value.inference_encryption_key))
+    || value.inference_key_generation_id !== undefined && typeof value.inference_key_generation_id !== "string"
     || !Array.isArray(value.nodes)) {
     throw new Error("membership response is incomplete");
   }
@@ -797,13 +839,16 @@ export class ClusterMembership {
   #httpPort = 0;
   #server: NetServer | TlsServer | undefined;
   readonly #transportSockets = new Set<Socket>();
+  readonly #inFlightTransportRequests = new Set<Promise<unknown>>();
   readonly #ephemeralId = randomUUID();
   #replicationLog: ReplicationLogAdapter | undefined;
+  #inferenceEncryptionKeyProvider: InferenceEncryptionKeyProvider | undefined;
   #dataReplicationRequirementProvider: ((event: StoreEvent) => DataReplicationRequirement | undefined) | undefined;
   #nativeTransportMetadataProvider: (() => InboundTransportIndexMetadata[]) | undefined;
   #heartbeatTimer: NodeJS.Timeout | undefined;
   #heartbeatRunning = false;
   #electionRunning = false;
+  #lastQuorumAt = Date.now();
   #closed = false;
   #lastLeaderContactAt: number;
   #nextElectionAt: number;
@@ -1068,12 +1113,16 @@ export class ClusterMembership {
       logHash: this.#replicationLog?.committedHash() ?? EMPTY_EVENT_LOG_HASH,
       lastLogPosition: this.#replicationLog?.position() ?? 0,
       lastLogHash: this.#replicationLog?.hash() ?? EMPTY_EVENT_LOG_HASH,
+      ...(this.#inferenceEncryptionKeyProvider ? {
+        inferenceEncryptionKeyId: createHash("sha256").update(this.#inferenceEncryptionKeyProvider.getState().key).digest("hex"),
+      } : {}),
       roles: [...this.#roles],
       metrics: this.#collectMetrics(),
     };
   }
 
   get masterNodeId(): string | undefined {
+    if (this.#leaderId === this.#identity.id && !this.#hasQuorum()) return undefined;
     return this.nodes().some((node) => node.id === this.#leaderId && node.roles.includes("master"))
       ? this.#leaderId
       : undefined;
@@ -1123,6 +1172,66 @@ export class ClusterMembership {
     this.#replicationLog = adapter;
   }
 
+  setInferenceEncryptionKeyProvider(provider: InferenceEncryptionKeyProvider | undefined): void {
+    this.#inferenceEncryptionKeyProvider = provider;
+  }
+
+  async stageInferenceEncryptionKeyOnPeers(generationId: string, key: Buffer): Promise<void> {
+    if (this.masterNodeId !== this.#identity.id || !this.#hasQuorum()) {
+      throw new ApiError(503, "master_not_discovered_exception", "only the cluster coordinator can rotate the inference encryption key");
+    }
+    const peers = this.nodes().filter((node) => node.id !== this.#identity.id);
+    if (peers.length > 0 && !this.#transportTls) {
+      throw new ApiError(503, "illegal_state_exception", "transport TLS is required to rotate a cluster inference encryption key");
+    }
+    const results = await Promise.all(peers.map(async (node) => {
+      try {
+        const response = await this.#sendInferenceKeyControlRequest(node, "stage-inference-key", generationId, key);
+        return response.ok;
+      } catch {
+        return false;
+      }
+    }));
+    if (results.some((ok) => !ok)) {
+      await this.abortInferenceEncryptionKeyOnPeers(generationId);
+      throw new ApiError(503, "master_not_discovered_exception", "the new inference encryption key could not be staged on every active node");
+    }
+  }
+
+  async abortInferenceEncryptionKeyOnPeers(generationId: string): Promise<void> {
+    const peers = this.nodes().filter((node) => node.id !== this.#identity.id);
+    await Promise.all(peers.map(async (node) => {
+      try {
+        await this.#sendInferenceKeyControlRequest(node, "abort-inference-key", generationId);
+      } catch {
+        // A node that misses the abort will replace its staged key when it synchronizes with the coordinator.
+      }
+    }));
+  }
+
+  async #sendInferenceKeyControlRequest(
+    node: ClusterNodeInfo,
+    type: "stage-inference-key" | "abort-inference-key" | "install-inference-key",
+    generationId: string | undefined,
+    key?: Buffer,
+  ): Promise<ReplicationResponse> {
+    const request: ReplicationRequest = {
+      type,
+      cluster_name: this.clusterName,
+      ...(this.clusterUuid ? { cluster_uuid: this.clusterUuid } : {}),
+      term: this.#term,
+      sender: this.localNode,
+      sequence: 0,
+      ...(generationId ? { key_generation_id: generationId } : {}),
+      ...(key ? { inference_key: key.toString("base64url") } : {}),
+    };
+    const response = await sendJsonLine({ host: node.host, port: node.port }, request, SOCKET_TIMEOUT_MS, this.#transportTls);
+    if (!isReplicationResponse(response) || !response.ok || response.cluster_name !== this.clusterName) {
+      throw new Error(isReplicationResponse(response) ? response.error ?? "inference encryption key update was rejected" : "invalid inference key response");
+    }
+    return response;
+  }
+
   setDataReplicationRequirementProvider(
     provider: ((event: StoreEvent) => DataReplicationRequirement | undefined) | undefined,
   ): void {
@@ -1170,10 +1279,47 @@ export class ClusterMembership {
         details?.error ?? "the coordinator rejected the primary write proposal",
       );
     }
+    const replicationLog = this.#replicationLog;
+    if (!replicationLog || response.committed_position <= response.proposed_sequence) {
+      throw new ApiError(503, "master_not_discovered_exception", "the coordinator did not confirm the proposed write as committed");
+    }
+    if (response.committed_position > replicationLog.committedPosition()) {
+      await this.#syncFromPeer({ host: node.host, port: node.port }, response.committed_position);
+    }
+    const committedEntry = replicationLog.read(response.proposed_sequence);
+    if (replicationLog.committedPosition() <= response.proposed_sequence
+      || !committedEntry
+      || JSON.stringify(committedEntry.event) !== JSON.stringify(event)) {
+      throw new ApiError(503, "master_not_discovered_exception", "the primary could not synchronize the coordinator's committed write");
+    }
     return response.proposed_sequence;
   }
 
   async replicateEvent(entry: EventLogEntry): Promise<void> {
+    if (entry.event.type === "put-inference-endpoint") {
+      const currentKeyId = this.localNode.inferenceEncryptionKeyId;
+      const peersNeedingKey = this.nodes().filter((node) => node.id !== this.#identity.id
+        && currentKeyId !== undefined
+        && node.inferenceEncryptionKeyId !== currentKeyId);
+      if (peersNeedingKey.length > 0) {
+        if (!this.#transportTls) {
+          throw new ApiError(503, "illegal_state_exception", "transport TLS is required to synchronize inference encryption keys across nodes");
+        }
+        const state = this.#inferenceEncryptionKeyProvider?.getState();
+        if (!state) throw new ApiError(503, "illegal_state_exception", "inference encryption key provider is unavailable");
+        const synced = await Promise.all(peersNeedingKey.map(async (node) => {
+          try {
+            await this.#sendInferenceKeyControlRequest(node, "install-inference-key", state.generationId, state.key);
+            return true;
+          } catch {
+            return false;
+          }
+        }));
+        if (synced.some((ok) => !ok)) {
+          throw new ApiError(503, "master_not_discovered_exception", "the inference encryption key could not be synchronized before the endpoint write");
+        }
+      }
+    }
     const dataRequirement = this.#dataReplicationRequirementProvider?.(entry.event);
     const peers = this.nodes().filter((node) => node.id !== this.localNode.id);
     const preparedVoters = new Set<string>();
@@ -1358,6 +1504,19 @@ export class ClusterMembership {
         server.close((error) => error ? reject(error) : resolve());
       });
     }
+    while (this.#inFlightTransportRequests.size > 0) {
+      await Promise.allSettled([...this.#inFlightTransportRequests]);
+    }
+    while (this.#heartbeatRunning) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    }
+  }
+
+  #trackTransportRequest<T>(request: Promise<T>): Promise<T> {
+    let tracked: Promise<T>;
+    tracked = request.finally(() => this.#inFlightTransportRequests.delete(tracked));
+    this.#inFlightTransportRequests.add(tracked);
+    return tracked;
   }
 
   async #persistIdentity(): Promise<void> {
@@ -1427,7 +1586,10 @@ export class ClusterMembership {
     });
   }
 
-  #membershipResponse(error?: string): MembershipResponse {
+  #membershipResponse(
+    error?: string,
+    inferenceKey?: { key: Buffer; generationId?: string },
+  ): MembershipResponse {
     return {
       cluster_name: this.clusterName,
       ...(this.clusterUuid ? { cluster_uuid: this.clusterUuid } : {}),
@@ -1438,6 +1600,10 @@ export class ClusterMembership {
       voting_config_exclusions: this.votingConfigExclusions,
       sender: this.localNode,
       nodes: this.nodes(),
+      ...(inferenceKey ? {
+        inference_encryption_key: inferenceKey.key.toString("base64url"),
+        ...(inferenceKey.generationId ? { inference_key_generation_id: inferenceKey.generationId } : {}),
+      } : {}),
       ...(error ? { error } : {}),
     };
   }
@@ -1460,12 +1626,11 @@ export class ClusterMembership {
       changed = true;
     }
     if (term === this.#term) {
-      const known = this.nodes().some((node) => node.id === leaderId && node.roles.includes("master"));
-      if (leaderId && (known || leaderId === senderId) && this.#leaderId !== leaderId) {
+      if (leaderId && leaderId === senderId && this.#leaderId !== leaderId) {
         this.#leaderId = leaderId;
         changed = true;
       }
-      if (leaderId && (known || leaderId === senderId)) {
+      if (leaderId && leaderId === senderId) {
         this.#lastLeaderContactAt = Date.now();
         this.#nextElectionAt = this.#lastLeaderContactAt + this.#electionTimeout();
       }
@@ -1630,6 +1795,7 @@ export class ClusterMembership {
           && votingConfigurationHasQuorum(votes, this.#committedVoters);
         if (this.#term !== election.term || !configurationsMatch || !hasQuorum) return false;
         this.#leaderId = this.#identity.id;
+        this.#lastQuorumAt = Date.now();
         this.#votedFor = this.#identity.id;
         this.#lastLeaderContactAt = Date.now();
         this.#nextElectionAt = this.#lastLeaderContactAt + this.#electionTimeout();
@@ -1825,7 +1991,18 @@ export class ClusterMembership {
         return this.#membershipResponse(message);
       }
     }
-    return this.#stateMutex.runExclusive(async () => this.#membershipResponse());
+    const localKeyId = this.localNode.inferenceEncryptionKeyId;
+    let inferenceKey: { key: Buffer; generationId?: string } | undefined;
+    if (this.#transportTls
+      && this.masterNodeId === this.#identity.id
+      && this.#hasQuorum()
+      && request.sender.id !== this.#identity.id
+      && !this.#inferenceEncryptionKeyProvider?.hasPendingRotation()
+      && localKeyId !== undefined
+      && request.sender.inferenceEncryptionKeyId !== localKeyId) {
+      inferenceKey = this.#inferenceEncryptionKeyProvider?.getState();
+    }
+    return this.#stateMutex.runExclusive(async () => this.#membershipResponse(undefined, inferenceKey));
   }
 
   async #handleReplicationRequest(request: ReplicationRequest): Promise<ReplicationResponse> {
@@ -1858,7 +2035,24 @@ export class ClusterMembership {
     }
     if (request.type === "read-event") {
       const entry = request.sequence < adapter.committedPosition() ? adapter.read(request.sequence) : undefined;
+      if (!entry && request.sequence < adapter.checkpointPosition()) {
+        const position = adapter.checkpointPosition();
+        const chunk = await adapter.readCheckpointChunk(position, 0, 1);
+        return chunk ? response(true, { checkpoint_position: position, checkpoint_hash: chunk.hash }) : response(false);
+      }
       return response(entry !== undefined, entry ? { entry } : {});
+    }
+    if (request.type === "read-checkpoint") {
+      const offset = request.checkpoint_offset;
+      if (offset === undefined) return response(false);
+      const chunk = await adapter.readCheckpointChunk(request.sequence, offset, 512 * 1024);
+      return chunk ? response(true, {
+        checkpoint_position: request.sequence,
+        checkpoint_hash: chunk.hash,
+        checkpoint_size: chunk.total,
+        checkpoint_offset: offset,
+        checkpoint_data: chunk.bytes.toString("base64"),
+      }) : response(false);
     }
     if (request.type === "propose-event") {
       if (request.term !== this.#term || this.#leaderId !== this.#identity.id) {
@@ -1891,6 +2085,29 @@ export class ClusterMembership {
       return response(false, { error: "replication sender is not the current coordinator" });
     }
     try {
+      if (request.type === "stage-inference-key") {
+        const key = Buffer.from(request.inference_key ?? "", "base64url");
+        if (!request.key_generation_id || key.length !== 32 || !this.#inferenceEncryptionKeyProvider) {
+          throw new Error("inference encryption key stage request is incomplete");
+        }
+        await this.#inferenceEncryptionKeyProvider.stage(request.key_generation_id, key);
+        return response(true);
+      }
+      if (request.type === "abort-inference-key") {
+        if (!request.key_generation_id || !this.#inferenceEncryptionKeyProvider) {
+          throw new Error("inference encryption key abort request is incomplete");
+        }
+        await this.#inferenceEncryptionKeyProvider.abort(request.key_generation_id);
+        return response(true);
+      }
+      if (request.type === "install-inference-key") {
+        const key = Buffer.from(request.inference_key ?? "", "base64url");
+        if (key.length !== 32 || !this.#inferenceEncryptionKeyProvider) {
+          throw new Error("inference encryption key synchronization request is incomplete");
+        }
+        await this.#inferenceEncryptionKeyProvider.install(request.key_generation_id, key);
+        return response(true);
+      }
       if (request.type === "replicate-event") {
         if (!request.entry || request.entry.sequence !== request.sequence) {
           throw new Error("replicated event entry is missing or out of sequence");
@@ -1939,19 +2156,60 @@ export class ClusterMembership {
           || !response.ok
           || response.cluster_name !== this.clusterName
           || (response.cluster_uuid && this.clusterUuid && response.cluster_uuid !== this.clusterUuid)
-          || response.committed_position <= sequence
-          || !response.entry
-          || response.entry.sequence !== sequence) return;
+          || response.committed_position <= sequence) return;
+        if (response.checkpoint_position !== undefined && response.checkpoint_hash !== undefined) {
+          if (response.checkpoint_position <= sequence || response.checkpoint_position > response.committed_position) return;
+          const leader = this.#leaderId ? this.nodeById(this.#leaderId) : undefined;
+          if (!leader || leader.host !== address.host || leader.port !== address.port) return;
+          const checkpoint = await this.#downloadCheckpoint(address, response.checkpoint_position, response.checkpoint_hash);
+          if (!checkpoint) return;
+          await adapter.installCheckpoint(checkpoint);
+          continue;
+        }
+        if (!response.entry || response.entry.sequence !== sequence) return;
         await adapter.prepare(response.entry);
       } catch {
         return;
       }
     }
+    if (adapter.committedPosition() >= targetPosition) return;
     try {
       await adapter.commit(targetPosition);
     } catch {
       return;
     }
+  }
+
+  async #downloadCheckpoint(address: HostAddress, position: number, hash: string): Promise<EventLogCheckpoint | undefined> {
+    const decoder = new EventLogCheckpointDecoder();
+    let offset = 0;
+    let total: number | undefined;
+    while (!this.#closed && (total === undefined || offset < total)) {
+      const request: ReplicationRequest = {
+        type: "read-checkpoint",
+        cluster_name: this.clusterName,
+        ...(this.clusterUuid ? { cluster_uuid: this.clusterUuid } : {}),
+        term: this.#term,
+        sender: this.localNode,
+        sequence: position,
+        checkpoint_offset: offset,
+      };
+      const response = await sendJsonLine(address, request, SOCKET_TIMEOUT_MS, this.#transportTls);
+      if (!isReplicationResponse(response) || !response.ok || response.cluster_name !== this.clusterName
+        || response.cluster_uuid && this.clusterUuid && response.cluster_uuid !== this.clusterUuid
+        || response.committed_position < position || response.checkpoint_position !== position
+        || response.checkpoint_hash !== hash || response.checkpoint_offset !== offset
+        || response.checkpoint_size === undefined
+        || total !== undefined && response.checkpoint_size !== total || response.checkpoint_data === undefined) return undefined;
+      total = response.checkpoint_size;
+      const bytes = Buffer.from(response.checkpoint_data, "base64");
+      if (bytes.length !== Math.min(512 * 1024, total - offset)) return undefined;
+      decoder.push(bytes);
+      offset += bytes.length;
+    }
+    if (total === undefined || offset !== total) return undefined;
+    const checkpoint = decoder.finish();
+    return checkpoint.position === position && checkpoint.hash === hash ? checkpoint : undefined;
   }
 
   #handleConnection(socket: Socket): void {
@@ -2018,14 +2276,30 @@ export class ClusterMembership {
         if ((request.type === "replicate-event"
           || request.type === "propose-event"
           || request.type === "read-event"
+          || request.type === "read-checkpoint"
           || request.type === "commit-events"
-          || request.type === "abort-events")
+          || request.type === "abort-events"
+          || request.type === "stage-inference-key"
+          || request.type === "abort-inference-key"
+          || request.type === "install-inference-key")
           && typeof request.cluster_name === "string"
           && Number.isSafeInteger(request.term)
           && isNodeInfo(request.sender)
           && Number.isSafeInteger(request.sequence)
           && (request.sequence as number) >= 0
-          && (request.type === "read-event"
+          && (request.type === "stage-inference-key"
+            ? typeof request.key_generation_id === "string"
+              && /^[0-9a-f-]{36}$/i.test(request.key_generation_id)
+              && typeof request.inference_key === "string"
+              && /^[A-Za-z0-9_-]{43}$/.test(request.inference_key)
+            : request.type === "abort-inference-key"
+              ? typeof request.key_generation_id === "string" && /^[0-9a-f-]{36}$/i.test(request.key_generation_id)
+              : request.type === "install-inference-key"
+                ? (request.key_generation_id === undefined || typeof request.key_generation_id === "string" && /^[0-9a-f-]{36}$/i.test(request.key_generation_id))
+                  && typeof request.inference_key === "string" && /^[A-Za-z0-9_-]{43}$/.test(request.inference_key)
+              : request.type === "read-checkpoint"
+                ? Number.isSafeInteger(request.checkpoint_offset) && (request.checkpoint_offset as number) >= 0
+              : request.type === "read-event"
             || request.type === "abort-events"
             || (request.type === "commit-events"
               ? typeof request.commit_hash === "string" && /^[a-f0-9]{64}$/.test(request.commit_hash)
@@ -2034,7 +2308,7 @@ export class ClusterMembership {
                   && /^[a-f0-9]{64}$/.test(request.expected_hash)
                   && isStoreEvent(request.event)
                 : isEventLogEntry(request.entry) && request.entry.sequence === request.sequence))) {
-          void this.#handleReplicationRequest(request as unknown as ReplicationRequest)
+          void this.#trackTransportRequest(this.#handleReplicationRequest(request as unknown as ReplicationRequest))
             .then((replicationResponse) => socket.end(`${JSON.stringify(replicationResponse)}\n`))
             .catch(() => socket.destroy());
           return;
@@ -2053,7 +2327,7 @@ export class ClusterMembership {
           || !Array.isArray(membership.known_nodes)) {
           throw new Error("membership request is incomplete");
         }
-        void this.#handleMembershipRequest(membership as MembershipRequest)
+        void this.#trackTransportRequest(this.#handleMembershipRequest(membership as MembershipRequest))
           .then((response) => socket.end(`${JSON.stringify(response)}\n`))
           .catch(() => socket.destroy());
       } catch {
@@ -2092,6 +2366,13 @@ export class ClusterMembership {
         if (address.host === this.#advertiseHost && address.port === this.#port) return;
         try {
           const response = await sendMembershipRequest(address, request, REQUEST_TIMEOUT_MS, this.#transportTls);
+          if (response.inference_encryption_key !== undefined) {
+            const key = Buffer.from(response.inference_encryption_key, "base64url");
+            if (key.length !== 32 || !this.#inferenceEncryptionKeyProvider) {
+              throw new Error("cluster coordinator returned an invalid inference encryption key");
+            }
+            await this.#inferenceEncryptionKeyProvider.install(response.inference_key_generation_id, key);
+          }
           await this.#stateMutex.runExclusive(async () => {
             if (response.error || response.cluster_name !== this.clusterName) return;
             if (response.cluster_uuid && this.clusterUuid && response.cluster_uuid !== this.clusterUuid) return;
@@ -2124,6 +2405,18 @@ export class ClusterMembership {
           // A failed heartbeat leaves the candidate available for a later retry.
         }
       }));
+      if (this.#leaderId === this.#identity.id) {
+        await this.#stateMutex.runExclusive(async () => {
+          if (this.#hasQuorum()) {
+            this.#lastQuorumAt = Date.now();
+          } else if (Date.now() - this.#lastQuorumAt >= 5_000) {
+            this.#leaderId = undefined;
+            this.#lastLeaderContactAt = Date.now();
+            this.#nextElectionAt = this.#lastLeaderContactAt + this.#electionTimeout();
+            await this.#persistElectionState();
+          }
+        });
+      }
       if (this.#leaderId === this.#identity.id && !sameStringSet(this.#voters, this.#committedVoters)) {
         try {
           await this.#transitionVotingConfiguration(new Set(this.#voters), this.votingConfigExclusions, REQUEST_TIMEOUT_MS);

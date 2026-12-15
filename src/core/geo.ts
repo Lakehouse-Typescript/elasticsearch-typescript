@@ -140,6 +140,125 @@ export function parseDistanceMeters(value: unknown): number {
   return amount * factors[match[2] ?? "m"]!;
 }
 
+function geohashCellBounds(hash: string): { minLatitude: number; maxLatitude: number; minLongitude: number; maxLongitude: number } {
+  let minLatitude = -90;
+  let maxLatitude = 90;
+  let minLongitude = -180;
+  let maxLongitude = 180;
+  let longitudeTurn = true;
+  for (const character of hash.toLowerCase()) {
+    const bits = GEOHASH_ALPHABET.indexOf(character);
+    if (bits < 0) throw new Error(`invalid geohash [${hash}]`);
+    for (let mask = 16; mask > 0; mask >>= 1) {
+      if (longitudeTurn) {
+        const midpoint = (minLongitude + maxLongitude) / 2;
+        if (bits & mask) minLongitude = midpoint;
+        else maxLongitude = midpoint;
+      } else {
+        const midpoint = (minLatitude + maxLatitude) / 2;
+        if (bits & mask) minLatitude = midpoint;
+        else maxLatitude = midpoint;
+      }
+      longitudeTurn = !longitudeTurn;
+    }
+  }
+  return { minLatitude, maxLatitude, minLongitude, maxLongitude };
+}
+
+export function encodeGeohash(point: GeoPoint, precision: number): string {
+  if (!Number.isInteger(precision) || precision < 1 || precision > 12) {
+    throw new Error("geohash precision must be an integer between [1] and [12]");
+  }
+  if (!Number.isFinite(point.lat) || !Number.isFinite(point.lon)
+    || point.lat < -90 || point.lat > 90 || point.lon < -180 || point.lon > 180) {
+    throw new Error("geohash coordinates must be valid latitude and longitude values");
+  }
+  let minLatitude = -90;
+  let maxLatitude = 90;
+  let minLongitude = -180;
+  let maxLongitude = 180;
+  let longitudeTurn = true;
+  let bits = 0;
+  let bitCount = 0;
+  let hash = "";
+  while (hash.length < precision) {
+    bits <<= 1;
+    if (longitudeTurn) {
+      const midpoint = (minLongitude + maxLongitude) / 2;
+      if (point.lon >= midpoint) {
+        bits |= 1;
+        minLongitude = midpoint;
+      } else maxLongitude = midpoint;
+    } else {
+      const midpoint = (minLatitude + maxLatitude) / 2;
+      if (point.lat >= midpoint) {
+        bits |= 1;
+        minLatitude = midpoint;
+      } else maxLatitude = midpoint;
+    }
+    longitudeTurn = !longitudeTurn;
+    bitCount += 1;
+    if (bitCount === 5) {
+      hash += GEOHASH_ALPHABET[bits]!;
+      bits = 0;
+      bitCount = 0;
+    }
+  }
+  return hash;
+}
+
+export function geohashLevelsForPrecision(value: unknown): number {
+  const raw = typeof value === "string" ? value.trim().toLowerCase() : value;
+  const numeric = typeof raw === "number" ? raw
+    : typeof raw === "string" && /^\d+$/u.test(raw) ? Number(raw)
+      : undefined;
+  if (numeric !== undefined) {
+    if (!Number.isSafeInteger(numeric) || numeric < 1 || numeric > 12) {
+      throw new Error("geohash precision must be an integer between [1] and [12]");
+    }
+    return numeric;
+  }
+  const meters = parseDistanceMeters(raw);
+  if (meters === 0) return 12;
+  const earthEquator = 2 * Math.PI * 6_378_137;
+  const earthPolarDistance = Math.PI * 6_356_752.314245;
+  const ratio = 1 + earthPolarDistance / earthEquator;
+  const width = meters / ratio;
+  const subdivisions = Math.ceil(earthEquator / width);
+  const bits = Math.ceil(Math.log(subdivisions) / Math.log(2));
+  const fullLevels = Math.floor(bits / 5);
+  const partialBits = bits - fullLevels * 5;
+  const evenLevels = fullLevels + (partialBits > 0 ? 1 : 0);
+  const oddLevels = fullLevels + (partialBits > 3 ? 1 : 0);
+  const precision = evenLevels + oddLevels;
+  if (precision < 1 || precision > 12) {
+    throw new Error(`distance [${String(raw)}] is outside the supported geohash precision range`);
+  }
+  return precision;
+}
+
+export function geohashNeighbors(hash: string): string[] {
+  if (hash.length < 1 || hash.length > 12) throw new Error("geohash must contain between [1] and [12] characters");
+  const bounds = geohashCellBounds(hash);
+  const latitudeStep = bounds.maxLatitude - bounds.minLatitude;
+  const longitudeStep = bounds.maxLongitude - bounds.minLongitude;
+  const latitude = (bounds.minLatitude + bounds.maxLatitude) / 2;
+  const longitude = (bounds.minLongitude + bounds.maxLongitude) / 2;
+  const neighbors = new Set<string>();
+  for (const latitudeDirection of [-1, 0, 1]) {
+    for (const longitudeDirection of [-1, 0, 1]) {
+      if (latitudeDirection === 0 && longitudeDirection === 0) continue;
+      const neighborLatitude = latitude + latitudeDirection * latitudeStep;
+      if (neighborLatitude < -90 || neighborLatitude > 90) continue;
+      let neighborLongitude = longitude + longitudeDirection * longitudeStep;
+      if (neighborLongitude < -180) neighborLongitude += 360;
+      if (neighborLongitude > 180) neighborLongitude -= 360;
+      neighbors.add(encodeGeohash({ lat: neighborLatitude, lon: neighborLongitude }, hash.length));
+    }
+  }
+  return [...neighbors];
+}
+
 export function geoDistanceMeters(first: GeoPoint, second: GeoPoint, distanceType = "arc"): number {
   const latitudeOne = first.lat * Math.PI / 180;
   const latitudeTwo = second.lat * Math.PI / 180;

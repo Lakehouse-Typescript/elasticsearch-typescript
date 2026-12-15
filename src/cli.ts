@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { listenElasticsearchServer } from "./http/server.js";
+import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
 function readOptions(args: string[]): {
@@ -18,6 +18,7 @@ function readOptions(args: string[]): {
   transportTlsCertificate?: string;
   transportTlsPrivateKey?: string;
   transportTlsCa?: string;
+  transportTlsEnrollmentCaCertificate?: string;
   discoverySeedHosts: string[];
   pathRepo?: string[];
   securityEnabled: boolean;
@@ -25,6 +26,8 @@ function readOptions(args: string[]): {
   httpTlsCertificate?: string;
   httpTlsPrivateKey?: string;
   httpTlsCa?: string;
+  httpTlsEnrollmentCaCertificate?: string;
+  httpTlsEnrollmentCaPrivateKey?: string;
 } {
   const options = {
     dataPath: "./data",
@@ -42,6 +45,7 @@ function readOptions(args: string[]): {
     transportTlsCertificate: undefined as string | undefined,
     transportTlsPrivateKey: undefined as string | undefined,
     transportTlsCa: undefined as string | undefined,
+    transportTlsEnrollmentCaCertificate: undefined as string | undefined,
     discoverySeedHosts: [] as string[],
     pathRepo: undefined as string[] | undefined,
     securityEnabled: true,
@@ -49,6 +53,8 @@ function readOptions(args: string[]): {
     httpTlsCertificate: undefined as string | undefined,
     httpTlsPrivateKey: undefined as string | undefined,
     httpTlsCa: undefined as string | undefined,
+    httpTlsEnrollmentCaCertificate: undefined as string | undefined,
+    httpTlsEnrollmentCaPrivateKey: undefined as string | undefined,
   };
   for (let index = 0; index < args.length; index += 1) {
     const name = args[index];
@@ -71,6 +77,7 @@ function readOptions(args: string[]): {
     } else if (name === "--transport-tls-certificate") options.transportTlsCertificate = value;
     else if (name === "--transport-tls-private-key") options.transportTlsPrivateKey = value;
     else if (name === "--transport-tls-ca") options.transportTlsCa = value;
+    else if (name === "--transport-tls-enrollment-ca-certificate") options.transportTlsEnrollmentCaCertificate = value;
     else if (name === "--discovery-seed-hosts") options.discoverySeedHosts = value.split(",").map((address) => address.trim()).filter(Boolean);
     else if (name === "--path-repo") options.pathRepo = value.split(",").map((path) => path.trim()).filter(Boolean);
     else if (name === "--http-tls") {
@@ -79,6 +86,8 @@ function readOptions(args: string[]): {
     } else if (name === "--http-tls-certificate") options.httpTlsCertificate = value;
     else if (name === "--http-tls-private-key") options.httpTlsPrivateKey = value;
     else if (name === "--http-tls-ca") options.httpTlsCa = value;
+    else if (name === "--http-tls-enrollment-ca-certificate") options.httpTlsEnrollmentCaCertificate = value;
+    else if (name === "--http-tls-enrollment-ca-private-key") options.httpTlsEnrollmentCaPrivateKey = value;
     else if (name === "--security") {
       if (value !== "true" && value !== "false") throw new Error("--security must be true or false");
       options.securityEnabled = value === "true";
@@ -107,6 +116,7 @@ function readOptions(args: string[]): {
     ...(options.transportTlsCertificate ? { transportTlsCertificate: options.transportTlsCertificate } : {}),
     ...(options.transportTlsPrivateKey ? { transportTlsPrivateKey: options.transportTlsPrivateKey } : {}),
     ...(options.transportTlsCa ? { transportTlsCa: options.transportTlsCa } : {}),
+    ...(options.transportTlsEnrollmentCaCertificate ? { transportTlsEnrollmentCaCertificate: options.transportTlsEnrollmentCaCertificate } : {}),
     discoverySeedHosts: options.discoverySeedHosts,
     ...(options.pathRepo ? { pathRepo: options.pathRepo } : {}),
     securityEnabled: options.securityEnabled,
@@ -114,10 +124,55 @@ function readOptions(args: string[]): {
     ...(options.httpTlsCertificate ? { httpTlsCertificate: options.httpTlsCertificate } : {}),
     ...(options.httpTlsPrivateKey ? { httpTlsPrivateKey: options.httpTlsPrivateKey } : {}),
     ...(options.httpTlsCa ? { httpTlsCa: options.httpTlsCa } : {}),
+    ...(options.httpTlsEnrollmentCaCertificate ? { httpTlsEnrollmentCaCertificate: options.httpTlsEnrollmentCaCertificate } : {}),
+    ...(options.httpTlsEnrollmentCaPrivateKey ? { httpTlsEnrollmentCaPrivateKey: options.httpTlsEnrollmentCaPrivateKey } : {}),
   };
 }
 
-const options = readOptions(process.argv.slice(2));
+const usage = `Usage: elasticsearch-ts [options]
+
+Options:
+  --data <path>                                  Data directory (default: ./data)
+  --config <path>                                Configuration directory (default: ES_PATH_CONF or ./config)
+  --host <address>                               HTTP listen address (default: 127.0.0.1)
+  --port <number>                                HTTP listen port (default: 9200)
+  --http-advertise-host <address>                HTTP address advertised to clients
+  --cluster-name <name>                          Cluster name (default: elasticsearch-ts)
+  --node-name <name>                             Node name
+  --node-roles <roles>                           Comma-separated node roles
+  --transport-host <address>                     Transport listen address (default: 127.0.0.1)
+  --transport-advertise-host <address>           Transport address advertised to nodes
+  --transport-port <number>                      Transport listen port (default: 9300)
+  --transport-tls <true|false>                   Enable or disable transport TLS
+  --transport-tls-certificate <path>             Transport TLS certificate
+  --transport-tls-private-key <path>             Transport TLS private key
+  --transport-tls-ca <path>                      Transport TLS CA certificate
+  --transport-tls-enrollment-ca-certificate <path> Transport enrollment CA certificate
+  --discovery-seed-hosts <addresses>             Comma-separated transport seed hosts
+  --path-repo <paths>                            Comma-separated snapshot repository paths
+  --security <true|false>                        Enable or disable security (default: true)
+  --http-tls <true|false>                        Enable or disable HTTP TLS
+  --http-tls-certificate <path>                  HTTP TLS certificate
+  --http-tls-private-key <path>                  HTTP TLS private key
+  --http-tls-ca <path>                           HTTP TLS CA certificate
+  --http-tls-enrollment-ca-certificate <path>    HTTP enrollment CA certificate
+  --http-tls-enrollment-ca-private-key <path>    HTTP enrollment CA private key
+  -h, --help                                     Show this help and exit
+  -v, --version                                  Show the installed version and exit`;
+
+const args = process.argv.slice(2);
+if (args.includes("--help") || args.includes("-h")) {
+  console.log(usage);
+  process.exit(0);
+}
+if (args.includes("--version") || args.includes("-v")) {
+  const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+  console.log(packageJson.version);
+  process.exit(0);
+}
+
+const options = readOptions(args);
+const { listenElasticsearchServer } = await import("./http/server.js");
 const server = await listenElasticsearchServer(options);
 const address = server.address();
 const port = typeof address === "object" && address ? address.port : options.port;

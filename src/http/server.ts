@@ -3,6 +3,9 @@ import { createServer as createHttpServer, request as httpRequest, type ClientRe
 import { createServer as createHttpsServer, request as httpsRequest, type Server as HttpsServer } from "node:https";
 import { resolve } from "node:path";
 import { createSecureContext } from "node:tls";
+import { encode as encodeCbor } from "cbor2";
+import { encode as encodeSmile } from "smile-js";
+import { stringify as stringifyYaml } from "yaml";
 import { ClusterMembership, type ClusterNodeInfo } from "../core/cluster.js";
 import { assignmentsFromPlan, planShardAllocations, type ShardCopyAllocation, type ShardAllocationPlan } from "../core/allocation.js";
 import { configuredRemoteClusters, remoteClusterInfo } from "../core/remote-clusters.js";
@@ -10,15 +13,41 @@ import { RemoteClusterConnections } from "../core/remote-cluster-connections.js"
 import { CcrFollowerService } from "../core/ccr-follower.js";
 import { ccrRetentionLeaseId } from "../core/ccr-retention-transport.js";
 import { analyzedTokens } from "../core/analysis.js";
-import { compareSearchSortValues, matchesQuery } from "../core/query.js";
+import { compareSearchSortValues, matchesQuery, moreLikeThisReferenceIndices, reduceAggregations, supportsAggregationShardReduction } from "../core/query.js";
 import { GROK_PATTERNS, matchGrokPattern } from "../core/grok.js";
 import { ApiError, badRequest, conflict, notFound } from "../core/errors.js";
+import { safePathSegments, setSafePathValue } from "../core/safe-path.js";
 import { ElasticsearchEngine, type AliasAction, type DataStreamModifyAction, type DocumentResult, type IndexTransform, type LocalShardCopy, type QueryDocumentSnapshot, type ShardRecoveryDescriptor, type ShardRecoveryPage, type WriteOptions } from "../core/engine.js";
 import { primaryShardCount, shardsForRouting } from "../core/routing.js";
 import { combineRankEvaluationScores, evaluateRankMetric, type RankEvaluationMetricName, type RankEvaluationRating } from "../core/rank-eval.js";
-import { compileSqlQuery, parseSqlQuery, type SqlPlan, type SqlProjection } from "../core/sql.js";
+import {
+  compileSqlQuery,
+  matchesSqlPredicate,
+  parseSqlQuery,
+  sqlAggregateReference,
+  sqlPlanAggregates,
+  sqlProjectionFields,
+  type SqlExpression,
+  type SqlPlan,
+  type SqlProjection,
+} from "../core/sql.js";
 import { executeEsql, type EsqlResult, validateEsqlQuerySyntax } from "../core/esql.js";
-import { executeEql, type EqlSearchOptions, type EqlSearchResult, validateEqlQuery } from "../core/eql.js";
+import { encodeEsqlArrow } from "./esql-arrow.js";
+import {
+  loadEsqlExternalAllowedEndpointHosts,
+  readEsqlS3Dataset,
+  validateAllowedEndpointHosts,
+} from "../core/esql-federation.js";
+import {
+  executeEql,
+  isEqlSequenceQuery,
+  prepareEqlSearchRequest,
+  type EqlSearchOptions,
+  type EqlSearchResult,
+  type EqlSearchShardData,
+  type EqlShardFailure,
+  validateEqlQuery,
+} from "../core/eql.js";
 import { SnapshotRepositoryService } from "../core/snapshots.js";
 import { nextSlmExecution } from "../core/slm.js";
 import { captureNodeHotThreads, type NodeHotThreadsOptions } from "../core/hot-threads.js";
@@ -43,8 +72,41 @@ import {
   mlDatafeedAggregationRecords,
   sortMlAnomalyRecords,
 } from "../core/ml-anomaly.js";
-import { searchSecurityRecords, type SecurityQueryRecord } from "../core/security-query.js";
+import { searchSecurityRecords, validateDocumentSecurityQuery, type SecurityQueryRecord } from "../core/security-query.js";
+import { parseFieldGrant, type FieldGrant, type IndexReadPolicy } from "../core/index-read-policy.js";
 import { loadTlsMaterial, tlsCertificateInfo, type TlsCertificateInfo } from "./tls.js";
+import { authenticatePkiCertificateChain, loadPkiRealms, type PkiRealmDefinition } from "../core/pki.js";
+import {
+  certificateAuthorities,
+  certificateDerBase64,
+  loadEnrollmentEnabled,
+  parseCertificates,
+  privateKeyDerBase64,
+  privateKeyMatchesCertificate,
+} from "../core/enrollment.js";
+import {
+  authenticateOidcResponse,
+  buildOidcLogoutRedirect,
+  loadOidcRealms,
+  OidcAuthenticationError,
+  oidcUserFromClaims,
+  prepareOidcAuthentication,
+  selectOidcRealm,
+  type OidcRealmDefinition,
+} from "../core/oidc.js";
+import {
+  authenticateSamlResponse,
+  buildSamlLogoutRedirect,
+  completeSamlLogout,
+  invalidateSamlSession,
+  loadSamlRealms,
+  prepareSamlAuthentication,
+  SamlAuthenticationError,
+  samlServiceProviderMetadata,
+  selectSamlRealms,
+  type SamlRealmDefinition,
+} from "../core/saml.js";
+import type { TlsMaterial } from "./tls.js";
 import { readSecureSettingsKeystore } from "../core/secure-settings.js";
 import { dispatchPrometheusRequest } from "./prometheus.js";
 import { dispatchInferenceRequest } from "./inference.js";
@@ -84,6 +146,7 @@ export interface ElasticsearchServerOptions {
   dataPath?: string;
   configPath?: string;
   inferenceEncryptionKey?: string;
+  esqlExternalAllowedEndpointHosts?: string[];
   host?: string;
   port?: number;
   httpAdvertiseHost?: string;
@@ -107,6 +170,9 @@ export interface ElasticsearchServerOptions {
   httpTlsCertificate?: string;
   httpTlsPrivateKey?: string;
   httpTlsCa?: string;
+  httpTlsEnrollmentCaCertificate?: string;
+  httpTlsEnrollmentCaPrivateKey?: string;
+  transportTlsEnrollmentCaCertificate?: string;
 }
 
 export type ElasticsearchHttpServer = HttpServer | HttpsServer;
@@ -122,6 +188,8 @@ interface AuthenticatedPrincipal {
   apiKey?: Omit<SecurityApiKeyRecord, "secretHash">;
   serviceAccount?: { namespace: string; service: string; tokenName: string };
   token?: { type: "access_token"; managed_by: "elasticsearch" };
+  authenticationRealm?: { name: string; type: string };
+  lookupRealm?: { name: string; type: string };
   authenticationType: "realm" | "api_key" | "bearer" | "service_account" | "internal";
 }
 
@@ -142,25 +210,63 @@ interface SqlColumn {
 interface SqlCursorContext {
   columns: SqlColumn[];
   plan: SqlPlan;
+  ownerUsername?: string;
   fetchSize: number;
   rowsReturned: number;
   maxRows: number;
   fieldMultiValueLeniency: boolean;
+  remainingRows?: unknown[][];
+  distributed?: SqlDistributedCursorState;
+  expiresAt?: number;
+}
+
+interface SqlShardScrollState {
+  index: string;
+  shard: number;
+  node: ClusterNodeInfo;
+  primary: boolean;
+  scrollId?: string;
+  total: number;
+  fetched: number;
+  hits: SearchResult["hits"]["hits"];
+  position: number;
+  active: boolean;
+}
+
+interface SqlDistributedCursorState {
+  shards: SqlShardScrollState[];
+  offsetRemaining: number;
+  totalHits: number;
+  totalShards: number;
+  failedShards: number;
+  allowPartial: boolean;
+  pageTimeout: unknown;
+  sort: unknown;
 }
 
 interface SqlAsyncContext {
   id: string;
+  ownerUsername?: string;
   columns: SqlColumn[];
   rows: unknown[][];
   cursor?: string;
   columnar: boolean;
+  isRunning: boolean;
+  isPartial: boolean;
+  isStopped: boolean;
   startTime: number;
-  completionTime: number;
+  completionTime?: number;
   expiresAt: number;
+  keepAlive: number;
+  error?: { type: string; reason: string };
+  errorStatusCode?: number;
+  completion: Promise<void>;
+  complete: () => void;
 }
 
 interface EsqlAsyncContext {
   id: string;
+  ownerUsername?: string;
   query: string;
   isRunning: boolean;
   isStopped: boolean;
@@ -191,6 +297,7 @@ interface EnrichTaskContext {
 
 interface EqlAsyncContext {
   id: string;
+  ownerUsername?: string;
   indices: string;
   options: EqlSearchOptions;
   isRunning: boolean;
@@ -316,8 +423,15 @@ interface RequestContext {
   remoteClusters: RemoteClusterConnections;
   ccrFollowers: CcrFollowerService;
   securityEnabled: boolean;
+  pkiRealms: PkiRealmDefinition[];
+  oidcRealms: OidcRealmDefinition[];
+  samlRealms: SamlRealmDefinition[];
+  enrollmentEnabled: boolean;
+  httpTlsMaterial: TlsMaterial;
+  transportTlsMaterial: TlsMaterial;
   tlsCertificates: TlsCertificateInfo[];
   maxRequestBytes: number;
+  esqlExternalAllowedEndpointHosts: string[];
   httpConnections: { currentOpen: number; totalOpened: number };
   nodeUsage: { since: number; restActions: Map<string, number> };
   allocationSyncKey?: string;
@@ -702,14 +816,7 @@ function settingsView(value: Record<string, unknown>): Record<string, unknown> {
   const index: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(flattened)) {
     const path = key.startsWith("index.") ? key.slice(6) : key.startsWith("index") ? key.slice(5).replace(/^\./, "") : key;
-    const segments = path.split(".").filter(Boolean);
-    let current = index;
-    for (const segment of segments.slice(0, -1)) {
-      const next = asObject(current[segment]);
-      if (!next) current[segment] = {};
-      current = current[segment] as Record<string, unknown>;
-    }
-    if (segments.length > 0) current[segments.at(-1)!] = entry;
+    if (safePathSegments(path, { allowEmpty: true }).length > 0) setSafePathValue(index, path, entry);
   }
   return { index };
 }
@@ -737,6 +844,21 @@ function sendText(response: ServerResponse, statusCode: number, value: string, c
   response.setHeader("content-type", contentType);
   response.setHeader("x-elastic-product", "Elasticsearch");
   response.end(value);
+}
+
+function sendBinary(response: ServerResponse, statusCode: number, value: unknown, format: "cbor" | "smile"): void {
+  const encoded = format === "cbor" ? encodeCbor(value) : encodeSmile(value);
+  response.statusCode = statusCode;
+  response.setHeader("content-type", format === "cbor" ? "application/cbor" : "application/smile");
+  response.setHeader("x-elastic-product", "Elasticsearch");
+  response.end(encoded);
+}
+
+function sendArrow(response: ServerResponse, statusCode: number, result: Pick<EsqlResult, "columns" | "values">): void {
+  response.statusCode = statusCode;
+  response.setHeader("content-type", "application/vnd.apache.arrow.stream");
+  response.setHeader("x-elastic-product", "Elasticsearch");
+  response.end(encodeEsqlArrow(result));
 }
 
 const FORWARDED_HEADER = "x-elasticsearch-typescript-forwarded";
@@ -806,6 +928,90 @@ function principalHasIndexPrivilege(principal: AuthenticatedPrincipal, index: st
   const limited = principal.limitedBy === undefined
     || principal.limitedBy.some((role) => roleGrantsIndex(role, index, privilege));
   return granted && limited;
+}
+
+function principalIdentity(principal: AuthenticatedPrincipal): string {
+  if (principal.apiKey) return JSON.stringify(["api_key", principal.apiKey.id]);
+  const realm = principal.lookupRealm ?? principal.authenticationRealm;
+  return JSON.stringify([realm?.type ?? "native", realm?.name ?? "native", principal.username]);
+}
+
+function apiKeyOwnerOptions(principal: AuthenticatedPrincipal): {
+  ownerType: "native" | "service_account" | "realm";
+  ownerRealm?: { name: string; type: string };
+  limitedBy: SecurityRoleDefinition[];
+} {
+  if (principal.apiKey || principal.limitedBy !== undefined) {
+    throw securityException("restricted credentials cannot create API keys", 403);
+  }
+  const realm = principal.lookupRealm ?? principal.authenticationRealm;
+  const limitedBy = principal.roleDefinitions;
+  if (principal.authenticationType === "service_account") return { ownerType: "service_account", limitedBy };
+  if (!realm || realm.type === "native" || realm.type === "reserved") return { ownerType: "native", limitedBy };
+  return { ownerType: "realm", ownerRealm: realm, limitedBy };
+}
+
+function ownsApiKey(principal: AuthenticatedPrincipal | undefined, key: Omit<SecurityApiKeyRecord, "secretHash">): boolean {
+  if (!principal || principal.username !== key.username) return false;
+  const realm = principal.lookupRealm ?? principal.authenticationRealm;
+  const type = principal.authenticationType === "service_account" ? "_service_account" : realm?.type ?? "native";
+  const name = principal.authenticationType === "service_account" ? "_service_account" : realm?.name ?? "native";
+  return (key.realmType ?? "native") === type && (key.realm ?? "native") === name;
+}
+
+function authorizeResolvedIndexRead(
+  context: RequestContext,
+  principal: AuthenticatedPrincipal,
+  selector: string | undefined,
+  indices: import("../core/types.js").IndexMetadata[],
+): Map<string, IndexReadPolicy> {
+  const selectors = (selector ?? "*").split(",").map((part) => part.trim() === "_all" ? "*" : part.trim()).filter(Boolean);
+  const streams = context.engine.getDataStreams("*", { allowNoMatch: true });
+  const policies = new Map<string, IndexReadPolicy>();
+  for (const index of indices) {
+    const matches = (name: string): boolean => selectors.some((pattern) => wildcardMatch(pattern, name));
+    const aliases = Object.entries(index.aliases).filter(([name]) => matches(name));
+    const streamNames = streams.filter((stream) => stream.indices.includes(index.name))
+      .flatMap((stream) => [stream.name, ...Object.keys(stream.aliases ?? {})]).filter(matches);
+    const names: Array<{ name: string; filter?: unknown }> = [
+      ...(matches(index.name) ? [{ name: index.name }] : []),
+      ...aliases.map(([name, options]) => ({ name, filter: asObject(options)?.filter })),
+      ...streamNames.map((name) => ({ name })),
+    ];
+    const policy: IndexReadPolicy = { documentFilters: [], fieldGrants: [] };
+    const groups = [principal.roleDefinitions, ...(principal.limitedBy === undefined ? [] : [principal.limitedBy])];
+    for (const roles of groups) {
+      const filters: unknown[] = [];
+      const grants: FieldGrant[] = [];
+      let unrestrictedDocuments = false;
+      let unrestrictedFields = false;
+      let matched = false;
+      for (const role of roles) {
+        for (const entry of role.indices) {
+          for (const candidate of names) {
+            if (!roleGrantsIndex({ ...role, indices: [entry] }, candidate.name, "read")) continue;
+            matched = true;
+            try {
+              const query = entry.query === undefined ? undefined : validateDocumentSecurityQuery(entry.query);
+              const alias = candidate.filter === undefined ? undefined : validateDocumentSecurityQuery(candidate.filter);
+              if (query === undefined && alias === undefined) unrestrictedDocuments = true;
+              else filters.push(query === undefined ? alias : alias === undefined ? query : { bool: { filter: [query, alias] } });
+              const grant = parseFieldGrant(entry.field_security);
+              if (grant === undefined) unrestrictedFields = true;
+              else grants.push(grant);
+            } catch {
+              throw securityException(`invalid read restrictions for index [${index.name}]`, 403);
+            }
+          }
+        }
+      }
+      if (!matched) throw securityException(`action requires index privilege [read] for index [${index.name}]`, 403);
+      if (!unrestrictedDocuments) policy.documentFilters.push(filters);
+      if (!unrestrictedFields) policy.fieldGrants.push(grants);
+    }
+    if (policy.documentFilters.length || policy.fieldGrants.length) policies.set(index.name, policy);
+  }
+  return policies;
 }
 
 function geoShapeReferenceIndices(value: unknown): string[] {
@@ -1111,6 +1317,8 @@ async function authenticateRequest(context: RequestContext, request: IncomingMes
           metadata: token.metadata,
           roleDefinitions: token.roleDefinitions,
           ...(token.limitedBy === undefined ? {} : { limitedBy: token.limitedBy }),
+          ...(token.authenticationRealm === undefined ? {} : { authenticationRealm: token.authenticationRealm }),
+          ...(token.lookupRealm === undefined ? {} : { lookupRealm: token.lookupRealm }),
           token: { type: "access_token", managed_by: "elasticsearch" },
           authenticationType: "bearer",
         };
@@ -1185,7 +1393,13 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
       for (const index of indices) {
         const metadata = context.engine.getIndex(index);
         const relatedStreams = streams.filter((stream) => stream.indices.includes(index)).map((stream) => stream.name);
-        const candidates = [index, expression, ...Object.keys(metadata.aliases), ...relatedStreams];
+        const matches = (name: string): boolean => wildcardMatch(expression, name);
+        const candidates = matches(index) ? [index] : [
+          ...Object.keys(metadata.aliases).filter(matches),
+          ...relatedStreams,
+          ...streams.filter((stream) => stream.indices.includes(index))
+            .flatMap((stream) => Object.keys(stream.aliases ?? {})).filter(matches),
+        ];
         if (!candidates.some((candidate) => principalHasIndexPrivilege(principal, candidate, privilege))) {
           requireIndex(index, privilege);
         }
@@ -1198,16 +1412,30 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
       requireCluster("monitor");
       return;
     }
-    const streams = context.engine.getDataStreams("*", { allowNoMatch: true });
-    for (const index of indices) {
-      const metadata = context.engine.getIndex(index);
-      const relatedStreams = streams.filter((stream) => stream.indices.includes(index)).map((stream) => stream.name);
-      const candidates = [index, ...Object.keys(metadata.aliases), ...relatedStreams];
-      if (!candidates.some((candidate) => principalHasIndexPrivilege(principal, candidate, privilege))) {
-        requireIndex(index, privilege);
-      }
-    }
+    requireIndexSelector("*", privilege);
   };
+  if (first === "_sql") {
+    const isQuery = parts.length === 1 && (method === "GET" || method === "POST");
+    const isTranslate = second === "translate" && parts.length === 2 && (method === "GET" || method === "POST");
+    if (isQuery || isTranslate) {
+      const body = asObject(await readJson(request, context.maxRequestBytes)) ?? {};
+      if (body.cursor !== undefined) return;
+      const query = body.query ?? url.searchParams.get("query");
+      if (typeof query === "string" && query.length > 0) {
+        const parameters = body.params ?? [];
+        if (!Array.isArray(parameters)) throw badRequest("SQL [params] must be an array");
+        const plan = parseSqlQuery(query, parameters);
+        requireIndexSelector(plan.index, "read");
+        if (body.filter !== undefined) {
+          const filter = asObject(body.filter);
+          if (!filter) throw badRequest("SQL [filter] must be a query object");
+          authorizeGeoShapeReferences(context, principal, filter);
+        }
+      }
+      return;
+    }
+    return;
+  }
   if (first && second === "_field_usage_stats" && method === "GET") {
     requireIndexSelector(first, "manage");
     return;
@@ -1286,7 +1514,10 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
         const targetValue = header.index ?? header._index ?? defaultIndex;
         const target = typeof targetValue === "string" ? targetValue
           : Array.isArray(targetValue) ? targetValue.map(String).join(",") : undefined;
-        if (!target) continue;
+      if (!target) {
+        requireAllIndexPrivileges("read");
+        continue;
+      }
         const selectors = target.split(",").map((selector) => selector.trim()).filter(Boolean);
         for (const selector of selectors) {
           const indices = matchingIndices(selector);
@@ -1348,6 +1579,11 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
     return;
   }
 
+  if (first === "_encryption") {
+    if (second === "_reset" && parts.length === 2 && method === "POST") requireCluster("manage_security");
+    return;
+  }
+
   if (first === "_ingest" && ((second === "geoip" && third === "stats" && method === "GET")
     || ((second === "geoip" || second === "ip_location") && third === "database"))) {
     requireCluster(second === "geoip" && third === "stats" ? "monitor" : "manage");
@@ -1361,6 +1597,24 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
 
   if (first === "_security") {
     if (second === "_authenticate") return;
+    if (second === "delegate_pki" && parts.length === 2 && method === "POST") {
+      requireCluster("delegate_pki");
+      return;
+    }
+    if (second === "enroll" && parts.length === 3 && method === "GET") {
+      requireCluster(third === "kibana" ? "manage_service_account" : "manage_security");
+      return;
+    }
+    if (second === "oidc" && parts.length === 3 && method === "POST") {
+      requireCluster("manage_oidc");
+      return;
+    }
+    if (second === "saml" && ((parts.length === 3 && method === "POST"
+      && ["authenticate", "complete_logout", "invalidate", "logout", "prepare"].includes(third ?? ""))
+      || (parts.length === 4 && method === "GET" && third === "metadata"))) {
+      requireCluster("manage_saml");
+      return;
+    }
     if (second === "settings" && parts.length === 2) {
       if (method === "GET") requireCluster("read_security");
       else if (method === "PUT") requireCluster("manage_security");
@@ -1521,7 +1775,7 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
       }
       if ((method === "PUT" && parts.length === 3 && third !== "clone")
         || (method === "POST" && third === "_bulk_update" && parts.length === 3)) {
-        if (principal.authenticationType === "api_key") {
+        if (principal.authenticationType === "api_key" || principal.apiKey) {
           throw securityException("API key credentials cannot update API keys", 403);
         }
         requireCluster("manage_own_api_key");
@@ -1586,7 +1840,10 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
     requireCluster("manage");
     return;
   }
-  if (first === "_scripts" && second === "painless" && third === "_execute" && parts.length === 3 && ["GET", "POST"].includes(method)) return;
+  if (first === "_scripts" && second === "painless" && third === "_execute" && parts.length === 3 && ["GET", "POST"].includes(method)) {
+    requireCluster("manage");
+    return;
+  }
   if (first === "_scripts" && second && ((parts.length === 2 && ["GET", "PUT", "POST", "DELETE"].includes(method))
     || (parts.length === 3 && ["PUT", "POST"].includes(method)))) {
     requireCluster("manage");
@@ -1950,6 +2207,11 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
     return;
   }
 
+  if (first === "_all" && second && ["_search", "_count", "_msearch", "_async_search", "_rank_eval", "_eql"].includes(second)) {
+    requireIndexSelector("_all", "read");
+    return;
+  }
+  if (first === "_query" || first === "_rank_eval" || first === "_async_search" || first === "_eql") return;
   if (!first || first.startsWith("_")) {
     const readOnly = method === "GET" || method === "HEAD";
     if (["_search", "_count", "_field_caps", "_terms_enum"].includes(first ?? "")) {
@@ -1992,13 +2254,7 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
     requireIndex(first, privilege);
     return;
   }
-  const streams = context.engine.getDataStreams(first, { allowNoMatch: true });
-  for (const target of targets) {
-    const metadata = context.engine.getIndex(target);
-    const relatedStreamNames = streams.filter((stream) => stream.indices.includes(target)).map((stream) => stream.name);
-    const candidates = [target, first, ...Object.keys(metadata.aliases), ...relatedStreamNames];
-    if (!candidates.some((candidate) => principalHasIndexPrivilege(principal, candidate, privilege))) requireIndex(target, privilege);
-  }
+  requireIndexSelector(first, privilege);
 }
 
 function forwardRequest(
@@ -3819,15 +4075,7 @@ function formatClusterSettings(settings: Record<string, unknown>, flat: boolean)
   if (flat) return flattened;
   const nested: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(flattened)) {
-    const path = name.split(".").filter(Boolean);
-    if (path.length === 0) continue;
-    let current = nested;
-    for (const segment of path.slice(0, -1)) {
-      const child = asObject(current[segment]);
-      if (!child) current[segment] = {};
-      current = current[segment] as Record<string, unknown>;
-    }
-    current[path.at(-1)!] = value;
+    if (safePathSegments(name, { allowEmpty: true }).length > 0) setSafePathValue(nested, name, value);
   }
   return nested;
 }
@@ -3837,6 +4085,7 @@ function flattenIndexSettings(value: unknown, prefix = ""): Record<string, unkno
   if (!object || Object.keys(object).length === 0) return prefix ? { [prefix]: value } : {};
   return Object.fromEntries(Object.entries(object).flatMap(([name, entry]) => {
     const path = prefix ? `${prefix}.${name}` : name;
+    safePathSegments(path);
     const child = asObject(entry);
     return child ? Object.entries(flattenIndexSettings(child, path)) : [[path, entry]];
   }));
@@ -3845,15 +4094,7 @@ function flattenIndexSettings(value: unknown, prefix = ""): Record<string, unkno
 function nestIndexSettings(settings: Record<string, unknown>): Record<string, unknown> {
   const nested: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(settings)) {
-    const path = name.split(".").filter(Boolean);
-    if (path.length === 0) continue;
-    let current = nested;
-    for (const segment of path.slice(0, -1)) {
-      const child = asObject(current[segment]);
-      if (!child) current[segment] = {};
-      current = current[segment] as Record<string, unknown>;
-    }
-    current[path.at(-1)!] = value;
+    if (safePathSegments(name, { allowEmpty: true }).length > 0) setSafePathValue(nested, name, value);
   }
   return nested;
 }
@@ -4248,6 +4489,51 @@ function sqlFieldsInMappings(mappings: Record<string, unknown>): Map<string, str
   return fields;
 }
 
+function sqlExpressionType(expression: SqlExpression, fields: Map<string, string>): string {
+  if (expression.kind === "literal") {
+    if (typeof expression.value === "string") return "keyword";
+    if (typeof expression.value === "boolean") return "boolean";
+    if (expression.value === null) return "null";
+    return typeof expression.value === "number" && !Number.isSafeInteger(expression.value) ? "double" : "long";
+  }
+  if (expression.kind === "field") {
+    const type = fields.get(expression.field);
+    if (!type) throw badRequest(`SQL field [${expression.field}] is not mapped`);
+    return type;
+  }
+  if (expression.kind === "aggregate") {
+    if (expression.field === "*") {
+      if (expression.operation !== "COUNT") throw badRequest(`SQL aggregate [${expression.operation}] requires a field name`);
+      return "long";
+    }
+    const fieldType = fields.get(expression.field);
+    if (!fieldType) throw badRequest(`SQL field [${expression.field}] is not mapped`);
+    if (expression.operation === "COUNT") return "long";
+    if (expression.operation === "AVG" || expression.operation === "SUM") return "double";
+    return fieldType;
+  }
+  if (expression.kind === "unary") return sqlExpressionType(expression.expression, fields);
+  if (expression.kind === "binary") {
+    if (expression.operator === "||") return "keyword";
+    const left = sqlExpressionType(expression.left, fields);
+    const right = sqlExpressionType(expression.right, fields);
+    return expression.operator === "/" || left === "double" || right === "double" ? "double" : "long";
+  }
+  const first = expression.args[0];
+  const firstType = first ? sqlExpressionType(first, fields) : "double";
+  if (["CONCAT", "LOWER", "LCASE", "UPPER", "UCASE", "SUBSTRING", "SUBSTR", "TRIM"].includes(expression.name)) return "keyword";
+  if (["LENGTH", "CHAR_LENGTH", "CEIL", "CEILING", "FLOOR"].includes(expression.name)) return "long";
+  if (expression.name === "COALESCE") {
+    const argumentTypes = expression.args.map((argument) => sqlExpressionType(argument, fields));
+    return argumentTypes.find((type) => type !== "null") ?? "null";
+  }
+  if ((expression.name === "IFNULL" || expression.name === "NULLIF") && firstType === "null") {
+    return expression.args[1] ? sqlExpressionType(expression.args[1], fields) : firstType;
+  }
+  if (expression.name === "ABS" || expression.name === "ROUND" || expression.name === "IFNULL" || expression.name === "NULLIF") return firstType;
+  return "double";
+}
+
 function resolveSqlColumns(engine: ElasticsearchEngine, plan: SqlPlan): SqlColumn[] {
   const indices = engine.listIndices(plan.index);
   if (indices.length === 0) throw notFound("index_not_found_exception", `no such index [${plan.index}]`);
@@ -4263,12 +4549,24 @@ function resolveSqlColumns(engine: ElasticsearchEngine, plan: SqlPlan): SqlColum
   const projections = plan.projections.flatMap((projection) => projection.kind === "star"
     ? [...fields.entries()].filter(([field]) => !field.startsWith("_")).map(([field]) => ({ kind: "field" as const, field, name: field }))
     : [projection]);
+  for (const projection of projections) {
+    for (const field of sqlProjectionFields(projection)) {
+      if (!fields.has(field)) throw badRequest(`SQL field [${field}] is not mapped`);
+    }
+    if (projection.kind === "aggregate" && projection.field === "*" && projection.operation !== "COUNT") {
+      throw badRequest(`SQL aggregate [${projection.operation}] requires a field name`);
+    }
+  }
   return projections.map((projection) => {
     if (projection.kind === "aggregate") {
       const type = projection.operation === "COUNT" ? "long"
         : projection.operation === "AVG" || projection.operation === "SUM" ? "double"
-          : fields.get(projection.field ?? "") ?? "keyword";
+          : fields.get(projection.field ?? "");
+      if (type === undefined) throw badRequest(`SQL field [${projection.field ?? ""}] is not mapped`);
       return { name: projection.name, type, projection };
+    }
+    if (projection.kind === "expression" && projection.expression) {
+      return { name: projection.name, type: sqlExpressionType(projection.expression, fields), projection };
     }
     const field = projection.field ?? "";
     const type = fields.get(field);
@@ -4278,16 +4576,12 @@ function resolveSqlColumns(engine: ElasticsearchEngine, plan: SqlPlan): SqlColum
 }
 
 function sqlSearchFields(columns: SqlColumn[]): Array<{ field: string }> {
-  return [...new Set(columns.flatMap(({ projection }) => projection.kind === "field"
-    && !["_id", "_index", "_score"].includes(projection.field ?? "")
-    ? [{ field: projection.field! }]
-    : []))];
+  return [...new Set(columns.flatMap(({ projection }) => sqlProjectionFields(projection, false)))]
+    .filter((field) => !["_id", "_index", "_score"].includes(field))
+    .map((field) => ({ field }));
 }
 
-function sqlCell(hit: SearchResult["hits"]["hits"][number], column: SqlColumn, lenient: boolean): unknown {
-  const projection = column.projection;
-  if (projection.kind !== "field") return null;
-  const field = projection.field ?? "";
+function sqlRawFieldValue(hit: SearchResult["hits"]["hits"][number], field: string, lenient: boolean): unknown {
   if (field === "_id") return hit._id;
   if (field === "_index") return hit._index;
   if (field === "_score") return hit._score;
@@ -4295,6 +4589,105 @@ function sqlCell(hit: SearchResult["hits"]["hits"][number], column: SqlColumn, l
   if (!values || values.length === 0) return null;
   if (values.length > 1 && !lenient) throw badRequest(`SQL field [${field}] contains multiple values`);
   return values[0] ?? null;
+}
+
+function sqlCell(hit: SearchResult["hits"]["hits"][number], column: SqlColumn, lenient: boolean): unknown {
+  const projection = column.projection;
+  if (projection.kind === "field") return sqlRawFieldValue(hit, projection.field ?? "", lenient);
+  if (projection.kind !== "expression" || !projection.expression) return null;
+  const fields: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const field of sqlProjectionFields(projection, false)) fields[field] = sqlRawFieldValue(hit, field, lenient);
+  return evaluateSqlExpression(projection.expression, fields);
+}
+
+function sqlHasComputedSort(plan: SqlPlan, columns: SqlColumn[]): boolean {
+  return plan.orderBy.some(({ field }) => columns.some((column) =>
+    column.name.toLowerCase() === field.toLowerCase() && column.projection.kind === "expression"));
+}
+
+function sqlRecordValue(values: Record<string, unknown>, field: string): unknown {
+  if (Object.hasOwn(values, field)) return values[field];
+  const matchingName = Object.keys(values).find((name) => name.toLowerCase() === field.toLowerCase());
+  return matchingName === undefined ? undefined : values[matchingName];
+}
+
+function evaluateSqlExpression(expression: SqlExpression, fields: Record<string, unknown>, aggregateValues: Record<string, unknown> = {}): unknown {
+  if (expression.kind === "literal") return expression.value;
+  if (expression.kind === "field") return sqlRecordValue(fields, expression.field) ?? null;
+  if (expression.kind === "aggregate") {
+    const projection: SqlProjection = {
+      kind: "aggregate",
+      operation: expression.operation,
+      name: "",
+      field: expression.field,
+      distinct: expression.distinct,
+    };
+    projection.name = sqlAggregateReference(projection)!;
+    return sqlRecordValue(aggregateValues, projection.name) ?? null;
+  }
+  if (expression.kind === "unary") {
+    const value = evaluateSqlExpression(expression.expression, fields, aggregateValues);
+    if (value === null || value === undefined) return null;
+    if (typeof value !== "number") throw badRequest("SQL unary arithmetic requires a numeric value");
+    return expression.operator === "-" ? -value : value;
+  }
+  if (expression.kind === "binary") {
+    const left = evaluateSqlExpression(expression.left, fields, aggregateValues);
+    const right = evaluateSqlExpression(expression.right, fields, aggregateValues);
+    if (left === null || left === undefined || right === null || right === undefined) return null;
+    if (expression.operator === "||") return `${left}${right}`;
+    if (typeof left !== "number" || typeof right !== "number") throw badRequest("SQL arithmetic requires numeric values");
+    if ((expression.operator === "/" || expression.operator === "%") && right === 0) throw badRequest("SQL division by zero");
+    if (expression.operator === "+") return left + right;
+    if (expression.operator === "-") return left - right;
+    if (expression.operator === "*") return left * right;
+    if (expression.operator === "/") return left / right;
+    return left % right;
+  }
+  const values = expression.args.map((argument) => evaluateSqlExpression(argument, fields, aggregateValues));
+  const value = values[0];
+  const number = (input: unknown): number => {
+    if (typeof input !== "number") throw badRequest(`SQL function [${expression.name}] requires numeric values`);
+    return input;
+  };
+  const string = (input: unknown): string => typeof input === "string" ? input : String(input);
+  switch (expression.name) {
+    case "COALESCE": return values.find((candidate) => candidate !== null && candidate !== undefined) ?? null;
+    case "IFNULL": return value === null || value === undefined ? values[1] ?? null : value;
+    case "NULLIF": return value === null || value === undefined || value === values[1] ? null : value;
+    case "CONCAT": return values.map((candidate) => candidate === null || candidate === undefined ? "" : string(candidate)).join("");
+    case "ABS": return value === null || value === undefined ? null : Math.abs(number(value));
+    case "CEIL":
+    case "CEILING": return value === null || value === undefined ? null : Math.ceil(number(value));
+    case "FLOOR": return value === null || value === undefined ? null : Math.floor(number(value));
+    case "ROUND": {
+      if (value === null || value === undefined) return null;
+      const digits = values[1] === undefined || values[1] === null ? 0 : number(values[1]);
+      const scale = 10 ** digits;
+      return Math.round(number(value) * scale) / scale;
+    }
+    case "LOWER":
+    case "LCASE": return value === null || value === undefined ? null : string(value).toLowerCase();
+    case "UPPER":
+    case "UCASE": return value === null || value === undefined ? null : string(value).toUpperCase();
+    case "LENGTH": return value === null || value === undefined ? null : [...string(value).replace(/ +$/u, "")].length;
+    case "CHAR_LENGTH": return value === null || value === undefined ? null : [...string(value)].length;
+    case "TRIM": return value === null || value === undefined ? null : string(value).trim();
+    case "SUBSTRING":
+    case "SUBSTR": {
+      if (value === null || value === undefined || values[1] === null || values[1] === undefined) return null;
+      const source = [...string(value)];
+      const start = Math.max(0, Math.trunc(number(values[1])));
+      const length = values[2] === undefined || values[2] === null ? undefined : Math.max(0, Math.trunc(number(values[2])));
+      return source.slice(start, length === undefined ? undefined : start + length).join("");
+    }
+    case "SQRT": return value === null || value === undefined ? null : Math.sqrt(number(value));
+    case "POWER": return value === null || value === undefined || values[1] === null || values[1] === undefined
+      ? null : Math.pow(number(value), number(values[1]));
+    case "MOD": return value === null || value === undefined || values[1] === null || values[1] === undefined
+      ? null : number(value) % number(values[1]);
+    default: throw badRequest(`SQL function [${expression.name}] is not supported`);
+  }
 }
 
 function sqlRowsFromResult(
@@ -4305,24 +4698,98 @@ function sqlRowsFromResult(
 ): unknown[][] {
   const groupFields = plan.groupBy.length > 0
     ? plan.groupBy
-    : plan.distinct ? plan.projections.filter((projection) => projection.kind === "field").map((projection) => projection.field!) : [];
-  const aggregates = plan.projections.filter((projection) => projection.kind === "aggregate");
+    : plan.distinct ? [...new Set(plan.projections.flatMap((projection) => sqlProjectionFields(projection, false)))] : [];
+  const allAggregates = sqlPlanAggregates(plan);
   const rows: unknown[][] = [];
   const projectAggregateRow = (groupValues: unknown[], aggregationValues: Record<string, unknown>, bucket?: Record<string, unknown>): unknown[] => {
+    const groupedFields: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    groupFields.forEach((field, position) => { groupedFields[field] = groupValues[position] ?? null; });
+    const aggregateValues: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    for (const projection of allAggregates) {
+      const reference = sqlAggregateReference(projection);
+      if (!reference) continue;
+      const metricIndex = allAggregates.findIndex((candidate) => sqlAggregateReference(candidate) === reference);
+      const metric = asObject(aggregationValues[`sql_metric_${metricIndex}`]);
+      const value = projection.operation === "COUNT" && projection.field === "*"
+        ? Number(bucket?.doc_count ?? result.hits.total.value)
+        : metric?.value ?? null;
+      aggregateValues[reference] = value;
+      aggregateValues[projection.name] = value;
+    }
     return columns.map((column) => {
       const projection = column.projection;
       if (projection.kind === "field") {
         const groupIndex = groupFields.indexOf(projection.field ?? "");
         return groupIndex >= 0 ? groupValues[groupIndex] ?? null : null;
       }
-      if (projection.kind !== "aggregate") return null;
-      if (projection.operation === "COUNT" && projection.field === "*") {
-        return bucket ? Number(bucket.doc_count ?? 0) : result.hits.total.value;
+      if (projection.kind === "aggregate") {
+        const reference = sqlAggregateReference(projection)!;
+        return sqlRecordValue(aggregateValues, reference) ?? null;
       }
-      const metricIndex = aggregates.indexOf(projection);
-      const metric = asObject(aggregationValues[`sql_metric_${metricIndex}`]);
-      return metric?.value ?? null;
+      return projection.expression ? evaluateSqlExpression(projection.expression, groupedFields, aggregateValues) : null;
     });
+  };
+  const passesHaving = (row: unknown[], groupValues: unknown[], aggregationValues: Record<string, unknown>, bucket?: Record<string, unknown>): boolean => {
+    if (!plan.having) return true;
+    const values: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    groupFields.forEach((field, position) => { values[field] = groupValues[position] ?? null; });
+    columns.forEach((column, position) => {
+      const value = row[position];
+      values[column.name] = value;
+      if (column.projection.kind === "field" && column.projection.field) values[column.projection.field] = value;
+      const reference = sqlAggregateReference(column.projection);
+      if (reference) values[reference] = value;
+    });
+    for (const projection of allAggregates) {
+      const reference = sqlAggregateReference(projection);
+      if (reference) {
+        const metricIndex = allAggregates.findIndex((candidate) => sqlAggregateReference(candidate) === reference);
+        const metric = asObject(aggregationValues[`sql_metric_${metricIndex}`]);
+        values[projection.name] = projection.operation === "COUNT" && projection.field === "*"
+          ? Number(bucket?.doc_count ?? result.hits.total.value)
+          : metric?.value ?? null;
+        values[reference] = values[projection.name];
+      }
+    }
+    return matchesSqlPredicate(plan.having, values);
+  };
+
+  const hasComputedSort = sqlHasComputedSort(plan, columns);
+  const sortRows = (input: unknown[][]): unknown[][] => {
+    if (!hasComputedSort) return input;
+    return input.sort((left, right) => {
+      for (const order of plan.orderBy) {
+        const position = columns.findIndex((column) => column.name.toLowerCase() === order.field.toLowerCase()
+          || column.projection.kind === "field" && column.projection.field?.toLowerCase() === order.field.toLowerCase());
+        if (position < 0) continue;
+        const leftValue = left[position];
+        const rightValue = right[position];
+        const comparison = leftValue === null || leftValue === undefined
+          ? rightValue === null || rightValue === undefined ? 0 : 1
+          : rightValue === null || rightValue === undefined ? -1
+            : typeof leftValue === "number" && typeof rightValue === "number" ? leftValue - rightValue
+              : Buffer.compare(Buffer.from(String(leftValue), "utf8"), Buffer.from(String(rightValue), "utf8"));
+        if (comparison !== 0) return order.order === "asc" ? comparison : -comparison;
+      }
+      return 0;
+    });
+  };
+
+  const finishRows = (): unknown[][] => {
+    let output = rows;
+    if (plan.distinct) {
+      const seen = new Set<string>();
+      output = output.filter((row) => {
+        const key = JSON.stringify(row);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    }
+    output = sortRows(output);
+    return plan.groupBy.length > 0 || allAggregates.length > 0 || plan.distinct || hasComputedSort
+      ? output.slice(plan.offset, plan.limit === undefined ? undefined : plan.offset + plan.limit)
+      : output;
   };
 
   if (groupFields.length > 0) {
@@ -4335,31 +4802,43 @@ function sqlRowsFromResult(
         if (!bucket) continue;
         const nextValues = [...values, bucket.key ?? null];
         if (depth + 1 < groupFields.length) visit(bucket, depth + 1, nextValues);
-        else rows.push(projectAggregateRow(nextValues, bucket, bucket));
+        else {
+          const row = projectAggregateRow(nextValues, bucket, bucket);
+          if (passesHaving(row, nextValues, bucket, bucket)) rows.push(row);
+        }
       }
     };
     visit(root, 0, []);
-    return rows.slice(plan.offset, plan.limit === undefined ? undefined : plan.offset + plan.limit);
+    return finishRows();
   }
-  if (aggregates.length > 0) return [projectAggregateRow([], asObject(result.aggregations) ?? {})];
-  return result.hits.hits.map((hit) => columns.map((column) => sqlCell(hit, column, lenient)));
+  if (allAggregates.length > 0) {
+    rows.push(projectAggregateRow([], asObject(result.aggregations) ?? {}));
+    return finishRows();
+  }
+  rows.push(...result.hits.hits.map((hit) => columns.map((column) => sqlCell(hit, column, lenient))));
+  return finishRows();
 }
 
 function sqlResponseFormat(request: IncomingMessage, url: URL, body: Record<string, unknown>): string {
   const accepted = String(request.headers.accept ?? "").toLowerCase();
   const format = String(url.searchParams.get("format") ?? body.format ?? (
-    accepted.includes("text/csv") ? "csv" : accepted.includes("text/tab-separated-values") ? "tsv" : "json"
+    accepted.includes("text/csv") ? "csv" : accepted.includes("text/tab-separated-values") ? "tsv"
+      : accepted.includes("smile") ? "smile" : accepted.includes("cbor") ? "cbor"
+        : accepted.includes("yaml") ? "yaml" : "json"
   )).toLowerCase();
   if (!["csv", "json", "tsv", "txt", "yaml", "cbor", "smile"].includes(format)) {
     throw badRequest(`unsupported SQL response format [${format}]`);
   }
-  if (format === "cbor" || format === "smile") throw badRequest(`SQL response format [${format}] is not available`);
   return format;
 }
+
+const DEFAULT_SQL_PAGE_TIMEOUT = "45s";
+const DEFAULT_SQL_PAGE_TIMEOUT_MILLISECONDS = 45_000;
 
 function sqlDurationMilliseconds(value: unknown, defaultMilliseconds: number): number {
   if (value === undefined || value === null) return defaultMilliseconds;
   if (String(value) === "-1") return Number.MAX_SAFE_INTEGER;
+  if (String(value) === "0") return 0;
   if (typeof value === "number" && Number.isFinite(value)) return Math.max(0, value);
   const match = /^(\d+)(ms|s|m|h|d)$/.exec(String(value));
   if (!match) throw badRequest(`invalid SQL duration [${String(value)}]`);
@@ -4367,14 +4846,52 @@ function sqlDurationMilliseconds(value: unknown, defaultMilliseconds: number): n
   return Number(match[1]) * unit;
 }
 
-function pruneSqlAsyncSearches(context: RequestContext, now = Date.now()): void {
+async function clearSqlShardScrolls(context: RequestContext, shards: SqlShardScrollState[]): Promise<void> {
+  const internalToken = context.engine.getSecurityInternalToken();
+  const maxResponseBytes = Math.max(4 * 1024 * 1024, context.maxRequestBytes + 1024 * 1024);
+  await Promise.all(shards.map(async (shard) => {
+    if (!shard.scrollId) return;
+    try {
+      if (shard.node.id === context.cluster.localNode.id) {
+        context.engine.clearScroll(shard.scrollId);
+      } else {
+        await requestNodeJson(
+          shard.node,
+          "/_internal/search/shard-scroll/clear",
+          internalToken,
+          30_000,
+          "POST",
+          { scroll_id: shard.scrollId },
+          1024,
+        );
+      }
+    } catch {}
+  }));
+}
+
+async function clearSqlCursor(context: RequestContext, id: string, cursor?: SqlCursorContext): Promise<void> {
+  if (cursor?.distributed) await clearSqlShardScrolls(context, cursor.distributed.shards);
+  else context.engine.clearScroll(id);
+}
+
+async function pruneSqlAsyncSearches(context: RequestContext, now = Date.now()): Promise<void> {
   for (const [id, search] of context.sqlAsyncSearches) {
+    if (search.isRunning) continue;
     if (search.expiresAt > now) continue;
     context.sqlAsyncSearches.delete(id);
     if (search.cursor) {
+      const cursor = context.sqlCursors.get(search.cursor);
       context.sqlCursors.delete(search.cursor);
-      context.engine.clearScroll(search.cursor);
+      await clearSqlCursor(context, search.cursor, cursor);
     }
+  }
+}
+
+async function pruneSqlCursors(context: RequestContext, now = Date.now()): Promise<void> {
+  for (const [id, cursor] of context.sqlCursors) {
+    if (cursor.expiresAt === undefined || cursor.expiresAt > now) continue;
+    context.sqlCursors.delete(id);
+    await clearSqlCursor(context, id, cursor);
   }
 }
 
@@ -4392,22 +4909,28 @@ function sendSqlResult(
   columnar: boolean,
   cursor?: string,
   header = true,
-  asyncState?: { id: string; isRunning: boolean; isPartial: boolean },
+  asyncState?: { id?: string; isRunning: boolean; isPartial: boolean },
 ): void {
-  if (format === "json" || format === "yaml") {
+  if (["json", "yaml", "cbor", "smile"].includes(format)) {
     const output = {
       columns: columns.map(({ name, type }) => ({ name, type })),
       rows: columnar ? columns.map((_, position) => rows.map((row) => row[position] ?? null)) : rows,
       ...(cursor ? { cursor } : {}),
-      ...(asyncState ? { id: asyncState.id, is_running: asyncState.isRunning, is_partial: asyncState.isPartial } : {}),
+      ...(asyncState ? {
+        ...(asyncState.id === undefined ? {} : { id: asyncState.id }),
+        is_running: asyncState.isRunning,
+        is_partial: asyncState.isPartial,
+      } : {}),
     };
-    sendText(response, 200, JSON.stringify(output), format === "yaml" ? "application/yaml; charset=utf-8" : "application/json; charset=utf-8");
+    if (format === "cbor" || format === "smile") sendBinary(response, 200, output, format);
+    else sendText(response, 200, format === "yaml" ? stringifyYaml(output) : JSON.stringify(output), format === "yaml" ? "application/yaml; charset=utf-8" : "application/json; charset=utf-8");
     return;
   }
   if (cursor) response.setHeader("Cursor", cursor);
   if (asyncState) {
-    response.setHeader("Async-ID", asyncState.id);
+    if (asyncState.id !== undefined) response.setHeader("Async-ID", asyncState.id);
     response.setHeader("Async-partial", String(asyncState.isPartial));
+    response.setHeader("Async-running", String(asyncState.isRunning));
   }
   if (format === "csv" || format === "tsv") {
     const separator = format === "csv" ? "," : "\t";
@@ -4436,6 +4959,294 @@ function sendSqlResult(
     border,
   ];
   sendText(response, 200, lines.join("\n") + "\n");
+}
+
+function sqlAsyncStatus(search: SqlAsyncContext): Record<string, unknown> {
+  const result: Record<string, unknown> = {
+    id: search.id,
+    is_running: search.isRunning,
+    is_partial: search.isPartial,
+    start_time_in_millis: search.startTime,
+    expiration_time_in_millis: search.expiresAt,
+  };
+  if (search.completionTime !== undefined) result.completion_time_in_millis = search.completionTime;
+  if (!search.isRunning) result.completion_status = search.errorStatusCode ?? 200;
+  if (search.error) result.error = search.error;
+  return result;
+}
+
+function assertSqlSearchAccess(
+  context: RequestContext,
+  principal: AuthenticatedPrincipal | undefined,
+  ownerUsername: string | undefined,
+  allowCancelTask = false,
+): void {
+  if (!context.securityEnabled || principal?.authenticationType === "internal") return;
+  if (ownerUsername !== undefined && principal && principalIdentity(principal) === ownerUsername) return;
+  if (allowCancelTask && principal && principalHasClusterPrivilege(principal, "cancel_task")) return;
+  throw securityException("user is not authorized to access this saved search", 403);
+}
+
+async function waitForSqlAsyncSearch(search: SqlAsyncContext, timeoutMilliseconds: number): Promise<void> {
+  if (!search.isRunning || timeoutMilliseconds <= 0) return;
+  if (timeoutMilliseconds >= Number.MAX_SAFE_INTEGER) {
+    await search.completion;
+    return;
+  }
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      search.completion,
+      new Promise<void>((resolve) => { timeout = setTimeout(resolve, timeoutMilliseconds); }),
+    ]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+}
+
+async function openSqlDistributedCursor(
+  context: RequestContext,
+  patterns: string,
+  request: SearchRequest,
+  pageTimeout: unknown,
+  offset: number,
+  allowPartial: boolean,
+): Promise<SqlDistributedCursorState | undefined> {
+  const indices = context.engine.resolveAuthorizedIndices(patterns);
+  if (context.engine.hasRestrictedIndexReads(patterns)) return undefined;
+  if (indices.length === 0) return undefined;
+  for (const metadata of indices) context.engine.assertIndexMetadataReadable(metadata.name);
+  await reconcileLocalShardCopiesForRequest(context);
+  const allocationPlan = shardAllocationPlan(context.engine, context.cluster, indices);
+  const targets = indices.flatMap((metadata) => {
+    const shards = request.routing === undefined
+      ? Array.from({ length: primaryShardCount(metadata) }, (_, shard) => shard)
+      : [...new Set(request.routing.split(",").flatMap((routing) => shardsForRouting(metadata, routing)))].sort((left, right) => left - right);
+    const allocations = allocationPlan.get(metadata.name);
+    return shards.map((shard) => ({ index: metadata.name, shard, copies: allocations?.get(shard) ?? [] }));
+  });
+  const shardRequest: SearchRequest = {
+    ...request,
+    from: 0,
+    size: Math.max(1, Number(request.size ?? 10)),
+    scroll: String(pageTimeout ?? DEFAULT_SQL_PAGE_TIMEOUT),
+    track_total_hits: true,
+    allow_partial_search_results: allowPartial,
+  };
+  const localNodeId = context.cluster.localNode.id;
+  const internalToken = context.engine.getSecurityInternalToken();
+  const maxResponseBytes = Math.max(4 * 1024 * 1024, context.maxRequestBytes + 1024 * 1024);
+  const outcomes = new Array<SqlShardScrollState | { failure: true }>(targets.length);
+  const fatalErrors: unknown[] = [];
+  let nextTarget = 0;
+  const runTarget = async (target: typeof targets[number]): Promise<SqlShardScrollState | { failure: true }> => {
+    const copies = target.copies
+      .filter((copy) => copy.state === "STARTED" && copy.node !== undefined)
+      .sort((left, right) => Number(right.primary) - Number(left.primary) || left.copy - right.copy);
+    for (const copy of copies) {
+      const node = copy.node!;
+      try {
+        const result = node.id === localNodeId
+          ? await context.engine.searchShard(target.index, target.shard, shardRequest)
+          : await requestNodeJson(
+            node,
+            `/_internal/search/shard/${encodeURIComponent(target.index)}/${target.shard}`,
+            internalToken,
+            30_000,
+            "POST",
+            { request: shardRequest },
+            maxResponseBytes,
+          ) as unknown as SearchResult;
+        const total = Number(result.hits?.total?.value);
+        if (!Array.isArray(result.hits?.hits) || !Number.isSafeInteger(total) || total < 0) {
+          throw new ApiError(503, "search_phase_execution_exception", "shard search returned an invalid hit page");
+        }
+        if (result.hits.hits.length < total && !result._scroll_id) {
+          throw new ApiError(503, "search_context_missing_exception", "shard search did not return a scroll context");
+        }
+        return {
+          index: target.index,
+          shard: target.shard,
+          node,
+          primary: copy.primary,
+          ...(result._scroll_id === undefined ? {} : { scrollId: result._scroll_id }),
+          total,
+          fetched: result.hits.hits.length,
+          hits: [...result.hits.hits],
+          position: 0,
+          active: result._scroll_id !== undefined && result.hits.hits.length < total,
+        };
+      } catch (error) {
+        if (error instanceof ApiError && error.statusCode < 500) throw error;
+        if (error instanceof NodeRequestError && error.statusCode < 500) throw apiErrorFromNodeRequest(error);
+      }
+    }
+    return { failure: true };
+  };
+  const worker = async (): Promise<void> => {
+    while (true) {
+      const position = nextTarget++;
+      if (position >= targets.length) return;
+      try {
+        outcomes[position] = await runTarget(targets[position]!);
+      } catch (error) {
+        fatalErrors.push(error);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(16, targets.length) }, () => worker()));
+  const shards = outcomes.filter((outcome): outcome is SqlShardScrollState => outcome !== undefined && !("failure" in outcome));
+  const failedShards = outcomes.filter((outcome) => outcome !== undefined && "failure" in outcome).length;
+  if (fatalErrors.length > 0 || failedShards > 0 && (!allowPartial || shards.length === 0)) {
+    await clearSqlShardScrolls(context, shards);
+    if (fatalErrors.length > 0) throw fatalErrors[0];
+    throw new ApiError(503, "search_phase_execution_exception", shards.length === 0
+      ? "all shards failed"
+      : "one or more shards failed and partial search results are disabled");
+  }
+  return {
+    shards,
+    offsetRemaining: offset,
+    totalHits: shards.reduce((sum, shard) => sum + shard.total, 0),
+    totalShards: targets.length,
+    failedShards,
+    allowPartial,
+    pageTimeout,
+    sort: request.sort,
+  };
+}
+
+async function fetchSqlShardScrollPage(
+  context: RequestContext,
+  cursor: SqlDistributedCursorState,
+  shard: SqlShardScrollState,
+): Promise<void> {
+  if (!shard.active || !shard.scrollId) return;
+  const maxResponseBytes = Math.max(4 * 1024 * 1024, context.maxRequestBytes + 1024 * 1024);
+  try {
+    const page = shard.node.id === context.cluster.localNode.id
+      ? context.engine.scroll(shard.scrollId, cursor.pageTimeout)
+      : await requestNodeJson(
+        shard.node,
+        "/_internal/search/shard-scroll",
+        context.engine.getSecurityInternalToken(),
+        30_000,
+        "POST",
+        { scroll_id: shard.scrollId, keep_alive: cursor.pageTimeout },
+        maxResponseBytes,
+      ) as unknown as SearchResult;
+    if (!Array.isArray(page.hits?.hits)) throw new ApiError(503, "search_phase_execution_exception", "shard scroll returned an invalid hit page");
+    if (typeof page._scroll_id === "string") shard.scrollId = page._scroll_id;
+    shard.hits = [...page.hits.hits];
+    shard.position = 0;
+    shard.fetched += shard.hits.length;
+    shard.active = shard.hits.length > 0 && shard.fetched < shard.total;
+  } catch (error) {
+    if (!cursor.allowPartial) {
+      throw new ApiError(503, "search_phase_execution_exception", error instanceof Error ? error.message : String(error));
+    }
+    cursor.failedShards += 1;
+    shard.active = false;
+    shard.hits = [];
+    shard.position = 0;
+  }
+}
+
+async function nextSqlDistributedHit(
+  context: RequestContext,
+  cursor: SqlDistributedCursorState,
+): Promise<SearchResult["hits"]["hits"][number] | undefined> {
+  const refill = cursor.shards.filter((shard) => shard.active && shard.position >= shard.hits.length);
+  await Promise.all(refill.map((shard) => fetchSqlShardScrollPage(context, cursor, shard)));
+  let selected: SqlShardScrollState | undefined;
+  for (const shard of cursor.shards) {
+    if (shard.position >= shard.hits.length) continue;
+    if (!selected) {
+      selected = shard;
+      continue;
+    }
+    const candidate = shard.hits[shard.position]!;
+    const current = selected.hits[selected.position]!;
+    const comparison = compareSearchSortValues(candidate.sort ?? [], current.sort ?? [], cursor.sort)
+      || shard.index.localeCompare(selected.index)
+      || shard.shard - selected.shard
+      || candidate._id.localeCompare(current._id);
+    if (comparison < 0) selected = shard;
+  }
+  if (!selected) return undefined;
+  return selected.hits[selected.position++]!;
+}
+
+function sqlDistributedPageResult(
+  cursor: SqlDistributedCursorState,
+  hits: SearchResult["hits"]["hits"],
+): SearchResult {
+  const scores = hits.flatMap((hit) => typeof hit._score === "number" ? [hit._score] : []);
+  return {
+    took: 0,
+    timed_out: false,
+    _shards: {
+      total: cursor.totalShards,
+      successful: cursor.totalShards - cursor.failedShards,
+      skipped: 0,
+      failed: cursor.failedShards,
+    },
+    hits: {
+      total: { value: cursor.totalHits, relation: cursor.failedShards > 0 ? "gte" : "eq" },
+      max_score: scores.length > 0 ? Math.max(...scores) : null,
+      hits,
+    },
+  };
+}
+
+async function readSqlDistributedPage(
+  context: RequestContext,
+  cursorContext: SqlCursorContext,
+): Promise<{ rows: unknown[][]; finished: boolean; isPartial: boolean }> {
+  const distributed = cursorContext.distributed!;
+  const hits: SearchResult["hits"]["hits"] = [];
+  try {
+    while (hits.length < cursorContext.fetchSize
+      && cursorContext.rowsReturned + hits.length < cursorContext.maxRows) {
+      const hit = await nextSqlDistributedHit(context, distributed);
+      if (!hit) break;
+      if (distributed.offsetRemaining > 0) {
+        distributed.offsetRemaining -= 1;
+        continue;
+      }
+      hits.push(hit);
+    }
+    const rows = sqlRowsFromResult(
+      sqlDistributedPageResult(distributed, hits),
+      cursorContext.plan,
+      cursorContext.columns,
+      cursorContext.fieldMultiValueLeniency,
+    );
+    cursorContext.rowsReturned += rows.length;
+    const hasMore = distributed.shards.some((shard) => shard.position < shard.hits.length || shard.active);
+    const finished = cursorContext.rowsReturned >= cursorContext.maxRows || !hasMore;
+    if (finished) await clearSqlShardScrolls(context, distributed.shards);
+    return { rows, finished, isPartial: distributed.failedShards > 0 };
+  } catch (error) {
+    await clearSqlShardScrolls(context, distributed.shards);
+    throw error;
+  }
+}
+
+async function collectSqlDistributedHits(
+  context: RequestContext,
+  cursor: SqlDistributedCursorState,
+): Promise<SearchResult["hits"]["hits"]> {
+  const hits: SearchResult["hits"]["hits"] = [];
+  try {
+    while (true) {
+      const hit = await nextSqlDistributedHit(context, cursor);
+      if (!hit) return hits;
+      hits.push(hit);
+    }
+  } finally {
+    await clearSqlShardScrolls(context, cursor.shards);
+  }
 }
 
 function sqlColumnsAndRequest(
@@ -4469,23 +5280,55 @@ async function handleSqlQuery(
   request: IncomingMessage,
   response: ServerResponse,
   url: URL,
+  principal: AuthenticatedPrincipal | undefined,
 ): Promise<void> {
-  pruneSqlAsyncSearches(context);
+  await pruneSqlAsyncSearches(context);
+  await pruneSqlCursors(context);
   const body = asObject(await readJson(request, context.maxRequestBytes)) ?? {};
+  const pageTimeout = body.page_timeout ?? DEFAULT_SQL_PAGE_TIMEOUT;
+  const pageTimeoutMilliseconds = sqlDurationMilliseconds(pageTimeout, DEFAULT_SQL_PAGE_TIMEOUT_MILLISECONDS);
   const format = sqlResponseFormat(request, url, body);
   const columnar = body.columnar ?? false;
   if (typeof columnar !== "boolean") throw badRequest("SQL [columnar] must be a boolean");
-  if (columnar && !["json", "yaml"].includes(format)) throw badRequest("SQL columnar results require JSON or YAML format");
+  if (columnar && !["json", "yaml", "cbor", "smile"].includes(format)) throw badRequest("SQL columnar results require JSON, YAML, CBOR, or SMILE format");
   const header = url.searchParams.get("header") !== "false";
   const cursorId = body.cursor;
   if (cursorId !== undefined) {
     if (typeof cursorId !== "string" || cursorId.length === 0) throw badRequest("SQL [cursor] must be a non-empty string");
     const cursorContext = context.sqlCursors.get(cursorId);
-    const rawPage = context.engine.scroll(cursorId, body.page_timeout ?? "1d");
     if (!cursorContext) {
       context.engine.clearScroll(cursorId);
       throw notFound("search_context_missing_exception", `No SQL cursor found for id [${cursorId}]`);
     }
+    assertSqlSearchAccess(context, principal, cursorContext.ownerUsername);
+    if (cursorContext.remainingRows) {
+      const rows = cursorContext.remainingRows.splice(0, cursorContext.fetchSize);
+      cursorContext.rowsReturned += rows.length;
+      cursorContext.expiresAt = Date.now() + pageTimeoutMilliseconds;
+      const finished = cursorContext.remainingRows.length === 0;
+      if (finished) {
+        context.sqlCursors.delete(cursorId);
+        context.engine.clearScroll(cursorId);
+      }
+      sendSqlResult(response, cursorContext.columns, rows, format, columnar, finished ? undefined : cursorId, header);
+      return;
+    }
+    if (cursorContext.distributed) {
+      cursorContext.distributed.pageTimeout = pageTimeout;
+      cursorContext.expiresAt = Date.now() + pageTimeoutMilliseconds;
+      let page: { rows: unknown[][]; finished: boolean; isPartial: boolean };
+      try {
+        page = await readSqlDistributedPage(context, cursorContext);
+      } catch (error) {
+        context.sqlCursors.delete(cursorId);
+        throw error;
+      }
+      if (page.finished) context.sqlCursors.delete(cursorId);
+      sendSqlResult(response, cursorContext.columns, page.rows, format, columnar, page.finished ? undefined : cursorId, header);
+      return;
+    }
+    cursorContext.expiresAt = Date.now() + pageTimeoutMilliseconds;
+    const rawPage = context.engine.scroll(cursorId, pageTimeout);
     const remaining = cursorContext.maxRows - cursorContext.rowsReturned;
     const hits = rawPage.hits.hits.slice(0, Math.max(0, remaining));
     const page: SearchResult = { ...rawPage, hits: { ...rawPage.hits, hits } };
@@ -4512,52 +5355,224 @@ async function handleSqlQuery(
   const { plan, columns, request: searchBody } = sqlColumnsAndRequest(context.engine, body, queryString, fetchSize);
   const fieldMultiValueLeniency = body.field_multi_value_leniency ?? false;
   if (typeof fieldMultiValueLeniency !== "boolean") throw badRequest("SQL [field_multi_value_leniency] must be a boolean");
+  const allowPartial = body.allow_partial_search_results ?? false;
+  if (typeof allowPartial !== "boolean") throw badRequest("SQL [allow_partial_search_results] must be a boolean");
+  searchBody.allow_partial_search_results = allowPartial;
   const keepOnCompletion = body.keep_on_completion ?? false;
   if (typeof keepOnCompletion !== "boolean") throw badRequest("SQL [keep_on_completion] must be a boolean");
-  const waitMilliseconds = body.wait_for_completion_timeout === undefined
-    ? undefined
-    : sqlDurationMilliseconds(body.wait_for_completion_timeout, 0);
-  const isAggregate = plan.groupBy.length > 0 || plan.distinct || plan.projections.some((projection) => projection.kind === "aggregate");
-  if (!isAggregate) searchBody.scroll = body.page_timeout ?? "1d";
-  const result = context.engine.search(plan.index, searchBody as unknown as SearchRequest);
-  const rows = sqlRowsFromResult(result, plan, columns, fieldMultiValueLeniency);
-  const rowLimit = plan.limit ?? Number.POSITIVE_INFINITY;
-  const hasNextPage = !isAggregate && result._scroll_id !== undefined
-    && rows.length >= fetchSize
-    && result.hits.total.value > plan.offset + rows.length
-    && rows.length < rowLimit;
-  if (hasNextPage) {
-    context.sqlCursors.set(result._scroll_id!, {
-      columns,
-      plan,
-      fetchSize,
-      rowsReturned: rows.length,
-      maxRows: rowLimit,
-      fieldMultiValueLeniency,
+  const waitValue = body.wait_for_completion_timeout ?? url.searchParams.get("wait_for_completion_timeout") ?? undefined;
+  const waitMilliseconds = waitValue === undefined ? undefined : sqlDurationMilliseconds(waitValue, 0);
+  const isAggregate = plan.groupBy.length > 0 || plan.distinct || sqlPlanAggregates(plan).length > 0;
+  const computedSort = !isAggregate && sqlHasComputedSort(plan, columns);
+  if (!isAggregate) searchBody.scroll = pageTimeout;
+  if (computedSort) {
+    searchBody.from = 0;
+    searchBody.size = fetchSize;
+  }
+  const executeSearch = async (): Promise<{ rows: unknown[][]; cursor?: string; isPartial: boolean }> => {
+    if (isAggregate) {
+      const result = await executeSearchWithShardFallback(context, plan.index, searchBody as unknown as SearchRequest);
+      return {
+        rows: sqlRowsFromResult(result, plan, columns, fieldMultiValueLeniency),
+        isPartial: result._shards.failed > 0,
+      };
+    }
+    if (plan.limit === 0) return { rows: [], isPartial: false };
+
+    const distributed = await openSqlDistributedCursor(
+      context,
+      plan.index,
+      searchBody as unknown as SearchRequest,
+      pageTimeout,
+      plan.offset,
+      allowPartial,
+    );
+    if (distributed) {
+      if (computedSort) {
+        const hits = await collectSqlDistributedHits(context, distributed);
+        const result = sqlDistributedPageResult(distributed, hits);
+        const allRows = sqlRowsFromResult(result, plan, columns, fieldMultiValueLeniency);
+        const rows = allRows.slice(0, fetchSize);
+        const remainingRows = allRows.slice(fetchSize);
+        let cursor: string | undefined;
+        if (remainingRows.length > 0) {
+          cursor = randomUUID();
+          context.sqlCursors.set(cursor, {
+            columns,
+            plan,
+            ...(principal?.username ? { ownerUsername: principalIdentity(principal) } : {}),
+            fetchSize,
+            rowsReturned: rows.length,
+            maxRows: allRows.length,
+            fieldMultiValueLeniency,
+            remainingRows,
+            expiresAt: Date.now() + pageTimeoutMilliseconds,
+          });
+        }
+        return { rows, ...(cursor ? { cursor } : {}), isPartial: distributed.failedShards > 0 };
+      }
+
+      const cursorContext: SqlCursorContext = {
+        columns,
+        plan,
+        ...(principal?.username ? { ownerUsername: principalIdentity(principal) } : {}),
+        fetchSize,
+        rowsReturned: 0,
+        maxRows: plan.limit ?? Number.POSITIVE_INFINITY,
+        fieldMultiValueLeniency,
+        distributed,
+        expiresAt: Date.now() + pageTimeoutMilliseconds,
+      };
+      const page = await readSqlDistributedPage(context, cursorContext);
+      let cursor: string | undefined;
+      if (!page.finished) {
+        cursor = randomUUID();
+        context.sqlCursors.set(cursor, cursorContext);
+      }
+      return { rows: page.rows, ...(cursor ? { cursor } : {}), isPartial: distributed.failedShards > 0 };
+    }
+
+    const initialResult = context.engine.search(plan.index, searchBody as unknown as SearchRequest);
+    let scrollId = initialResult._scroll_id;
+    let retainScroll = false;
+    try {
+      let result = initialResult;
+      if (computedSort && initialResult._scroll_id) {
+        const hits = [...initialResult.hits.hits];
+        let activeScrollId = initialResult._scroll_id;
+        while (hits.length < initialResult.hits.total.value) {
+          const nextPage = context.engine.scroll(activeScrollId, pageTimeout);
+          hits.push(...nextPage.hits.hits);
+          activeScrollId = nextPage._scroll_id ?? activeScrollId;
+          scrollId = activeScrollId;
+          if (nextPage.hits.hits.length === 0) break;
+        }
+        result = { ...initialResult, hits: { ...initialResult.hits, hits } };
+      }
+      const allRows = sqlRowsFromResult(result, plan, columns, fieldMultiValueLeniency);
+      let rows = allRows;
+      const rowLimit = plan.limit ?? Number.POSITIVE_INFINITY;
+      let hasNextPage: boolean;
+      let cursor: string | undefined;
+      if (computedSort) {
+        rows = allRows.slice(0, fetchSize);
+        const remainingRows = allRows.slice(fetchSize);
+        hasNextPage = remainingRows.length > 0;
+        if (hasNextPage) {
+          cursor = randomUUID();
+          context.sqlCursors.set(cursor, {
+            columns,
+            plan,
+            ...(principal?.username ? { ownerUsername: principalIdentity(principal) } : {}),
+            fetchSize,
+            rowsReturned: rows.length,
+            maxRows: allRows.length,
+            fieldMultiValueLeniency,
+            remainingRows,
+            expiresAt: Date.now() + pageTimeoutMilliseconds,
+          });
+        }
+      } else {
+        hasNextPage = !isAggregate && result._scroll_id !== undefined
+          && rows.length >= fetchSize
+          && result.hits.total.value > plan.offset + rows.length
+          && rows.length < rowLimit;
+      }
+      if (!computedSort && hasNextPage) {
+        context.sqlCursors.set(result._scroll_id!, {
+          columns,
+          plan,
+          ...(principal?.username ? { ownerUsername: principalIdentity(principal) } : {}),
+          fetchSize,
+          rowsReturned: rows.length,
+          maxRows: rowLimit,
+          fieldMultiValueLeniency,
+          expiresAt: Date.now() + pageTimeoutMilliseconds,
+        });
+        cursor = result._scroll_id;
+        retainScroll = true;
+      }
+      return { rows, ...(cursor ? { cursor } : {}), isPartial: false };
+    } finally {
+      if (scrollId && !retainScroll) context.engine.clearScroll(scrollId);
+    }
+  };
+
+  if (waitMilliseconds === undefined) {
+    const result = await executeSearch();
+    sendSqlResult(response, columns, result.rows, format, columnar, result.cursor, header);
+    return;
+  }
+
+  let complete = (): void => {};
+  const completion = new Promise<void>((resolve) => { complete = resolve; });
+  const startTime = Date.now();
+  const keepAlive = sqlDurationMilliseconds(body.keep_alive ?? url.searchParams.get("keep_alive"), 5 * 24 * 60 * 60 * 1_000);
+  const asyncSearch: SqlAsyncContext = {
+    id: randomUUID(),
+    ...(principal?.username ? { ownerUsername: principalIdentity(principal) } : {}),
+    columns,
+    rows: [],
+    columnar,
+    isRunning: true,
+    isPartial: true,
+    isStopped: false,
+    startTime,
+    expiresAt: eqlExpirationTime(startTime, keepAlive),
+    keepAlive,
+    completion,
+    complete,
+  };
+  context.sqlAsyncSearches.set(asyncSearch.id, asyncSearch);
+  setImmediate(async () => {
+    if (asyncSearch.isStopped) return;
+    try {
+      const result = await executeSearch();
+      if (asyncSearch.isStopped) {
+        if (result.cursor) {
+          const cursorContext = context.sqlCursors.get(result.cursor);
+          context.sqlCursors.delete(result.cursor);
+          await clearSqlCursor(context, result.cursor, cursorContext);
+        }
+        return;
+      }
+      asyncSearch.rows = result.rows;
+      if (result.cursor) asyncSearch.cursor = result.cursor;
+      asyncSearch.isPartial = result.isPartial;
+    } catch (error) {
+      asyncSearch.error = error instanceof ApiError
+        ? { type: error.type, reason: error.message }
+        : { type: "internal_server_error", reason: error instanceof Error ? error.message : String(error) };
+      asyncSearch.errorStatusCode = error instanceof ApiError ? error.statusCode : 500;
+      asyncSearch.isPartial = false;
+    } finally {
+      if (asyncSearch.isRunning) {
+        asyncSearch.isRunning = false;
+        asyncSearch.completionTime = Date.now();
+        asyncSearch.expiresAt = asyncSearch.completionTime + asyncSearch.keepAlive;
+        asyncSearch.complete();
+      }
+    }
+  });
+  await waitForSqlAsyncSearch(asyncSearch, waitMilliseconds);
+  if (!asyncSearch.isRunning && !keepOnCompletion) context.sqlAsyncSearches.delete(asyncSearch.id);
+  if (asyncSearch.error && !asyncSearch.isRunning && !keepOnCompletion) {
+    sendJson(response, asyncSearch.errorStatusCode ?? 500, {
+      error: asyncSearch.error,
+      status: asyncSearch.errorStatusCode ?? 500,
     });
-  } else if (result._scroll_id) {
-    context.engine.clearScroll(result._scroll_id);
+    return;
   }
-  const cursor = hasNextPage ? result._scroll_id : undefined;
-  let asyncState: { id: string; isRunning: boolean; isPartial: boolean } | undefined;
-  if (waitMilliseconds === 0 || waitMilliseconds !== undefined && keepOnCompletion) {
-    const id = randomUUID();
-    const startTime = Date.now();
-    const keepAlive = sqlDurationMilliseconds(body.keep_alive, 5 * 24 * 60 * 60 * 1_000);
-    const savedSearch: SqlAsyncContext = {
-      id,
-      columns,
-      rows,
-      ...(cursor ? { cursor } : {}),
-      columnar,
-      startTime,
-      completionTime: startTime,
-      expiresAt: eqlExpirationTime(startTime, keepAlive),
-    };
-    context.sqlAsyncSearches.set(id, savedSearch);
-    asyncState = { id, isRunning: false, isPartial: false };
+  if (!asyncSearch.isRunning && !keepOnCompletion) {
+    sendSqlResult(response, columns, asyncSearch.rows, format, columnar, asyncSearch.cursor, header,
+      asyncSearch.isPartial ? { isRunning: false, isPartial: true } : undefined);
+    return;
   }
-  sendSqlResult(response, columns, rows, format, columnar, cursor, header, asyncState);
+  sendSqlResult(response, columns, asyncSearch.rows, format, columnar, asyncSearch.cursor, header, {
+    id: asyncSearch.id,
+    isRunning: asyncSearch.isRunning,
+    isPartial: asyncSearch.isPartial,
+  });
 }
 
 function pruneEsqlAsyncQueries(context: RequestContext, now = Date.now()): void {
@@ -4583,20 +5598,29 @@ function esqlBooleanOption(name: string, body: Record<string, unknown>, url: URL
   throw badRequest(`ES|QL [${name}] must be a boolean`);
 }
 
-function esqlResponseFormat(request: IncomingMessage, url: URL, body: Record<string, unknown>): { format: string; delimiter: string } {
+function esqlResponseFormat(request: IncomingMessage, url: URL, body: Record<string, unknown>): { format: string; delimiter: string; header: boolean } {
   const accepted = String(request.headers.accept ?? "").toLowerCase();
   const format = String(url.searchParams.get("format") ?? body.format ?? (
     accepted.includes("text/csv") ? "csv" : accepted.includes("text/tab-separated-values") ? "tsv"
-      : accepted.includes("text/plain") ? "txt" : accepted.includes("yaml") ? "yaml" : "json"
+      : accepted.includes("text/markdown") || accepted.includes("text/vnd.elasticsearch+markdown") ? "md"
+        : accepted.includes("text/plain") ? "txt" : accepted.includes("smile") ? "smile"
+        : accepted.includes("cbor") ? "cbor" : accepted.includes("arrow") ? "arrow"
+          : accepted.includes("yaml") ? "yaml" : "json"
   )).toLowerCase();
-  if (!["csv", "json", "tsv", "txt", "yaml", "cbor", "smile", "arrow"].includes(format)) {
+  if (!["csv", "json", "tsv", "txt", "md", "yaml", "cbor", "smile", "arrow"].includes(format)) {
     throw badRequest(`unsupported ES|QL response format [${format}]`);
   }
-  if (["cbor", "smile", "arrow"].includes(format)) throw badRequest(`ES|QL response format [${format}] is not available`);
   const delimiter = url.searchParams.get("delimiter") ?? ",";
   if (format !== "csv" && url.searchParams.has("delimiter")) throw badRequest("ES|QL [delimiter] is only valid with CSV format");
   if (format === "csv" && Array.from(delimiter).length !== 1) throw badRequest("ES|QL [delimiter] must be one character");
-  return { format, delimiter };
+  const headerParameter = url.searchParams.get("header");
+  const headerAbsent = headerParameter === null
+    ? accepted.split(";").some((parameter) => parameter.trim() === "header=absent")
+    : headerParameter.toLowerCase() === "absent";
+  if (format === "md" && headerAbsent) {
+    throw badRequest("[header=absent] is not supported for the [md] format; markdown tables require a header row");
+  }
+  return { format, delimiter, header: !headerAbsent };
 }
 
 function prepareEsqlResult(result: EsqlResult, columnar: boolean, dropNullColumns: boolean): EsqlResult {
@@ -4614,39 +5638,86 @@ function prepareEsqlResult(result: EsqlResult, columnar: boolean, dropNullColumn
   };
 }
 
+function esqlResultWithoutWarnings(result: EsqlResult): Omit<EsqlResult, "warnings"> {
+  const payload = { ...result };
+  delete payload.warnings;
+  return payload;
+}
+
+function setEsqlWarningHeaders(response: ServerResponse, warnings?: string[]): void {
+  if (!warnings || warnings.length === 0) return;
+  const values = warnings.map((warning) => {
+    const safe = warning.replace(/[\r\n]/g, " ").replaceAll("\\", "\\\\").replaceAll('"', '\\"')
+      .replace(/[^\x20-\x7e]/g, (character) => encodeURIComponent(character));
+    return `299 Elasticsearch-9.6.0 "${safe}"`;
+  });
+  response.setHeader("Warning", values);
+}
+
 function esqlTextValue(value: unknown): string {
   if (value === null || value === undefined) return "";
   if (typeof value === "object") return JSON.stringify(value);
   return String(value);
 }
 
-function sendEsqlResult(response: ServerResponse, result: EsqlResult, format: string, delimiter: string): void {
-  if (format === "json" || format === "yaml") {
-    sendText(response, 200, JSON.stringify(result), format === "yaml" ? "application/yaml; charset=utf-8" : "application/json; charset=utf-8");
+function markdownEscape(value: string): string {
+  return value.replaceAll("\\", "\\\\").replaceAll("|", "\\|").replace(/[\r\n]/g, " ");
+}
+
+function sendEsqlResult(response: ServerResponse, result: EsqlResult, format: string, delimiter: string, header = true): void {
+  setEsqlWarningHeaders(response, result.warnings);
+  if (format === "arrow") {
+    sendArrow(response, 200, result);
+    return;
+  }
+  if (["json", "yaml", "cbor", "smile"].includes(format)) {
+    const output = esqlResultWithoutWarnings(result);
+    if (format === "cbor" || format === "smile") sendBinary(response, 200, output, format);
+    else sendText(response, 200, format === "yaml" ? stringifyYaml(output) : JSON.stringify(output), format === "yaml" ? "application/yaml; charset=utf-8" : "application/json; charset=utf-8");
+    return;
+  }
+  if (format === "md") {
+    const lines = [
+      `${result.columns.map((column) => `| ${markdownEscape(column.name)} `).join("")}|`,
+      `${result.columns.map(() => "| --- ").join("")}|`,
+      ...result.values.map((row) => `${row.map((value) => `| ${markdownEscape(esqlTextValue(value))} `).join("")}|`),
+    ];
+    sendText(response, 200, `${lines.join("\n")}\n`, "text/markdown; charset=utf-8");
     return;
   }
   if (format === "csv" || format === "tsv") {
     const separator = format === "csv" ? delimiter : "\t";
     const encode = (value: unknown): string => {
       const text = esqlTextValue(value);
-      return format === "csv" && (text.includes(delimiter) || /["\r\n]/.test(text)) ? `"${text.replaceAll('"', '""')}"` : text;
+      if (format === "csv") return text.includes(delimiter) || /["\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+      return text.replaceAll("\n", "\\n").replaceAll("\t", "\\t");
     };
     const lines = [
-      result.columns.map((column) => encode(column.name)).join(separator),
+      ...(format === "csv" && !header ? [] : [result.columns.map((column) => encode(column.name)).join(separator)]),
       ...result.values.map((row) => row.map(encode).join(separator)),
     ];
-    sendText(response, 200, lines.join("\n") + (lines.length ? "\n" : ""), format === "csv" ? "text/csv; charset=utf-8" : "text/tab-separated-values; charset=utf-8");
+    const contentType = format === "csv"
+      ? `text/csv; charset=utf-8; header=${header ? "present" : "absent"}`
+      : "text/tab-separated-values; charset=utf-8";
+    const lineEnding = format === "csv" ? "\r\n" : "\n";
+    sendText(response, 200, lines.join(lineEnding) + (lines.length ? lineEnding : ""), contentType);
     return;
   }
-  const widths = result.columns.map((column, position) => Math.max(column.name.length, ...result.values.map((row) => esqlTextValue(row[position]).length)));
-  const border = `+${widths.map((width) => "-".repeat(width + 2)).join("+")}+`;
-  const lines = [
-    border,
-    `|${result.columns.map((column, position) => ` ${column.name.padEnd(widths[position]!)} `).join("|")}|`,
-    border,
-    ...result.values.map((row) => `|${row.map((value, position) => ` ${esqlTextValue(value).padEnd(widths[position]!)} `).join("|")}|`),
-    border,
-  ];
+  const widths = result.columns.map((column, position) => Math.max(15, column.name.length, ...result.values.map((row) => esqlTextValue(row[position]).length)));
+  const lines: string[] = [];
+  if (header) {
+    lines.push(result.columns.map((column, position) => {
+      const left = Math.floor((widths[position]! - column.name.length) / 2);
+      return `${" ".repeat(left)}${column.name}${" ".repeat(widths[position]! - column.name.length - left)}`;
+    }).join("|"));
+    lines.push(widths.map((width) => "-".repeat(width)).join("+"));
+  }
+  for (const row of result.values) {
+    lines.push(row.map((value, position) => {
+      const text = esqlTextValue(value);
+      return text.length <= widths[position]! ? text.padEnd(widths[position]!) : `${text.slice(0, widths[position]! - 1)}~`;
+    }).join("|"));
+  }
   sendText(response, 200, lines.join("\n") + "\n");
 }
 
@@ -4660,7 +5731,7 @@ function esqlAsyncStatus(query: EsqlAsyncContext): Record<string, unknown> {
   };
   if (query.completionTime !== undefined) response.completion_time_in_millis = query.completionTime;
   if (query.result) {
-    Object.assign(response, prepareEsqlResult(query.result, query.columnar, query.dropNullColumns));
+    Object.assign(response, esqlResultWithoutWarnings(prepareEsqlResult(query.result, query.columnar, query.dropNullColumns)));
   }
   if (query.error) response.error = query.error;
   return response;
@@ -4674,6 +5745,8 @@ function parseEsqlResourceDefinition(
   const body = asObject(value);
   if (!body) throw badRequest(`ES|QL ${kind.replace("_", " ")} requires an object body`);
   if (kind === "data_source") {
+    const unknownField = Object.keys(body).find((field) => !["name", "type", "settings", "description"].includes(field));
+    if (unknownField) throw badRequest(`ES|QL data source field [${unknownField}] is not supported`);
     if (typeof body.type !== "string" || !/^[a-z][a-z0-9_-]*$/.test(body.type)) {
       throw badRequest("ES|QL data source [type] must be a lowercase identifier");
     }
@@ -5681,6 +6754,8 @@ async function waitForTasks(tasks: TaskSnapshot[], timeoutMilliseconds: number):
 function emptyEqlResult(): EqlSearchResult {
   return {
     took: 0,
+    is_partial: false,
+    is_running: false,
     timed_out: false,
     hits: { total: { value: 0, relation: "eq" }, events: [] },
   };
@@ -5712,18 +6787,21 @@ async function dispatchEqlRequest(
   method: string,
   url: URL,
   parts: string[],
+  principal: AuthenticatedPrincipal | undefined,
 ): Promise<boolean> {
   pruneEqlAsyncSearches(context);
   if (parts[0] === "_eql") {
     if (parts[1] === "search" && parts[2] === "status" && parts[3] && parts.length === 4 && method === "GET") {
       const search = context.eqlAsyncSearches.get(parts[3]);
       if (!search) throw notFound("resource_not_found_exception", `EQL search [${parts[3]}] not found`);
+      assertSqlSearchAccess(context, principal, search.ownerUsername);
       sendJson(response, 200, eqlAsyncStatus(search));
       return true;
     }
     if (parts[1] === "search" && parts[2] && parts.length === 3) {
       const search = context.eqlAsyncSearches.get(parts[2]);
       if (!search) throw notFound("resource_not_found_exception", `EQL search [${parts[2]}] not found`);
+      assertSqlSearchAccess(context, principal, search.ownerUsername);
       if (method === "DELETE") {
         sendJson(response, 200, { acknowledged: context.eqlAsyncSearches.delete(parts[2]) });
         return true;
@@ -5765,9 +6843,13 @@ async function dispatchEqlRequest(
   if (body.fields !== undefined && !Array.isArray(body.fields) && !asObject(body.fields) && typeof body.fields !== "string") {
     throw badRequest("EQL [fields] must be a field name or an array of fields");
   }
+  const runtimeMappings = body.runtime_mappings === undefined ? undefined : asObject(body.runtime_mappings);
+  if (body.runtime_mappings !== undefined && !runtimeMappings) throw badRequest("EQL [runtime_mappings] must be an object");
   const caseSensitive = eqlBooleanOption("case_sensitive", body, url, false);
   const keepOnCompletion = eqlBooleanOption("keep_on_completion", body, url, false);
   const allowNoIndices = eqlBooleanOption("allow_no_indices", body, url, true);
+  const allowPartialSearchResults = eqlBooleanOption("allow_partial_search_results", body, url, true);
+  const allowPartialSequenceResults = eqlBooleanOption("allow_partial_sequence_results", body, url, false);
   const resultPosition = body.result_position ?? "tail";
   if (resultPosition !== "head" && resultPosition !== "tail") throw badRequest("EQL [result_position] must be [head] or [tail]");
   const keepAlive = eqlDurationMilliseconds(body.keep_alive ?? url.searchParams.get("keep_alive"), 5 * 24 * 60 * 60 * 1_000);
@@ -5780,17 +6862,21 @@ async function dispatchEqlRequest(
     case_sensitive: caseSensitive,
     result_position: resultPosition,
     allow_no_indices: allowNoIndices,
+    allow_partial_search_results: allowPartialSearchResults,
+    allow_partial_sequence_results: allowPartialSequenceResults,
     ...(typeof body.event_category_field === "string" ? { event_category_field: body.event_category_field } : {}),
     ...(typeof body.timestamp_field === "string" ? { timestamp_field: body.timestamp_field } : {}),
     ...(typeof body.tiebreaker_field === "string" ? { tiebreaker_field: body.tiebreaker_field } : {}),
     ...(body.filter === undefined ? {} : { filter: body.filter }),
     ...(body.fields === undefined ? {} : { fields: body.fields }),
+    ...(runtimeMappings === undefined ? {} : { runtime_mappings: runtimeMappings }),
   };
   const startTime = Date.now();
   let complete = (): void => {};
   const completion = new Promise<void>((resolve) => { complete = resolve; });
   const search: EqlAsyncContext = {
     id: randomUUID(),
+    ...(principal ? { ownerUsername: principalIdentity(principal) } : {}),
     indices: parts[0]!,
     options,
     isRunning: true,
@@ -5802,10 +6888,10 @@ async function dispatchEqlRequest(
     complete,
   };
   context.eqlAsyncSearches.set(search.id, search);
-  setImmediate(() => {
+  setImmediate(async () => {
     if (search.isStopped) return;
     try {
-      search.result = executeEql(context.engine, search.indices, search.options);
+      search.result = await executeEqlWithShardFanOut(context, search.indices, search.options);
       search.completionStatus = 200;
     } catch (error) {
       search.error = error instanceof ApiError
@@ -5852,6 +6938,7 @@ async function submitEsqlQuery(
   response: ServerResponse,
   url: URL,
   asynchronous: boolean,
+  principal: AuthenticatedPrincipal | undefined,
 ): Promise<void> {
   const body = asObject(await readJson(request, context.maxRequestBytes)) ?? {};
   const queryText = body.query ?? url.searchParams.get("query");
@@ -5860,24 +6947,47 @@ async function submitEsqlQuery(
     throw badRequest("ES|QL [params] must be an array or object");
   }
   if (body.filter !== undefined && !asObject(body.filter)) throw badRequest("ES|QL [filter] must be an object");
-  const { format, delimiter } = esqlResponseFormat(request, url, body);
+  const settings = body.settings === undefined ? undefined : asObject(body.settings);
+  if (body.settings !== undefined && !settings) throw badRequest("ES|QL [settings] must be an object");
+  if (body.time_zone !== undefined && typeof body.time_zone !== "string") throw badRequest("ES|QL [time_zone] must be a string");
+  if (settings?.time_zone !== undefined && typeof settings.time_zone !== "string") throw badRequest("ES|QL [settings.time_zone] must be a string");
+  if (typeof body.time_zone === "string" && typeof settings?.time_zone === "string" && body.time_zone !== settings.time_zone) {
+    throw badRequest("ES|QL [time_zone] and [settings.time_zone] must have the same value");
+  }
+  const timeZone = typeof body.time_zone === "string" ? body.time_zone
+    : typeof settings?.time_zone === "string" ? settings.time_zone
+      : url.searchParams.get("time_zone") ?? undefined;
+  const { format, delimiter, header } = esqlResponseFormat(request, url, body);
   const columnar = esqlBooleanOption("columnar", body, url, false);
   const dropNullColumns = esqlBooleanOption("drop_null_columns", body, url, false);
   const profile = esqlBooleanOption("profile", body, url, false);
   const allowPartialResults = esqlBooleanOption("allow_partial_results", body, url, true);
   const includeExecutionMetadata = esqlBooleanOption("include_execution_metadata", body, url, false);
-  if (columnar && !["json", "yaml"].includes(format)) throw badRequest("ES|QL columnar results require JSON or YAML format");
+  if (columnar && !["json", "yaml", "cbor", "smile"].includes(format)) throw badRequest("ES|QL columnar results require JSON, YAML, CBOR, or SMILE format");
   const options = {
     ...(body.params === undefined ? {} : { params: body.params }),
     ...(body.filter === undefined ? {} : { filter: body.filter }),
     profile,
     includeExecutionMetadata,
+    ...(timeZone === undefined ? {} : { timeZone }),
     ...(typeof body.include_frozen === "boolean" ? { includeFrozen: body.include_frozen } : {}),
     allowPartialResults,
+    maxFillNullFields: Number(context.engine.getEffectiveClusterSetting("esql.query.max_fillnull_fields") ?? 1_000),
+    loadDataset: async (name: string, maxRows: number) => {
+      const resources = context.engine.getEsqlDatasetForExecution(name);
+      if (!resources) return undefined;
+      return readEsqlS3Dataset(
+        name,
+        resources.dataset,
+        resources.dataSource,
+        context.esqlExternalAllowedEndpointHosts,
+        maxRows,
+      );
+    },
   };
   if (!asynchronous) {
-    const result = prepareEsqlResult(executeEsql(context.engine, queryText, options), columnar, dropNullColumns);
-    sendEsqlResult(response, result, format, delimiter);
+    const result = prepareEsqlResult(await executeEsql(context.engine, queryText, options), columnar, dropNullColumns);
+    sendEsqlResult(response, result, format, delimiter, header);
     return;
   }
   if (body.keep_on_completion !== undefined && typeof body.keep_on_completion !== "boolean") {
@@ -5890,6 +7000,7 @@ async function submitEsqlQuery(
   const completion = new Promise<void>((resolve) => { complete = resolve; });
   const state: EsqlAsyncContext = {
     id: randomUUID(),
+    ...(principal ? { ownerUsername: principalIdentity(principal) } : {}),
     query: queryText,
     isRunning: true,
     isStopped: false,
@@ -5903,10 +7014,10 @@ async function submitEsqlQuery(
     complete,
   };
   context.esqlAsyncQueries.set(state.id, state);
-  setImmediate(() => {
+  setImmediate(async () => {
     if (state.isStopped) return;
     try {
-      state.result = executeEsql(context.engine, queryText, options);
+      state.result = await executeEsql(context.engine, queryText, options);
     } catch (error) {
       state.error = error instanceof ApiError
         ? { type: error.type, reason: error.message }
@@ -5926,6 +7037,7 @@ async function submitEsqlQuery(
     await Promise.race([completion, new Promise<void>((resolve) => { setTimeout(resolve, waitMilliseconds); })]);
   }
   if (!state.isRunning && !keepOnCompletion) context.esqlAsyncQueries.delete(state.id);
+  if (state.result) setEsqlWarningHeaders(response, state.result.warnings);
   if (!state.isRunning && !keepOnCompletion) {
     if (state.error) {
       sendJson(response, state.errorStatusCode ?? 500, { error: state.error, status: state.errorStatusCode ?? 500 });
@@ -5937,8 +7049,8 @@ async function submitEsqlQuery(
   }
   response.setHeader("X-Elasticsearch-Async-Id", state.id);
   response.setHeader("X-Elasticsearch-Async-Is-Running", String(state.isRunning));
-  if (state.isRunning && !["json", "yaml"].includes(format)) sendText(response, 200, "", format === "csv" ? "text/csv; charset=utf-8" : format === "tsv" ? "text/tab-separated-values; charset=utf-8" : "text/plain; charset=utf-8");
-  else if (!state.isRunning && state.result && !state.error) sendEsqlResult(response, prepareEsqlResult(state.result, columnar, dropNullColumns), format, delimiter);
+  if (state.isRunning && !["json", "yaml"].includes(format)) sendText(response, 200, "", format === "csv" ? `text/csv; charset=utf-8; header=${header ? "present" : "absent"}` : format === "tsv" ? "text/tab-separated-values; charset=utf-8" : format === "md" ? "text/markdown; charset=utf-8" : format === "arrow" ? "application/vnd.apache.arrow.stream" : "text/plain; charset=utf-8");
+  else if (!state.isRunning && state.result && !state.error) sendEsqlResult(response, prepareEsqlResult(state.result, columnar, dropNullColumns), format, delimiter, header);
   else sendJson(response, 200, esqlAsyncStatus(state));
 }
 
@@ -5949,20 +7061,22 @@ async function dispatchEsqlRequest(
   method: string,
   url: URL,
   parts: string[],
+  principal: AuthenticatedPrincipal | undefined,
 ): Promise<boolean> {
   if (parts[0] !== "_query") return false;
   const [, operation, id, action] = parts;
   pruneEsqlAsyncQueries(context);
   if (parts.length === 1 && method === "POST") {
-    await submitEsqlQuery(context, request, response, url, false);
+    await submitEsqlQuery(context, request, response, url, false, principal);
     return true;
   }
   if (operation === "async" && parts.length === 2 && method === "POST") {
-    await submitEsqlQuery(context, request, response, url, true);
+    await submitEsqlQuery(context, request, response, url, true, principal);
     return true;
   }
   if (operation === "async" && id && parts.length === 3 && (method === "GET" || method === "DELETE")) {
     const query = context.esqlAsyncQueries.get(id);
+    if (query) assertSqlSearchAccess(context, principal, query.ownerUsername);
     if (method === "DELETE") {
       if (query?.isRunning) {
         query.isStopped = true;
@@ -5976,18 +7090,20 @@ async function dispatchEsqlRequest(
     if (!query) throw notFound("resource_not_found_exception", `No ES|QL query found for id [${id}]`);
     const keepAlive = url.searchParams.get("keep_alive");
     if (keepAlive !== null) query.expiresAt = Date.now() + sqlDurationMilliseconds(keepAlive, 5 * 24 * 60 * 60 * 1_000);
-    const { format, delimiter } = esqlResponseFormat(request, url, {});
+    const { format, delimiter, header } = esqlResponseFormat(request, url, {});
+    if (query.result) setEsqlWarningHeaders(response, query.result.warnings);
     if (query.result && !query.error) {
-      const result = prepareEsqlResult(query.result, query.columnar, query.dropNullColumns);
+      const result = prepareEsqlResult(query.result, format === "arrow" ? false : query.columnar, query.dropNullColumns);
       response.setHeader("X-Elasticsearch-Async-Id", query.id);
       response.setHeader("X-Elasticsearch-Async-Is-Running", String(query.isRunning));
-      if (["csv", "tsv", "txt"].includes(format)) sendEsqlResult(response, result, format, delimiter);
-      else sendJson(response, 200, { ...esqlAsyncStatus(query), ...result });
+      if (["csv", "tsv", "txt", "md", "arrow"].includes(format)) sendEsqlResult(response, result, format, delimiter, header);
+      else sendJson(response, 200, { ...esqlAsyncStatus(query), ...esqlResultWithoutWarnings(result) });
     } else sendJson(response, 200, esqlAsyncStatus(query));
     return true;
   }
   if (operation === "async" && id && action === "stop" && parts.length === 4 && method === "POST") {
     const query = context.esqlAsyncQueries.get(id);
+    if (query) assertSqlSearchAccess(context, principal, query.ownerUsername, true);
     const acknowledged = query?.isRunning ?? false;
     if (query && query.isRunning) {
       query.isStopped = true;
@@ -6186,6 +7302,12 @@ function bulkError(error: unknown): { type: string; reason: string; status: numb
   return { type: "internal_server_error", reason: error instanceof Error ? error.message : String(error), status: 500 };
 }
 
+function bulkItem(action: string, value: unknown): Record<string, unknown> {
+  const result = asObject(value) ?? {};
+  const status = result.result === "created" ? 201 : result.result === "not_found" ? 404 : 200;
+  return { [action]: { ...result, status } };
+}
+
 async function handleBulk(
   context: RequestContext,
   request: IncomingMessage,
@@ -6273,7 +7395,7 @@ async function handleBulk(
           context.maxRequestBytes,
           context.engine.getSecurityInternalToken(),
         );
-        items.push({ [action]: result });
+        items.push(bulkItem(action, result));
         continue;
       }
       if (action === "index" || action === "create") {
@@ -6284,12 +7406,12 @@ async function handleBulk(
           ...(metadata.routing === undefined ? {} : { routing: String(metadata.routing) }),
           ...(pipeline === null || pipeline === undefined ? {} : { pipeline: String(pipeline) }),
         });
-        items.push({ [action]: writeResponse(context, result, url.searchParams.get("refresh")) });
+        items.push(bulkItem(action, writeResponse(context, result, url.searchParams.get("refresh"))));
       } else if (action === "delete") {
         if (!id) throw badRequest("bulk delete action requires an _id");
         const result = await context.engine.deleteDocument(indexName, id,
           metadata.routing === undefined ? undefined : String(metadata.routing), conditionalOptions);
-        items.push({ delete: { ...result, _shards: context.engine.writeShardStats(result._index, context.cluster.dataNodeCount) } });
+        items.push(bulkItem("delete", { ...result, _shards: context.engine.writeShardStats(result._index, context.cluster.dataNodeCount) }));
       } else if (action === "update") {
         if (!id) throw badRequest("bulk update action requires an _id");
         const update = updateBody ?? {};
@@ -6307,13 +7429,14 @@ async function handleBulk(
           result = await context.engine.updateDocument(indexName, id,
             partial, metadata.routing === undefined ? undefined : String(metadata.routing), conditionalOptions);
         }
-        items.push({ update: writeResponse(context, result, url.searchParams.get("refresh")) });
+        items.push(bulkItem("update", writeResponse(context, result, url.searchParams.get("refresh"))));
       } else {
         throw badRequest(`unsupported bulk action [${action}]`);
       }
     } catch (error) {
       errors = true;
-      items.push({ [action]: { _index: indexName, ...(id ? { _id: id } : {}), error: bulkError(error) } });
+      const { status, ...details } = bulkError(error);
+      items.push({ [action]: { _index: indexName, ...(id ? { _id: id } : {}), status, error: details } });
     }
   }
   sendJson(response, 200, { took: Math.max(0, Math.floor(performance.now() - startedAt)), errors, items });
@@ -6391,7 +7514,7 @@ async function handleMultiSearch(
       const selectedIndex = String(header.index ?? header._index ?? defaultIndex ?? "") || undefined;
       const searchRequest = parseSearchRequest(body, url);
       if (header.routing !== undefined) searchRequest.routing = String(header.routing);
-      responses.push(redactWatcherHistorySearch(context.engine.search(selectedIndex, searchRequest)));
+      responses.push(redactWatcherHistorySearch(await executeSearchWithShardFallback(context, selectedIndex, searchRequest)));
     } catch (error) {
       responses.push({ error: bulkError(error), status: error instanceof ApiError ? error.statusCode : 500 });
     }
@@ -6485,7 +7608,7 @@ async function handleFleetMultiSearch(
       }
       const searchRequest = parseSearchRequest(body, url);
       if (header.routing !== undefined) searchRequest.routing = String(header.routing);
-      responses.push(redactWatcherHistorySearch(context.engine.search(selectedIndex, searchRequest)));
+      responses.push(redactWatcherHistorySearch(await executeSearchWithShardFallback(context, selectedIndex, searchRequest)));
     } catch (error) {
       responses.push({ error: bulkError(error), status: error instanceof ApiError ? error.statusCode : 500 });
     }
@@ -6518,7 +7641,7 @@ async function dispatchFleetRequest(
     if (checkpoints.length > 0) await waitForFleetSearchCheckpoints(context, first, checkpoints, url);
     const hasBody = Number(request.headers["content-length"] ?? 0) > 0 || request.headers["transfer-encoding"] !== undefined;
     const body = method === "GET" && !hasBody ? {} : await readJson(request, context.maxRequestBytes);
-    sendJson(response, 200, redactWatcherHistorySearch(context.engine.search(first, parseSearchRequest(body, url))));
+    sendJson(response, 200, redactWatcherHistorySearch(await executeSearchWithShardFallback(context, first, parseSearchRequest(body, url))));
     return true;
   }
   if (first && !first.startsWith("_") && second === "_fleet" && third === "global_checkpoints"
@@ -6556,7 +7679,7 @@ async function handleMultiSearchTemplate(
       const rendered = context.engine.renderSearchTemplate(template);
       const searchRequest = parseSearchRequest(rendered.template_output, url);
       if (header.routing !== undefined) searchRequest.routing = String(header.routing);
-      responses.push(redactWatcherHistorySearch(context.engine.search(selectedIndex, searchRequest)));
+      responses.push(redactWatcherHistorySearch(await executeSearchWithShardFallback(context, selectedIndex, searchRequest)));
     } catch (error) {
       responses.push({ error: bulkError(error), status: error instanceof ApiError ? error.statusCode : 500 });
     }
@@ -7546,11 +8669,33 @@ function typedSecurityAggregations(
   return typed;
 }
 
+function defaultAuthenticationRealm(principal: AuthenticatedPrincipal): { name: string; type: string } {
+  if (principal.authenticationRealm) return principal.authenticationRealm;
+  if (principal.authenticationType === "api_key") return { name: "_es_api_key", type: "_es_api_key" };
+  if (principal.authenticationType === "service_account") return { name: "_service_account", type: "_service_account" };
+  return { name: "native", type: "native" };
+}
+
+function defaultLookupRealm(principal: AuthenticatedPrincipal): { name: string; type: string } {
+  if (principal.lookupRealm) return principal.lookupRealm;
+  if (principal.authenticationType === "service_account") return { name: "_service_account", type: "_service_account" };
+  return { name: "native", type: "native" };
+}
+
 function securityPrincipalForUser(
   engine: ElasticsearchEngine,
-  user: { username: string; roles: string[]; full_name?: string | null; email?: string | null; metadata: Record<string, unknown> },
+  user: {
+    username: string;
+    roles: string[];
+    full_name?: string | null;
+    email?: string | null;
+    metadata: Record<string, unknown>;
+    groups?: unknown;
+    dn?: unknown;
+  },
+  realm: { name: string; type: string } = { name: "native", type: "native" },
 ): TokenIssuingPrincipal {
-  const roles = [...new Set([...user.roles, ...engine.resolveSecurityRoleMappingRoles(user)])];
+  const roles = [...new Set([...user.roles, ...engine.resolveSecurityRoleMappingRoles({ ...user, realm })])];
   return {
     username: user.username,
     roles,
@@ -7561,6 +8706,8 @@ function securityPrincipalForUser(
       const definition = engine.getSecurityRole(role);
       return definition ? [definition] : [];
     }),
+    authenticationRealm: realm,
+    lookupRealm: realm,
     authenticationType: "realm",
   };
 }
@@ -7578,25 +8725,18 @@ function securityAuthenticationResponse(
   engine: ElasticsearchEngine,
 ): Record<string, unknown> {
   const user = engine.getSecurityUser(principal.username);
-  const realm = principal.authenticationType === "api_key"
-    ? { name: "_es_api_key", type: "_es_api_key" }
-    : principal.authenticationType === "service_account"
-      ? { name: "_service_account", type: "_service_account" }
-    : { name: "native", type: "native" };
   return {
     username: principal.username,
     roles: principal.roles,
     full_name: principal.full_name ?? user?.full_name ?? null,
     email: principal.email ?? user?.email ?? null,
-    metadata: principal.metadata,
+    metadata: user?.metadata ?? principal.metadata,
     enabled: user?.enabled ?? true,
     ...(engine.getSecurityUserProfileUid(principal.username)
       ? { profile_uid: engine.getSecurityUserProfileUid(principal.username) }
       : {}),
-    authentication_realm: realm,
-    lookup_realm: principal.authenticationType === "service_account"
-      ? { name: "_service_account", type: "_service_account" }
-      : { name: "native", type: "native" },
+    authentication_realm: defaultAuthenticationRealm(principal),
+    lookup_realm: defaultLookupRealm(principal),
     authentication_type: principal.authenticationType === "bearer" ? "token" : principal.authenticationType,
     ...(principal.apiKey ? { api_key: { id: principal.apiKey.id, name: principal.apiKey.name } } : {}),
     ...(principal.token ? { token: principal.token } : {}),
@@ -7800,7 +8940,7 @@ async function dispatchSecurityQueryRequest(
   }
   const queryableFields = ["id", "type", "name", "creation", "expiration", "invalidated", "invalidation", "username", "realm", "profile_uid", "metadata", "metadata.*", "access"];
   const records = context.engine.getSecurityApiKeys()
-    .filter((apiKey) => !ownerOnly || apiKey.username === principal?.username)
+    .filter((apiKey) => !ownerOnly || ownsApiKey(principal, apiKey))
     .map((apiKey) => ({
       id: apiKey.id,
       source: {
@@ -7862,6 +9002,486 @@ async function dispatchSecurityRequest(
 ): Promise<boolean> {
   if (parts[0] !== "_security") return false;
   const [, resource, name, action] = parts;
+  if (resource === "delegate_pki" && parts.length === 2 && method === "POST") {
+    if (!principal) throw securityException("authentication is required to delegate PKI authentication");
+    const body = asObject(await readJson(request, context.maxRequestBytes));
+    if (!body) throw badRequest("delegate PKI request body must be an object");
+    const unknownField = Object.keys(body).find((field) => field !== "x509_certificate_chain");
+    if (unknownField) throw badRequest(`unknown delegate PKI field [${unknownField}]`);
+    const encodedChain = body.x509_certificate_chain;
+    if (!Array.isArray(encodedChain) || !encodedChain.every((certificate) => typeof certificate === "string")) {
+      throw badRequest("delegate PKI request requires [x509_certificate_chain] as an array of base64 certificates");
+    }
+    if (encodedChain.length === 0) throw badRequest("Validation Failed: 1: certificates chain must not be empty;");
+    const certificateBytes: Buffer[] = [];
+    for (const encodedCertificate of encodedChain) {
+      if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encodedCertificate)) {
+        throw badRequest("delegate PKI certificate chain entries must use standard base64 encoding");
+      }
+      const der = Buffer.from(encodedCertificate, "base64");
+      if (der.length === 0 || der.toString("base64") !== encodedCertificate) {
+        throw badRequest("delegate PKI certificate chain contains an invalid base64 certificate");
+      }
+      certificateBytes.push(der);
+    }
+    const delegatedIdentity = await authenticatePkiCertificateChain(certificateBytes, context.pkiRealms);
+    if (delegatedIdentity.status === "invalid_chain") {
+      if (delegatedIdentity.reason === "unordered") {
+        throw badRequest("Validation Failed: 1: certificates chain must be an ordered chain;");
+      }
+      throw badRequest("delegate PKI certificate chain contains an invalid X.509 certificate");
+    }
+    if (delegatedIdentity.status === "rejected") {
+      throw securityException(
+        `unable to authenticate user [${delegatedIdentity.distinguishedName}] for action [cluster:admin/xpack/security/delegate_pki]`,
+      );
+    }
+
+    const delegateeRealm = defaultAuthenticationRealm(principal);
+    const metadata = {
+      pki_dn: delegatedIdentity.distinguishedName,
+      pki_cert_fingerprint: delegatedIdentity.certificateFingerprint,
+      pki_public_key_fingerprint: delegatedIdentity.publicKeyFingerprint,
+      pki_delegated_by_user: principal.username,
+      pki_delegated_by_realm: delegateeRealm.name,
+    };
+    const tokenPrincipal = securityPrincipalForUser(context.engine, {
+      username: delegatedIdentity.username,
+      roles: [],
+      full_name: null,
+      email: null,
+      metadata,
+    }, delegatedIdentity.realm);
+    const token = await context.engine.createSecurityAccessToken(tokenPrincipal, false);
+    sendJson(response, 200, {
+      access_token: token.accessToken,
+      type: "Bearer",
+      expires_in: token.expiresIn,
+      authentication: securityAuthenticationResponse(tokenPrincipal, context.engine),
+    });
+    return true;
+  }
+  if (resource === "enroll" && parts.length === 3 && method === "GET" && (name === "kibana" || name === "node")) {
+    if (!context.enrollmentEnabled) {
+      throw new ApiError(
+        403,
+        "security_exception",
+        "Enrollment mode is not enabled. Set [xpack.security.enrollment.enabled] to true, in order to use this API.",
+      );
+    }
+    if (!principal) throw securityException("authentication is required for enrollment");
+
+    const enrollmentCa = (
+      material: TlsMaterial,
+      layer: "HTTP" | "transport",
+      requirePrivateKey: boolean,
+    ): { certificate: ReturnType<typeof certificateAuthorities>[number]; privateKey?: string } => {
+      const caPem = material.enrollmentCa ?? material.ca ?? material.cert;
+      if (!material.enabled || !caPem) {
+        throw new ApiError(
+          500,
+          "exception",
+          `Unable to enroll ${name === "kibana" ? "kibana instance" : "node"}. Elasticsearch node ${layer} layer SSL configuration is not configured with a keystore`,
+        );
+      }
+      let authorities: ReturnType<typeof certificateAuthorities>;
+      try {
+        authorities = certificateAuthorities(caPem);
+      } catch {
+        throw new ApiError(500, "exception", `Unable to enroll ${name === "kibana" ? "kibana instance" : "node"}. ${layer} layer CA certificate is malformed`);
+      }
+      if (authorities.length !== 1) {
+        throw new ApiError(
+          500,
+          "exception",
+          `Unable to enroll ${name === "kibana" ? "kibana instance" : "node"}. Elasticsearch node ${layer} layer SSL configuration must contain a single CA certificate`,
+        );
+      }
+      const privateKey = material.enrollmentCaKey;
+      if (requirePrivateKey && !privateKey) {
+        throw new ApiError(
+          500,
+          "exception",
+          `Unable to enroll ${name === "kibana" ? "kibana instance" : "node"}. Elasticsearch node ${layer} layer SSL configuration must contain a CA private key`,
+        );
+      }
+      if (privateKey) {
+        try {
+          if (!privateKeyMatchesCertificate(privateKey, authorities[0]!)) {
+            throw new Error("CA private key does not match its certificate");
+          }
+        } catch {
+          throw new ApiError(500, "exception", `Unable to enroll ${name === "kibana" ? "kibana instance" : "node"}. ${layer} CA private key does not match its certificate`);
+        }
+      }
+      return { certificate: authorities[0]!, ...(privateKey ? { privateKey } : {}) };
+    };
+
+    const httpTls = context.httpTlsMaterial;
+    if (!httpTls.enabled || !httpTls.key || !httpTls.cert) {
+      throw new ApiError(
+        500,
+        "exception",
+        `Unable to enroll ${name === "kibana" ? "kibana instance" : "node"}. Elasticsearch node HTTP layer SSL configuration is not configured with a keystore`,
+      );
+    }
+    const httpCa = enrollmentCa(httpTls, "HTTP", name === "kibana" || name === "node");
+
+    if (name === "kibana") {
+      const tokenName = `enroll-process-token-${Date.now()}`;
+      let token: { name: string; value: string };
+      try {
+        token = await context.engine.createSecurityServiceAccountToken("elastic", "kibana", tokenName, principal.username);
+      } catch (error) {
+        throw new ApiError(500, "exception", `Failed to create token for the [elastic/kibana] service account: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      sendJson(response, 200, {
+        token: { name: token.name, value: token.value },
+        http_ca: certificateDerBase64(httpCa.certificate),
+      });
+      return true;
+    }
+
+    const transportTls = context.transportTlsMaterial;
+    if (!transportTls.enabled || !transportTls.key || !transportTls.cert) {
+      throw new ApiError(
+        500,
+        "exception",
+        "Unable to enroll node. Elasticsearch node transport layer SSL configuration is not configured with a keystore",
+      );
+    }
+    const transportCa = enrollmentCa(transportTls, "transport", false);
+    let transportCertificate: ReturnType<typeof parseCertificates>[number];
+    try {
+      transportCertificate = parseCertificates(transportTls.cert)[0]!;
+    } catch {
+      throw new ApiError(500, "exception", "Unable to enroll node. Elasticsearch node transport layer certificate is malformed");
+    }
+    let httpCaKey: string;
+    let transportKey: string;
+    try {
+      httpCaKey = privateKeyDerBase64(httpCa.privateKey!);
+      transportKey = privateKeyDerBase64(transportTls.key);
+    } catch {
+      throw new ApiError(500, "exception", "Unable to enroll node. Elasticsearch TLS private key is malformed");
+    }
+    sendJson(response, 200, {
+      http_ca_key: httpCaKey,
+      http_ca_cert: certificateDerBase64(httpCa.certificate),
+      transport_ca_cert: certificateDerBase64(transportCa.certificate),
+      transport_key: transportKey,
+      transport_cert: certificateDerBase64(transportCertificate),
+      nodes_addresses: context.cluster.nodes().map((node) => node.transportAddress),
+    });
+    return true;
+  }
+  if (resource === "oidc" && parts.length === 3 && method === "POST" && name === "prepare") {
+    const body = asObject(await readJson(request, context.maxRequestBytes));
+    if (!body) throw badRequest("OpenID Connect prepare request must be an object");
+    const allowedFields = new Set(["realm", "iss", "login_hint", "state", "nonce"]);
+    const unknownField = Object.keys(body).find((field) => !allowedFields.has(field));
+    if (unknownField) throw badRequest(`unknown OpenID Connect prepare field [${unknownField}]`);
+    for (const field of ["realm", "iss", "login_hint", "state", "nonce"] as const) {
+      if (body[field] !== undefined && typeof body[field] !== "string") throw badRequest(`OpenID Connect [${field}] must be a string`);
+    }
+    let realm: OidcRealmDefinition;
+    try {
+      realm = selectOidcRealm(context.oidcRealms, { realm: body.realm, issuer: body.iss });
+    } catch (error) {
+      throw securityException(error instanceof Error ? error.message : "OpenID Connect realm could not be selected", 400);
+    }
+    sendJson(response, 200, prepareOidcAuthentication(realm, {
+      ...(typeof body.state === "string" ? { state: body.state } : {}),
+      ...(typeof body.nonce === "string" ? { nonce: body.nonce } : {}),
+      ...(typeof body.login_hint === "string" ? { loginHint: body.login_hint } : {}),
+    }));
+    return true;
+  }
+  if (resource === "oidc" && parts.length === 3 && method === "POST" && name === "authenticate") {
+    const body = asObject(await readJson(request, context.maxRequestBytes));
+    if (!body) throw badRequest("OpenID Connect authenticate request must be an object");
+    const allowedFields = new Set(["redirect_uri", "state", "nonce", "realm"]);
+    const unknownField = Object.keys(body).find((field) => !allowedFields.has(field));
+    if (unknownField) throw badRequest(`unknown OpenID Connect authenticate field [${unknownField}]`);
+    if (typeof body.redirect_uri !== "string" || typeof body.state !== "string" || typeof body.nonce !== "string") {
+      throw badRequest("OpenID Connect authenticate request requires [redirect_uri], [state], and [nonce] strings");
+    }
+    if (body.realm !== undefined && body.realm !== null && typeof body.realm !== "string") {
+      throw badRequest("OpenID Connect [realm] must be a string or null");
+    }
+    let realm: OidcRealmDefinition;
+    try {
+      let issuer: string | undefined;
+      if (body.realm === undefined || body.realm === null) {
+        const callback = new URL(body.redirect_uri);
+        issuer = callback.searchParams.get("iss") ?? undefined;
+        if (issuer === undefined && callback.hash.length > 1) issuer = new URLSearchParams(callback.hash.slice(1)).get("iss") ?? undefined;
+      }
+      realm = body.realm
+        ? selectOidcRealm(context.oidcRealms, { realm: body.realm })
+        : issuer
+          ? selectOidcRealm(context.oidcRealms, { issuer })
+          : context.oidcRealms.length === 1
+            ? context.oidcRealms[0]!
+            : selectOidcRealm(context.oidcRealms, {});
+    } catch (error) {
+      throw securityException(error instanceof Error ? error.message : "OpenID Connect realm could not be selected", 401);
+    }
+    try {
+      const result = await authenticateOidcResponse(realm, {
+        redirectUri: body.redirect_uri,
+        state: body.state,
+        nonce: body.nonce,
+      }, context.configPath);
+      const user = oidcUserFromClaims(realm, result.claims);
+      const tokenPrincipal = securityPrincipalForUser(context.engine, user, { name: realm.name, type: "oidc" });
+      const token = await context.engine.createSecurityAccessToken(tokenPrincipal, true, result.oidcSession);
+      sendJson(response, 200, {
+        username: tokenPrincipal.username,
+        access_token: token.accessToken,
+        ...(token.refreshToken === undefined ? {} : { refresh_token: token.refreshToken }),
+        expires_in: token.expiresIn,
+        authentication: securityAuthenticationResponse(tokenPrincipal, context.engine),
+      });
+      return true;
+    } catch (error) {
+      if (error instanceof OidcAuthenticationError) throw securityException(error.message, 401);
+      throw error;
+    }
+  }
+  if (resource === "oidc" && parts.length === 3 && method === "POST" && name === "logout") {
+    const body = asObject(await readJson(request, context.maxRequestBytes));
+    if (!body) throw badRequest("OpenID Connect logout request must be an object");
+    const unknownField = Object.keys(body).find((field) => field !== "token" && field !== "refresh_token");
+    if (unknownField) throw badRequest(`unknown OpenID Connect logout field [${unknownField}]`);
+    if (typeof body.token !== "string" || body.token.length === 0) throw badRequest("OpenID Connect logout request requires [token]");
+    if (body.refresh_token !== undefined && typeof body.refresh_token !== "string") {
+      throw badRequest("OpenID Connect logout [refresh_token] must be a string");
+    }
+    const token = context.engine.authenticateSecurityAccessToken(body.token);
+    if (!token?.oidcSession || token.authenticationRealm?.type !== "oidc"
+      || token.authenticationRealm.name !== token.oidcSession.realmName) {
+      throw securityException("OpenID Connect logout requires an active OpenID Connect access token");
+    }
+    if (typeof body.refresh_token === "string") {
+      if (!context.engine.isSecurityRefreshTokenForAccessToken(body.token, body.refresh_token)) {
+        throw securityException("OpenID Connect refresh token does not match the access token");
+      }
+      await context.engine.invalidateSecurityAccessTokens({ refreshToken: body.refresh_token });
+    }
+    await context.engine.invalidateSecurityAccessTokens({ accessToken: body.token });
+    sendJson(response, 200, { redirect: buildOidcLogoutRedirect(token.oidcSession) });
+    return true;
+  }
+  if (resource === "saml" && parts.length === 3 && method === "POST" && name === "prepare") {
+    const body = asObject(await readJson(request, context.maxRequestBytes));
+    if (!body) throw badRequest("SAML prepare request must be an object");
+    const allowedFields = new Set(["realm", "acs", "relay_state"]);
+    const unknownField = Object.keys(body).find((field) => !allowedFields.has(field));
+    if (unknownField) throw badRequest(`unknown SAML prepare field [${unknownField}]`);
+    for (const field of ["realm", "acs", "relay_state"] as const) {
+      if (body[field] !== undefined && typeof body[field] !== "string") throw badRequest(`SAML [${field}] must be a string`);
+    }
+    let realm: SamlRealmDefinition;
+    try {
+      realm = selectSamlRealms(context.samlRealms, { realm: body.realm, acs: body.acs })[0]!;
+    } catch (error) {
+      throw badRequest(error instanceof Error ? error.message : "SAML realm could not be selected");
+    }
+    try {
+      const prepared = await prepareSamlAuthentication(realm, context.configPath, body.relay_state as string | undefined);
+      sendJson(response, 200, { realm: realm.name, id: prepared.id, redirect: prepared.redirect });
+      return true;
+    } catch (error) {
+      if (error instanceof SamlAuthenticationError) throw securityException(error.message, error.statusCode);
+      throw error;
+    }
+  }
+  if (resource === "saml" && parts.length === 3 && method === "POST" && name === "authenticate") {
+    const body = asObject(await readJson(request, context.maxRequestBytes));
+    if (!body) throw badRequest("SAML authenticate request must be an object");
+    const allowedFields = new Set(["content", "ids", "realm"]);
+    const unknownField = Object.keys(body).find((field) => !allowedFields.has(field));
+    if (unknownField) throw badRequest(`unknown SAML authenticate field [${unknownField}]`);
+    if (typeof body.content !== "string" || body.content.length === 0) throw badRequest("SAML authenticate request requires [content]");
+    if (!Object.hasOwn(body, "ids")) throw badRequest("SAML authenticate request requires [ids]");
+    const samlIds = (value: unknown, required: boolean): string[] => {
+      const values = typeof value === "string" ? [value]
+        : Array.isArray(value) && value.every((entry) => typeof entry === "string") ? value as string[]
+          : undefined;
+      if (!values || (required && values.length === 0) || values.some((entry) => entry.length === 0 || entry.length > 1024)) {
+        throw badRequest(`SAML [ids] must be ${required ? "a non-empty" : "an"} array or string of request IDs`);
+      }
+      if (values.length > 1024) throw badRequest("SAML [ids] cannot contain more than 1024 request IDs");
+      return [...new Set(values)];
+    };
+    const ids = samlIds(body.ids, false);
+    if (body.realm !== undefined && body.realm !== null && typeof body.realm !== "string") {
+      throw badRequest("SAML [realm] must be a string or null");
+    }
+    let realms: SamlRealmDefinition[];
+    try {
+      realms = body.realm === undefined || body.realm === null
+        ? context.samlRealms
+        : selectSamlRealms(context.samlRealms, { realm: body.realm });
+    } catch (error) {
+      throw securityException(error instanceof Error ? error.message : "SAML realm could not be selected");
+    }
+    if (realms.length === 0) throw securityException("no SAML realms are configured");
+    let lastError: unknown;
+    for (const realm of realms) {
+      try {
+        const user = await authenticateSamlResponse(realm, context.configPath, body.content, ids);
+        const mappedPrincipal = securityPrincipalForUser(context.engine, {
+          username: user.username,
+          roles: [],
+          full_name: user.full_name,
+          email: user.email,
+          metadata: user.metadata,
+          groups: user.groups,
+          ...(user.dn === undefined ? {} : { dn: user.dn }),
+        }, { name: realm.name, type: "saml" });
+        const excludedRoles = new Set(realm.excludeRoles);
+        const roles = excludedRoles.size === 0
+          ? mappedPrincipal.roles
+          : mappedPrincipal.roles.filter((role) => !excludedRoles.has(role));
+        const tokenPrincipal = excludedRoles.size === 0 ? mappedPrincipal : {
+          ...mappedPrincipal,
+          roles,
+          roleDefinitions: roles.flatMap((role) => {
+            const definition = context.engine.getSecurityRole(role);
+            return definition ? [definition] : [];
+          }),
+        };
+        const token = await context.engine.createSecurityAccessToken(tokenPrincipal, true, undefined, user.samlSession);
+        sendJson(response, 200, {
+          username: tokenPrincipal.username,
+          realm: realm.name,
+          access_token: token.accessToken,
+          ...(token.refreshToken === undefined ? {} : { refresh_token: token.refreshToken }),
+          expires_in: token.expiresIn,
+          authentication: securityAuthenticationResponse(tokenPrincipal, context.engine),
+          ...(user.inResponseTo === undefined ? {} : { in_response_to: user.inResponseTo }),
+        });
+        return true;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (lastError instanceof SamlAuthenticationError) throw securityException(lastError.message, lastError.statusCode);
+    throw securityException(lastError instanceof Error ? lastError.message : "SAML response could not be authenticated");
+  }
+  if (resource === "saml" && parts.length === 3 && method === "POST" && name === "logout") {
+    const body = asObject(await readJson(request, context.maxRequestBytes));
+    if (!body) throw badRequest("SAML logout request must be an object");
+    const unknownField = Object.keys(body).find((field) => field !== "token" && field !== "refresh_token");
+    if (unknownField) throw badRequest(`unknown SAML logout field [${unknownField}]`);
+    if (typeof body.token !== "string" || body.token.length === 0) throw badRequest("SAML logout request requires [token]");
+    if (body.refresh_token !== undefined && typeof body.refresh_token !== "string") {
+      throw badRequest("SAML logout [refresh_token] must be a string");
+    }
+    const token = context.engine.authenticateSecurityAccessToken(body.token);
+    if (!token?.samlSession || token.authenticationRealm?.type !== "saml"
+      || token.authenticationRealm.name !== token.samlSession.realmName) {
+      throw securityException("SAML logout requires an active SAML access token");
+    }
+    if (typeof body.refresh_token === "string" && !context.engine.isSecurityRefreshTokenForAccessToken(body.token, body.refresh_token)) {
+      throw securityException("SAML refresh token does not match the access token");
+    }
+    const realm = context.samlRealms.find((candidate) => candidate.name === token.samlSession!.realmName);
+    let redirect: string | undefined;
+    if (realm) {
+      try {
+        redirect = await buildSamlLogoutRedirect(realm, context.configPath, token.samlSession);
+      } catch (error) {
+        if (error instanceof SamlAuthenticationError) throw securityException(error.message, error.statusCode);
+        throw error;
+      }
+    }
+    await context.engine.invalidateSecurityAccessTokens({ accessToken: body.token });
+    sendJson(response, 200, { redirect: redirect ?? null });
+    return true;
+  }
+  if (resource === "saml" && parts.length === 3 && method === "POST" && name === "invalidate") {
+    const body = asObject(await readJson(request, context.maxRequestBytes));
+    if (!body) throw badRequest("SAML invalidate request must be an object");
+    const allowedFields = new Set(["query_string", "acs", "realm"]);
+    const unknownField = Object.keys(body).find((field) => !allowedFields.has(field));
+    if (unknownField) throw badRequest(`unknown SAML invalidate field [${unknownField}]`);
+    if (typeof body.query_string !== "string" || body.query_string.length === 0) throw badRequest("SAML invalidate request requires [query_string]");
+    let realm: SamlRealmDefinition;
+    try {
+      realm = selectSamlRealms(context.samlRealms, { realm: body.realm, acs: body.acs })[0]!;
+    } catch (error) {
+      throw badRequest(error instanceof Error ? error.message : "SAML realm could not be selected");
+    }
+    try {
+      const result = await invalidateSamlSession(
+        realm,
+        context.configPath,
+        body.query_string,
+        (session) => context.engine.invalidateSecuritySamlSessionTokens(session),
+      );
+      sendJson(response, 200, { realm: realm.name, invalidated: result.invalidated, redirect: result.redirect });
+      return true;
+    } catch (error) {
+      if (error instanceof SamlAuthenticationError) throw securityException(error.message, error.statusCode);
+      throw error;
+    }
+  }
+  if (resource === "saml" && parts.length === 3 && method === "POST" && name === "complete_logout") {
+    const body = asObject(await readJson(request, context.maxRequestBytes));
+    if (!body) throw badRequest("SAML complete logout request must be an object");
+    const allowedFields = new Set(["realm", "ids", "content", "query_string"]);
+    const unknownField = Object.keys(body).find((field) => !allowedFields.has(field));
+    if (unknownField) throw badRequest(`unknown SAML complete logout field [${unknownField}]`);
+    if (typeof body.realm !== "string" || body.realm.length === 0) throw badRequest("SAML complete logout request requires [realm]");
+    const hasContent = typeof body.content === "string";
+    const hasQueryString = typeof body.query_string === "string";
+    if (hasContent === hasQueryString || (hasContent && (body.content as string).length === 0)
+      || (hasQueryString && (body.query_string as string).length === 0)) {
+      throw badRequest("SAML complete logout request requires exactly one of [content] or [query_string]");
+    }
+    if (!Object.hasOwn(body, "ids")) throw badRequest("SAML complete logout request requires [ids]");
+    const idValues = typeof body.ids === "string" ? [body.ids]
+      : Array.isArray(body.ids) && body.ids.every((entry) => typeof entry === "string") ? body.ids as string[]
+        : undefined;
+    if (!idValues || idValues.length === 0 || idValues.some((id) => id.length === 0 || id.length > 1024) || idValues.length > 1024) {
+      throw badRequest("SAML complete logout [ids] must contain one or more request IDs");
+    }
+    let realm: SamlRealmDefinition;
+    try {
+      realm = selectSamlRealms(context.samlRealms, { realm: body.realm })[0]!;
+    } catch (error) {
+      throw badRequest(error instanceof Error ? error.message : "SAML realm could not be selected");
+    }
+    try {
+      await completeSamlLogout(realm, context.configPath, {
+        ids: [...new Set(idValues)],
+        ...(hasContent ? { content: body.content as string } : { queryString: body.query_string as string }),
+      });
+      sendJson(response, 200, {});
+      return true;
+    } catch (error) {
+      if (error instanceof SamlAuthenticationError) throw securityException(error.message, error.statusCode);
+      throw error;
+    }
+  }
+  if (resource === "saml" && parts.length === 4 && method === "GET" && name === "metadata") {
+    let realm: SamlRealmDefinition;
+    try {
+      realm = selectSamlRealms(context.samlRealms, { realm: action })[0]!;
+    } catch (error) {
+      throw badRequest(error instanceof Error ? error.message : "SAML realm could not be selected");
+    }
+    try {
+      sendJson(response, 200, { metadata: await samlServiceProviderMetadata(realm, context.configPath) });
+      return true;
+    } catch (error) {
+      if (error instanceof SamlAuthenticationError) throw securityException(error.message, error.statusCode);
+      throw error;
+    }
+  }
   if (resource === "settings" && parts.length === 2) {
     if (method === "GET") {
       sendJson(response, 200, context.engine.getSecurityIndexSettings());
@@ -8005,10 +9625,12 @@ async function dispatchSecurityRequest(
       if (body.certificate_identity !== undefined && typeof body.certificate_identity !== "string") {
         throw badRequest("cross-cluster API key [certificate_identity] must be a string");
       }
+      const owner = apiKeyOwnerOptions(principal);
+      if (owner.ownerType === "realm") throw badRequest("cross-cluster API keys require a native or service account owner");
       const created = await context.engine.createSecurityCrossClusterApiKey(principal.username, {
         name: body.name,
         access: body.access,
-        ownerType: principal.authenticationType === "service_account" ? "service_account" : "native",
+        ownerType: owner.ownerType,
         ...(expiresAt === undefined ? {} : { expiresAt }),
         ...(metadata === undefined ? {} : { metadata }),
         ...(body.certificate_identity === undefined ? {} : { certificateIdentity: body.certificate_identity as string }),
@@ -8087,7 +9709,10 @@ async function dispatchSecurityRequest(
       : Date.now() + expirationDuration;
     const created = await context.engine.createSecurityApiKey(source.username, {
       name: typeof body.name === "string" ? body.name : source.name,
-      ownerType: source.realmType === "_service_account" ? "service_account" : "native",
+      ownerType: source.realmType === "_service_account" ? "service_account"
+        : source.realmType && source.realmType !== "native" ? "realm" : "native",
+      ...(source.realmType && source.realmType !== "native" && source.realmType !== "_service_account"
+        ? { ownerRealm: { name: source.realm ?? source.realmType, type: source.realmType } } : {}),
       ...(source.roleDescriptors === undefined ? {} : { roleDescriptors: source.roleDescriptors }),
       ...(expiration === undefined ? {} : { expiresAt: expiration }),
       metadata,
@@ -8145,6 +9770,8 @@ async function dispatchSecurityRequest(
         metadata: token.metadata,
         roleDefinitions: token.roleDefinitions,
         ...(token.limitedBy === undefined ? {} : { limitedBy: token.limitedBy }),
+        ...(token.authenticationRealm === undefined ? {} : { authenticationRealm: token.authenticationRealm }),
+        ...(token.lookupRealm === undefined ? {} : { lookupRealm: token.lookupRealm }),
         token: { type: "access_token", managed_by: "elasticsearch" },
         authenticationType: "bearer",
       };
@@ -8200,11 +9827,10 @@ async function dispatchSecurityRequest(
       : Date.now() + expirationDuration;
     const created = await context.engine.createSecurityApiKey(ownerPrincipal.username, {
       name: definition.name,
-      ownerType: ownerPrincipal.authenticationType === "service_account" ? "service_account" : "native",
+      ...apiKeyOwnerOptions(ownerPrincipal),
       ...(roleDescriptors === undefined ? {} : { roleDescriptors }),
       ...(expiration === undefined ? {} : { expiresAt: expiration }),
       ...(metadata === undefined ? {} : { metadata }),
-      limitedBy: ownerPrincipal.limitedBy ?? ownerPrincipal.roleDefinitions,
     });
     sendJson(response, 200, {
       id: created.apiKey.id,
@@ -8298,6 +9924,8 @@ async function dispatchSecurityRequest(
         metadata: refreshedPrincipal.metadata,
         roleDefinitions: refreshedPrincipal.roleDefinitions,
         ...(refreshedPrincipal.limitedBy === undefined ? {} : { limitedBy: refreshedPrincipal.limitedBy }),
+        ...(refreshedPrincipal.authenticationRealm === undefined ? {} : { authenticationRealm: refreshedPrincipal.authenticationRealm }),
+        ...(refreshedPrincipal.lookupRealm === undefined ? {} : { lookupRealm: refreshedPrincipal.lookupRealm }),
         token: { type: "access_token", managed_by: "elasticsearch" },
         authenticationType: "bearer",
       };
@@ -8504,29 +10132,7 @@ async function dispatchSecurityRequest(
   }
   if (resource === "_authenticate" && parts.length === 2 && method === "GET") {
     if (!principal) throw securityException("authentication is disabled or no principal is available");
-    const user = context.engine.getSecurityUser(principal.username);
-    sendJson(response, 200, {
-      username: principal.username,
-      roles: principal.roles,
-      ...(user?.full_name === undefined ? {} : { full_name: user.full_name }),
-      ...(user?.email === undefined ? {} : { email: user.email }),
-      metadata: user?.metadata ?? {},
-      ...(user ? { enabled: user.enabled } : {}),
-      ...(context.engine.getSecurityUserProfileUid(principal.username)
-        ? { profile_uid: context.engine.getSecurityUserProfileUid(principal.username) }
-        : {}),
-      authentication_realm: principal.authenticationType === "api_key"
-        ? { name: "_es_api_key", type: "_es_api_key" }
-        : principal.authenticationType === "service_account"
-          ? { name: "_service_account", type: "_service_account" }
-          : { name: "native", type: "native" },
-      lookup_realm: principal.authenticationType === "service_account"
-        ? { name: "_service_account", type: "_service_account" }
-        : { name: "native", type: "native" },
-      authentication_type: principal.authenticationType === "bearer" ? "token" : principal.authenticationType,
-      ...(principal.apiKey ? { api_key: { id: principal.apiKey.id, name: principal.apiKey.name } } : {}),
-      ...(principal.token ? { token: principal.token } : {}),
-    });
+    sendJson(response, 200, securityAuthenticationResponse(principal, context.engine));
     return true;
   }
 
@@ -8859,6 +10465,8 @@ async function dispatchSecurityRequest(
     const errors: Record<string, { type: string; reason: string }> = {};
     for (const id of new Set(ids)) {
       try {
+        const key = context.engine.getSecurityApiKeys().find((entry) => entry.id === id);
+        if (!key || !ownsApiKey(principal, key)) throw notFound("api_key_not_found", `API key [${id}] does not exist or cannot be updated`);
         const result = await context.engine.updateSecurityApiKey(id, principal.username, update);
         (result.updated ? updated : noops).push(id);
       } catch (error) {
@@ -8889,6 +10497,8 @@ async function dispatchSecurityRequest(
   }
   if (resource === "api_key" && name && parts.length === 3 && method === "PUT" && name !== "clone") {
     if (!principal) throw securityException("authentication is required to update an API key");
+    const key = context.engine.getSecurityApiKeys().find((entry) => entry.id === name);
+    if (!key || !ownsApiKey(principal, key)) throw notFound("api_key_not_found", `API key [${name}] does not exist or cannot be updated`);
     const body = asObject(await readJson(request, context.maxRequestBytes));
     if (!body || Object.keys(body).some((field) => !["role_descriptors", "metadata", "expiration"].includes(field))) {
       throw badRequest("API key update supports [role_descriptors], [metadata], and [expiration]");
@@ -8918,7 +10528,7 @@ async function dispatchSecurityRequest(
     const expiration = expirationDuration === undefined || expirationDuration <= 0 ? undefined : Date.now() + expirationDuration;
     const created = await context.engine.createSecurityApiKey(principal.username, {
       name: body.name,
-      ownerType: principal.authenticationType === "service_account" ? "service_account" : "native",
+      ...apiKeyOwnerOptions(principal),
       ...(body.role_descriptors === undefined ? {} : { roleDescriptors: body.role_descriptors as Record<string, unknown> }),
       ...(expiration === undefined ? {} : { expiresAt: expiration }),
       ...(body.metadata === undefined ? {} : { metadata: body.metadata as Record<string, unknown> }),
@@ -8940,7 +10550,7 @@ async function dispatchSecurityRequest(
     const types = url.searchParams.getAll("type").flatMap((value) => value.split(",")).filter(Boolean);
     const includeLimitedBy = url.searchParams.get("with_limited_by") === "true";
     const withProfileUid = queryBooleanParameter(url, "with_profile_uid", false);
-    const apiKeys = context.engine.getSecurityApiKeys().filter((apiKey) => (!owner || apiKey.username === principal?.username)
+    const apiKeys = context.engine.getSecurityApiKeys().filter((apiKey) => (!owner || ownsApiKey(principal, apiKey))
       && (!username || apiKey.username === username)
       && (types.length === 0 || types.includes(apiKey.type ?? "rest"))
       && (ids.length === 0 || ids.some((selector) => wildcardMatch(selector, apiKey.id)))
@@ -8977,7 +10587,7 @@ async function dispatchSecurityRequest(
     const names = selectors(body.name ?? body.names);
     const username = typeof body.username === "string" ? body.username : undefined;
     const owner = body.owner === true || body.owner === "true" || url.searchParams.get("owner") === "true";
-    const selected = context.engine.getSecurityApiKeys().filter((apiKey) => (!owner || apiKey.username === principal?.username)
+    const selected = context.engine.getSecurityApiKeys().filter((apiKey) => (!owner || ownsApiKey(principal, apiKey))
       && (!username || apiKey.username === username)
       && (ids.length === 0 || ids.some((selector) => wildcardMatch(selector, apiKey.id)))
       && (names.length === 0 || names.some((selector) => wildcardMatch(selector, apiKey.name))));
@@ -12735,10 +14345,18 @@ function containsObjectKey(value: unknown, expected: string): boolean {
 function supportsShardSearch(request: SearchRequest): boolean {
   const supported = new Set([
     "query", "routing", "from", "size", "sort", "_source", "highlight", "fields", "docvalue_fields",
-    "track_total_hits", "allow_partial_search_results", "timeout",
+    "track_total_hits", "allow_partial_search_results", "timeout", "knn", "aggs", "aggregations", "search_after",
   ]);
   if (Object.keys(request).some((key) => !supported.has(key))) return false;
-  return asObject(request.query)?.knn === undefined && !containsObjectKey(request.sort, "_shard_doc");
+  if (request.search_after !== undefined
+    && (!Array.isArray(request.search_after) || Number(request.from ?? 0) !== 0)) return false;
+  const aggregationDefinitions = request.aggs ?? request.aggregations;
+  if (aggregationDefinitions !== undefined) {
+    const definitions = asObject(aggregationDefinitions);
+    if (!definitions || !supportsAggregationShardReduction(definitions)
+      || request.knn !== undefined || containsObjectKey(request.query, "knn")) return false;
+  }
+  return !containsObjectKey(request.sort, "_shard_doc");
 }
 
 function searchIndexSetting(settings: Record<string, unknown>, name: string): unknown {
@@ -12771,6 +14389,7 @@ async function getDocumentFromAssignedShardCopies(
   routing?: string,
   shardCopiesReady = false,
 ): Promise<DocumentResult> {
+  if (context.engine.hasRestrictedIndexReads(indexName)) return context.engine.getDocument(indexName, id, routing);
   if (!shardCopiesReady) {
     await reconcileClusterShardAllocations(context);
     await reconcileLocalShardCopiesForRequest(context);
@@ -12887,9 +14506,12 @@ async function searchWithShardFanOut(
   request: SearchRequest,
 ): Promise<SearchResult | undefined> {
   if (!supportsShardSearch(request)) return undefined;
-  await context.engine.reconcileLocalShardCopies(localShardCopies(context.engine, context.cluster));
+  if (moreLikeThisReferenceIndices(request).size || geoShapeReferenceIndices(request).length) return undefined;
+  const indices = context.engine.resolveAuthorizedIndices(patterns);
+  if (context.engine.hasRestrictedIndexReads(patterns)) return undefined;
+  await reconcileLocalShardCopiesForRequest(context);
   const startedAt = Date.now();
-  const indices = context.engine.listIndices(patterns);
+  if (indices.length === 0) return undefined;
   for (const metadata of indices) context.engine.assertIndexMetadataReadable(metadata.name);
 
   const fromValue = Number(request.from ?? 0);
@@ -12921,7 +14543,7 @@ async function searchWithShardFanOut(
     }
   }
 
-  const pageSize = fromValue + sizeValue;
+  const pageSize = request.search_after === undefined ? fromValue + sizeValue : sizeValue;
   const shardRequest: SearchRequest = { ...request, from: 0, size: pageSize, track_total_hits: true };
   const internalToken = context.engine.getSecurityInternalToken();
   const maxSearchResponseBytes = Math.max(4 * 1024 * 1024, context.maxRequestBytes + 1024 * 1024);
@@ -12987,14 +14609,16 @@ async function searchWithShardFanOut(
     || left.index.localeCompare(right.index)
     || left.shard - right.shard
     || left.hit._id.localeCompare(right.hit._id));
-  const pageHits = merged.slice(fromValue, fromValue + sizeValue).map(({ hit }) => hit);
+  const pageHits = (request.search_after === undefined
+    ? merged.slice(fromValue, fromValue + sizeValue)
+    : merged.slice(0, sizeValue)).map(({ hit }) => hit);
   const totalExact = successful.reduce((sum, { result }) => sum + result.hits.total.value, 0);
   const totalLimit = request.track_total_hits === false
     ? 10_000
     : typeof request.track_total_hits === "number" ? Math.max(0, request.track_total_hits) : Number.POSITIVE_INFINITY;
   const totalValue = Math.min(totalExact, totalLimit);
   const scores = pageHits.flatMap((hit) => typeof hit._score === "number" ? [hit._score] : []);
-  return {
+  const result: SearchResult = {
     took: Math.max(0, Date.now() - startedAt),
     timed_out: successful.some(({ result }) => result.timed_out),
     _shards: {
@@ -13019,6 +14643,240 @@ async function searchWithShardFanOut(
       hits: pageHits,
     },
   };
+  const aggregationDefinitions = request.aggs ?? request.aggregations;
+  if (aggregationDefinitions !== undefined) {
+    result.aggregations = reduceAggregations(
+      aggregationDefinitions,
+      successful.map(({ result: shardResult }) => shardResult.aggregations),
+    );
+  }
+  return result;
+}
+
+interface EqlShardTarget {
+  index: string;
+  shard: number;
+  copies: ShardCopyAllocation[];
+}
+
+interface EqlShardPageState {
+  target: EqlShardTarget;
+  node: ClusterNodeInfo;
+  primary: boolean;
+  scrollId?: string;
+  total: number;
+  hits: SearchResult["hits"]["hits"];
+  active: boolean;
+}
+
+function eqlShardFailure(
+  target: EqlShardTarget,
+  node: string | undefined,
+  primary: boolean,
+  error: unknown,
+): EqlShardFailure {
+  const details = error instanceof ApiError
+    ? { status: error.statusCode, reason: { type: error.type, reason: error.message } }
+    : searchFailureDetails(error);
+  return {
+    index: target.index,
+    shard: target.shard,
+    ...(node === undefined ? {} : { node }),
+    primary,
+    status: details.status,
+    reason: details.reason,
+  };
+}
+
+async function executeEqlWithShardFanOut(
+  context: RequestContext,
+  patterns: string,
+  options: EqlSearchOptions,
+): Promise<EqlSearchResult> {
+  const searchRequest = prepareEqlSearchRequest(context.engine, patterns, options);
+  if (moreLikeThisReferenceIndices(searchRequest).size || geoShapeReferenceIndices(searchRequest).length) {
+    return executeEql(context.engine, patterns, options);
+  }
+  const fetchStartedAt = Date.now();
+  let indices: IndexMetadata[];
+  try {
+    indices = context.engine.resolveAuthorizedIndices(patterns);
+  } catch (error) {
+    if (options.allow_no_indices !== false && error instanceof ApiError
+      && error.statusCode === 404 && error.type === "index_not_found_exception") {
+      return executeEql(context.engine, patterns, options, { hits: [], is_partial: false });
+    }
+    throw error;
+  }
+  if (context.engine.hasRestrictedIndexReads(patterns)) return executeEql(context.engine, patterns, options);
+  if (indices.length === 0) return executeEql(context.engine, patterns, options, { hits: [], is_partial: false });
+  for (const metadata of indices) context.engine.assertIndexMetadataReadable(metadata.name);
+
+  await reconcileLocalShardCopiesForRequest(context);
+  const allocationPlan = shardAllocationPlan(context.engine, context.cluster, indices);
+  const targets: EqlShardTarget[] = [];
+  for (const metadata of indices) {
+    const allocatedShards = allocationPlan.get(metadata.name);
+    for (let shard = 0; shard < primaryShardCount(metadata); shard += 1) {
+      targets.push({ index: metadata.name, shard, copies: allocatedShards?.get(shard) ?? [] });
+    }
+  }
+
+  const internalToken = context.engine.getSecurityInternalToken();
+  const maxSearchResponseBytes = Math.max(4 * 1024 * 1024, context.maxRequestBytes + 1024 * 1024);
+  const localNodeId = context.cluster.localNode.id;
+  const initialOutcomes = new Array<EqlShardPageState | EqlShardFailure>(targets.length);
+  const activeScrolls: Array<{ node: ClusterNodeInfo; id: string }> = [];
+  const clearScrolls = async (): Promise<void> => {
+    await Promise.all(activeScrolls.map(async ({ node, id }) => {
+      try {
+        if (node.id === localNodeId) context.engine.clearScroll(id);
+        else await requestNodeJson(
+          node,
+          "/_internal/search/shard-scroll/clear",
+          internalToken,
+          30_000,
+          "POST",
+          { scroll_id: id },
+          1024,
+        );
+      } catch {}
+    }));
+  };
+  let nextTarget = 0;
+  const fatalErrors: unknown[] = [];
+  const runTarget = async (target: EqlShardTarget): Promise<EqlShardPageState | EqlShardFailure> => {
+    const copies = target.copies
+      .filter((copy) => copy.state === "STARTED" && copy.node !== undefined)
+      .sort((left, right) => Number(right.primary) - Number(left.primary) || left.copy - right.copy);
+    let lastError: unknown = new ApiError(503, "unavailable_shards_exception", "no started shard copy is available");
+    let lastNode: string | undefined;
+    let lastPrimary = true;
+    for (const copy of copies) {
+      const node = copy.node!;
+      lastNode = node.id;
+      lastPrimary = copy.primary;
+      try {
+        const result = node.id === localNodeId
+          ? await context.engine.searchShard(target.index, target.shard, searchRequest)
+          : await requestNodeJson(
+            node,
+            `/_internal/search/shard/${encodeURIComponent(target.index)}/${target.shard}`,
+            internalToken,
+            30_000,
+            "POST",
+            { request: searchRequest },
+            maxSearchResponseBytes,
+          ) as unknown as SearchResult;
+        const scrollId = result._scroll_id;
+        if (scrollId !== undefined) activeScrolls.push({ node, id: scrollId });
+        if (result.hits.hits.length < result.hits.total.value && !scrollId) {
+          throw new ApiError(503, "search_context_missing_exception", "shard search did not return a scroll context");
+        }
+        return {
+          target,
+          node,
+          primary: copy.primary,
+          ...(scrollId === undefined ? {} : { scrollId }),
+          total: result.hits.total.value,
+          hits: [...result.hits.hits],
+          active: scrollId !== undefined && result.hits.hits.length < result.hits.total.value,
+        };
+      } catch (error) {
+        if (error instanceof ApiError && error.statusCode < 500) throw error;
+        if (error instanceof NodeRequestError && error.statusCode < 500) throw apiErrorFromNodeRequest(error);
+        lastError = error;
+      }
+    }
+    return eqlShardFailure(target, lastNode, lastPrimary, lastError);
+  };
+  const worker = async (): Promise<void> => {
+    while (true) {
+      const position = nextTarget++;
+      if (position >= targets.length) return;
+      try {
+        initialOutcomes[position] = await runTarget(targets[position]!);
+      } catch (error) {
+        fatalErrors.push(error);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(16, targets.length) }, () => worker()));
+  if (fatalErrors.length > 0) {
+    await clearScrolls();
+    throw fatalErrors[0];
+  }
+
+  const pageStates = initialOutcomes.filter((outcome): outcome is EqlShardPageState => "target" in outcome);
+  const failures = initialOutcomes.filter((outcome): outcome is EqlShardFailure => !("target" in outcome));
+  const allowPartialSearch = options.allow_partial_search_results !== false;
+  const sequenceQuery = isEqlSequenceQuery(options.query);
+  const allowPartialSequences = options.allow_partial_sequence_results === true;
+
+  try {
+    if (failures.length > 0 && (!allowPartialSearch || pageStates.length === 0)) {
+      throw new ApiError(503, "search_phase_execution_exception", pageStates.length === 0
+        ? "all shards failed"
+        : "one or more shards failed and partial search results are disabled");
+    }
+    let totalHits = pageStates.reduce((sum, state) => sum + state.hits.length, 0);
+    if (totalHits > 1_000_000) throw badRequest("EQL search exceeds the maximum event count [1000000]");
+    const hasFailedInitialShard = failures.length > 0;
+    const canReturnSequences = !sequenceQuery || allowPartialSequences || !hasFailedInitialShard;
+
+    while (canReturnSequences && pageStates.some((state) => state.active)) {
+      const activeStates = pageStates.filter((state) => state.active);
+      await Promise.all(activeStates.map(async (state) => {
+        let page: SearchResult;
+        try {
+          page = state.node.id === localNodeId
+            ? context.engine.scroll(state.scrollId!, "1m")
+            : await requestNodeJson(
+              state.node,
+              "/_internal/search/shard-scroll",
+              internalToken,
+              30_000,
+              "POST",
+              { scroll_id: state.scrollId, keep_alive: "1m" },
+              maxSearchResponseBytes,
+            ) as unknown as SearchResult;
+        } catch (error) {
+          state.active = false;
+          failures.push(eqlShardFailure(state.target, state.node.id, state.primary, error));
+          return;
+        }
+        state.hits.push(...page.hits.hits);
+        totalHits += page.hits.hits.length;
+        if (totalHits > 1_000_000) throw badRequest("EQL search exceeds the maximum event count [1000000]");
+        state.active = page.hits.hits.length > 0 && state.hits.length < state.total;
+      }));
+    }
+
+    if (failures.length > 0 && !allowPartialSearch) {
+      throw new ApiError(503, "search_phase_execution_exception", "one or more shards failed and partial search results are disabled");
+    }
+    const incompleteSequences = sequenceQuery && failures.length > 0 && !allowPartialSequences;
+    const hits = incompleteSequences
+      ? []
+      : pageStates.flatMap((state) => state.hits);
+    const shardData: EqlSearchShardData = {
+      hits,
+      is_partial: failures.length > 0,
+      took: Math.max(0, Date.now() - fetchStartedAt),
+      ...(failures.length > 0 ? { shard_failures: failures } : {}),
+    };
+    return executeEql(context.engine, patterns, options, shardData);
+  } finally {
+    await clearScrolls();
+  }
+}
+
+async function executeSearchWithShardFallback(
+  context: RequestContext,
+  patterns: string | undefined,
+  request: SearchRequest,
+): Promise<SearchResult> {
+  return await searchWithShardFanOut(context, patterns, request) ?? context.engine.search(patterns, request);
 }
 
 async function dispatchInternalShardActions(
@@ -13053,6 +14911,22 @@ async function dispatchInternalShardActions(
     if (!Number.isSafeInteger(shard) || !searchRequest) throw badRequest("internal shard search request is invalid");
     await reconcileLocalShardCopiesForRequest(context);
     sendJson(response, 200, await context.engine.searchShard(index, shard, searchRequest as SearchRequest));
+    return;
+  }
+  if (parts[1] === "search" && parts[2] === "shard-scroll" && parts.length === 3 && method === "POST") {
+    const body = asObject(await readJson(request, context.maxRequestBytes));
+    if (typeof body?.scroll_id !== "string" || body.scroll_id.length === 0) {
+      throw badRequest("internal shard scroll request requires a scroll_id");
+    }
+    sendJson(response, 200, context.engine.scroll(body.scroll_id, body.keep_alive ?? "1m"));
+    return;
+  }
+  if (parts[1] === "search" && parts[2] === "shard-scroll" && parts[3] === "clear" && parts.length === 4 && method === "POST") {
+    const body = asObject(await readJson(request, context.maxRequestBytes));
+    if (typeof body?.scroll_id !== "string" || body.scroll_id.length === 0) {
+      throw badRequest("internal shard scroll clear requires a scroll_id");
+    }
+    sendJson(response, 200, context.engine.clearScroll(body.scroll_id));
     return;
   }
   if (parts[1] !== "shard_recovery") {
@@ -13228,6 +15102,27 @@ async function dispatch(
     return;
   }
 
+  if (first === "_encryption") {
+    if (second !== "_reset" || parts.length !== 2 || method !== "POST") {
+      throw notFound("no_handler_found_exception", `no handler found for ${method} ${url.pathname}`);
+    }
+    const supportedQuery = new Set(["accept_data_loss", "master_timeout", "timeout"]);
+    const unknownQuery = [...url.searchParams.keys()].find((key) => !supportedQuery.has(key));
+    if (unknownQuery) throw badRequest(`unknown query parameter [${unknownQuery}]`);
+    if (Number(request.headers["content-length"] ?? 0) > 0 || request.headers["transfer-encoding"] !== undefined) {
+      await readBody(request, context.maxRequestBytes);
+      throw badRequest("encryption reset does not accept a request body");
+    }
+    if (!queryBooleanParameter(url, "accept_data_loss", false)) {
+      throw badRequest("accept_data_loss must be set to true");
+    }
+    eqlDurationMilliseconds(url.searchParams.get("master_timeout"), 30_000);
+    eqlDurationMilliseconds(url.searchParams.get("timeout"), 30_000);
+    await context.engine.resetInferenceEncryptionKey();
+    sendJson(response, 200, { acknowledged: true });
+    return;
+  }
+
   if (await dispatchCcrRequest(context, request, response, method, url, parts)) return;
 
   if (await dispatchInferenceRequest(context.engine, request, response, method, url, parts, {
@@ -13300,8 +15195,8 @@ async function dispatch(
   if (await dispatchSearchableSnapshotsRequest(context, response, method, url, parts)) return;
   if (await dispatchSnapshotRequest(context, request, response, method, url, parts)) return;
   if (await dispatchIndexTransform(context, request, response, method, url, parts)) return;
-  if (await dispatchEqlRequest(context, request, response, method, url, parts)) return;
-  if (await dispatchEsqlRequest(context, request, response, method, url, parts)) return;
+  if (await dispatchEqlRequest(context, request, response, method, url, parts, principal)) return;
+  if (await dispatchEsqlRequest(context, request, response, method, url, parts, principal)) return;
   if (await dispatchEnrichRequest(context, request, response, method, url, parts)) return;
 
   if (first === "_ssl" && second === "certificates" && parts.length === 2 && method === "GET") {
@@ -15165,42 +17060,60 @@ async function dispatch(
   }
 
   if (first === "_sql" && second === "async" && third === "status" && fourth && parts.length === 4 && method === "GET") {
-    pruneSqlAsyncSearches(context);
+    await pruneSqlAsyncSearches(context);
     const search = context.sqlAsyncSearches.get(fourth);
     if (!search) throw notFound("resource_not_found_exception", `SQL async search [${fourth}] not found`);
-    sendJson(response, 200, {
-      id: search.id,
-      is_running: false,
-      is_partial: false,
-      start_time_in_millis: search.startTime,
-      completion_time_in_millis: search.completionTime,
-      completion_status: 200,
-      expiration_time_in_millis: search.expiresAt,
-    });
+    assertSqlSearchAccess(context, principal, search.ownerUsername);
+    sendJson(response, 200, sqlAsyncStatus(search));
     return;
   }
   if (first === "_sql" && second === "async" && third === "delete" && fourth && parts.length === 4 && method === "DELETE") {
-    pruneSqlAsyncSearches(context);
+    await pruneSqlAsyncSearches(context);
     const search = context.sqlAsyncSearches.get(fourth);
-    if (search?.cursor) {
-      context.sqlCursors.delete(search.cursor);
-      context.engine.clearScroll(search.cursor);
+    if (search) {
+      assertSqlSearchAccess(context, principal, search.ownerUsername, true);
+      if (search.isRunning) {
+        search.isStopped = true;
+        search.isRunning = false;
+        search.isPartial = false;
+        search.completionTime = Date.now();
+        search.expiresAt = search.completionTime + search.keepAlive;
+        search.complete();
+      }
+      if (search.cursor) {
+        const cursor = context.sqlCursors.get(search.cursor);
+        context.sqlCursors.delete(search.cursor);
+        await clearSqlCursor(context, search.cursor, cursor);
+      }
     }
     sendJson(response, 200, { acknowledged: context.sqlAsyncSearches.delete(fourth) });
     return;
   }
   if (first === "_sql" && second === "async" && third && parts.length === 3 && method === "GET") {
-    pruneSqlAsyncSearches(context);
+    await pruneSqlAsyncSearches(context);
     const search = context.sqlAsyncSearches.get(third);
     if (!search) throw notFound("resource_not_found_exception", `SQL async search [${third}] not found`);
+    assertSqlSearchAccess(context, principal, search.ownerUsername);
     if (url.searchParams.has("keep_alive")) {
-      search.expiresAt = Date.now() + sqlDurationMilliseconds(url.searchParams.get("keep_alive"), 5 * 24 * 60 * 60 * 1_000);
+      search.keepAlive = sqlDurationMilliseconds(url.searchParams.get("keep_alive"), 5 * 24 * 60 * 60 * 1_000);
+      search.expiresAt = Date.now() + search.keepAlive;
+    }
+    const waitMilliseconds = url.searchParams.has("wait_for_completion_timeout")
+      ? sqlDurationMilliseconds(url.searchParams.get("wait_for_completion_timeout"), 0)
+      : Number.MAX_SAFE_INTEGER;
+    await waitForSqlAsyncSearch(search, waitMilliseconds);
+    if (search.error) {
+      sendJson(response, search.errorStatusCode ?? 500, {
+        error: search.error,
+        status: search.errorStatusCode ?? 500,
+      });
+      return;
     }
     const format = sqlResponseFormat(request, url, {});
     sendSqlResult(response, search.columns, search.rows, format, search.columnar, search.cursor, true, {
       id: search.id,
-      isRunning: false,
-      isPartial: false,
+      isRunning: search.isRunning,
+      isPartial: search.isPartial,
     });
     return;
   }
@@ -15220,12 +17133,16 @@ async function dispatch(
   if (first === "_sql" && second === "close" && parts.length === 2 && method === "POST") {
     const body = asObject(await readJson(request, context.maxRequestBytes)) ?? {};
     if (typeof body.cursor !== "string" || body.cursor.length === 0) throw badRequest("SQL close request requires a [cursor]");
+    const cursor = context.sqlCursors.get(body.cursor);
+    if (cursor) assertSqlSearchAccess(context, principal, cursor.ownerUsername);
     context.sqlCursors.delete(body.cursor);
-    sendJson(response, 200, context.engine.clearScroll(body.cursor));
+    await clearSqlCursor(context, body.cursor, cursor);
+    const cleared = context.engine.clearScroll(body.cursor);
+    sendJson(response, 200, { succeeded: cleared.succeeded || cursor !== undefined });
     return;
   }
   if (first === "_sql" && parts.length === 1 && (method === "GET" || method === "POST")) {
-    await handleSqlQuery(context, request, response, url);
+    await handleSqlQuery(context, request, response, url, principal);
     return;
   }
 
@@ -16258,7 +18175,7 @@ async function dispatch(
     const rendered = context.engine.renderSearchTemplate(body);
     const searchRequest = parseSearchRequest(rendered.template_output, url);
     authorizeGeoShapeReferences(context, principal, searchRequest);
-    sendJson(response, 200, redactWatcherHistorySearch(context.engine.search(first === "_search" ? undefined : first, searchRequest)));
+    sendJson(response, 200, redactWatcherHistorySearch(await executeSearchWithShardFallback(context, first === "_search" ? undefined : first, searchRequest)));
     return;
   }
 
@@ -16360,8 +18277,7 @@ async function dispatch(
     }
     authorizeGeoShapeReferences(context, principal, searchRequest);
     const searchPattern = first === "_search" ? undefined : first;
-    const distributedResult = await searchWithShardFanOut(context, searchPattern, searchRequest);
-    const result = redactWatcherHistorySearch(distributedResult ?? context.engine.search(searchPattern, searchRequest));
+    const result = redactWatcherHistorySearch(await executeSearchWithShardFallback(context, searchPattern, searchRequest));
     sendJson(response, 200, result);
     return;
   }
@@ -16502,6 +18418,9 @@ async function dispatch(
 export async function createElasticsearchServer(options: ElasticsearchServerOptions = {}): Promise<ElasticsearchHttpServer> {
   const dataPath = options.dataPath ?? "./data";
   const configPath = resolve(options.configPath ?? process.env.ES_PATH_CONF ?? "config");
+  const esqlExternalAllowedEndpointHosts = options.esqlExternalAllowedEndpointHosts === undefined
+    ? await loadEsqlExternalAllowedEndpointHosts(configPath)
+    : validateAllowedEndpointHosts(options.esqlExternalAllowedEndpointHosts);
   const securityEnabled = options.securityEnabled ?? true;
   const hasOperatorCertificate = options.httpTlsCertificate !== undefined || options.httpTlsPrivateKey !== undefined;
   const tls = await loadTlsMaterial({
@@ -16513,6 +18432,8 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
     ...(options.httpTlsCertificate ? { certificatePath: options.httpTlsCertificate } : {}),
     ...(options.httpTlsPrivateKey ? { privateKeyPath: options.httpTlsPrivateKey } : {}),
     ...(options.httpTlsCa ? { caPath: options.httpTlsCa } : {}),
+    ...(options.httpTlsEnrollmentCaCertificate ? { enrollmentCaCertificatePath: options.httpTlsEnrollmentCaCertificate } : {}),
+    ...(options.httpTlsEnrollmentCaPrivateKey ? { enrollmentCaPrivateKeyPath: options.httpTlsEnrollmentCaPrivateKey } : {}),
   });
   const hasTransportCertificate = options.transportTlsCertificate !== undefined;
   const hasTransportPrivateKey = options.transportTlsPrivateKey !== undefined;
@@ -16538,6 +18459,7 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
     ...(options.transportTlsCertificate ? { certificatePath: options.transportTlsCertificate } : {}),
     ...(options.transportTlsPrivateKey ? { privateKeyPath: options.transportTlsPrivateKey } : {}),
     ...(options.transportTlsCa ? { caPath: options.transportTlsCa } : {}),
+    ...(options.transportTlsEnrollmentCaCertificate ? { enrollmentCaCertificatePath: options.transportTlsEnrollmentCaCertificate } : {}),
   });
   if (tls.enabled) createSecureContext({
     key: tls.key!,
@@ -16585,10 +18507,24 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
     committedPosition: () => engine.committedEventLogPosition,
     committedHash: () => engine.committedEventLogHash,
     read: (sequence) => engine.readEventLog(sequence),
+    checkpointPosition: () => engine.eventLogCheckpointPosition,
+    readCheckpointChunk: (position, offset, length) => engine.readEventLogCheckpointChunk(position, offset, length),
+    installCheckpoint: (checkpoint) => engine.installEventLogCheckpoint(checkpoint),
     prepare: (entry) => engine.prepareReplicatedEvent(entry),
     appendProposed: (event, expectedPosition, expectedHash) => engine.appendProposedEvent(event, expectedPosition, expectedHash),
     commit: (position) => engine.commitReplicatedEvents(position),
     abort: (position) => engine.abortReplicatedEvents(position),
+  });
+  cluster.setInferenceEncryptionKeyProvider({
+    getState: () => engine.getInferenceEncryptionKeyState(),
+    hasPendingRotation: () => engine.hasPendingInferenceEncryptionKeyRotation(),
+    stage: (generationId, key) => engine.stageInferenceEncryptionKeyFromCoordinator(generationId, key),
+    abort: (generationId) => engine.abortInferenceEncryptionKeyStage(generationId),
+    install: (generationId, key) => engine.installInferenceEncryptionKeyFromCoordinator(generationId, key),
+  });
+  engine.setInferenceEncryptionKeyReplicator({
+    stageOnPeers: (generationId, key) => cluster.stageInferenceEncryptionKeyOnPeers(generationId, key),
+    abortOnPeers: (generationId) => cluster.abortInferenceEncryptionKeyOnPeers(generationId),
   });
   cluster.setDataReplicationRequirementProvider((event) => {
     let metadata: ReturnType<ElasticsearchEngine["getIndex"]>;
@@ -16661,8 +18597,15 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
     remoteClusters,
     ccrFollowers,
     securityEnabled,
+    pkiRealms: [],
+    oidcRealms: [],
+    samlRealms: [],
+    enrollmentEnabled: false,
+    httpTlsMaterial: tls,
+    transportTlsMaterial: transportTls,
     tlsCertificates,
     maxRequestBytes: options.maxRequestBytes ?? 100 * 1024 * 1024,
+    esqlExternalAllowedEndpointHosts,
     httpConnections: { currentOpen: 0, totalOpened: 0 },
     nodeUsage: { since: Date.now(), restActions: new Map() },
     shardRecoveries: new Map(),
@@ -16696,6 +18639,17 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
       await Promise.all([engine.close(), cluster.close()]);
       throw new Error(reason);
     }
+  }
+  try {
+    context.pkiRealms = context.securityEnabled ? await loadPkiRealms(configPath, context.secureSettings) : [];
+    context.oidcRealms = context.securityEnabled ? await loadOidcRealms(configPath, context.secureSettings) : [];
+    context.samlRealms = context.securityEnabled ? await loadSamlRealms(configPath, context.secureSettings) : [];
+    context.enrollmentEnabled = context.securityEnabled ? await loadEnrollmentEnabled(configPath) : false;
+  } catch (error) {
+    await context.ccrFollowers.close();
+    context.remoteClusters.close();
+    await Promise.all([engine.close(), cluster.close()]);
+    throw error;
   }
   await context.remoteClusters.start();
   context.ccrFollowers.start();
@@ -16767,7 +18721,15 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
         if (request.headers[PRIMARY_FORWARDED_HEADER] === "1") {
           await context.engine.reconcileLocalShardCopies(localShardCopies(context.engine, context.cluster));
         }
-        await dispatch(context, request, response, principal);
+        if (context.securityEnabled && principal && principal.authenticationType !== "internal") {
+          await context.engine.withIndexReadAuthorization(
+            (selector, indices) => authorizeResolvedIndexRead(context, principal, selector, indices),
+            principalIdentity(principal),
+            () => dispatch(context, request, response, principal),
+          );
+        } else {
+          await dispatch(context, request, response, principal);
+        }
       } catch (error: unknown) {
         if (response.headersSent) {
           response.destroy(error instanceof Error ? error : undefined);
@@ -16898,11 +18860,16 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
   mlDatafeedRunnerTimer.unref();
   let watcherRunnerRunning = false;
   let lastWatcherRunnerErrorAt = 0;
+  const watcherAttempts = new Map<string, { version: number; next: number }>();
   const watcherRunnerTimer = setInterval(() => {
     if (watcherRunnerRunning || cluster.masterNodeId !== cluster.localNode.id || engine.getWatcherServiceState() !== "started") return;
     watcherRunnerRunning = true;
     void (async () => {
       for (const watch of engine.getDueWatchers()) {
+        const now = Date.now();
+        const previous = watcherAttempts.get(watch.id);
+        if (previous?.version === watch.version && previous.next > now) continue;
+        watcherAttempts.set(watch.id, { version: watch.version, next: nextWatcherExecution(watch.watch, now) });
         try {
           await executeWatcher(engine, watch, {
             recordExecution: true,
@@ -16913,6 +18880,7 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
               scheduled_time: new Date(watch.next_run_at ?? Date.now()).toISOString(),
             },
           });
+          watcherAttempts.delete(watch.id);
         } catch (error) {
           const now = Date.now();
           try {
@@ -17040,10 +19008,15 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
     clearInterval(transformRunnerTimer);
     clearInterval(rollupRunnerTimer);
     clearInterval(mlDatafeedRunnerTimer);
+    clearInterval(watcherRunnerTimer);
     clearInterval(ilmRunnerTimer);
     clearInterval(dataStreamLifecycleRunnerTimer);
     clearInterval(slmRunnerTimer);
-    cleanup ??= Promise.all([context.ccrFollowers.close(), context.remoteClusters.close(), engine.close(), cluster.close()]).then(() => undefined);
+    cleanup ??= Promise.all([context.ccrFollowers.close(), context.remoteClusters.close()])
+      .then(async () => {
+        await cluster.close();
+        await engine.close();
+      });
     return cleanup;
   };
   server.on("close", () => {
@@ -17052,6 +19025,16 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
   server.on("error", () => {
     if (!server.listening) void closeResources().catch(() => undefined);
   });
+  const closeHttpServer = server.close.bind(server);
+  server.close = ((callback?: (error?: Error) => void) => {
+    closeHttpServer((error) => {
+      void closeResources().then(
+        () => callback?.(error),
+        (cleanupError: unknown) => callback?.(cleanupError instanceof Error ? cleanupError : new Error("server resources could not be closed")),
+      );
+    });
+    return server;
+  }) as typeof server.close;
   return server;
 }
 

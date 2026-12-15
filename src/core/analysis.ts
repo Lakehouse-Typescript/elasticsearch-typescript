@@ -1,6 +1,6 @@
 import { badRequest } from "./errors.js";
 import { solrSynonymMappings } from "./synonyms.js";
-import type { StoredScriptDefinition, SynonymRuleDefinition } from "./types.js";
+import type { StoredDocument, StoredScriptDefinition, SynonymRuleDefinition } from "./types.js";
 import type { GeoShapeGeometry } from "./geo-shape.js";
 
 export interface AnalyzedToken {
@@ -10,6 +10,12 @@ export interface AnalyzedToken {
   type: string;
   position: number;
   positionLength: number;
+}
+
+export interface SearchIndexAnalysisContext {
+  mappings: Record<string, unknown>;
+  settings: Record<string, unknown>;
+  synonymSets?: ReadonlyMap<string, SynonymRuleDefinition[]>;
 }
 
 function objectValue(value: unknown): Record<string, unknown> | undefined {
@@ -23,6 +29,9 @@ const maximumSynonymPaths = 256;
 const tokenVariantCache = new WeakMap<object, Map<string, string[][]>>();
 
 export interface SynonymAnalysisContext {
+  now?: number;
+  documentsByIndex?: ReadonlyMap<string, StoredDocument[]>;
+  indexAnalysisContextsByName?: ReadonlyMap<string, SearchIndexAnalysisContext>;
   settings?: Record<string, unknown>;
   mappings?: Record<string, unknown>;
   synonymSets?: ReadonlyMap<string, SynonymRuleDefinition[]>;
@@ -102,6 +111,32 @@ function applyBasicFilter(tokens: string[], filter: AnalysisFilter): string[] {
   if (filter.type === "stop") {
     const excluded = stopWords(filter.definition);
     return tokens.filter((token) => !excluded.has(token.toLocaleLowerCase()));
+  }
+  if (filter.type === "shingle") {
+    const minimum = Number(filter.definition.min_shingle_size ?? 2);
+    const maximum = Number(filter.definition.max_shingle_size ?? 2);
+    if (!Number.isSafeInteger(minimum) || !Number.isSafeInteger(maximum) || minimum < 2 || maximum < minimum) {
+      throw badRequest("shingle token filter requires [min_shingle_size] and [max_shingle_size] integers where 2 <= min <= max");
+    }
+    const separator = filter.definition.token_separator === undefined ? " " : filter.definition.token_separator;
+    if (typeof separator !== "string") throw badRequest("shingle token filter [token_separator] must be a string");
+    const outputUnigrams = filter.definition.output_unigrams ?? true;
+    if (typeof outputUnigrams !== "boolean") throw badRequest("shingle token filter [output_unigrams] must be a boolean");
+    const outputUnigramsIfNoShingles = filter.definition.output_unigrams_if_no_shingles ?? false;
+    if (typeof outputUnigramsIfNoShingles !== "boolean") {
+      throw badRequest("shingle token filter [output_unigrams_if_no_shingles] must be a boolean");
+    }
+    const shingles: string[] = [];
+    let foundShingle = false;
+    for (let position = 0; position < tokens.length; position += 1) {
+      if (outputUnigrams) shingles.push(tokens[position]!);
+      for (let size = minimum; size <= maximum && position + size <= tokens.length; size += 1) {
+        shingles.push(tokens.slice(position, position + size).join(separator));
+        foundShingle = true;
+      }
+    }
+    if (!foundShingle && outputUnigramsIfNoShingles) return tokens;
+    return shingles;
   }
   return tokens;
 }
@@ -285,6 +320,11 @@ export function analyzedTokens(
   const paths = analyzedTokenVariants(text, analyzer, context, filters);
   const configuration = analyzerConfiguration(analyzer, settings);
   const entries = tokenizerEntries(text, configuration.tokenizer);
+  const resolvedFilters = resolveFilters([...configuration.filters, ...(Array.isArray(filters) ? filters : [])], settings);
+  const shingleFilter = resolvedFilters.find((filter) => filter.type === "shingle");
+  const shingleSeparator = shingleFilter?.definition.token_separator === undefined
+    ? " "
+    : String(shingleFilter.definition.token_separator);
   const baseArcLengths = new Map<number, number>();
   const pathDifferences = paths.map((path) => {
     let prefix = 0;
@@ -301,6 +341,7 @@ export function analyzedTokens(
   const seen = new Set<string>();
   paths.forEach((path, pathIndex) => {
     const difference = pathDifferences[pathIndex]!;
+    let nextUnigramPosition = 0;
     path.forEach((token, position) => {
       const key = `${position}\u0000${token}`;
       if (seen.has(key)) return;
@@ -310,9 +351,28 @@ export function analyzedTokens(
       const spanStart = entries[Math.min(difference.prefix, Math.max(entries.length - 1, 0))];
       const spanEndIndex = Math.min(difference.prefix + Math.max(difference.sourceLength, 1) - 1, Math.max(entries.length - 1, 0));
       const spanEnd = entries[spanEndIndex];
+      const isShingle = shingleFilter !== undefined && shingleSeparator.length > 0 && token.includes(shingleSeparator);
+      const shingleParts = isShingle ? token.split(shingleSeparator) : [];
+      const shingleStart = isShingle
+        ? entries.findIndex((entry, entryPosition) => shingleParts.every((part, partOffset) =>
+          entries[entryPosition + partOffset]?.token.toLocaleLowerCase() === part.toLocaleLowerCase()))
+        : -1;
+      const unigramStart = !isShingle && shingleFilter !== undefined
+        ? entries.findIndex((entry, entryPosition) => entryPosition >= nextUnigramPosition
+          && entry.token.toLocaleLowerCase() === token.toLocaleLowerCase())
+        : -1;
+      const sourcePosition = inSynonymSpan ? position
+        : isShingle && shingleStart >= 0 ? shingleStart
+          : unigramStart >= 0 ? unigramStart : position;
+      if (!isShingle && unigramStart >= 0) nextUnigramPosition = unigramStart + 1;
       const entry = inSynonymSpan
         ? { start: spanStart?.start ?? 0, end: spanEnd?.end ?? text.length }
-        : entries[Math.min(position, Math.max(entries.length - 1, 0))];
+        : isShingle && shingleStart >= 0
+          ? {
+            start: entries[shingleStart]!.start,
+            end: entries[shingleStart + shingleParts.length - 1]!.end,
+          }
+          : entries[Math.min(unigramStart >= 0 ? unigramStart : position, Math.max(entries.length - 1, 0))];
       const positionLength = inSynonymSpan && difference.targetLength === 1 && difference.sourceLength > 1
         ? difference.sourceLength
         : difference.isBase ? baseArcLengths.get(position) ?? 1 : 1;
@@ -320,8 +380,8 @@ export function analyzedTokens(
         token,
         start_offset: entry?.start ?? 0,
         end_offset: entry?.end ?? text.length,
-        type: inSynonymSpan ? "SYNONYM" : "<ALPHANUM>",
-        position,
+        type: inSynonymSpan ? "SYNONYM" : isShingle ? "SHINGLE" : "<ALPHANUM>",
+        position: sourcePosition,
         positionLength,
       });
     });

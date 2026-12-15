@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { badRequest } from "./errors.js";
-import { matchesQuery } from "./query.js";
+import { matchesStoredQuery } from "./query.js";
 import { nextSlmExecution } from "./slm.js";
 import { transformGroupValues } from "./transforms.js";
 import type { RollupJobConfig } from "./types.js";
@@ -267,7 +267,7 @@ export function rollupAggregations(definitions: Record<string, unknown>, sourceD
     }
 
     if (type === "filter") {
-      const selected = documents.filter((document) => matchesQuery(document.source, document.id, rawOptions, documents));
+      const selected = documents.filter((document) => matchesStoredQuery(document, rawOptions, documents));
       results[name] = withChildren({ doc_count: selected.reduce((sum, document) => sum + rollupDocCount(document.source), 0) }, selected);
       continue;
     }
@@ -275,7 +275,7 @@ export function rollupAggregations(definitions: Record<string, unknown>, sourceD
     if (type === "filters") {
       const filters = asObject(options.filters) ?? {};
       const buckets = Object.fromEntries(Object.entries(filters).map(([key, filter]) => {
-        const selected = documents.filter((document) => matchesQuery(document.source, document.id, filter, documents));
+        const selected = documents.filter((document) => matchesStoredQuery(document, filter, documents));
         return [key, withChildren({ doc_count: selected.reduce((sum, document) => sum + rollupDocCount(document.source), 0) }, selected)];
       }));
       results[name] = { buckets };

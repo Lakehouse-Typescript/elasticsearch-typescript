@@ -163,8 +163,10 @@ export function indexDocument(
       postings: new Map(),
       exactPostings: new Map(),
       documents: new Map(),
+      totalLength: 0,
     };
     field.documents.set(id, document);
+    field.totalLength += document.length;
     for (const term of document.terms.keys()) addToPosting(field.postings, term, id);
     for (const value of document.exactValues) addToPosting(field.exactPostings, value, id);
     index.fields.set(path, field);
@@ -178,6 +180,7 @@ export function removeDocument(index: InvertedIndex, id: string): void {
     const document = field.documents.get(id);
     if (!document) continue;
     field.documents.delete(id);
+    field.totalLength -= document.length;
     for (const term of document.terms.keys()) removeFromPosting(field.postings, term, id);
     for (const value of document.exactValues) removeFromPosting(field.exactPostings, value, id);
     if (field.documents.size === 0) index.fields.delete(path);
@@ -195,9 +198,7 @@ export function documentFrequency(index: InvertedIndex | undefined, field: strin
 export function averageFieldLength(index: InvertedIndex | undefined, field: string): number | undefined {
   const fieldIndex = index?.fields.get(field);
   if (!fieldIndex || fieldIndex.documents.size === 0) return undefined;
-  let total = 0;
-  for (const document of fieldIndex.documents.values()) total += document.length;
-  return total / fieldIndex.documents.size;
+  return fieldIndex.totalLength / fieldIndex.documents.size;
 }
 
 export function fieldLength(index: InvertedIndex | undefined, field: string, id: string): number | undefined {

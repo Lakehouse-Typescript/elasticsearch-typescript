@@ -459,6 +459,7 @@ export interface InvertedField {
   postings: Map<string, Set<string>>;
   exactPostings: Map<string, Set<string>>;
   documents: Map<string, IndexedFieldDocument>;
+  totalLength: number;
 }
 
 export interface InvertedIndex {
@@ -543,6 +544,7 @@ export interface InferenceEndpointRecord {
   service: string;
   service_settings: Record<string, unknown>;
   encrypted_service_settings: string;
+  encryption_key_id?: string;
   encrypted_task_settings?: string;
   task_settings?: Record<string, unknown>;
   chunking_settings?: Record<string, unknown>;
@@ -943,6 +945,23 @@ export interface SecurityAccessTokenRecord {
   roleDefinitions: SecurityRoleDefinition[];
   limitedBy?: SecurityRoleDefinition[];
   apiKey?: Omit<SecurityApiKeyRecord, "secretHash">;
+  authenticationRealm?: { name: string; type: string };
+  lookupRealm?: { name: string; type: string };
+  oidcSession?: {
+    realmName: string;
+    idToken: string;
+    endSessionEndpoint?: string;
+    postLogoutRedirectUri?: string;
+  };
+  samlSession?: {
+    realmName: string;
+    nameId?: string;
+    nameIdFormat?: string;
+    nameQualifier?: string;
+    spNameQualifier?: string;
+    sessionIndex?: string;
+    inResponseTo?: string;
+  };
   authenticationType: "realm" | "api_key" | "bearer";
   createdAt: number;
   expiresAt: number;
@@ -1075,6 +1094,7 @@ export type StoreEvent =
   | { type: "delete-connector-sync-job"; id: string }
   | { type: "put-inference-endpoint"; endpoint: InferenceEndpointRecord }
   | { type: "delete-inference-endpoint"; inferenceId: string }
+  | { type: "reset-inference-encryption"; keyRotationId?: string; keyGenerationId?: string; esqlDataSources?: Record<string, EsqlResourceDefinition> }
   | { type: "set-inference-region-policy"; policy: InferenceRegionPolicyRecord }
   | { type: "delete-inference-region-policy" }
   | { type: "put-ml-trained-model"; model: MlTrainedModelRecord }
@@ -1129,7 +1149,9 @@ export type StoreEvent =
 
 export interface SearchRequest {
   query?: unknown;
+  post_filter?: unknown;
   retriever?: unknown;
+  rescore?: unknown;
   suggest?: unknown;
   routing?: string;
   knn?: unknown;
@@ -1156,12 +1178,29 @@ export interface SearchHit {
   _id: string;
   _score: number | null;
   _source?: DocumentSource;
+  _routing?: string;
+  _nested?: NestedSearchHitIdentity;
   _version?: number;
   _seq_no?: number;
   _primary_term?: number;
   sort?: unknown[];
   fields?: Record<string, unknown[]>;
   highlight?: Record<string, string[]>;
+  inner_hits?: Record<string, SearchInnerHits>;
+}
+
+export interface NestedSearchHitIdentity {
+  field: string;
+  offset: number;
+  _nested?: NestedSearchHitIdentity;
+}
+
+export interface SearchInnerHits {
+  hits: {
+    total: { value: number; relation: "eq" | "gte" };
+    max_score: number | null;
+    hits: SearchHit[];
+  };
 }
 
 export interface SearchResult {

@@ -1,14 +1,27 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { performance } from "node:perf_hooks";
 import { join } from "node:path";
 import { ApiError, conflict, notFound, badRequest } from "./errors.js";
 import { AsyncMutex } from "./mutex.js";
-import { EventLog, type EventLogEntry } from "./storage.js";
+import { EventLog, type EventLogCheckpoint, type EventLogEntry } from "./storage.js";
 import { ShardDataStore } from "./shard-storage.js";
-import { decryptInferenceSettings, encryptInferenceSettings, loadInferenceEncryptionKey, redactInferenceSettings } from "./inference-secrets.js";
+import {
+  commitInferenceEncryptionKey,
+  decryptInferenceSettings,
+  deriveInferenceEncryptionKey,
+  discardStagedInferenceEncryptionKey,
+  encryptInferenceSettings,
+  installInferenceEncryptionKey,
+  loadInferenceEncryptionKey,
+  redactInferenceSettings,
+  stageInferenceEncryptionKey,
+  type InferenceEncryptionKeyMaterial,
+} from "./inference-secrets.js";
 import { createInvertedIndex, indexDocument, removeDocument } from "./inverted-index.js";
+import { applyIndexReadPolicy, type IndexReadPolicy } from "./index-read-policy.js";
 import { buildTermVectors, type TermVectorOptions } from "./termvectors.js";
-import { aggregateDocuments, matchesQuery, searchIndices, shouldExcludeVectorSource, sourceForHit, vectorSimilarity } from "./query.js";
+import { aggregateDocuments, matchesStoredQuery, moreLikeThisReferenceIndices, searchIndices, shouldExcludeVectorSource, sourceForHit, vectorSimilarity } from "./query.js";
 import { emptyFieldUsageCounter, incrementFieldUsageCounter, searchFieldUsage, sumFieldUsageCounters, type FieldUsageCounter } from "./field-usage.js";
 import { aggregationUsageResponse, recordAggregationUsage, type AggregationUsage } from "./aggregation-usage.js";
 import { matchesEnrichValue, type EnrichShapeRelation } from "./enrich.js";
@@ -16,6 +29,8 @@ import { geoIpData, GeoIpDatabaseService } from "./geoip.js";
 import { GeoIpDatabaseDownloader, type GeoIpDownloaderStats } from "./geoip-downloader.js";
 import { parseGeoPoints } from "./geo.js";
 import { parseGeoShape, type GeoShapeGeometry } from "./geo-shape.js";
+import { validateCompletionContextDocument, validateCompletionContextMappings } from "./suggest.js";
+import { validateParentJoinDocument, validateParentJoinMappingUpdate, validateParentJoinMappings } from "./parent-join.js";
 import { renderSearchTemplateSource } from "./templates.js";
 import { renderSearchApplicationQuery, validateSearchApplicationDefinition } from "./search-applications.js";
 import { extractGrokFields } from "./grok.js";
@@ -28,6 +43,7 @@ import { normalizeQueryRule, normalizeQueryRules, orderQueryRules, queryRuleMatc
 import { normalizeSecurityRoleMapping, resolveSecurityRoleMappingRoles } from "./security-role-mappings.js";
 import { BUILT_IN_SERVICE_ACCOUNTS, encodeServiceAccountToken, isBuiltInServiceAccount, parseServiceAccountToken, qualifiedServiceTokenName } from "./security-service-accounts.js";
 import { crossClusterRoleDescriptors, normalizeSecurityCrossClusterAccess } from "./cross-cluster-api-keys.js";
+import type { SearchIndexAnalysisContext } from "./analysis.js";
 import { normalizeRemoteClusterSetting, validateRemoteClusterSettings } from "./remote-clusters.js";
 import { normalizeCcrAutoFollowPattern } from "./ccr.js";
 import {
@@ -308,7 +324,7 @@ function isRecoveryStoredDocument(value: unknown, shardId: number): value is Sto
 
 type SecurityTokenPrincipal = Pick<SecurityAccessTokenRecord,
   "username" | "roles" | "metadata" | "roleDefinitions" | "authenticationType">
-  & Partial<Pick<SecurityAccessTokenRecord, "full_name" | "email" | "limitedBy" | "apiKey">>;
+  & Partial<Pick<SecurityAccessTokenRecord, "full_name" | "email" | "limitedBy" | "apiKey" | "authenticationRealm" | "lookupRealm" | "oidcSession" | "samlSession">>;
 
 function hashSecurityToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
@@ -333,6 +349,10 @@ function createSecurityTokenRecord(
       roleDefinitions: clone(principal.roleDefinitions),
       ...(principal.limitedBy === undefined ? {} : { limitedBy: clone(principal.limitedBy) }),
       ...(principal.apiKey === undefined ? {} : { apiKey: clone(principal.apiKey) }),
+      ...(principal.authenticationRealm === undefined ? {} : { authenticationRealm: clone(principal.authenticationRealm) }),
+      ...(principal.lookupRealm === undefined ? {} : { lookupRealm: clone(principal.lookupRealm) }),
+      ...(principal.oidcSession === undefined ? {} : { oidcSession: clone(principal.oidcSession) }),
+      ...(principal.samlSession === undefined ? {} : { samlSession: clone(principal.samlSession) }),
       authenticationType: principal.authenticationType,
       createdAt: now,
       expiresAt: now + 20 * 60 * 1000,
@@ -440,6 +460,34 @@ function shardCopyKey(metadata: IndexMetadata, shardId: number): string {
 
 function documentsForIndex(state: IndexState): StoredDocument[] {
   return state.shards.flatMap((shard) => [...shard.documents.values()]);
+}
+
+function queryContextsForIndices(
+  preferredIndices: IndexState[],
+  availableIndices: IndexState[],
+  loadedSynonymSets?: ReadonlyMap<string, ReadonlyMap<string, SynonymRuleDefinition[]>>,
+  referencedIndices: ReadonlySet<string> = new Set(),
+): {
+  documentsByIndex: Map<string, StoredDocument[]>;
+  indexAnalysisContextsByName: Map<string, SearchIndexAnalysisContext>;
+} {
+  const selectedNames = new Set([...preferredIndices.map((state) => state.metadata.name), ...referencedIndices]);
+  const indicesByName = new Map(availableIndices
+    .filter((state) => selectedNames.has(state.metadata.name))
+    .map((state) => [state.metadata.name, state]));
+  for (const state of preferredIndices) indicesByName.set(state.metadata.name, state);
+  const selectedIndices = [...indicesByName.values()];
+  return {
+    documentsByIndex: new Map(selectedIndices.map((state) => [state.metadata.name, documentsForIndex(state)])),
+    indexAnalysisContextsByName: new Map(selectedIndices.map((state) => {
+      const synonymSets = loadedSynonymSets?.get(state.metadata.name);
+      return [state.metadata.name, {
+        mappings: state.metadata.mappings,
+        settings: state.metadata.settings,
+        ...(synonymSets ? { synonymSets } : {}),
+      }];
+    })),
+  };
 }
 
 function searchStatesForIndex(
@@ -599,6 +647,7 @@ function flattenSettings(value: Record<string, unknown>, prefix = ""): Record<st
   const flattened: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value)) {
     const path = prefix ? `${prefix}.${key}` : key;
+    safePathSegments(path);
     if (entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
       Object.assign(flattened, flattenSettings(entry as Record<string, unknown>, path));
     } else {
@@ -627,6 +676,7 @@ const CLUSTER_SETTING_VALIDATORS: Record<string, (value: unknown) => boolean> = 
   "streams.logs.otel.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
   "streams.logs.ecs.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
   "search.knn_eval.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
+  "esql.query.max_fillnull_fields": (value) => Number.isSafeInteger(value) && Number(value) >= 1 && Number(value) <= 10_000,
   "ingest.geoip.downloader.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
   "ingest.geoip.downloader.eager.download": (value) => typeof value === "boolean" || value === "true" || value === "false",
   "ingest.geoip.downloader.poll.interval": (value) => {
@@ -670,6 +720,7 @@ const CLUSTER_SETTING_DEFAULTS: Record<string, unknown> = {
   "streams.logs.otel.enabled": false,
   "streams.logs.ecs.enabled": false,
   "search.knn_eval.enabled": true,
+  "esql.query.max_fillnull_fields": 1_000,
   "ingest.geoip.downloader.enabled": true,
   "ingest.geoip.downloader.eager.download": false,
   "ingest.geoip.downloader.poll.interval": "3d",
@@ -1363,6 +1414,7 @@ function validateGeoShapeMappings(mappings: Record<string, unknown>, source: Doc
 }
 
 function validateCompletionMappings(mappings: Record<string, unknown>, source: DocumentSource): void {
+  validateCompletionContextDocument(mappings, source);
   const validateInput = (input: unknown, path: string): void => {
     const inputs = typeof input === "string" ? [input] : input;
     if (!Array.isArray(inputs) || inputs.length === 0 || !inputs.every((entry) => typeof entry === "string" && entry.length > 0)) {
@@ -1413,6 +1465,43 @@ function validateCompletionMappings(mappings: Record<string, unknown>, source: D
   visit(mappings);
 }
 
+function validateRankFeatureMappings(mappings: Record<string, unknown>, source: DocumentSource): void {
+  const visit = (mapping: Record<string, unknown>, prefix = ""): void => {
+    const properties = mapping.properties !== null && typeof mapping.properties === "object" && !Array.isArray(mapping.properties)
+      ? mapping.properties as Record<string, unknown>
+      : {};
+    for (const [field, rawFieldMapping] of Object.entries(properties)) {
+      if (rawFieldMapping === null || typeof rawFieldMapping !== "object" || Array.isArray(rawFieldMapping)) continue;
+      const fieldMapping = rawFieldMapping as Record<string, unknown>;
+      const path = prefix ? `${prefix}.${field}` : field;
+      const value = getFieldValue(source, path);
+      if (fieldMapping.type === "rank_feature") {
+        if (value === undefined || value === null) continue;
+        if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+          throw badRequest(`field [${path}] rank_feature values must be a single positive finite number`);
+        }
+        continue;
+      }
+      if (fieldMapping.type === "rank_features") {
+        if (value === undefined || value === null) continue;
+        if (typeof value !== "object" || Array.isArray(value)) {
+          throw badRequest(`field [${path}] rank_features values must be an object of positive finite numbers`);
+        }
+        for (const [feature, featureValue] of Object.entries(value as Record<string, unknown>)) {
+          if (typeof featureValue !== "number" || !Number.isFinite(featureValue) || featureValue <= 0) {
+            throw badRequest(`field [${path}.${feature}] rank_features values must be positive finite numbers`);
+          }
+        }
+        continue;
+      }
+      if (fieldMapping.properties !== null && typeof fieldMapping.properties === "object" && !Array.isArray(fieldMapping.properties)) {
+        visit(fieldMapping, path);
+      }
+    }
+  };
+  visit(mappings);
+}
+
 function replicaCount(metadata: IndexMetadata): number {
   const settings = metadata.settings;
   const flat = settings["index.number_of_replicas"] ?? settings.number_of_replicas;
@@ -1446,8 +1535,10 @@ function durationMilliseconds(value: unknown): number | undefined {
 }
 
 function searchContextKeepAliveMilliseconds(value: unknown): number {
+  if (value === -1 || (typeof value === "string" && value.trim() === "-1")) return Number.POSITIVE_INFINITY;
+  if (value === 0 || (typeof value === "string" && value.trim() === "0")) return 0;
   const duration = durationMilliseconds(value);
-  if (duration === undefined || duration <= 0) throw badRequest(`invalid search context keep_alive [${String(value)}]`);
+  if (duration === undefined || duration < 0) throw badRequest(`invalid search context keep_alive [${String(value)}]`);
   return duration;
 }
 
@@ -1462,10 +1553,24 @@ function asyncSearchWaitMilliseconds(value: unknown, defaultValue: number): numb
 
 interface ScrollContext {
   indices: IndexState[];
+  selector?: string;
+  owner?: string;
+  searchStates?: SearchIndexState[];
   request: SearchRequest;
+  searchAfter?: unknown[];
   position: number;
   pageSize: number;
   expiresAt: number;
+}
+
+function stableScrollRequest(request: SearchRequest): SearchRequest {
+  const sort: unknown[] = request.sort === undefined ? ["_score"]
+    : Array.isArray(request.sort) ? [...request.sort] : [request.sort];
+  if (!sort.some((entry) => entry === "_shard_doc"
+    || (entry !== null && typeof entry === "object" && Object.hasOwn(entry, "_shard_doc")))) {
+    sort.push({ _shard_doc: "asc" });
+  }
+  return { ...request, sort };
 }
 
 interface RuntimeOperationStats {
@@ -1495,6 +1600,7 @@ function runtimeStatsResponse(stats: RuntimeOperationStats): Record<string, numb
 
 interface AsyncSearchContext {
   id: string;
+  owner?: string;
   patterns: string | undefined;
   request: SearchRequest;
   startTime: number;
@@ -1505,6 +1611,26 @@ interface AsyncSearchContext {
   completionStatus?: number;
   completionTime?: number;
   completion: Promise<void>;
+}
+
+type IndexReadAuthorization = (selector: string | undefined, indices: IndexMetadata[]) => Map<string, IndexReadPolicy>;
+interface EventLogShardCheckpoint {
+  index: string;
+  uuid: string | undefined;
+  shardId: number;
+  nextSeqNo: number;
+  primaryTerm: number;
+  documents: StoredDocument[];
+  retentionLeases: CcrRetentionLeaseRecord[];
+  retentionLeasesVersion: number;
+}
+
+interface EngineLogCheckpoint {
+  shards: EventLogShardCheckpoint[];
+}
+interface IndexReadContext {
+  authorize: IndexReadAuthorization;
+  owner: string;
 }
 
 function emptySearchResult(): SearchResult {
@@ -1577,6 +1703,66 @@ function indexMetadataFromEvent(event: StoreEvent): IndexMetadata[] {
 }
 
 export class ElasticsearchEngine {
+  readonly #indexReadAuthorization = new AsyncLocalStorage<IndexReadContext>();
+
+  withIndexReadAuthorization<T>(authorize: IndexReadAuthorization, owner: string, operation: () => T): T {
+    return this.#indexReadAuthorization.run({ authorize, owner }, operation);
+  }
+
+  #authorizeIndexRead(selector: string | undefined, indices: IndexMetadata[]): Map<string, IndexReadPolicy> {
+    return this.#indexReadAuthorization.getStore()?.authorize(selector, indices) ?? new Map();
+  }
+
+  #readableIndices(selector: string | undefined, states: IndexState[]): IndexState[] {
+    const secured = this.#indexReadAuthorization.getStore() !== undefined;
+    const metadata = states.map((state) => {
+      const current = this.#indices.get(state.metadata.name);
+      if (secured && (!current || current.metadata.uuid !== state.metadata.uuid)) {
+        throw new ApiError(403, "security_exception", "the search index is no longer available");
+      }
+      return current?.metadata ?? state.metadata;
+    });
+    const policies = this.#authorizeIndexRead(selector, metadata);
+    return states.map((state) => applyIndexReadPolicy(state, policies.get(state.metadata.name)));
+  }
+
+  #assertSearchContextOwner(owner: string | undefined): void {
+    if (owner !== this.#indexReadAuthorization.getStore()?.owner) {
+      throw new ApiError(403, "security_exception", "the search context belongs to another user");
+    }
+  }
+
+  #readableReferences(references: ReadonlySet<string>): IndexState[] {
+    return [...references].flatMap((name) => {
+      const state = this.#indices.get(name);
+      return state ? this.#readableIndices(name, [state]) : [];
+    });
+  }
+
+  hasRestrictedIndexReads(selector?: string): boolean {
+    const indices = this.listIndices(selector);
+    return this.#authorizeIndexRead(selector, indices).size > 0;
+  }
+
+  #snapshotIndices(states: IndexState[]): IndexState[] {
+    return states.map((state) => ({
+      metadata: clone(state.metadata),
+      shards: state.shards.map((shard) => {
+        this.#sharedInvertedIndices.add(shard.invertedIndex);
+        return { ...shard, documents: new Map(shard.documents), retentionLeases: clone(shard.retentionLeases) };
+      }),
+    }));
+  }
+
+  #detachInvertedIndex(shard: IndexShardState): void {
+    if (this.#sharedInvertedIndices.has(shard.invertedIndex)) shard.invertedIndex = clone(shard.invertedIndex);
+  }
+
+  resolveAuthorizedIndices(selector?: string): IndexMetadata[] {
+    const indices = this.listIndices(selector);
+    this.#authorizeIndexRead(selector, indices);
+    return indices;
+  }
   readonly dataPath: string;
   readonly clusterName: string;
   readonly #eventLog: EventLog;
@@ -1584,6 +1770,7 @@ export class ElasticsearchEngine {
   readonly #ccrRestoreFileStore: CcrRestoreFileStore;
   readonly #mutex = new AsyncMutex();
   readonly #indices = new Map<string, IndexState>();
+  readonly #sharedInvertedIndices = new WeakSet<IndexShardState["invertedIndex"]>();
   readonly #indexMetadataHistory = new Map<string, IndexMetadata>();
   readonly #fieldUsageByShard = new Map<string, { trackingId: string; trackingStartedAtMillis: number; fields: Map<string, FieldUsageCounter> }>();
   readonly #aggregationUsage: AggregationUsage = new Map();
@@ -1612,7 +1799,17 @@ export class ElasticsearchEngine {
   readonly #connectorSyncJobs = new Map<string, ConnectorSyncJobRecord>();
   readonly #inferenceEndpoints = new Map<string, InferenceEndpointRecord>();
   #inferenceRegionPolicy: InferenceRegionPolicyRecord | undefined;
-  readonly #inferenceEncryptionKey: Buffer;
+  readonly #inferenceEncryptionBaseKey: Buffer;
+  #inferenceEncryptionKey: Buffer;
+  #legacyInferenceEncryptionKey: Buffer | undefined;
+  #inferenceEncryptionGenerationId: string | undefined;
+  #latestInferenceEncryptionGenerationId: string | undefined;
+  #pendingInferenceEncryptionKey: InferenceEncryptionKeyMaterial["pending"];
+  #inferenceEncryptionKeyNeedsSync = false;
+  #inferenceEncryptionKeyReplicator: {
+    stageOnPeers(generationId: string, key: Buffer): Promise<void>;
+    abortOnPeers(generationId: string): Promise<void>;
+  } | undefined;
   readonly #mlAnomalyJobs = new Map<string, MlAnomalyJobRecord>();
   readonly #mlDataFrameAnalytics = new Map<string, MlDataFrameAnalyticsJobRecord>();
   readonly #mlTrainedModels = new Map<string, MlTrainedModelRecord>();
@@ -1665,24 +1862,29 @@ export class ElasticsearchEngine {
   #shardAllocationAssignments: ShardAllocationAssignment[] = [];
   #allocationGeneration = 0;
   #enrichSearchesTotal = 0;
-  readonly #pointInTimes = new Map<string, { indices: IndexState[]; routing?: string; expiresAt: number }>();
+  readonly #pointInTimes = new Map<string, { indices: IndexState[]; selector?: string; owner?: string; routing?: string; expiresAt: number }>();
   readonly #scrolls = new Map<string, ScrollContext>();
   readonly #asyncSearches = new Map<string, AsyncSearchContext>();
   readonly #outgoingShardRecoveries = new Map<string, ShardRecoverySession<Buffer>>();
   readonly #incomingShardRecoveries = new Map<string, ShardRecoverySession<IncomingShardRecoveryData>>();
   readonly #reservedLocalShardCopies = new Map<string, number>();
   #localShardCopies: Set<string> | undefined;
+  #compactionTimer: NodeJS.Timeout | undefined;
 
   private constructor(
     dataPath: string,
     clusterName: string,
-    inferenceEncryptionKey: Buffer,
+    inferenceEncryptionKeyMaterial: InferenceEncryptionKeyMaterial,
     geoIpDatabases: GeoIpDatabaseService,
     geoIpDownloader: GeoIpDatabaseDownloader,
   ) {
     this.dataPath = dataPath;
     this.clusterName = clusterName;
-    this.#inferenceEncryptionKey = inferenceEncryptionKey;
+    this.#inferenceEncryptionBaseKey = inferenceEncryptionKeyMaterial.legacyKey ?? inferenceEncryptionKeyMaterial.key;
+    this.#inferenceEncryptionKey = inferenceEncryptionKeyMaterial.key;
+    this.#legacyInferenceEncryptionKey = inferenceEncryptionKeyMaterial.legacyKey ?? inferenceEncryptionKeyMaterial.key;
+    this.#inferenceEncryptionGenerationId = inferenceEncryptionKeyMaterial.generationId;
+    this.#pendingInferenceEncryptionKey = inferenceEncryptionKeyMaterial.pending;
     this.#geoIpDatabases = geoIpDatabases;
     this.#geoIpDownloader = geoIpDownloader;
     this.#eventLog = new EventLog(join(dataPath, "translog", "events.jsonl"));
@@ -1696,11 +1898,12 @@ export class ElasticsearchEngine {
     inferenceEncryptionKey?: string,
     configPath = "config",
   ): Promise<ElasticsearchEngine> {
-    const key = await loadInferenceEncryptionKey(dataPath, inferenceEncryptionKey);
+    const keyMaterial = await loadInferenceEncryptionKey(dataPath, inferenceEncryptionKey);
     const geoIpDatabases = await GeoIpDatabaseService.open(join(configPath, "ingest-geoip"), join(dataPath, "geoip-databases"));
     const geoIpDownloader = new GeoIpDatabaseDownloader(join(dataPath, "geoip-databases"), geoIpDatabases);
-    const engine = new ElasticsearchEngine(dataPath, clusterName, key, geoIpDatabases, geoIpDownloader);
-    for (const event of await engine.#eventLog.load()) {
+    const engine = new ElasticsearchEngine(dataPath, clusterName, keyMaterial, geoIpDatabases, geoIpDownloader);
+    try {
+      await engine.#eventLog.load(async (event) => {
       engine.#applyEvent(event);
       if (event.type === "create-index" || event.type === "import-dangling-index" || event.type === "create-ccr-follower-index") {
         await engine.#loadShardData(event.metadata);
@@ -1710,13 +1913,212 @@ export class ElasticsearchEngine {
       else if (event.type === "put-document" || event.type === "delete-document" || event.type === "advance-shard-sequence") {
         await engine.#persistShardEvent(event);
       }
+      }, async (checkpoint) => {
+        for (const event of checkpoint.events) engine.#applyEvent(event);
+        engine.#restoreLogCheckpoint(checkpoint.state);
+        await engine.#flushLogCheckpointShards();
+      });
+    } catch (error) {
+      await geoIpDownloader.close();
+      await geoIpDatabases.close();
+      throw error;
+    }
+    if (engine.#latestInferenceEncryptionGenerationId !== undefined) {
+      if (engine.#pendingInferenceEncryptionKey?.generationId === engine.#latestInferenceEncryptionGenerationId) {
+        await engine.#activateInferenceEncryptionKey(engine.#latestInferenceEncryptionGenerationId);
+      } else if (engine.#inferenceEncryptionGenerationId !== engine.#latestInferenceEncryptionGenerationId) {
+        engine.#inferenceEncryptionKeyNeedsSync = true;
+      } else {
+        engine.#inferenceEncryptionKeyNeedsSync = false;
+      }
+    }
+    if (engine.#pendingInferenceEncryptionKey
+      && engine.#pendingInferenceEncryptionKey.generationId !== engine.#latestInferenceEncryptionGenerationId) {
+      await discardStagedInferenceEncryptionKey(dataPath, engine.#pendingInferenceEncryptionKey.generationId);
+      engine.#pendingInferenceEncryptionKey = undefined;
     }
     engine.#reloadAllSynonymSets();
     engine.#geoIpDownloader.setSettings(engine.#geoIpDownloaderSettings());
     engine.#geoIpDownloader.setConfigurations([...engine.#geoIpDatabaseConfigurations.values()]);
     engine.#geoIpDownloader.setPipelines(Object.fromEntries(engine.#ingestPipelines));
     engine.#geoIpDownloader.start();
+    engine.#compactionTimer = setInterval(() => {
+      if (engine.#eventLog.position - engine.#eventLog.checkpointPosition < 10_000) return;
+      void engine.compactEventLog().catch((error: unknown) => {
+        process.emitWarning(`Event log compaction failed: ${String(error)}`);
+      });
+    }, 60_000);
+    engine.#compactionTimer.unref();
     return engine;
+  }
+
+  #captureLogCheckpoint(): EngineLogCheckpoint {
+    const shards: EventLogShardCheckpoint[] = [];
+    for (const state of this.#indices.values()) {
+      for (const shard of state.shards) {
+        shards.push({
+          index: state.metadata.name,
+          uuid: state.metadata.uuid,
+          shardId: shard.id,
+          nextSeqNo: shard.nextSeqNo,
+          primaryTerm: shard.primaryTerm,
+          documents: [...shard.documents.values()].map((document) => ({ ...document, shardId: shard.id })),
+          retentionLeases: [...shard.retentionLeases.values()].map((lease) => clone(lease)),
+          retentionLeasesVersion: shard.retentionLeasesVersion,
+        });
+      }
+    }
+    return { shards };
+  }
+
+  #restoreLogCheckpoint(value: unknown): void {
+    if (!value || typeof value !== "object" || !Array.isArray((value as EngineLogCheckpoint).shards)) {
+      throw new Error("Invalid engine log checkpoint");
+    }
+    const checkpoint = value as EngineLogCheckpoint;
+    const seen = new Set<string>();
+    for (const entry of checkpoint.shards) {
+      const state = this.#indices.get(entry.index);
+      const shard = state?.shards[entry.shardId];
+      const key = JSON.stringify([entry.index, entry.shardId]);
+      if (!state || !shard || state.metadata.uuid !== entry.uuid || seen.has(key)
+        || !Number.isSafeInteger(entry.nextSeqNo) || entry.nextSeqNo < 0
+        || !Number.isSafeInteger(entry.primaryTerm) || entry.primaryTerm < 1
+        || !Number.isSafeInteger(entry.retentionLeasesVersion) || entry.retentionLeasesVersion < 0
+        || !Array.isArray(entry.documents) || !Array.isArray(entry.retentionLeases)
+        || !entry.documents.every((document) => isRecoveryStoredDocument(document, entry.shardId) && document.seqNo < entry.nextSeqNo)) {
+        throw new Error(`Invalid engine log checkpoint shard [${key}]`);
+      }
+      seen.add(key);
+      shard.documents.clear();
+      shard.invertedIndex = createInvertedIndex();
+      for (const document of entry.documents) {
+        if (shard.documents.has(document.id)) throw new Error(`Duplicate checkpoint document [${document.id}]`);
+        shard.documents.set(document.id, clone(document));
+        indexDocument(shard.invertedIndex, document.id, document.source, state.metadata.mappings, state.metadata.settings);
+      }
+      shard.nextSeqNo = entry.nextSeqNo;
+      shard.primaryTerm = entry.primaryTerm;
+      shard.retentionLeases = new Map(entry.retentionLeases.map((lease) => [lease.id, clone(lease)]));
+      shard.retentionLeasesVersion = entry.retentionLeasesVersion;
+    }
+    const expected = [...this.#indices.values()].reduce((count, state) => count + state.shards.length, 0);
+    if (seen.size !== expected) throw new Error("Engine log checkpoint is missing shards");
+  }
+
+  async #flushLogCheckpointShards(): Promise<void> {
+    for (const state of this.#indices.values()) {
+      for (const shard of state.shards) {
+        if (this.#localShardCopies !== undefined && !this.#localShardCopies.has(shardCopyKey(state.metadata, shard.id))) continue;
+        await this.#shardDataStore.flushShard(state.metadata, shard.id, shard.nextSeqNo, shard.primaryTerm,
+          [...shard.documents.values()], true, true);
+      }
+    }
+  }
+
+  async compactEventLog(): Promise<boolean> {
+    return this.#mutex.runExclusive(async () => {
+      this.#pruneShardRecoverySessions();
+      if (this.#outgoingShardRecoveries.size || this.#incomingShardRecoveries.size) return false;
+      if (this.#eventLog.position === this.#eventLog.checkpointPosition) return false;
+      return this.#eventLog.compact(this.#captureLogCheckpoint());
+    });
+  }
+
+  readEventLogCheckpointChunk(position: number, offset: number, length: number) {
+    return this.#eventLog.readCheckpointChunk(position, offset, length);
+  }
+
+  async installEventLogCheckpoint(checkpoint: EventLogCheckpoint): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const scratch = new ElasticsearchEngine(this.dataPath, this.clusterName, {
+        key: this.#inferenceEncryptionKey,
+        legacyKey: this.#inferenceEncryptionBaseKey,
+        ...(this.#inferenceEncryptionGenerationId ? { generationId: this.#inferenceEncryptionGenerationId } : {}),
+        ...(this.#pendingInferenceEncryptionKey ? { pending: this.#pendingInferenceEncryptionKey } : {}),
+      }, this.#geoIpDatabases, new GeoIpDatabaseDownloader(join(this.dataPath, "geoip-databases"), this.#geoIpDatabases));
+      for (const event of checkpoint.events) scratch.#applyEvent(event);
+      scratch.#restoreLogCheckpoint(checkpoint.state);
+      await this.#eventLog.installCheckpoint(checkpoint);
+      for (const state of this.#indices.values()) this.#shardDataStore.forgetIndex(state.metadata);
+      const replaceMap = <K, V>(target: Map<K, V>, source: Map<K, V>): void => {
+        target.clear();
+        for (const [key, value] of source) target.set(key, value);
+      };
+      replaceMap(this.#indices, scratch.#indices);
+      replaceMap(this.#indexMetadataHistory, scratch.#indexMetadataHistory);
+      replaceMap(this.#dataStreams, scratch.#dataStreams);
+      replaceMap(this.#ingestPipelines, scratch.#ingestPipelines);
+      replaceMap(this.#geoIpDatabaseConfigurations, scratch.#geoIpDatabaseConfigurations);
+      replaceMap(this.#logstashPipelines, scratch.#logstashPipelines);
+      replaceMap(this.#storedScripts, scratch.#storedScripts);
+      replaceMap(this.#searchApplications, scratch.#searchApplications);
+      replaceMap(this.#esqlDataSources, scratch.#esqlDataSources);
+      replaceMap(this.#esqlDatasets, scratch.#esqlDatasets);
+      replaceMap(this.#esqlViews, scratch.#esqlViews);
+      replaceMap(this.#enrichPolicies, scratch.#enrichPolicies);
+      replaceMap(this.#ilmPolicies, scratch.#ilmPolicies);
+      replaceMap(this.#slmPolicies, scratch.#slmPolicies);
+      replaceMap(this.#dataTransforms, scratch.#dataTransforms);
+      replaceMap(this.#rollupJobs, scratch.#rollupJobs);
+      replaceMap(this.#connectors, scratch.#connectors);
+      replaceMap(this.#connectorSyncJobs, scratch.#connectorSyncJobs);
+      replaceMap(this.#inferenceEndpoints, scratch.#inferenceEndpoints);
+      replaceMap(this.#mlAnomalyJobs, scratch.#mlAnomalyJobs);
+      replaceMap(this.#mlDataFrameAnalytics, scratch.#mlDataFrameAnalytics);
+      replaceMap(this.#mlTrainedModels, scratch.#mlTrainedModels);
+      replaceMap(this.#mlDatafeeds, scratch.#mlDatafeeds);
+      replaceMap(this.#mlFilters, scratch.#mlFilters);
+      replaceMap(this.#mlCalendars, scratch.#mlCalendars);
+      replaceMap(this.#ccrAutoFollowPatterns, scratch.#ccrAutoFollowPatterns);
+      replaceMap(this.#ccrFollowers, scratch.#ccrFollowers);
+      replaceMap(this.#watches, scratch.#watches);
+      replaceMap(this.#synonymSets, scratch.#synonymSets);
+      replaceMap(this.#loadedSynonymSetsByIndex, scratch.#loadedSynonymSetsByIndex);
+      replaceMap(this.#indexTemplates, scratch.#indexTemplates);
+      replaceMap(this.#legacyIndexTemplates, scratch.#legacyIndexTemplates);
+      replaceMap(this.#componentTemplates, scratch.#componentTemplates);
+      replaceMap(this.#snapshotRepositories, scratch.#snapshotRepositories);
+      replaceMap(this.#queryRuleSets, scratch.#queryRuleSets);
+      replaceMap(this.#securityUsers, scratch.#securityUsers);
+      replaceMap(this.#securityUserProfiles, scratch.#securityUserProfiles);
+      replaceMap(this.#securityProfileUidByUsername, scratch.#securityProfileUidByUsername);
+      replaceMap(this.#securityAccessTokens, scratch.#securityAccessTokens);
+      replaceMap(this.#securityAccessTokensByRefreshHash, scratch.#securityAccessTokensByRefreshHash);
+      replaceMap(this.#securityRoles, scratch.#securityRoles);
+      replaceMap(this.#securityRoleMappings, scratch.#securityRoleMappings);
+      replaceMap(this.#securityApplicationPrivileges, scratch.#securityApplicationPrivileges);
+      replaceMap(this.#securityApiKeys, scratch.#securityApiKeys);
+      replaceMap(this.#securityServiceAccounts, scratch.#securityServiceAccounts);
+      replaceMap(this.#securityServiceAccountTokens, scratch.#securityServiceAccountTokens);
+      this.#licenseState = scratch.#licenseState;
+      this.#ilmOperationMode = scratch.#ilmOperationMode;
+      this.#transformUpgradeMode = scratch.#transformUpgradeMode;
+      this.#inferenceRegionPolicy = scratch.#inferenceRegionPolicy;
+      this.#mlUpgradeMode = scratch.#mlUpgradeMode;
+      this.#watcherServiceState = scratch.#watcherServiceState;
+      this.#watcherSettings = scratch.#watcherSettings;
+      this.#slmOperationMode = scratch.#slmOperationMode;
+      this.#slmStats = scratch.#slmStats;
+      this.#clusterSettings = scratch.#clusterSettings;
+      this.#securityIndexSettings = scratch.#securityIndexSettings;
+      this.#shardAllocationAssignments = scratch.#shardAllocationAssignments;
+      this.#allocationGeneration = scratch.#allocationGeneration;
+      this.#latestInferenceEncryptionGenerationId = scratch.#latestInferenceEncryptionGenerationId;
+      this.#legacyInferenceEncryptionKey = scratch.#legacyInferenceEncryptionKey;
+      this.#inferenceEncryptionKeyNeedsSync = this.#latestInferenceEncryptionGenerationId !== undefined
+        && this.#latestInferenceEncryptionGenerationId !== this.#inferenceEncryptionGenerationId;
+      this.#pointInTimes.clear();
+      this.#scrolls.clear();
+      this.#asyncSearches.clear();
+      this.#fieldUsageByShard.clear();
+      this.#aggregationUsage.clear();
+      this.#mlTrainedModelInferenceCache.clear();
+      this.#geoIpDownloader.setSettings(this.#geoIpDownloaderSettings());
+      this.#geoIpDownloader.setConfigurations([...this.#geoIpDatabaseConfigurations.values()]);
+      this.#geoIpDownloader.setPipelines(Object.fromEntries(this.#ingestPipelines));
+      await this.#flushLogCheckpointShards();
+    });
   }
 
   #geoIpDownloaderSettings(): Record<string, unknown> {
@@ -1737,6 +2139,10 @@ export class ElasticsearchEngine {
 
   get committedEventLogPosition(): number {
     return this.#eventLog.committedPosition;
+  }
+
+  get eventLogCheckpointPosition(): number {
+    return this.#eventLog.checkpointPosition;
   }
 
   get committedEventLogHash(): string {
@@ -2254,6 +2660,7 @@ export class ElasticsearchEngine {
                 .filter(([, context]) => context.state !== "running")
                 .map(([id, context]) => [id, {
                   id: context.id,
+                  ...(context.owner === undefined ? {} : { owner: context.owner }),
                   patterns: context.patterns,
                   request: clone(context.request),
                   startTime: context.startTime,
@@ -2579,6 +2986,9 @@ export class ElasticsearchEngine {
         })
         : [];
     this.#applyEvent(event);
+    if (event.type === "reset-inference-encryption" && event.keyGenerationId !== undefined) {
+      await this.#activateInferenceEncryptionKey(event.keyGenerationId);
+    }
     if (event.type === "import-dangling-index") await this.#loadShardData(event.metadata);
     else if (event.type === "put-document" || event.type === "delete-document" || event.type === "advance-shard-sequence") {
       await this.#persistShardEvent(event);
@@ -2616,6 +3026,22 @@ export class ElasticsearchEngine {
     return this.#esqlViews;
   }
 
+  #readEsqlDataSourceSettings(definition: EsqlResourceDefinition): Record<string, unknown> | undefined {
+    if (typeof definition.encrypted_settings === "string") {
+      try {
+        return decryptInferenceSettings(definition.encrypted_settings, this.#inferenceEncryptionKey);
+      } catch (error) {
+        const legacyKey = this.#legacyInferenceEncryptionKey;
+        if (!legacyKey || legacyKey.equals(this.#inferenceEncryptionKey)) throw error;
+        return decryptInferenceSettings(definition.encrypted_settings, legacyKey);
+      }
+    }
+    const settings = definition.settings;
+    return settings !== null && typeof settings === "object" && !Array.isArray(settings)
+      ? clone(settings as Record<string, unknown>)
+      : undefined;
+  }
+
   #replaceSnapshotFeatureState(name: SnapshotFeatureStateName, state: Record<string, unknown>): void {
     switch (name) {
       case "async_search": {
@@ -2628,6 +3054,7 @@ export class ElasticsearchEngine {
             || typeof search.startTime !== "number" || typeof search.expiresAt !== "number") continue;
           const context: AsyncSearchContext = {
             id: typeof search.id === "string" ? search.id : id,
+            ...(typeof search.owner === "string" ? { owner: search.owner } : {}),
             patterns: typeof search.patterns === "string" ? search.patterns : undefined,
             request: clone(search.request as SearchRequest),
             startTime: search.startTime,
@@ -3110,6 +3537,20 @@ export class ElasticsearchEngine {
       case "delete-inference-endpoint":
         this.#inferenceEndpoints.delete(event.inferenceId);
         break;
+      case "reset-inference-encryption":
+        this.#inferenceEndpoints.clear();
+        if (event.esqlDataSources !== undefined) {
+          this.#esqlDataSources.clear();
+          for (const [name, definition] of Object.entries(event.esqlDataSources)) this.#esqlDataSources.set(name, clone(definition));
+        }
+        if (event.keyGenerationId !== undefined) {
+          this.#latestInferenceEncryptionGenerationId = event.keyGenerationId;
+          this.#legacyInferenceEncryptionKey = undefined;
+          this.#inferenceEncryptionKeyNeedsSync = true;
+        } else if (event.keyRotationId !== undefined) {
+          this.#legacyInferenceEncryptionKey = deriveInferenceEncryptionKey(this.#inferenceEncryptionBaseKey, event.keyRotationId);
+        }
+        break;
       case "set-inference-region-policy":
         this.#inferenceRegionPolicy = clone(event.policy);
         break;
@@ -3486,6 +3927,7 @@ export class ElasticsearchEngine {
           shard.primaryTerm = Math.max(shard.primaryTerm, document.primaryTerm);
           break;
         }
+        this.#detachInvertedIndex(shard);
         shard.documents.set(document.id, document);
         indexDocument(shard.invertedIndex, document.id, document.source, state.metadata.mappings, state.metadata.settings);
         shard.nextSeqNo = Math.max(shard.nextSeqNo, document.seqNo + 1);
@@ -3505,6 +3947,7 @@ export class ElasticsearchEngine {
             }
             const currentDocument = shard.documents.get(event.id);
             if (!currentDocument || currentDocument.seqNo <= event.seqNo) {
+              this.#detachInvertedIndex(shard);
               shard.documents.delete(event.id);
               removeDocument(shard.invertedIndex, event.id);
             }
@@ -3644,6 +4087,8 @@ export class ElasticsearchEngine {
         mappings: clone(resolved.mappings ?? { dynamic: true, properties: {} }),
         aliases,
       };
+      validateCompletionContextMappings(metadata.mappings);
+      validateParentJoinMappings(metadata.mappings, metadata.settings);
       primaryShardCount(metadata);
       const event: StoreEvent = { type: "create-index", metadata };
       await this.#eventLog.append(event);
@@ -3750,6 +4195,7 @@ export class ElasticsearchEngine {
         mappings: clone(resolved.mappings ?? { dynamic: true, properties: {} }),
         aliases,
       };
+      validateParentJoinMappings(metadata.mappings, metadata.settings);
       if (dataStream) {
         const timestampMapping = mappingAtPath(metadata.mappings, dataStream.timestampField).mapping;
         if (timestampMapping?.type !== "date" && timestampMapping?.type !== "date_nanos") {
@@ -4291,6 +4737,8 @@ export class ElasticsearchEngine {
       for (const metadata of requested) {
         this.#assertIndexMetadataMutable(metadata);
         const updated: IndexMetadata = { ...metadata, mappings: mergeRecords(metadata.mappings, mapping) };
+        validateCompletionContextMappings(updated.mappings);
+        validateParentJoinMappingUpdate(metadata.mappings, updated.mappings, updated.settings);
         const event: StoreEvent = { type: "update-index-metadata", metadata: updated };
         await this.#eventLog.append(event);
         this.#applyEvent(event);
@@ -4346,6 +4794,7 @@ export class ElasticsearchEngine {
 
   searchShards(patterns?: string, routing?: string): Record<string, unknown> {
     const indices = this.listIndices(patterns);
+    this.#authorizeIndexRead(patterns, indices);
     const shardGroups: Array<Array<Record<string, unknown>>> = [];
     const indexDetails: Record<string, Record<string, unknown>> = {};
     for (const metadata of indices) {
@@ -4382,6 +4831,7 @@ export class ElasticsearchEngine {
       for (const metadata of requested) {
         this.#assertIndexMetadataMutable(metadata);
         const updated: IndexMetadata = { ...metadata, settings: mergeRecords(metadata.settings, settings) };
+        validateParentJoinMappings(updated.mappings, updated.settings);
         const requestedShardCount = getSetting(settings, "index.number_of_shards") ?? settings.number_of_shards;
         if (requestedShardCount !== undefined && Number(requestedShardCount) !== primaryShardCount(metadata)) {
           throw badRequest(`primary shard count for index [${metadata.name}] cannot be changed after creation`);
@@ -4743,9 +5193,26 @@ export class ElasticsearchEngine {
         throw conflict("resource_already_exists_exception", `ES|QL view [${name}] conflicts with an existing name`);
       }
       if (kind === "data_source") {
+        if (this.#inferenceEncryptionKeyNeedsSync) {
+          throw new ApiError(503, "unavailable_shards_exception", "the data source encryption key is waiting to synchronize with the cluster coordinator");
+        }
         const previous = this.#esqlDataSources.get(name);
-        if (previous && stored.settings !== undefined) {
-          stored.settings = preserveRedactedEsqlSecrets(stored.settings, previous.settings);
+        delete stored.encrypted_settings;
+        delete stored.encryption_key_id;
+        if (stored.settings !== undefined) {
+          if (stored.settings === null || typeof stored.settings !== "object" || Array.isArray(stored.settings)) {
+            throw badRequest("ES|QL data source [settings] must be an object");
+          }
+          const previousSettings = previous ? this.#readEsqlDataSourceSettings(previous) : undefined;
+          const actualSettings = previousSettings
+            ? preserveRedactedEsqlSecrets(stored.settings, previousSettings)
+            : clone(stored.settings);
+          if (actualSettings === null || typeof actualSettings !== "object" || Array.isArray(actualSettings)) {
+            throw badRequest("ES|QL data source [settings] must be an object");
+          }
+          stored.settings = redactEsqlSecrets(actualSettings);
+          stored.encrypted_settings = encryptInferenceSettings(actualSettings as Record<string, unknown>, this.#inferenceEncryptionKey);
+          if (this.#inferenceEncryptionGenerationId) stored.encryption_key_id = this.#inferenceEncryptionGenerationId;
         }
       }
       const event: StoreEvent = { type: "put-esql-resource", kind, name, definition: stored };
@@ -4759,8 +5226,30 @@ export class ElasticsearchEngine {
     const definition = this.#esqlResourceMap(kind).get(name);
     if (!definition) throw notFound("resource_not_found_exception", `ES|QL ${kind.replace("_", " ")} [${name}] not found`);
     const response = clone(definition);
-    if (kind === "data_source" && response.settings !== undefined) response.settings = redactEsqlSecrets(response.settings);
+    if (kind === "data_source") {
+      delete response.encrypted_settings;
+      delete response.encryption_key_id;
+      if (response.settings !== undefined) response.settings = redactEsqlSecrets(response.settings);
+    }
     return response;
+  }
+
+  getEsqlDatasetForExecution(name: string): { dataset: EsqlResourceDefinition; dataSource: EsqlResourceDefinition } | undefined {
+    const dataset = this.#esqlDatasets.get(name);
+    if (!dataset) return undefined;
+    const sourceName = dataset.data_source;
+    if (typeof sourceName !== "string") throw badRequest(`ES|QL dataset [${name}] has an invalid data source reference`);
+    const dataSource = this.#esqlDataSources.get(sourceName);
+    if (!dataSource) throw notFound("resource_not_found_exception", `ES|QL data source [${sourceName}] not found`);
+    if (this.#inferenceEncryptionKeyNeedsSync) {
+      throw new ApiError(503, "unavailable_shards_exception", "the data source encryption key is waiting to synchronize with the cluster coordinator");
+    }
+    const executableDataSource = clone(dataSource);
+    const settings = this.#readEsqlDataSourceSettings(dataSource);
+    delete executableDataSource.encrypted_settings;
+    delete executableDataSource.encryption_key_id;
+    if (settings !== undefined) executableDataSource.settings = settings;
+    return { dataset: clone(dataset), dataSource: executableDataSource };
   }
 
   listEsqlResources(kind: EsqlResourceKind, patterns = "_all"): EsqlResourceDefinition[] {
@@ -4770,7 +5259,11 @@ export class ElasticsearchEngine {
       .sort((left, right) => left.name.localeCompare(right.name))
       .map((definition) => {
         const response = clone(definition);
-        if (kind === "data_source" && response.settings !== undefined) response.settings = redactEsqlSecrets(response.settings);
+        if (kind === "data_source") {
+          delete response.encrypted_settings;
+          delete response.encryption_key_id;
+          if (response.settings !== undefined) response.settings = redactEsqlSecrets(response.settings);
+        }
         return response;
       });
   }
@@ -5400,6 +5893,7 @@ export class ElasticsearchEngine {
         mappings: mergeRecords(state.metadata.mappings, mappings),
         aliases: nextAliases,
       };
+      validateParentJoinMappingUpdate(state.metadata.mappings, metadata.mappings, metadata.settings);
       const event: StoreEvent = { type: "update-index-metadata", metadata };
       await this.#eventLog.append(event);
       this.#applyEvent(event);
@@ -5532,6 +6026,7 @@ export class ElasticsearchEngine {
           validateGeoPointMappings(normalizedVectors.mappings, source);
           validateGeoShapeMappings(normalizedVectors.mappings, source);
           validateCompletionMappings(normalizedVectors.mappings, source);
+          validateRankFeatureMappings(normalizedVectors.mappings, source);
           if (inferred.changed || normalizedVectors.changed) {
             const metadata: IndexMetadata = { ...state.metadata, mappings: normalizedVectors.mappings };
             const mappingEvent: StoreEvent = { type: "update-index-metadata", metadata, documentShardId: shardId };
@@ -7524,14 +8019,125 @@ export class ElasticsearchEngine {
   }
 
   getInferenceEndpointForExecution(inferenceId: string, taskType?: string): InferenceEndpointRecord {
+    if (this.#inferenceEncryptionKeyNeedsSync) {
+      throw new ApiError(503, "unavailable_shards_exception", "the inference encryption key is waiting to synchronize with the cluster coordinator");
+    }
     const endpoint = this.getInferenceEndpoint(inferenceId, taskType);
+    const legacyKey = this.#legacyInferenceEncryptionKey;
+    const decryptSettings = (encrypted: string): Record<string, unknown> => {
+      try {
+        return decryptInferenceSettings(encrypted, this.#inferenceEncryptionKey);
+      } catch (error) {
+        if (!legacyKey || legacyKey.equals(this.#inferenceEncryptionKey)) throw error;
+        return decryptInferenceSettings(encrypted, legacyKey);
+      }
+    };
     return {
       ...endpoint,
-      service_settings: decryptInferenceSettings(endpoint.encrypted_service_settings, this.#inferenceEncryptionKey),
+      service_settings: decryptSettings(endpoint.encrypted_service_settings),
       ...(endpoint.encrypted_task_settings === undefined ? {} : {
-        task_settings: decryptInferenceSettings(endpoint.encrypted_task_settings, this.#inferenceEncryptionKey),
+        task_settings: decryptSettings(endpoint.encrypted_task_settings),
       }),
     };
+  }
+
+  async resetInferenceEncryptionKey(): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      if (this.#inferenceEncryptionKeyNeedsSync) {
+        throw new ApiError(503, "unavailable_shards_exception", "the data source encryption key is waiting to synchronize with the cluster coordinator");
+      }
+      const keyGenerationId = randomUUID();
+      const nextKey = randomBytes(32);
+      const esqlDataSources = Object.fromEntries([...this.#esqlDataSources].map(([name, definition]) => {
+        const settings = this.#readEsqlDataSourceSettings(definition);
+        if (settings === undefined) return [name, clone(definition)];
+        return [name, {
+          ...clone(definition),
+          settings: redactEsqlSecrets(settings),
+          encrypted_settings: encryptInferenceSettings(settings, nextKey),
+          encryption_key_id: keyGenerationId,
+        }];
+      }));
+      await stageInferenceEncryptionKey(this.dataPath, keyGenerationId, nextKey);
+      this.#pendingInferenceEncryptionKey = { generationId: keyGenerationId, key: nextKey };
+      try {
+        await this.#inferenceEncryptionKeyReplicator?.stageOnPeers(keyGenerationId, nextKey);
+      } catch (error) {
+        await discardStagedInferenceEncryptionKey(this.dataPath, keyGenerationId);
+        this.#pendingInferenceEncryptionKey = undefined;
+        throw error;
+      }
+      const event: StoreEvent = {
+        type: "reset-inference-encryption",
+        keyGenerationId,
+        esqlDataSources,
+      };
+      try {
+        await this.#eventLog.append(event);
+      } catch (error) {
+        await discardStagedInferenceEncryptionKey(this.dataPath, keyGenerationId);
+        this.#pendingInferenceEncryptionKey = undefined;
+        await this.#inferenceEncryptionKeyReplicator?.abortOnPeers(keyGenerationId).catch(() => undefined);
+        throw error;
+      }
+      this.#applyEvent(event);
+      await this.#activateInferenceEncryptionKey(keyGenerationId);
+    });
+  }
+
+  setInferenceEncryptionKeyReplicator(replicator: {
+    stageOnPeers(generationId: string, key: Buffer): Promise<void>;
+    abortOnPeers(generationId: string): Promise<void>;
+  } | undefined): void {
+    this.#inferenceEncryptionKeyReplicator = replicator;
+  }
+
+  getInferenceEncryptionKeyState(): { key: Buffer; generationId?: string } {
+    return {
+      key: Buffer.from(this.#inferenceEncryptionKey),
+      ...(this.#inferenceEncryptionGenerationId ? { generationId: this.#inferenceEncryptionGenerationId } : {}),
+    };
+  }
+
+  hasPendingInferenceEncryptionKeyRotation(): boolean {
+    return this.#pendingInferenceEncryptionKey !== undefined;
+  }
+
+  async stageInferenceEncryptionKeyFromCoordinator(generationId: string, key: Buffer): Promise<void> {
+    await stageInferenceEncryptionKey(this.dataPath, generationId, key);
+    this.#pendingInferenceEncryptionKey = { generationId, key: Buffer.from(key) };
+  }
+
+  async abortInferenceEncryptionKeyStage(generationId: string): Promise<void> {
+    await discardStagedInferenceEncryptionKey(this.dataPath, generationId);
+    if (this.#pendingInferenceEncryptionKey?.generationId === generationId) {
+      this.#pendingInferenceEncryptionKey = undefined;
+    }
+  }
+
+  async installInferenceEncryptionKeyFromCoordinator(generationId: string | undefined, key: Buffer): Promise<void> {
+    const material = await installInferenceEncryptionKey(this.dataPath, generationId, key);
+    this.#inferenceEncryptionKey = material.key;
+    this.#inferenceEncryptionGenerationId = material.generationId;
+    this.#pendingInferenceEncryptionKey = undefined;
+    this.#inferenceEncryptionKeyNeedsSync = false;
+  }
+
+  async #activateInferenceEncryptionKey(generationId: string): Promise<void> {
+    if (this.#inferenceEncryptionGenerationId === generationId) {
+      this.#pendingInferenceEncryptionKey = undefined;
+      this.#inferenceEncryptionKeyNeedsSync = false;
+      return;
+    }
+    if (this.#pendingInferenceEncryptionKey?.generationId !== generationId) {
+      this.#inferenceEncryptionKeyNeedsSync = true;
+      return;
+    }
+    const material = await commitInferenceEncryptionKey(this.dataPath, generationId);
+    this.#inferenceEncryptionKey = material.key;
+    this.#inferenceEncryptionGenerationId = material.generationId;
+    this.#pendingInferenceEncryptionKey = undefined;
+    this.#inferenceEncryptionKeyNeedsSync = false;
   }
 
   async saveInferenceEndpoint(
@@ -7551,6 +8157,7 @@ export class ElasticsearchEngine {
         service: endpoint.service,
         service_settings: redactInferenceSettings(endpoint.service_settings),
         encrypted_service_settings: encryptInferenceSettings(endpoint.service_settings, this.#inferenceEncryptionKey),
+        ...(this.#inferenceEncryptionGenerationId ? { encryption_key_id: this.#inferenceEncryptionGenerationId } : {}),
         ...(endpoint.task_settings === undefined ? {} : {
           task_settings: redactInferenceSettings(endpoint.task_settings),
           encrypted_task_settings: encryptInferenceSettings(endpoint.task_settings, this.#inferenceEncryptionKey),
@@ -8471,9 +9078,8 @@ export class ElasticsearchEngine {
         if (!state) continue;
         const sourceDocuments = documentsForIndex(state);
         for (const document of sourceDocuments) {
-          if (policy.config.query !== undefined && !matchesQuery(
-            document.source,
-            document.id,
+          if (policy.config.query !== undefined && !matchesStoredQuery(
+            document,
             policy.config.query,
             sourceDocuments,
             index.mappings,
@@ -9011,13 +9617,21 @@ export class ElasticsearchEngine {
       .map(([name, mapping]) => [name, clone(mapping)]));
   }
 
-  resolveSecurityRoleMappingRoles(user: { username: string; metadata: Record<string, unknown> }): string[] {
+  resolveSecurityRoleMappingRoles(user: {
+    username: string;
+    metadata: Record<string, unknown>;
+    realm?: { name: string; type: string };
+    groups?: unknown;
+    dn?: unknown;
+  }): string[] {
     return resolveSecurityRoleMappingRoles(this.#securityRoleMappings.values(), {
       username: user.username,
       metadata: clone(user.metadata),
-      ...(user.metadata.groups === undefined ? {} : { groups: clone(user.metadata.groups) }),
-      ...(user.metadata.dn === undefined ? {} : { dn: clone(user.metadata.dn) }),
-      realm: { name: "native", type: "native" },
+      ...(user.groups === undefined && user.metadata.groups === undefined
+        ? {} : { groups: clone(user.groups ?? user.metadata.groups) }),
+      ...(user.dn === undefined && user.metadata.dn === undefined
+        ? {} : { dn: clone(user.dn ?? user.metadata.dn) }),
+      realm: user.realm ?? { name: "native", type: "native" },
     }, (id) => {
       const script = this.#storedScripts.get(id);
       return script ? clone(script as unknown as Record<string, unknown>) : undefined;
@@ -9171,9 +9785,15 @@ export class ElasticsearchEngine {
   async createSecurityAccessToken(
     principal: SecurityTokenPrincipal,
     includeRefreshToken = true,
+    oidcSession?: SecurityAccessTokenRecord["oidcSession"],
+    samlSession?: SecurityAccessTokenRecord["samlSession"],
   ): Promise<{ accessToken: string; expiresIn: number; refreshToken?: string }> {
     return this.#mutex.runExclusive(async () => {
-      const created = createSecurityTokenRecord(principal, includeRefreshToken);
+      const created = createSecurityTokenRecord({
+        ...principal,
+        ...(oidcSession === undefined ? {} : { oidcSession }),
+        ...(samlSession === undefined ? {} : { samlSession }),
+      }, includeRefreshToken);
       const event: StoreEvent = { type: "put-security-access-token", token: created.token };
       await this.#eventLog.append(event);
       this.#applyEvent(event);
@@ -9194,7 +9814,8 @@ export class ElasticsearchEngine {
         return undefined;
       }
       const user = this.#securityUsers.get(existing.username);
-      if (!user?.enabled) return undefined;
+      if (existing.authenticationRealm?.type !== "pki" && existing.authenticationRealm?.type !== "oidc"
+        && existing.authenticationRealm?.type !== "saml" && !user?.enabled) return undefined;
       const principal: SecurityTokenPrincipal = {
         username: existing.username,
         roles: existing.roles,
@@ -9204,6 +9825,10 @@ export class ElasticsearchEngine {
         roleDefinitions: existing.roleDefinitions,
         ...(existing.limitedBy === undefined ? {} : { limitedBy: existing.limitedBy }),
         ...(existing.apiKey === undefined ? {} : { apiKey: existing.apiKey }),
+        ...(existing.authenticationRealm === undefined ? {} : { authenticationRealm: existing.authenticationRealm }),
+        ...(existing.lookupRealm === undefined ? {} : { lookupRealm: existing.lookupRealm }),
+        ...(existing.oidcSession === undefined ? {} : { oidcSession: existing.oidcSession }),
+        ...(existing.samlSession === undefined ? {} : { samlSession: existing.samlSession }),
         authenticationType: existing.authenticationType,
       };
       const created = createSecurityTokenRecord(principal, true);
@@ -9226,9 +9851,19 @@ export class ElasticsearchEngine {
     const token = this.#securityAccessTokens.get(hashSecurityToken(accessToken));
     if (!token || token.invalidatedAt !== undefined || token.expiresAt <= Date.now()) return undefined;
     const user = this.#securityUsers.get(token.username);
-    if (!user?.enabled) return undefined;
+    if (token.authenticationRealm?.type !== "pki" && token.authenticationRealm?.type !== "oidc"
+      && token.authenticationRealm?.type !== "saml" && !user?.enabled) return undefined;
     const { accessTokenHash: _accessTokenHash, refreshTokenHash: _refreshTokenHash, ...principal } = clone(token);
     return principal;
+  }
+
+  isSecurityRefreshTokenForAccessToken(accessToken: string, refreshToken: string): boolean {
+    const token = this.#securityAccessTokens.get(hashSecurityToken(accessToken));
+    return token !== undefined
+      && token.invalidatedAt === undefined
+      && token.refreshExpiresAt !== undefined
+      && token.refreshExpiresAt > Date.now()
+      && token.refreshTokenHash === hashSecurityToken(refreshToken);
   }
 
   async invalidateSecurityAccessTokens(input: {
@@ -9262,6 +9897,30 @@ export class ElasticsearchEngine {
         invalidatedTokens: valid.length,
         previouslyInvalidatedTokens: existing.length - valid.length,
       };
+    });
+  }
+
+  async invalidateSecuritySamlSessionTokens(session: NonNullable<SecurityAccessTokenRecord["samlSession"]>): Promise<number> {
+    return this.#mutex.runExclusive(async () => {
+      const matches = [...this.#securityAccessTokens.values()].filter((token) => {
+        const stored = token.samlSession;
+        return token.invalidatedAt === undefined
+          && stored !== undefined
+          && stored.realmName === session.realmName
+          && stored.nameId === session.nameId
+          && stored.nameQualifier === session.nameQualifier
+          && stored.spNameQualifier === session.spNameQualifier
+          && (session.sessionIndex === undefined || stored.sessionIndex === session.sessionIndex);
+      });
+      if (matches.length === 0) return 0;
+      const event: StoreEvent = {
+        type: "invalidate-security-access-tokens",
+        tokenHashes: matches.map((token) => token.accessTokenHash),
+        invalidatedAt: Date.now(),
+      };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return matches.length;
     });
   }
 
@@ -9561,7 +10220,8 @@ export class ElasticsearchEngine {
 
   async createSecurityApiKey(username: string, input: {
     name: string;
-    ownerType?: "native" | "service_account";
+    ownerType?: "native" | "service_account" | "realm";
+    ownerRealm?: { name: string; type: string };
     type?: "cross_cluster";
     access?: SecurityCrossClusterAccess;
     certificateIdentity?: string;
@@ -9598,9 +10258,12 @@ export class ElasticsearchEngine {
       const serviceAccount = this.#securityServiceAccounts.get(username);
       const builtInServiceAccount = BUILT_IN_SERVICE_ACCOUNTS[username];
       const ownerType = input.ownerType ?? (user ? "native" : "service_account");
-      if (ownerType === "service_account"
+      if (ownerType === "realm" && (!input.ownerRealm || input.limitedBy === undefined)) {
+        throw badRequest("realm API keys require a realm and a privilege snapshot");
+      }
+      if (ownerType !== "realm" && (ownerType === "service_account"
         ? !builtInServiceAccount && !serviceAccount?.enabled
-        : !user?.enabled) {
+        : !user?.enabled)) {
         throw notFound("user_not_found_exception", `user [${username}] not found`);
       }
       const effectiveRoles = ownerType === "service_account"
@@ -9617,7 +10280,8 @@ export class ElasticsearchEngine {
         name: input.name,
         secretHash: hashApiKeySecret(secrets.secret),
         username,
-        ...(ownerType === "service_account" ? { realm: "_service_account", realmType: "_service_account" } : { realm: "native", realmType: "native" }),
+        ...(ownerType === "realm" ? { realm: input.ownerRealm!.name, realmType: input.ownerRealm!.type }
+          : ownerType === "service_account" ? { realm: "_service_account", realmType: "_service_account" } : { realm: "native", realmType: "native" }),
         ...(input.type === undefined ? {} : { type: input.type }),
         ...(input.access === undefined ? {} : { access: clone(input.access) }),
         ...(input.certificateIdentity === undefined ? {} : { certificateIdentity: input.certificateIdentity }),
@@ -9672,7 +10336,8 @@ export class ElasticsearchEngine {
     const owner = apiKey ? this.#securityUsers.get(apiKey.username) : undefined;
     const serviceAccountOwner = apiKey ? this.#securityServiceAccounts.get(apiKey.username) : undefined;
     const activeServiceAccountOwner = apiKey && (BUILT_IN_SERVICE_ACCOUNTS[apiKey.username] !== undefined || serviceAccountOwner?.enabled === true);
-    const activeOwner = apiKey?.realmType === "_service_account" ? activeServiceAccountOwner : owner?.enabled;
+    const activeOwner = apiKey?.realmType === "_service_account" ? activeServiceAccountOwner
+      : apiKey?.realmType !== undefined && apiKey.realmType !== "native" ? true : owner?.enabled;
     if (!apiKey || apiKey.type === "cross_cluster" || !activeOwner || apiKey.invalidatedAt !== undefined || (apiKey.expiresAt !== undefined && apiKey.expiresAt <= Date.now())
       || !verifyApiKeySecret(secret, apiKey.secretHash)) return undefined;
     const { secretHash: _secretHash, ...publicApiKey } = clone(apiKey);
@@ -9730,6 +10395,7 @@ export class ElasticsearchEngine {
     return this.#mutex.runExclusive(async () => {
       const current = this.#securityApiKeys.get(id);
       if (!current || current.username !== username || current.invalidatedAt !== undefined
+        || (current.realmType !== undefined && current.realmType !== "native" && current.realmType !== "_service_account")
         || current.type === "cross_cluster"
         || (current.expiresAt !== undefined && current.expiresAt <= Date.now())) {
         throw notFound("api_key_not_found", `API key [${id}] does not exist or cannot be updated`);
@@ -10386,6 +11052,7 @@ export class ElasticsearchEngine {
         validateGeoPointMappings(normalizedVectors.mappings, source);
         validateGeoShapeMappings(normalizedVectors.mappings, source);
         validateCompletionMappings(normalizedVectors.mappings, source);
+        validateRankFeatureMappings(normalizedVectors.mappings, source);
         effectiveMappings = normalizedVectors.mappings;
         return {
           doc: null,
@@ -11433,6 +12100,7 @@ export class ElasticsearchEngine {
       mappings: clone(definition.mappings ?? { dynamic: true, properties: {} }),
       aliases: clone(definition.aliases ?? {}),
     };
+    validateParentJoinMappings(metadata.mappings, metadata.settings);
     primaryShardCount(metadata);
     return metadata;
   }
@@ -11441,6 +12109,11 @@ export class ElasticsearchEngine {
     assertIndexName(name);
     if (!Array.isArray(template.index_patterns) || template.index_patterns.length === 0) {
       throw badRequest("index template requires at least one index pattern");
+    }
+    const mappings = objectRecord(template.template?.mappings);
+    if (mappings) {
+      validateCompletionContextMappings(mappings);
+      validateParentJoinMappings(mappings, objectRecord(template.template?.settings) ?? {});
     }
     await this.#mutex.runExclusive(async () => {
       const event: StoreEvent = { type: "put-index-template", name, template: clone(template) };
@@ -11462,6 +12135,11 @@ export class ElasticsearchEngine {
     }
     const order = options.order ?? template.order ?? 0;
     if (!Number.isSafeInteger(order)) throw badRequest("legacy index template [order] must be an integer");
+    const mappings = objectRecord(template.mappings);
+    if (mappings) {
+      validateCompletionContextMappings(mappings);
+      validateParentJoinMappings(mappings, objectRecord(template.settings) ?? {});
+    }
     await this.#mutex.runExclusive(async () => {
       if (options.create && this.#legacyIndexTemplates.has(name)) {
         throw conflict("resource_already_exists_exception", `index template [${name}] already exists`);
@@ -11514,6 +12192,11 @@ export class ElasticsearchEngine {
   async putComponentTemplate(name: string, template: ComponentTemplateDefinition): Promise<void> {
     assertIndexName(name);
     if (!template || typeof template.template !== "object") throw badRequest("component template requires a template definition");
+    const mappings = objectRecord(template.template.mappings);
+    if (mappings) {
+      validateCompletionContextMappings(mappings);
+      validateParentJoinMappings(mappings, objectRecord(template.template.settings) ?? {});
+    }
     await this.#mutex.runExclusive(async () => {
       const event: StoreEvent = { type: "put-component-template", name, template: clone(template) };
       await this.#eventLog.append(event);
@@ -11599,6 +12282,7 @@ export class ElasticsearchEngine {
       mappings: clone(resolved.mappings ?? { dynamic: true, properties: {} }),
       aliases,
     };
+    validateParentJoinMappings(metadata.mappings, metadata.settings);
     primaryShardCount(metadata);
     const event: StoreEvent = { type: "create-index", metadata };
     await this.#eventLog.append(event);
@@ -11751,6 +12435,7 @@ export class ElasticsearchEngine {
       if (!validTimestamp) throw badRequest(`data stream document is missing a valid [${dataStream.timestampField}] timestamp`);
       if (options.routing !== undefined && !dataStream.allowCustomRouting) throw badRequest(`data stream [${dataStream.name}] does not allow custom routing`);
     }
+    validateParentJoinDocument(state.metadata.mappings, documentSource, options.routing);
     const writeShard = shardFor(state, documentId, options.routing);
     const shard = state.shards[writeShard.id]!;
     const previous = shard.documents.get(documentId);
@@ -11763,6 +12448,7 @@ export class ElasticsearchEngine {
     validateGeoPointMappings(normalizedVectors.mappings, documentSource);
     validateGeoShapeMappings(normalizedVectors.mappings, documentSource);
     validateCompletionMappings(normalizedVectors.mappings, documentSource);
+    validateRankFeatureMappings(normalizedVectors.mappings, documentSource);
     if (inferred.changed || normalizedVectors.changed) {
       const metadata: IndexMetadata = { ...state.metadata, mappings: normalizedVectors.mappings };
       const mappingEvent: StoreEvent = { type: "update-index-metadata", metadata, documentShardId: writeShard.id };
@@ -11797,12 +12483,14 @@ export class ElasticsearchEngine {
 
   getDocument(indexName: string, id: string, routing?: string): DocumentResult {
     const targets = this.#readIndexNames(indexName);
+    const policies = this.#authorizeIndexRead(indexName, targets.flatMap((name) => this.#indices.get(name)?.metadata ?? []));
     let targetName: string | undefined;
     let state: IndexState | undefined;
     let document: StoredDocument | undefined;
     for (const target of targets) {
-      const candidate = this.#indices.get(target);
-      if (!candidate) continue;
+      const original = this.#indices.get(target);
+      if (!original) continue;
+      const candidate = applyIndexReadPolicy(original, policies.get(target));
       this.#assertIndexReadable(candidate);
       const shard = shardContainingDocument(candidate, id, routing);
       const found = shard?.documents.get(id);
@@ -11875,12 +12563,14 @@ export class ElasticsearchEngine {
     }
     if (artificialDocument !== undefined) assertSource(artificialDocument);
     const targets = this.#readIndexNames(indexName);
+    const policies = this.#authorizeIndexRead(indexName, targets.flatMap((name) => this.#indices.get(name)?.metadata ?? []));
     let target: IndexState | undefined;
     let storedDocument: StoredDocument | undefined;
     let selectedShard: IndexShardState | undefined;
     for (const targetName of targets) {
-      const candidate = this.#indices.get(targetName);
-      if (!candidate) continue;
+      const original = this.#indices.get(targetName);
+      if (!original) continue;
+      const candidate = applyIndexReadPolicy(original, policies.get(targetName));
       this.#assertIndexReadable(candidate);
       const routing = options.routing === undefined
         ? undefined
@@ -11915,13 +12605,16 @@ export class ElasticsearchEngine {
   documentsMatchingQuery(patterns: string, query: unknown, routing?: string): QueryDocumentSnapshot[] {
     const result: QueryDocumentSnapshot[] = [];
     const resolveGeoShape = this.#createGeoShapeResolver();
-    for (const metadata of this.listIndices(patterns)) {
-      const state = this.#indices.get(metadata.name);
-      if (!state) continue;
+    const metadataList = this.listIndices(patterns);
+    const policies = this.#authorizeIndexRead(patterns, metadataList);
+    for (const metadata of metadataList) {
+      const original = this.#indices.get(metadata.name);
+      if (!original) continue;
+      const state = applyIndexReadPolicy(original, policies.get(metadata.name));
       this.#assertIndexReadable(state);
       const documents = shardsForIndex(state, routing).flatMap((shard) => [...shard.documents.values()]);
       for (const document of documents) {
-        if (!matchesQuery(document.source, document.id, query, documents, metadata.mappings, {
+        if (!matchesStoredQuery(document, query, documents, metadata.mappings, {
           mappings: metadata.mappings,
           settings: metadata.settings,
           ...(this.#loadedSynonymSetsByIndex.has(metadata.name)
@@ -12135,6 +12828,7 @@ export class ElasticsearchEngine {
 
   #prepareSearchRequest(request: SearchRequest): SearchRequest {
     if (request.retriever !== undefined) {
+      if (request.rescore !== undefined) throw badRequest("cannot specify [retriever] and [rescore]");
       if (request.query !== undefined) throw badRequest("search requests cannot specify both [query] and [retriever]");
       const retriever = objectRecord(request.retriever);
       const ruleRetriever = objectRecord(retriever?.rule);
@@ -12455,6 +13149,7 @@ export class ElasticsearchEngine {
 
   search(patterns: string | undefined, request: SearchRequest = {}): SearchResult {
     request = this.#prepareSearchRequest(request);
+    const referencedMltIndices = moreLikeThisReferenceIndices(request);
     if (request.pit !== undefined && request.scroll !== undefined) throw badRequest("a search request cannot use both point in time and scroll");
     if (request.pit !== undefined) {
       if (request.routing !== undefined) throw badRequest("search requests with a point in time must not specify routing");
@@ -12465,6 +13160,8 @@ export class ElasticsearchEngine {
       this.#prunePointInTimes(now);
       const pointInTime = this.#pointInTimes.get(id);
       if (!pointInTime) throw new ApiError(404, "search_context_missing_exception", `No search context found for id [${id}]`);
+      this.#assertSearchContextOwner(pointInTime.owner);
+      const readable = this.#readableIndices(pointInTime.selector, pointInTime.indices);
       for (const snapshot of pointInTime.indices) {
         this.#assertIndexReadable(this.#indices.get(snapshot.metadata.name) ?? snapshot);
       }
@@ -12472,8 +13169,18 @@ export class ElasticsearchEngine {
         pointInTime.expiresAt = now + searchContextKeepAliveMilliseconds(request.pit.keep_alive);
       }
       const resolveGeoShape = this.#createGeoShapeResolver();
-      const searchStates = searchStatesForIndices(pointInTime.indices, pointInTime.routing, this.#loadedSynonymSetsByIndex);
-      const result = searchIndices(searchStates, request, this.#storedScripts, resolveGeoShape);
+      const searchStates = searchStatesForIndices(readable, pointInTime.routing, this.#loadedSynonymSetsByIndex);
+      const queryContexts = queryContextsForIndices(readable, this.#readableReferences(referencedMltIndices), this.#loadedSynonymSetsByIndex, referencedMltIndices);
+      const result = searchIndices(
+        searchStates,
+        request,
+        this.#storedScripts,
+        resolveGeoShape,
+        false,
+        queryContexts.documentsByIndex,
+        queryContexts.indexAnalysisContextsByName,
+        this.#mlTrainedModels,
+      );
       this.#recordSearchFieldUsage(searchStates, request);
       this.#recordSearchAggregationUsage(searchStates, request);
       result.pit_id = id;
@@ -12485,19 +13192,44 @@ export class ElasticsearchEngine {
       return state ? [state] : [];
     });
     for (const state of states) this.#assertIndexReadable(state);
+    const readable = this.#readableIndices(patterns, states);
+    const references = this.#readableReferences(referencedMltIndices);
     const resolveGeoShape = this.#createGeoShapeResolver();
     if (request.scroll === undefined) {
-      const searchStates = searchStatesForIndices(states, request.routing, this.#loadedSynonymSetsByIndex);
-      const result = searchIndices(searchStates, request, this.#storedScripts, resolveGeoShape);
+      const searchStates = searchStatesForIndices(readable, request.routing, this.#loadedSynonymSetsByIndex);
+      const queryContexts = queryContextsForIndices(readable, references, this.#loadedSynonymSetsByIndex, referencedMltIndices);
+      const result = searchIndices(
+        searchStates,
+        request,
+        this.#storedScripts,
+        resolveGeoShape,
+        false,
+        queryContexts.documentsByIndex,
+        queryContexts.indexAnalysisContextsByName,
+        this.#mlTrainedModels,
+      );
       this.#recordSearchFieldUsage(searchStates, request);
       this.#recordSearchAggregationUsage(searchStates, request);
       return result;
     }
 
+    this.#ensureSearchContextCapacity();
+    request = stableScrollRequest(request);
     const ttl = searchContextKeepAliveMilliseconds(request.scroll);
-    const snapshot = states.map((state) => clone(state));
-    const searchStates = searchStatesForIndices(snapshot, request.routing, this.#loadedSynonymSetsByIndex);
-    const result = searchIndices(searchStates, request, this.#storedScripts, resolveGeoShape);
+    const snapshot = this.#snapshotIndices(states);
+    const readableSnapshot = this.#readableIndices(patterns, snapshot);
+    const searchStates = searchStatesForIndices(readableSnapshot, request.routing, this.#loadedSynonymSetsByIndex);
+    const queryContexts = queryContextsForIndices(readableSnapshot, references, this.#loadedSynonymSetsByIndex, referencedMltIndices);
+    const result = searchIndices(
+      searchStates,
+      request,
+      this.#storedScripts,
+      resolveGeoShape,
+      false,
+      queryContexts.documentsByIndex,
+      queryContexts.indexAnalysisContextsByName,
+      this.#mlTrainedModels,
+    );
     this.#recordSearchFieldUsage(searchStates, request);
     this.#recordSearchAggregationUsage(searchStates, request);
     const fromValue = Number(request.from ?? 0);
@@ -12510,7 +13242,10 @@ export class ElasticsearchEngine {
     const id = randomUUID();
     this.#scrolls.set(id, {
       indices: snapshot,
+      ...(patterns === undefined ? {} : { selector: patterns }),
+      ...(this.#indexReadAuthorization.getStore() ? { owner: this.#indexReadAuthorization.getStore()!.owner } : {}),
       request: scrollRequest,
+      ...(result.hits.hits.at(-1)?.sort === undefined ? {} : { searchAfter: result.hits.hits.at(-1)!.sort! }),
       position: from + result.hits.hits.length,
       pageSize,
       expiresAt: Date.now() + ttl,
@@ -12521,13 +13256,19 @@ export class ElasticsearchEngine {
 
   async searchShard(indexName: string, shardId: number, request: SearchRequest = {}): Promise<SearchResult> {
     request = this.#prepareSearchRequest(request);
-    if (request.pit !== undefined || request.scroll !== undefined
-      || request.aggs !== undefined || request.aggregations !== undefined || request.suggest !== undefined
-      || request.knn !== undefined || request.retriever !== undefined || request.runtime_mappings !== undefined) {
-      throw badRequest("shard search does not support point in time, scroll, aggregations, suggestions, vector search, retrievers, or runtime mappings");
+    if (request.scroll !== undefined) {
+      this.#ensureSearchContextCapacity();
+      request = stableScrollRequest(request);
+    }
+    const referencedMltIndices = moreLikeThisReferenceIndices(request);
+    if (request.pit !== undefined || request.suggest !== undefined || request.retriever !== undefined) {
+      throw badRequest("shard search does not support point in time, suggestions, or retrievers");
     }
     const state = this.#indices.get(indexName);
     if (!state) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
+    if (this.#authorizeIndexRead(indexName, [state.metadata]).size) {
+      throw new ApiError(403, "security_exception", "restricted reads require an index search");
+    }
     this.#assertIndexReadable(state);
     if (!Number.isSafeInteger(shardId) || shardId < 0 || shardId >= state.shards.length) {
       throw badRequest(`invalid shard [${shardId}] for index [${indexName}]`);
@@ -12545,9 +13286,46 @@ export class ElasticsearchEngine {
       throw new ApiError(503, "shard_not_ready_exception", `local shard copy [${indexName}][${shardId}] is at sequence number [${localView.nextSequenceNumber}] while the engine is at [${shard.nextSeqNo}]`);
     }
     const searchStates: SearchIndexState[] = [{ ...baseSearchState, documents: localView.documents }];
-    const result = searchIndices(searchStates, request, this.#storedScripts, this.#createGeoShapeResolver());
+    const queryContexts = queryContextsForIndices([state], [...this.#indices.values()], this.#loadedSynonymSetsByIndex, referencedMltIndices);
+    const result = searchIndices(
+      searchStates,
+      request,
+      this.#storedScripts,
+      this.#createGeoShapeResolver(),
+      true,
+      queryContexts.documentsByIndex,
+      queryContexts.indexAnalysisContextsByName,
+      this.#mlTrainedModels,
+    );
     this.#recordSearchFieldUsage(searchStates, request);
     this.#recordSearchAggregationUsage(searchStates, request);
+    if (request.scroll !== undefined) {
+      this.#ensureSearchContextCapacity();
+      const ttl = searchContextKeepAliveMilliseconds(request.scroll);
+      this.#sharedInvertedIndices.add(baseSearchState.invertedIndex);
+      const snapshotSearchStates: SearchIndexState[] = [{
+        ...baseSearchState,
+        metadata: clone(state.metadata),
+        documents: new Map(localView.documents),
+      }];
+      const fromValue = Number(request.from ?? 0);
+      const sizeValue = Number(request.size ?? 10);
+      const scrollRequest = { ...request };
+      delete scrollRequest.scroll;
+      delete scrollRequest.from;
+      const id = randomUUID();
+      this.#scrolls.set(id, {
+        indices: [state],
+        searchStates: snapshotSearchStates,
+        ...(this.#indexReadAuthorization.getStore() ? { owner: this.#indexReadAuthorization.getStore()!.owner } : {}),
+        request: scrollRequest,
+        ...(result.hits.hits.at(-1)?.sort === undefined ? {} : { searchAfter: result.hits.hits.at(-1)!.sort! }),
+        position: fromValue + result.hits.hits.length,
+        pageSize: sizeValue,
+        expiresAt: Date.now() + ttl,
+      });
+      result._scroll_id = id;
+    }
     return result;
   }
 
@@ -12578,20 +13356,37 @@ export class ElasticsearchEngine {
     this.#pruneScrolls(now);
     const context = this.#scrolls.get(id);
     if (!context) throw new ApiError(404, "search_context_missing_exception", `No search context found for id [${id}]`);
+    this.#assertSearchContextOwner(context.owner);
+    const readable = this.#readableIndices(context.selector, context.indices);
     for (const snapshot of context.indices) {
       this.#assertIndexReadable(this.#indices.get(snapshot.metadata.name) ?? snapshot);
     }
     context.expiresAt = now + searchContextKeepAliveMilliseconds(keepAlive);
-    const request: SearchRequest = {
-      ...context.request,
-      from: context.position,
-      size: context.pageSize,
-    };
-    const searchStates = searchStatesForIndices(context.indices, context.request.routing, this.#loadedSynonymSetsByIndex);
-    const result = searchIndices(searchStates, request, this.#storedScripts, this.#createGeoShapeResolver());
+    const request: SearchRequest = context.searchAfter === undefined
+      ? { ...context.request, from: context.position, size: context.pageSize }
+      : { ...context.request, from: 0, size: context.pageSize, search_after: context.searchAfter };
+    const referencedMltIndices = moreLikeThisReferenceIndices(request);
+    const searchStates = context.searchStates && readable.every((state, index) => state === context.indices[index])
+      ? context.searchStates
+      : searchStatesForIndices(readable, context.request.routing, this.#loadedSynonymSetsByIndex);
+    const queryContexts = queryContextsForIndices(readable, this.#readableReferences(referencedMltIndices), this.#loadedSynonymSetsByIndex, referencedMltIndices);
+    const result = searchIndices(
+      searchStates,
+      request,
+      this.#storedScripts,
+      this.#createGeoShapeResolver(),
+      false,
+      queryContexts.documentsByIndex,
+      queryContexts.indexAnalysisContextsByName,
+      this.#mlTrainedModels,
+    );
     this.#recordSearchFieldUsage(searchStates, request);
     this.#recordSearchAggregationUsage(searchStates, request);
     context.position += result.hits.hits.length;
+    if (context.searchAfter !== undefined) {
+      const lastSort = result.hits.hits.at(-1)?.sort;
+      if (lastSort !== undefined) context.searchAfter = lastSort;
+    }
     result._scroll_id = id;
     return result;
   }
@@ -12625,6 +13420,7 @@ export class ElasticsearchEngine {
     const id = randomUUID();
     const context: AsyncSearchContext = {
       id,
+      ...(this.#indexReadAuthorization.getStore() ? { owner: this.#indexReadAuthorization.getStore()!.owner } : {}),
       patterns,
       request: structuredClone(request),
       startTime,
@@ -12706,13 +13502,23 @@ export class ElasticsearchEngine {
 
   deleteAsyncSearch(id: string): { acknowledged: boolean } {
     this.#pruneAsyncSearches();
+    const context = this.#asyncSearches.get(id);
+    if (context) this.#assertAsyncSearchOwner(context);
     return { acknowledged: this.#asyncSearches.delete(id) };
+  }
+
+  #assertAsyncSearchOwner(context: AsyncSearchContext): void {
+    const caller = this.#indexReadAuthorization.getStore();
+    if (caller && caller.owner !== context.owner) {
+      throw new ApiError(403, "security_exception", "user is not authorized to access this async search");
+    }
   }
 
   #requireAsyncSearch(id: string): AsyncSearchContext {
     this.#pruneAsyncSearches();
     const context = this.#asyncSearches.get(id);
     if (!context) throw notFound("resource_not_found_exception", `async search [${id}] not found`);
+    this.#assertAsyncSearchOwner(context);
     return context;
   }
 
@@ -12760,19 +13566,20 @@ export class ElasticsearchEngine {
 
     const startedAt = performance.now();
     const metadata = this.listIndices(patterns);
+    const policies = this.#authorizeIndexRead(patterns, metadata);
     const terms = new Set<string>();
     const resolveGeoShape = this.#createGeoShapeResolver();
     let successful = 0;
     const totalShards = metadata.reduce((sum, item) => sum + primaryShardCount(item), 0);
     let complete = true;
     for (const item of metadata) {
-      const state = this.#indices.get(item.name);
-      if (!state) continue;
+      const original = this.#indices.get(item.name);
+      if (!original) continue;
+      const state = applyIndexReadPolicy(original, policies.get(item.name));
       this.#assertIndexReadable(state);
       const documents = documentsForIndex(state);
-      if (request.index_filter !== undefined && !documents.some((document) => matchesQuery(
-        document.source,
-        document.id,
+      if (request.index_filter !== undefined && !documents.some((document) => matchesStoredQuery(
+        document,
         request.index_filter,
         documents,
         state.metadata.mappings,
@@ -12836,6 +13643,7 @@ export class ElasticsearchEngine {
   ): { id: string; _shards: { total: number; successful: number; failed: number } } {
     const ttl = searchContextKeepAliveMilliseconds(keepAlive);
     this.#prunePointInTimes();
+    this.#ensureSearchContextCapacity();
     let metadata: IndexMetadata[];
     try {
       metadata = this.listIndices(patterns);
@@ -12843,20 +13651,27 @@ export class ElasticsearchEngine {
       if (!ignoreUnavailable || !(error instanceof ApiError) || error.statusCode !== 404) throw error;
       metadata = [];
     }
+    this.#authorizeIndexRead(patterns, metadata);
     const indices: IndexState[] = [];
     for (const item of metadata) {
       const state = this.#indices.get(item.name);
       if (!state) continue;
       try {
         this.#assertIndexReadable(state);
-        indices.push(clone(state));
+        indices.push(...this.#snapshotIndices([state]));
       } catch (error) {
         if (!ignoreUnavailable) throw error;
       }
     }
     if (indices.length === 0 && !ignoreUnavailable) throw notFound("index_not_found_exception", "no open indices were resolved for the point in time");
     const id = randomUUID();
-    this.#pointInTimes.set(id, { indices, ...(routing === undefined ? {} : { routing }), expiresAt: Date.now() + ttl });
+    this.#pointInTimes.set(id, {
+      indices,
+      ...(patterns === undefined ? {} : { selector: patterns }),
+      ...(this.#indexReadAuthorization.getStore() ? { owner: this.#indexReadAuthorization.getStore()!.owner } : {}),
+      ...(routing === undefined ? {} : { routing }),
+      expiresAt: Date.now() + ttl,
+    });
     const shardCount = searchStatesForIndices(indices, routing).length;
     return { id, _shards: { total: shardCount, successful: shardCount, failed: 0 } };
   }
@@ -12881,6 +13696,14 @@ export class ElasticsearchEngine {
     }
   }
 
+  #ensureSearchContextCapacity(): void {
+    this.#pruneScrolls();
+    this.#prunePointInTimes();
+    if (this.#scrolls.size + this.#pointInTimes.size >= 64) {
+      throw new ApiError(429, "too_many_search_contexts_exception", "maximum number of open search contexts [64] reached");
+    }
+  }
+
   #pruneAsyncSearches(now = Date.now()): void {
     for (const [id, context] of this.#asyncSearches) {
       if (context.expiresAt <= now) this.#asyncSearches.delete(id);
@@ -12889,14 +13712,22 @@ export class ElasticsearchEngine {
 
   count(patterns: string | undefined, query: unknown = { match_all: {} }, routing?: string): number {
     const metadata = this.listIndices(patterns);
+    const policies = this.#authorizeIndexRead(patterns, metadata);
     let count = 0;
     const resolveGeoShape = this.#createGeoShapeResolver();
     for (const item of metadata) {
-      const state = this.#indices.get(item.name);
-      if (!state) continue;
+      const original = this.#indices.get(item.name);
+      if (!original) continue;
+      const state = applyIndexReadPolicy(original, policies.get(item.name));
       this.#assertIndexReadable(state);
-      const documents = shardsForIndex(state, routing).flatMap((shard) => [...shard.documents.values()]);
-      count += documents.filter((document) => matchesQuery(document.source, document.id, query, documents, item.mappings, {
+      const shards = shardsForIndex(state, routing);
+      if (query !== null && typeof query === "object" && Object.keys(query).length === 1
+        && Object.hasOwn(query, "match_all") && (query as Record<string, unknown>).match_all !== undefined) {
+        count += shards.reduce((total, shard) => total + shard.documents.size, 0);
+        continue;
+      }
+      const documents = shards.flatMap((shard) => [...shard.documents.values()]);
+      count += documents.filter((document) => matchesStoredQuery(document, query, documents, item.mappings, {
         mappings: item.mappings,
         settings: item.settings,
         ...(this.#loadedSynonymSetsByIndex.has(item.name)
@@ -13036,7 +13867,7 @@ export class ElasticsearchEngine {
         this.#assertIndexWritable(state);
         const documents = shardsForIndex(state, routing).flatMap((shard) => [...shard.documents.values()]);
         for (const document of documents) {
-          if (!matchesQuery(document.source, document.id, query, documents, metadata.mappings, {
+          if (!matchesStoredQuery(document, query, documents, metadata.mappings, {
             mappings: metadata.mappings,
             settings: metadata.settings,
             ...(this.#loadedSynonymSetsByIndex.has(metadata.name)
@@ -13086,7 +13917,7 @@ export class ElasticsearchEngine {
         this.#assertIndexWritable(state);
         const documents = shardsForIndex(state, routing).flatMap((shard) => [...shard.documents.values()]);
         for (const document of documents) {
-          if (!matchesQuery(document.source, document.id, query, documents, metadata.mappings, {
+          if (!matchesStoredQuery(document, query, documents, metadata.mappings, {
             mappings: metadata.mappings,
             settings: metadata.settings,
             ...(this.#loadedSynonymSetsByIndex.has(metadata.name)
@@ -13123,9 +13954,11 @@ export class ElasticsearchEngine {
   ): Promise<Record<string, unknown>> {
     const startedAt = performance.now();
     const sources = this.listIndices(sourcePattern);
+    const policies = this.#authorizeIndexRead(sourcePattern, sources);
     const documents = sources.flatMap((metadata) => {
       const state = this.#indices.get(metadata.name);
-      return state ? documentsForIndex(state).map((document) => ({ metadata, document })) : [];
+      return state ? documentsForIndex(applyIndexReadPolicy(state, policies.get(metadata.name)))
+        .map((document) => ({ metadata, document })) : [];
     });
     let created = 0;
     let updated = 0;
@@ -13134,8 +13967,8 @@ export class ElasticsearchEngine {
     for (const { metadata, document } of documents) {
       const sourceState = this.#indices.get(metadata.name);
       if (sourceState) this.#assertIndexReadable(sourceState);
-      const sourceDocuments = sourceState ? documentsForIndex(sourceState) : [];
-      if (query && !matchesQuery(document.source, document.id, query, sourceDocuments, sourceState?.metadata.mappings, sourceState ? {
+      const sourceDocuments = sourceState ? documentsForIndex(applyIndexReadPolicy(sourceState, policies.get(metadata.name))) : [];
+      if (query && !matchesStoredQuery(document, query, sourceDocuments, sourceState?.metadata.mappings, sourceState ? {
         mappings: sourceState.metadata.mappings,
         settings: sourceState.metadata.settings,
         ...(this.#loadedSynonymSetsByIndex.has(sourceState.metadata.name)
@@ -13202,6 +14035,7 @@ export class ElasticsearchEngine {
   }
 
   async close(): Promise<void> {
+    if (this.#compactionTimer) clearInterval(this.#compactionTimer);
     await this.#mutex.runExclusive(async () => undefined);
     await this.#geoIpDownloader.close();
     await this.#geoIpDatabases.close();

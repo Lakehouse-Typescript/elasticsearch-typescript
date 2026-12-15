@@ -1,5 +1,5 @@
 import { badRequest } from "./errors.js";
-import { aggregateDocuments, matchesQuery } from "./query.js";
+import { aggregateDocuments, matchesStoredQuery } from "./query.js";
 import type { DocumentSource, StoredDocument } from "./types.js";
 
 export interface SecurityQueryRecord {
@@ -43,7 +43,7 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 
 function fieldIsAllowed(field: string, fields: readonly string[]): boolean {
   const normalized = field.replace(/\^\d+(?:\.\d+)?$/, "");
-  return fields.some((allowed) => normalized === allowed
+  return fields.some((allowed) => allowed === "*" || normalized === allowed
     || allowed.endsWith(".*") && normalized.startsWith(allowed.slice(0, -1)));
 }
 
@@ -60,8 +60,10 @@ function validateSecurityQuery(query: unknown, fields: readonly string[], depth 
   const clause = asRecord(query);
   if (!clause || Object.keys(clause).length !== 1) throw badRequest("security query must contain exactly one query type");
   const [[name, body]] = Object.entries(clause) as [[string, unknown]];
-  if (name === "match_all") {
-    if (!asRecord(body)) throw badRequest("[match_all] query must be an object");
+  if (name === "match_all" || name === "match_none") {
+    if (!asRecord(body) || Object.keys(asRecord(body)!).some((key) => key !== "boost" && key !== "_name")) {
+      throw badRequest(`[${name}] query must be an object`);
+    }
     return;
   }
   if (name === "bool") {
@@ -106,6 +108,12 @@ function validateSecurityQuery(query: unknown, fields: readonly string[], depth 
     return;
   }
   throw badRequest(`security query type [${name}] is not supported`);
+}
+
+export function validateDocumentSecurityQuery(query: unknown): unknown {
+  const parsed: unknown = typeof query === "string" ? JSON.parse(query) : query;
+  validateSecurityQuery(parsed, ["*"]);
+  return parsed;
 }
 
 const SECURITY_AGGREGATION_TYPES = new Set([
@@ -301,7 +309,7 @@ export function searchSecurityRecords<T extends SecurityQueryRecord>(
     primaryTerm: 1,
     indexedAt: "",
   }));
-  const matches = records.flatMap((record, index) => matchesQuery(record.source, record.id, normalizedQuery, documents)
+  const matches = records.flatMap((record, index) => matchesStoredQuery(documents[index]!, normalizedQuery, documents)
     ? [{ record, position: index, sortValues: sorting.map(({ field, order }) => field === "_doc"
       ? index
       : selectedSortValue(fieldValues(record.source, field), order)) }]

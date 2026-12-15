@@ -1,4 +1,5 @@
 import { badRequest } from "./errors.js";
+import { compileSafeRegex } from "./safe-regex.js";
 
 export interface GrokCapture {
   name: string;
@@ -82,20 +83,24 @@ export function compileGrokPattern(
       .map(([name, definition]) => [name.toUpperCase(), definition]),
   );
   const label = options.errorLabel ? `${options.errorLabel} GROK` : "Grok";
+  let expansionWork = 0;
   const expand = (text: string, stack: string[] = []): string => {
+    expansionWork += text.length + 1;
+    if (stack.length > 32 || expansionWork > 65_536) throw badRequest(`${label} pattern expansion exceeds the limit`);
     const marker = /%\{([A-Za-z0-9_]+)(?::([A-Za-z0-9_.$@-]+))?(?::([A-Za-z0-9_-]+))?\}/g;
     let source = "";
     let position = 0;
     for (let match = marker.exec(text); match; match = marker.exec(text)) {
       source += text.slice(position, match.index);
       const name = match[1]!.toUpperCase();
-      const definition = definitions[name];
+      const definition = Object.hasOwn(definitions, name) ? definitions[name] : undefined;
       if (definition === undefined) throw badRequest(`${label} pattern [${match[1]}] is not supported`);
       if (stack.includes(name)) throw badRequest(`${label} pattern [${name}] contains a recursive definition`);
       const expanded = expand(definition, [...stack, name]);
       const field = match[2];
       const type = match[3]?.toLowerCase();
       if (field) {
+        if (captures.length >= 256) throw badRequest(`${label} pattern has too many captures`);
         const group = `grok_${captures.length}`;
         captures.push({ name: field, group, ...(type ? { type } : {}) });
         source += `(?<${group}>${expanded})`;
@@ -110,14 +115,10 @@ export function compileGrokPattern(
   };
 
   const body = expand(pattern);
-  try {
-    return {
-      expression: new RegExp(options.anchored === false ? body : `^${body}$`, options.indices ? "d" : ""),
-      captures,
-    };
-  } catch {
-    throw badRequest(`${label} pattern is invalid`);
-  }
+  return {
+    expression: compileSafeRegex(options.anchored === false ? body : `^(?:${body})$`, options.indices ? "du" : "u", `${label} pattern`),
+    captures,
+  };
 }
 
 export function extractGrokFields(

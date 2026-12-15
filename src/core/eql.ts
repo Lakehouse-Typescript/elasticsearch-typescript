@@ -1,7 +1,8 @@
 import { performance } from "node:perf_hooks";
 import { badRequest, ApiError } from "./errors.js";
-import { evaluateEqlWhere } from "./esql.js";
+import { evaluateEqlWhere, eqlFieldReferences } from "./esql.js";
 import type { ElasticsearchEngine } from "./engine.js";
+import { setSafePathValue } from "./safe-path.js";
 import type { SearchHit, SearchRequest } from "./types.js";
 
 export interface EqlSearchOptions {
@@ -14,9 +15,28 @@ export interface EqlSearchOptions {
   fetch_size?: number;
   filter?: unknown;
   fields?: unknown;
+  runtime_mappings?: Record<string, unknown>;
   result_position?: "head" | "tail";
   max_samples_per_key?: number;
   allow_no_indices?: boolean;
+  allow_partial_search_results?: boolean;
+  allow_partial_sequence_results?: boolean;
+}
+
+export interface EqlShardFailure {
+  index?: string;
+  shard?: number;
+  node?: string;
+  primary?: boolean;
+  status?: number;
+  reason: { type: string; reason: string };
+}
+
+export interface EqlSearchShardData {
+  hits: SearchHit[];
+  is_partial: boolean;
+  took?: number;
+  shard_failures?: EqlShardFailure[];
 }
 
 export interface EqlEventHit {
@@ -33,12 +53,15 @@ export interface EqlSequenceHit {
 
 export interface EqlSearchResult {
   took: number;
+  is_partial: boolean;
+  is_running: boolean;
   timed_out: false;
   hits: {
-    total: { value: number; relation: "eq" };
+    total: { value: number; relation: "eq" | "gte" };
     events?: EqlEventHit[];
     sequences?: EqlSequenceHit[];
   };
+  shard_failures?: EqlShardFailure[];
 }
 
 interface EventClause {
@@ -68,6 +91,8 @@ interface EqlDocument {
   index: string;
   id: string;
   source: Record<string, unknown>;
+  querySource: Record<string, unknown>;
+  fields?: Record<string, unknown[]>;
   timestamp: number;
   tiebreaker?: unknown;
 }
@@ -76,6 +101,146 @@ interface PendingSequence {
   events: Array<{ clauseIndex: number; document: EqlDocument; index: number }>;
   startTimestamp: number;
   joinKeys: unknown[];
+}
+
+function asObject(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function eqlMappingAtPath(
+  mappings: Record<string, unknown>,
+  path: string,
+  aliases = new Set<string>(),
+): { mapping: Record<string, unknown>; nested: boolean } | undefined {
+  const runtime = asObject(asObject(mappings.runtime)?.[path]);
+  if (runtime) return { mapping: runtime, nested: false };
+  let current = mappings;
+  let nested = false;
+  for (const segment of path.split(".")) {
+    const properties = asObject(current.properties) ?? {};
+    const fields = asObject(current.fields) ?? {};
+    const child = asObject(Object.hasOwn(properties, segment) ? properties[segment] : fields[segment]);
+    if (!child) return undefined;
+    if (child.type === "nested") nested = true;
+    current = child;
+  }
+  if (current.type === "alias" && typeof current.path === "string") {
+    if (aliases.has(path)) return undefined;
+    aliases.add(path);
+    const target = eqlMappingAtPath(mappings, current.path, aliases);
+    return target ? { mapping: target.mapping, nested: nested || target.nested } : undefined;
+  }
+  return { mapping: current, nested };
+}
+
+interface EqlMappingContext {
+  mappingsByIndex: Map<string, Record<string, unknown>>;
+  queryFields: string[];
+}
+
+function validateEqlMappings(
+  engine: ElasticsearchEngine,
+  indices: string,
+  options: EqlSearchOptions,
+  query: ParsedEqlQuery,
+): EqlMappingContext | undefined {
+  let indexMappings: Record<string, unknown>;
+  try {
+    indexMappings = engine.getMappings(indices);
+  } catch (error) {
+    if (options.allow_no_indices !== false && error instanceof ApiError
+      && error.statusCode === 404 && error.type === "index_not_found_exception") return undefined;
+    throw error;
+  }
+  const mappingsByIndex = new Map<string, Record<string, unknown>>();
+  for (const [index, entry] of Object.entries(indexMappings)) {
+    const mappings = asObject(asObject(entry)?.mappings);
+    if (mappings) mappingsByIndex.set(index, {
+      ...mappings,
+      runtime: { ...asObject(mappings.runtime), ...options.runtime_mappings },
+    });
+  }
+  const mappingRoots = [...mappingsByIndex.values()];
+  if (mappingRoots.length === 0) return { mappingsByIndex, queryFields: [] };
+
+  const conditions = [query.event, ...query.clauses, query.until].flatMap((clause) => clause ? [clause.condition] : []);
+  const references = new Map<string, boolean>();
+  for (const condition of conditions) {
+    for (const reference of eqlFieldReferences(condition)) {
+      references.set(reference.name, (references.get(reference.name) ?? true) && reference.optional);
+    }
+  }
+  const fieldGroups = [query.by, ...query.clauses.map((clause) => clause.by), ...(query.until ? [query.until.by] : [])];
+  for (const fields of fieldGroups) for (const rawField of fields) {
+    const optional = rawField.startsWith("?");
+    const field = optional ? rawField.slice(1) : rawField;
+    references.set(field, (references.get(field) ?? true) && optional);
+  }
+
+  const resolve = (field: string): Array<{ mapping: Record<string, unknown>; nested: boolean }> =>
+    mappingRoots.flatMap((mappings) => {
+      const resolved = eqlMappingAtPath(mappings, field);
+      return resolved ? [resolved] : [];
+    });
+  const validateField = (field: string, optional: boolean): Array<{ mapping: Record<string, unknown>; nested: boolean }> => {
+    const resolved = resolve(field);
+    if (resolved.length === 0 && !optional) throw badRequest(`EQL field [${field}] is not mapped`);
+    if (resolved.some((entry) => entry.nested)) throw badRequest(`EQL does not support nested field [${field}]`);
+    if (resolved.some((entry) => entry.mapping.type === "text")) throw badRequest(`EQL does not support text field [${field}]`);
+    return resolved;
+  };
+  for (const [field, optional] of references) validateField(field, optional);
+
+  if (query.kind !== "sample") {
+    const field = options.timestamp_field ?? "@timestamp";
+    const resolved = validateField(field, false);
+    if (resolved.some((entry) => !["date", "date_nanos"].includes(String(entry.mapping.type)))) {
+      throw badRequest(`EQL timestamp field [${field}] must be mapped as [date] or [date_nanos]`);
+    }
+  }
+  const eventCategoryRequired = [query.event, ...query.clauses, query.until]
+    .some((clause) => clause !== undefined && clause.category.toLowerCase() !== "any");
+  const queryFields = new Set(references.keys());
+  if (eventCategoryRequired) {
+    const field = options.event_category_field ?? "event.category";
+    const resolved = validateField(field, false);
+    queryFields.add(field);
+    if (resolved.some((entry) => !["keyword", "constant_keyword", "wildcard"].includes(String(entry.mapping.type)))) {
+      throw badRequest(`EQL event category field [${field}] must be mapped as a keyword field`);
+    }
+  }
+  if (query.kind !== "sample") queryFields.add(options.timestamp_field ?? "@timestamp");
+  if (options.tiebreaker_field) queryFields.add(options.tiebreaker_field);
+  return { mappingsByIndex, queryFields: [...queryFields] };
+}
+
+function eqlSourceFieldPath(
+  mappings: Record<string, unknown>,
+  path: string,
+  aliases = new Set<string>(),
+): string | undefined {
+  if (Object.hasOwn(asObject(mappings.runtime) ?? {}, path)) return undefined;
+  let mapping = mappings;
+  const sourceSegments: string[] = [];
+  let usedMultiField = false;
+  for (const segment of path.split(".")) {
+    const properties = asObject(mapping.properties) ?? {};
+    const fields = asObject(mapping.fields) ?? {};
+    const isProperty = Object.hasOwn(properties, segment);
+    const child = asObject(isProperty ? properties[segment] : fields[segment]);
+    if (!child) return undefined;
+    if (isProperty) sourceSegments.push(segment);
+    else usedMultiField = true;
+    mapping = child;
+  }
+  if (mapping.type === "alias" && typeof mapping.path === "string") {
+    if (aliases.has(path)) return undefined;
+    aliases.add(path);
+    return eqlSourceFieldPath(mappings, mapping.path, aliases);
+  }
+  return usedMultiField ? sourceSegments.join(".") : path;
 }
 
 function readPath(source: Record<string, unknown>, path: string): unknown {
@@ -308,7 +473,7 @@ function keyValues(document: EqlDocument, fields: string[]): { values: unknown[]
   for (const rawField of fields) {
     const optional = rawField.startsWith("?");
     const field = optional ? rawField.slice(1) : rawField;
-    const value = readPath(document.source, field);
+    const value = readPath(document.querySource, field);
     if ((value === undefined || value === null) && !optional) return undefined;
     values.push(value ?? null);
   }
@@ -332,29 +497,21 @@ function matchesClause(
   options: EqlSearchOptions,
 ): boolean {
   if (clause.category.toLowerCase() !== "any") {
-    const category = readPath(document.source, options.event_category_field ?? "event.category");
+    const category = readPath(document.querySource, options.event_category_field ?? "event.category");
     if (!sameString(category, clause.category, options.case_sensitive ?? false)) return false;
   }
-  return evaluateEqlWhere(clause.condition, document.source, options.case_sensitive ?? false);
+  return evaluateEqlWhere(clause.condition, document.querySource, options.case_sensitive ?? false);
 }
 
-function documentTimestamp(document: SearchHit, timestampField: string): number {
-  const source = document._source ?? {};
-  const value = readPath(source, timestampField);
+function documentTimestamp(source: Record<string, unknown>, timestampField: string): number {
+  const rawValue = readPath(source, timestampField);
+  const value = Array.isArray(rawValue) ? rawValue[0] : rawValue;
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value === "string") {
     const timestamp = Date.parse(value);
     if (Number.isFinite(timestamp)) return timestamp;
   }
   return Number.NaN;
-}
-
-function flattenSource(value: unknown, prefix = ""): Array<{ name: string; value: unknown }> {
-  if (Array.isArray(value)) return value.flatMap((entry) => flattenSource(entry, prefix));
-  if (value !== null && typeof value === "object") {
-    return Object.entries(value as Record<string, unknown>).flatMap(([key, child]) => flattenSource(child, prefix ? `${prefix}.${key}` : key));
-  }
-  return prefix ? [{ name: prefix, value }] : [];
 }
 
 function fieldPatterns(value: unknown): string[] {
@@ -382,11 +539,8 @@ function eventHit(document: EqlDocument, options: EqlSearchOptions): EqlEventHit
   const hit: EqlEventHit = { _index: document.index, _id: document.id, _source: document.source };
   const patterns = fieldPatterns(options.fields);
   if (patterns.length > 0) {
-    const fields: Record<string, unknown[]> = {};
-    for (const { name, value } of flattenSource(document.source)) {
-      if (!patterns.some((pattern) => wildcardMatch(pattern, name))) continue;
-      (fields[name] ??= []).push(value);
-    }
+    const fields = Object.fromEntries(Object.entries(document.fields ?? {})
+      .filter(([name]) => patterns.some((pattern) => wildcardMatch(pattern, name))));
     if (Object.keys(fields).length > 0) hit.fields = fields;
   }
   return hit;
@@ -406,47 +560,112 @@ function compareDocuments(left: EqlDocument, right: EqlDocument, caseSensitive: 
   return left.index.localeCompare(right.index) || left.id.localeCompare(right.id);
 }
 
-function normalizeDocuments(hits: SearchHit[], options: EqlSearchOptions): EqlDocument[] {
+function normalizeDocuments(
+  hits: SearchHit[],
+  options: EqlSearchOptions,
+  mappingContext: EqlMappingContext,
+  allowMissingTimestamps = false,
+): EqlDocument[] {
   const timestampField = options.timestamp_field ?? "@timestamp";
-  return hits.flatMap((hit) => {
+  const documents = hits.flatMap((hit) => {
     const source = hit._source;
     if (!source) return [];
-    const timestamp = documentTimestamp(hit, timestampField);
-    if (!Number.isFinite(timestamp)) return [];
-    const tiebreaker = options.tiebreaker_field ? readPath(source, options.tiebreaker_field) : undefined;
-    return [{ index: hit._index, id: hit._id, source, timestamp, ...(tiebreaker === undefined ? {} : { tiebreaker }) }];
-  }).sort((left, right) => compareDocuments(left, right, options.case_sensitive ?? false));
+    const querySource = structuredClone(source);
+    for (const name of Object.keys(options.runtime_mappings ?? {})) {
+      const values = hit.fields?.[name];
+      if (values !== undefined) setSafePathValue(querySource, name, values);
+    }
+    const mappings = mappingContext.mappingsByIndex.get(hit._index);
+    if (mappings) for (const field of mappingContext.queryFields) {
+      if (readPath(querySource, field) !== undefined) continue;
+      const sourcePath = eqlSourceFieldPath(mappings, field);
+      if (!sourcePath) continue;
+      const value = readPath(querySource, sourcePath);
+      if (value !== undefined) setSafePathValue(querySource, field, value);
+    }
+    const timestamp = documentTimestamp(querySource, timestampField);
+    if (!Number.isFinite(timestamp) && !allowMissingTimestamps) return [];
+    const tiebreaker = options.tiebreaker_field ? readPath(querySource, options.tiebreaker_field) : undefined;
+    return [{
+      index: hit._index,
+      id: hit._id,
+      source,
+      querySource,
+      ...(hit.fields === undefined ? {} : { fields: hit.fields }),
+      timestamp: Number.isFinite(timestamp) ? timestamp : 0,
+      ...(tiebreaker === undefined ? {} : { tiebreaker }),
+    }];
+  });
+  return allowMissingTimestamps ? documents : documents.sort((left, right) => compareDocuments(left, right, options.case_sensitive ?? false));
 }
 
-function fetchDocuments(engine: ElasticsearchEngine, indices: string, options: EqlSearchOptions): EqlDocument[] {
+function eqlFetchRequest(options: EqlSearchOptions): SearchRequest {
   const filter = options.filter === undefined ? [] : Array.isArray(options.filter) ? options.filter : [options.filter];
+  const runtimeMappings = options.runtime_mappings ?? {};
+  const runtimeFieldNames = Object.keys(runtimeMappings);
+  fieldPatterns(options.fields);
+  const requestedFieldSelectors = options.fields === undefined ? [] : Array.isArray(options.fields) ? options.fields : [options.fields];
+  const fieldSelectors = [...runtimeFieldNames, ...requestedFieldSelectors];
   const request: SearchRequest = {
     query: filter.length > 0 ? { bool: { filter } } : { match_all: {} },
     size: options.fetch_size ?? 1_000,
+    sort: [{ _shard_doc: "asc" }],
     scroll: "1m",
     _source: true,
     track_total_hits: true,
+    ...(runtimeFieldNames.length > 0 ? { runtime_mappings: runtimeMappings } : {}),
+    ...(fieldSelectors.length > 0 ? { fields: fieldSelectors } : {}),
   };
-  let result;
-  try {
-    result = engine.search(indices, request);
-  } catch (error) {
-    if (options.allow_no_indices !== false && error instanceof ApiError && error.statusCode === 404 && error.type === "index_not_found_exception") return [];
-    throw error;
-  }
-  const hits = [...result.hits.hits];
-  const scrollId = result._scroll_id;
-  try {
-    while (scrollId && hits.length < result.hits.total.value) {
-      const page = engine.scroll(scrollId, "1m");
-      if (page.hits.hits.length === 0) break;
-      hits.push(...page.hits.hits);
-      if (hits.length > 1_000_000) throw badRequest("EQL search exceeds the maximum event count [1000000]");
+  return request;
+}
+
+export function prepareEqlSearchRequest(
+  engine: ElasticsearchEngine,
+  indices: string,
+  options: EqlSearchOptions,
+): SearchRequest {
+  const query = parseEqlQuery(options.query);
+  validateEqlMappings(engine, indices, options, query);
+  return eqlFetchRequest(options);
+}
+
+function fetchDocuments(
+  engine: ElasticsearchEngine,
+  indices: string,
+  options: EqlSearchOptions,
+  query: ParsedEqlQuery,
+  allowMissingTimestamps = false,
+  suppliedHits?: SearchHit[],
+): EqlDocument[] {
+  const mappingContext = validateEqlMappings(engine, indices, options, query);
+  if (!mappingContext) return [];
+  const request = eqlFetchRequest(options);
+  let hits: SearchHit[];
+  if (suppliedHits !== undefined) {
+    hits = [...suppliedHits];
+  } else {
+    let result;
+    try {
+      result = engine.search(indices, request);
+    } catch (error) {
+      if (options.allow_no_indices !== false && error instanceof ApiError && error.statusCode === 404 && error.type === "index_not_found_exception") return [];
+      throw error;
     }
-  } finally {
-    if (scrollId) engine.clearScroll(scrollId);
+    hits = [...result.hits.hits];
+    const scrollId = result._scroll_id;
+    try {
+      while (scrollId && hits.length < result.hits.total.value) {
+        const page = engine.scroll(scrollId, "1m");
+        if (page.hits.hits.length === 0) break;
+        hits.push(...page.hits.hits);
+        if (hits.length > 1_000_000) throw badRequest("EQL search exceeds the maximum event count [1000000]");
+      }
+    } finally {
+      if (scrollId) engine.clearScroll(scrollId);
+    }
   }
-  return normalizeDocuments(hits, options);
+  if (hits.length > 1_000_000) throw badRequest("EQL search exceeds the maximum event count [1000000]");
+  return normalizeDocuments(hits, options, mappingContext, allowMissingTimestamps);
 }
 
 function takeResults<T>(results: T[], size: number, position: "head" | "tail"): T[] {
@@ -454,8 +673,14 @@ function takeResults<T>(results: T[], size: number, position: "head" | "tail"): 
   return position === "head" ? results.slice(0, size) : results.slice(Math.max(0, results.length - size));
 }
 
-function resultBase(started: number, count: number): Pick<EqlSearchResult, "took" | "timed_out" | "hits"> {
-  return { took: Math.max(0, Math.round(performance.now() - started)), timed_out: false, hits: { total: { value: count, relation: "eq" } } };
+function resultBase(started: number, count: number): Pick<EqlSearchResult, "took" | "is_partial" | "is_running" | "timed_out" | "hits"> {
+  return {
+    took: Math.max(0, Math.round(performance.now() - started)),
+    is_partial: false,
+    is_running: false,
+    timed_out: false,
+    hits: { total: { value: count, relation: "eq" } },
+  };
 }
 
 function applyEqlPipes<T>(values: T[], pipes: EqlPipe[]): T[] {
@@ -681,15 +906,32 @@ export function validateEqlQuery(query: string): void {
   parseEqlQuery(query);
 }
 
+export function isEqlSequenceQuery(query: string): boolean {
+  return parseEqlQuery(query).kind === "sequence";
+}
+
 export function executeEql(
   engine: ElasticsearchEngine,
   indices: string,
   options: EqlSearchOptions,
+  shardData?: EqlSearchShardData,
 ): EqlSearchResult {
   const started = performance.now();
   const query = parseEqlQuery(options.query);
-  const docs = fetchDocuments(engine, indices, options);
-  if (query.kind === "event") return executeEventQuery(docs, query, options, started);
-  if (query.kind === "sample") return executeSampleQuery(docs, query, options, started);
-  return executeSequenceQuery(docs, query, options, started);
+  const docs = fetchDocuments(engine, indices, options, query, query.kind === "sample", shardData?.hits);
+  const result = query.kind === "event"
+    ? executeEventQuery(docs, query, options, started)
+    : query.kind === "sample"
+      ? executeSampleQuery(docs, query, options, started)
+      : executeSequenceQuery(docs, query, options, started);
+  return shardData === undefined ? result : {
+    ...result,
+    took: result.took + (shardData.took ?? 0),
+    is_partial: shardData.is_partial,
+    ...(shardData.is_partial ? {
+      hits: { ...result.hits, total: { ...result.hits.total, relation: "gte" as const } },
+    } : {}),
+    ...(shardData.shard_failures === undefined || shardData.shard_failures.length === 0
+      ? {} : { shard_failures: shardData.shard_failures }),
+  };
 }

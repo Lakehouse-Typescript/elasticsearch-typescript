@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { badRequest } from "./errors.js";
+import { compileSafeRegex } from "./safe-regex.js";
 import type { PrometheusSelector } from "./prometheus.js";
 import { prometheusSelectorMatches } from "./prometheus.js";
 
@@ -219,7 +221,7 @@ class Parser {
     const name = this.#take().value;
     if (name === "Inf" || name === "Infinity") return { kind: "number", value: Number.POSITIVE_INFINITY };
     if (name === "NaN") return { kind: "number", value: Number.NaN };
-    const isAggregation = ["sum", "avg", "count", "min", "max", "stddev", "stdvar", "topk", "bottomk", "count_values", "quantile", "group"].includes(name);
+    const isAggregation = ["sum", "avg", "count", "min", "max", "stddev", "stdvar", "topk", "bottomk", "limitk", "limit_ratio", "count_values", "quantile", "group"].includes(name);
     if (isAggregation) {
       const groupingBefore = this.#grouping();
       this.#take("(");
@@ -230,10 +232,13 @@ class Parser {
       }
       this.#take(")");
       const grouping = groupingBefore ?? this.#grouping();
-      const needsParameter = ["topk", "bottomk", "count_values", "quantile"].includes(name);
+      const needsParameter = ["topk", "bottomk", "limitk", "limit_ratio", "count_values", "quantile"].includes(name);
       if (args.length !== (needsParameter ? 2 : 1)) syntax(`aggregation [${name}] has an invalid number of arguments`);
-      if (["topk", "bottomk", "count_values", "quantile"].includes(name) && !grouping && (this.#identifier("by") || this.#identifier("without"))) {
+      if (["topk", "bottomk", "limitk", "limit_ratio", "count_values", "quantile"].includes(name) && !grouping && (this.#identifier("by") || this.#identifier("without"))) {
         syntax(`invalid grouping clause for aggregation [${name}]`);
+      }
+      if (["limitk", "limit_ratio"].includes(name) && grouping?.without) {
+        syntax(`aggregation [${name}] does not support a without grouping clause`);
       }
       return {
         kind: "aggregate",
@@ -269,7 +274,7 @@ class Parser {
         if (value.kind !== "string") syntax("expected a quoted label matcher value");
         if ((operator.value === "=~" || operator.value === "!~")) {
           try {
-            new RegExp(`^(?:${value.value})$`);
+            compileSafeRegex(`^(?:${value.value})$`);
           } catch {
             syntax(`invalid regular expression [${value.value}]`);
           }
@@ -577,9 +582,10 @@ function evalBinary(expression: Extract<Expr, { kind: "binary" }>, left: PromQLV
         }
         output.push({ labels, timestamp, value: bool ? Number(matchesComparison) : leftValue });
       } else {
-        const labels = { ...leftSample.labels };
+        const labels = { ...(matching?.group === "right" ? rightSample.labels : leftSample.labels) };
         delete labels.__name__;
         if (matching?.group === "left") for (const name of matching.include) if (rightSample.labels[name] !== undefined) labels[name] = rightSample.labels[name]!;
+        if (matching?.group === "right") for (const name of matching.include) if (leftSample.labels[name] !== undefined) labels[name] = leftSample.labels[name]!;
         output.push({ labels, timestamp, value: result });
       }
     }
@@ -630,7 +636,7 @@ function evalFunction(name: string, args: PromQLValue[], timestamp: number): Pro
       const pattern = args[4]?.type === "string" ? args[4].value : undefined;
       if (destination === undefined || replacement === undefined || source === undefined || pattern === undefined) throw new PromQLExecutionError("label_replace requires four string arguments");
       let regex: RegExp;
-      try { regex = new RegExp(`^(?:${pattern})$`); } catch { throw new PromQLExecutionError(`invalid regular expression [${pattern}]`); }
+      try { regex = compileSafeRegex(`^(?:${pattern})$`); } catch { throw new PromQLExecutionError(`invalid regular expression [${pattern}]`); }
       return { type: "vector", samples: samples.map((sample) => {
         const value = sample.labels[source] ?? "";
         const match = regex.exec(value);
@@ -819,10 +825,34 @@ function evalFunction(name: string, args: PromQLValue[], timestamp: number): Pro
 
 function evalAggregate(expression: Extract<Expr, { kind: "aggregate" }>, value: PromQLValue, timestamp: number, evaluate: (node: Expr) => PromQLValue): PromQLValue {
   const samples = vector(value, expression.name);
-  if (["topk", "bottomk", "count_values", "quantile"].includes(expression.name) && !expression.parameter) throw new PromQLExecutionError(`aggregation [${expression.name}] requires a parameter`);
-  if (["topk", "bottomk"].includes(expression.name)) {
+  if (["topk", "bottomk", "limitk", "limit_ratio", "count_values", "quantile"].includes(expression.name) && !expression.parameter) throw new PromQLExecutionError(`aggregation [${expression.name}] requires a parameter`);
+  if (expression.name === "limit_ratio") {
+    const ratio = numeric(evaluate(expression.parameter!), expression.name);
+    if (!Number.isFinite(ratio) || Math.abs(ratio) > 1) {
+      throw new PromQLExecutionError("limit_ratio parameter must be between -1 and 1");
+    }
+    const share = Math.abs(ratio);
+    const selected = samples.filter((sample) => {
+      const hash = createHash("sha256").update(identity(sample.labels), "utf8").digest().readUInt32BE(0) / 0x1_0000_0000;
+      const included = hash < share;
+      return ratio < 0 ? !included : included;
+    });
+    return { type: "vector", samples: selected.map((sample) => ({ ...sample, timestamp })) };
+  }
+  if (["topk", "bottomk", "limitk"].includes(expression.name)) {
     const k = numeric(evaluate(expression.parameter!), expression.name);
     if (!Number.isInteger(k) || k < 0) throw new PromQLExecutionError(`${expression.name} parameter must be a non-negative integer`);
+    if (expression.name === "limitk") {
+      const groupCounts = new Map<string, number>();
+      const selected = samples.filter((sample) => {
+        const key = identity(groupLabels(sample.labels, expression.grouping));
+        const count = groupCounts.get(key) ?? 0;
+        if (count >= k) return false;
+        groupCounts.set(key, count + 1);
+        return true;
+      });
+      return { type: "vector", samples: selected.map((sample) => ({ ...sample, timestamp })) };
+    }
     const groups = new Map<string, PromQLVectorSample[]>();
     for (const sample of samples) {
       const labels = groupLabels(sample.labels, expression.grouping);

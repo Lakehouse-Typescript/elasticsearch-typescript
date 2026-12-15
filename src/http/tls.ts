@@ -29,6 +29,8 @@ export interface TlsMaterial {
   certPath?: string;
   ca?: string;
   caPath?: string;
+  enrollmentCa?: string;
+  enrollmentCaKey?: string;
 }
 
 export interface TlsCertificateInfo {
@@ -52,6 +54,8 @@ export interface TlsConfiguration {
   certificatePath?: string;
   privateKeyPath?: string;
   caPath?: string;
+  enrollmentCaCertificatePath?: string;
+  enrollmentCaPrivateKeyPath?: string;
 }
 
 interface StoredGeneratedMaterial extends TlsMaterial {
@@ -171,6 +175,8 @@ function publicTlsMaterial(material: StoredGeneratedMaterial): TlsMaterial {
     certPath: material.certPath,
     ca: material.ca,
     caPath: material.caPath,
+    enrollmentCa: material.ca,
+    enrollmentCaKey: material.caKey,
   };
 }
 
@@ -419,6 +425,8 @@ async function createGeneratedMaterial(directory: string, hosts: string[], prefi
         certPath: pathsInDirectory.nodeCert,
         ca: caPem,
         caPath: pathsInDirectory.caCert,
+        enrollmentCa: caPem,
+        enrollmentCaKey: caKeyPem,
       };
     } catch (error) {
       await rm(stagingDirectory, { recursive: true, force: true });
@@ -433,8 +441,16 @@ export async function loadTlsMaterial(configuration: TlsConfiguration): Promise<
   const prefix = configuration.filePrefix ?? "http";
   const hasCertificate = configuration.certificatePath !== undefined;
   const hasPrivateKey = configuration.privateKeyPath !== undefined;
+  const hasEnrollmentCaCertificate = configuration.enrollmentCaCertificatePath !== undefined;
+  const hasEnrollmentCaPrivateKey = configuration.enrollmentCaPrivateKeyPath !== undefined;
   if (hasCertificate !== hasPrivateKey) {
     throw new Error("TLS requires both a certificate path and a private key path");
+  }
+  if (hasEnrollmentCaPrivateKey && !hasEnrollmentCaCertificate) {
+    throw new Error("an enrollment CA private key path requires an enrollment CA certificate path");
+  }
+  if ((hasEnrollmentCaCertificate || hasEnrollmentCaPrivateKey) && !hasCertificate) {
+    throw new Error("enrollment CA paths require an operator-provided certificate and private key");
   }
   if (configuration.caPath && !hasCertificate) {
     throw new Error("a TLS CA path requires an operator-provided certificate and private key");
@@ -444,10 +460,12 @@ export async function loadTlsMaterial(configuration: TlsConfiguration): Promise<
     return { enabled: false };
   }
   if (hasCertificate && configuration.privateKeyPath) {
-    const [cert, key, ca] = await Promise.all([
+    const [cert, key, ca, enrollmentCa, enrollmentCaKey] = await Promise.all([
       readFile(configuration.certificatePath!, "utf8"),
       readFile(configuration.privateKeyPath, "utf8"),
       configuration.caPath ? readFile(configuration.caPath, "utf8") : Promise.resolve(undefined),
+      configuration.enrollmentCaCertificatePath ? readFile(configuration.enrollmentCaCertificatePath, "utf8") : Promise.resolve(undefined),
+      configuration.enrollmentCaPrivateKeyPath ? readFile(configuration.enrollmentCaPrivateKeyPath, "utf8") : Promise.resolve(undefined),
     ]);
     return {
       enabled: true,
@@ -455,6 +473,8 @@ export async function loadTlsMaterial(configuration: TlsConfiguration): Promise<
       certPath: configuration.certificatePath!,
       key,
       ...(ca ? { ca, caPath: configuration.caPath } : {}),
+      ...(enrollmentCa ? { enrollmentCa } : {}),
+      ...(enrollmentCaKey ? { enrollmentCaKey } : {}),
     };
   }
   return createGeneratedMaterial(

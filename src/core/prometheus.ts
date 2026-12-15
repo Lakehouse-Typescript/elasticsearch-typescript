@@ -1,3 +1,4 @@
+import { compileSafeRegex } from "./safe-regex.js";
 import { ApiError, badRequest } from "./errors.js";
 
 export interface PrometheusSample {
@@ -381,7 +382,7 @@ export function parsePrometheusSelector(expression: string): PrometheusSelector 
   for (const matcher of matchers) {
     if (matcher.operator === "=~" || matcher.operator === "!~") {
       try {
-        new RegExp(`^(?:${matcher.value})$`);
+        compileSafeRegex(`^(?:${matcher.value})$`);
       } catch {
         throw badRequest(`invalid regular expression [${matcher.value}] in Prometheus selector`);
       }
@@ -396,7 +397,7 @@ export function prometheusSelectorMatches(labels: Record<string, string>, select
     const actual = labels[name] ?? "";
     if (operator === "=") return actual === value;
     if (operator === "!=") return actual !== value;
-    const matches = new RegExp(`^(?:${value})$`).test(actual);
+    const matches = compileSafeRegex(`^(?:${value})$`).test(actual);
     return operator === "=~" ? matches : !matches;
   });
 }

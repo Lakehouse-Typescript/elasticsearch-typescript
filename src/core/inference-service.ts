@@ -17,6 +17,10 @@ interface OpenAiCompatibleProvider {
 }
 
 const OPENAI_COMPATIBLE_PROVIDERS: Record<string, OpenAiCompatibleProvider> = {
+  ai21: {
+    name: "AI21",
+    chatCompletionUrl: "https://api.ai21.com/studio/v1/chat/completions",
+  },
   openai: {
     name: "OpenAI",
     chatCompletionUrl: "https://api.openai.com/v1/chat/completions",
@@ -41,6 +45,10 @@ const OPENAI_COMPATIBLE_PROVIDERS: Record<string, OpenAiCompatibleProvider> = {
     embeddingUrl: "https://integrate.api.nvidia.com/v1/embeddings",
     rerankUrl: "https://ai.api.nvidia.com/v1/retrieval/nvidia/reranking",
   },
+  contextualai: {
+    name: "Contextual AI",
+    rerankUrl: "https://api.contextual.ai/v1/rerank",
+  },
   mistral: {
     name: "Mistral",
     chatCompletionUrl: "https://api.mistral.ai/v1/chat/completions",
@@ -57,6 +65,7 @@ const OPENAI_COMPATIBLE_PROVIDERS: Record<string, OpenAiCompatibleProvider> = {
     embeddingUrl: "https://api.voyageai.com/v1/embeddings",
     rerankUrl: "https://api.voyageai.com/v1/rerank",
   },
+  openshift_ai: { name: "OpenShift AI" },
   azureopenai: { name: "Azure OpenAI" },
   hugging_face: { name: "Hugging Face" },
 };
@@ -77,6 +86,7 @@ const VOYAGEAI_MODEL_BATCH_SIZES: Record<string, number> = {
 const inferenceRequestSlots = new Map<string, number>();
 
 function defaultRequestsPerMinute(endpoint: InferenceEndpointRecord): number | undefined {
+  if (endpoint.service === "ai21") return 200;
   if (endpoint.service === "azureopenai") {
     return endpoint.task_type === "text_embedding" ? 1_440 : 120;
   }
@@ -90,9 +100,19 @@ function defaultRequestsPerMinute(endpoint: InferenceEndpointRecord): number | u
   if (endpoint.service === "llama") return 3_000;
   if (endpoint.service === "jinaai") return 2_000;
   if (endpoint.service === "voyageai") return 2_000;
+  if (endpoint.service === "openshift_ai") return 3_000;
   if (endpoint.service === "hugging_face") return 3_000;
   if (endpoint.service === "googleaistudio") return 360;
+  if (endpoint.service === "azureaistudio") return 240;
+  if (endpoint.service === "watsonxai") return 120;
+  if (endpoint.service === "googlevertexai") {
+    if (endpoint.task_type === "text_embedding") return 30_000;
+    if (endpoint.task_type === "rerank") return 300;
+    return 1_000;
+  }
+  if (endpoint.service === "alibabacloud-ai-search") return 1_000;
   if (endpoint.service === "cohere") return 10_000;
+  if (endpoint.service === "contextualai") return 1_000;
   if (endpoint.service === "anthropic") return 50;
   return undefined;
 }
@@ -108,18 +128,65 @@ export async function honorInferenceRateLimit(endpoint: InferenceEndpointRecord)
       if (nextAt <= now) inferenceRequestSlots.delete(key);
     }
   }
-  const apiKey = endpoint.service === "cohere" || endpoint.service === "anthropic"
+  const apiKey = endpoint.service === "cohere" || endpoint.service === "contextualai" || endpoint.service === "anthropic"
     ? endpoint.service_settings.api_key
     : undefined;
   const azureDeployment = endpoint.service === "azureopenai"
     ? `${endpoint.service_settings.resource_name}:${endpoint.service_settings.deployment_id}`
     : undefined;
   const googleModel = endpoint.service === "googleaistudio" ? endpoint.service_settings.model_id : undefined;
+  const googleVertexGroup = endpoint.service === "googlevertexai"
+    ? endpoint.task_type === "rerank"
+      ? `googlevertexai:rerank:${String(endpoint.service_settings.project_id ?? endpoint.inference_id)}`
+      : createHash("sha256").update(JSON.stringify([
+        endpoint.task_type === "text_embedding" ? "embedding" : "completion",
+        endpoint.service_settings.project_id ?? "",
+        endpoint.service_settings.location ?? "",
+        endpoint.service_settings.model_id ?? "",
+        endpoint.service_settings.provider ?? "google",
+        endpoint.service_settings.url ?? "",
+        endpoint.service_settings.streaming_url ?? "",
+      ])).digest("hex")
+    : undefined;
+  const alibabaCloudGroup = endpoint.service === "alibabacloud-ai-search"
+    ? `alibabacloud-ai-search:${createHash("sha256").update(JSON.stringify([
+      endpoint.service_settings.host ?? "",
+      endpoint.service_settings.workspace ?? "",
+      endpoint.service_settings.service_id ?? "",
+      endpoint.service_settings.http_schema ?? "https",
+    ])).digest("hex")}`
+    : undefined;
+  const watsonxGroup = endpoint.service === "watsonxai"
+    ? `watsonxai:${createHash("sha256").update(JSON.stringify([
+      endpoint.service_settings.url ?? "",
+      endpoint.service_settings.api_version ?? "",
+      endpoint.service_settings.model_id ?? "",
+      endpoint.service_settings.project_id ?? "",
+      endpoint.service_settings.rate_limit ?? { requests_per_minute: 120 },
+      endpoint.service_settings.max_input_tokens ?? "",
+      endpoint.service_settings.dimensions ?? "",
+      endpoint.service_settings.similarity ?? "",
+    ])).digest("hex")}`
+    : undefined;
+  const azureAiStudioGroup = endpoint.service === "azureaistudio"
+    ? `azureaistudio:${String(endpoint.service_settings.target ?? endpoint.inference_id)}`
+    : undefined;
+  const openShiftEndpoint = endpoint.service === "openshift_ai"
+    ? createHash("sha256").update(JSON.stringify([
+      endpoint.service_settings.url,
+      endpoint.service_settings.model_id ?? "",
+    ])).digest("hex")
+    : undefined;
   const key = typeof apiKey === "string"
     ? `${endpoint.service}:${createHash("sha256").update(apiKey).digest("hex")}`
     : typeof googleModel === "string"
       ? `googleaistudio:${googleModel}`
-      : azureDeployment === undefined ? endpoint.inference_id : `azureopenai:${azureDeployment}`;
+      : googleVertexGroup !== undefined ? googleVertexGroup
+        : alibabaCloudGroup !== undefined ? alibabaCloudGroup
+          : watsonxGroup !== undefined ? watsonxGroup
+              : azureAiStudioGroup !== undefined ? azureAiStudioGroup
+          : openShiftEndpoint !== undefined ? `openshift_ai:${openShiftEndpoint}`
+            : azureDeployment === undefined ? endpoint.inference_id : `azureopenai:${azureDeployment}`;
   const scheduledAt = Math.max(now, inferenceRequestSlots.get(key) ?? now);
   inferenceRequestSlots.set(key, scheduledAt + 60_000 / requestsPerMinute);
   const waitMs = scheduledAt - now;
@@ -231,6 +298,48 @@ function openAiTaskSettings(endpoint: InferenceEndpointRecord, request: Record<s
   }
   delete settings.headers;
   return settings;
+}
+
+function openShiftAiTaskSettings(endpoint: InferenceEndpointRecord, request: Record<string, unknown>): Record<string, unknown> {
+  if (request.task_settings !== undefined && !object(request.task_settings)) {
+    throw badRequest("OpenShift AI [task_settings] must be an object");
+  }
+  const settings = {
+    ...(endpoint.task_settings ?? {}),
+    ...(object(request.task_settings) ?? {}),
+  };
+  const allowed = endpoint.task_type === "rerank" ? ["top_n", "return_documents"] : [];
+  const unknownField = Object.keys(settings).find((field) => !allowed.includes(field));
+  if (unknownField) throw badRequest(`OpenShift AI [${endpoint.task_type}] task settings do not support [${unknownField}]`);
+  if (settings.top_n !== undefined && (!Number.isSafeInteger(settings.top_n) || (settings.top_n as number) <= 0)) {
+    throw badRequest("OpenShift AI [task_settings.top_n] must be a positive integer");
+  }
+  if (settings.return_documents !== undefined && typeof settings.return_documents !== "boolean") {
+    throw badRequest("OpenShift AI [task_settings.return_documents] must be a boolean");
+  }
+  return settings;
+}
+
+function contextualAiTaskSettings(endpoint: InferenceEndpointRecord, request: Record<string, unknown>): Record<string, unknown> {
+  const configured = object(endpoint.task_settings) ?? {};
+  const requestValue = request.task_settings;
+  const perRequest = requestValue === undefined ? {} : object(requestValue);
+  if (!perRequest) throw badRequest("Contextual AI [task_settings] must be an object");
+  const settings = { ...configured, ...perRequest };
+  const allowed = ["instruction", "top_n", "top_k", "return_documents"];
+  const unknownField = Object.keys(settings).find((field) => !allowed.includes(field));
+  if (unknownField) throw badRequest(`Contextual AI rerank task settings do not support [${unknownField}]`);
+  const topN = settings.top_n ?? settings.top_k;
+  if (topN !== undefined && (!Number.isSafeInteger(topN) || (topN as number) <= 0)) {
+    throw badRequest("Contextual AI [task_settings.top_n] must be a positive integer");
+  }
+  if (settings.instruction !== undefined && typeof settings.instruction !== "string") {
+    throw badRequest("Contextual AI [task_settings.instruction] must be a string");
+  }
+  if (settings.return_documents !== undefined && typeof settings.return_documents !== "boolean") {
+    throw badRequest("Contextual AI [task_settings.return_documents] must be a boolean");
+  }
+  return { ...settings, ...(topN === undefined ? {} : { top_n: topN }) };
 }
 
 const JINAAI_INPUT_TYPES = new Set([
@@ -613,14 +722,26 @@ function openAiUrl(endpoint: InferenceEndpointRecord): URL {
   return target;
 }
 
-function openAiModelId(endpoint: InferenceEndpointRecord): string {
+function openAiModelId(endpoint: InferenceEndpointRecord): string | undefined {
   const modelId = endpoint.service === "mistral"
     ? endpoint.service_settings.model
     : endpoint.service_settings.model_id;
+  if (endpoint.service === "openshift_ai" && (typeof modelId !== "string" || !modelId)) return undefined;
   if (typeof modelId !== "string" || !modelId) {
     throw badRequest(`${inferenceProviderName(endpoint)} inference service requires [service_settings.model_id]`);
   }
   return modelId;
+}
+
+function openAiRequestModelId(endpoint: InferenceEndpointRecord, request: Record<string, unknown>): string | undefined {
+  if (endpoint.service === "openshift_ai" && request.model !== undefined) {
+    if (typeof request.model !== "string" || request.model.length === 0) {
+      throw badRequest("OpenShift AI [model] must be a non-empty string");
+    }
+    return request.model;
+  }
+  if (typeof request.model === "string") return request.model;
+  return openAiModelId(endpoint);
 }
 
 function anthropicModelId(endpoint: InferenceEndpointRecord, request: Record<string, unknown>): string {
@@ -1198,12 +1319,14 @@ export async function executeOpenAiInference(
       || request.messages.some((message) => object(message) === undefined)) {
       throw badRequest("chat_completion inference requires a non-empty [messages] array of objects");
     }
-    const taskSettings = openAiTaskSettings(endpoint, request);
+    const taskSettings = endpoint.service === "openshift_ai"
+      ? openShiftAiTaskSettings(endpoint, request)
+      : openAiTaskSettings(endpoint, request);
     const payload: Record<string, unknown> = {
       ...taskSettings,
       ...request,
       ...(endpoint.service === "azureopenai" ? {} : {
-        model: typeof request.model === "string" ? request.model : openAiModelId(endpoint),
+        model: openAiRequestModelId(endpoint, request),
       }),
     };
     delete payload.task_settings;
@@ -1264,23 +1387,65 @@ export async function executeOpenAiInference(
     });
     return { rerank: results };
   }
-  if (endpoint.task_type === "rerank" && endpoint.service === "jinaai") {
+  if (endpoint.task_type === "rerank" && endpoint.service === "contextualai") {
     if (typeof request.query !== "string" || request.query.length === 0) {
-      throw badRequest("JinaAI rerank inference requires [query] as a non-empty string");
+      throw badRequest("Contextual AI rerank inference requires [query] as a non-empty string");
     }
     const documents = typeof request.input === "string" ? [request.input] : request.input;
     if (!Array.isArray(documents) || documents.length === 0
       || documents.some((value) => typeof value !== "string" || value.length === 0)) {
-      throw badRequest("JinaAI rerank inference requires [input] as a non-empty string or array of strings");
+      throw badRequest("Contextual AI rerank inference requires [input] as a non-empty string or array of strings");
     }
-    const taskSettings = jinaAiTaskSettings(endpoint, request);
+    const taskSettings = contextualAiTaskSettings(endpoint, request);
     const topN = request.top_n ?? taskSettings.top_n;
     if (topN !== undefined && (!Number.isSafeInteger(topN) || (topN as number) <= 0)) {
-      throw badRequest("JinaAI [top_n] must be a positive integer");
+      throw badRequest("Contextual AI rerank [top_n] must be a positive integer");
+    }
+    const payload: Record<string, unknown> = {
+      model: openAiModelId(endpoint),
+      query: request.query,
+      documents,
+      ...(topN === undefined ? {} : { top_n: topN }),
+      ...(typeof taskSettings.instruction === "string" ? { instruction: taskSettings.instruction } : {}),
+    };
+    const raw = object(await sendOpenAiRequest(endpoint, payload, timeoutMs, request));
+    const results = Array.isArray(raw?.results)
+      ? raw.results.map(object).filter((value): value is Record<string, unknown> => value !== undefined)
+      : [];
+    if (results.length === 0) {
+      throw new ApiError(502, "inference_exception", "Contextual AI inference service returned no reranking results");
+    }
+    return {
+      rerank: results.slice(0, typeof topN === "number" ? topN : results.length).map((result) => {
+        if (!Number.isSafeInteger(result.index) || (result.index as number) < 0
+          || (result.index as number) >= documents.length
+          || typeof result.relevance_score !== "number" || !Number.isFinite(result.relevance_score)) {
+          throw new ApiError(502, "inference_exception", "Contextual AI inference service returned invalid reranking results");
+        }
+        return { index: result.index, relevance_score: result.relevance_score };
+      }),
+    };
+  }
+  if (endpoint.task_type === "rerank" && (endpoint.service === "jinaai" || endpoint.service === "openshift_ai")) {
+    const serviceName = inferenceProviderName(endpoint);
+    if (typeof request.query !== "string" || request.query.length === 0) {
+      throw badRequest(`${serviceName} rerank inference requires [query] as a non-empty string`);
+    }
+    const documents = typeof request.input === "string" ? [request.input] : request.input;
+    if (!Array.isArray(documents) || documents.length === 0
+      || documents.some((value) => typeof value !== "string" || value.length === 0)) {
+      throw badRequest(`${serviceName} rerank inference requires [input] as a non-empty string or array of strings`);
+    }
+    const taskSettings = endpoint.service === "jinaai"
+      ? jinaAiTaskSettings(endpoint, request)
+      : openShiftAiTaskSettings(endpoint, request);
+    const topN = request.top_n ?? taskSettings.top_n;
+    if (topN !== undefined && (!Number.isSafeInteger(topN) || (topN as number) <= 0)) {
+      throw badRequest(`${serviceName} [top_n] must be a positive integer`);
     }
     const returnDocuments = request.return_documents ?? taskSettings.return_documents;
     if (returnDocuments !== undefined && typeof returnDocuments !== "boolean") {
-      throw badRequest("JinaAI [return_documents] must be a boolean");
+      throw badRequest(`${serviceName} [return_documents] must be a boolean`);
     }
     const payload: Record<string, unknown> = {
       model: openAiModelId(endpoint),
@@ -1293,13 +1458,13 @@ export async function executeOpenAiInference(
     const ranked = Array.isArray(raw?.results)
       ? raw.results.map(object).filter((value): value is Record<string, unknown> => value !== undefined)
       : [];
-    if (ranked.length === 0) throw new ApiError(502, "inference_exception", "JinaAI inference service returned no reranking results");
+    if (ranked.length === 0) throw new ApiError(502, "inference_exception", `${serviceName} inference service returned no reranking results`);
     const results = ranked.map((result) => {
       const index = result.index;
       const score = result.relevance_score;
       if (!Number.isSafeInteger(index) || (index as number) < 0 || (index as number) >= documents.length
         || typeof score !== "number" || !Number.isFinite(score)) {
-        throw new ApiError(502, "inference_exception", "JinaAI inference service returned invalid reranking results");
+        throw new ApiError(502, "inference_exception", `${serviceName} inference service returned invalid reranking results`);
       }
       const document = result.document;
       const text = typeof document === "string" ? document : object(document)?.text;
@@ -1356,16 +1521,19 @@ export async function executeOpenAiInference(
   const input = request.input;
   const jinaai = endpoint.service === "jinaai";
   const voyageai = endpoint.service === "voyageai";
+  const openshiftai = endpoint.service === "openshift_ai";
   const jinaAiEmbedding = jinaai && (endpoint.task_type === "embedding" || endpoint.task_type === "text_embedding");
   const standardInput = typeof input === "string" || Array.isArray(input) && input.every((value) => typeof value === "string");
   if (!jinaAiEmbedding && (!standardInput || Array.isArray(input) && input.length === 0)) {
     throw badRequest("inference request requires [input] as a string or an array of strings");
   }
-  const taskSettings = jinaai
+  const taskSettings = openshiftai
+    ? openShiftAiTaskSettings(endpoint, request)
+    : jinaai
     ? jinaAiTaskSettings(endpoint, request)
     : voyageai ? voyageAiTaskSettings(endpoint, request) : openAiTaskSettings(endpoint, request);
   const payload: Record<string, unknown> = {
-    ...(endpoint.service === "nvidia" || jinaai || voyageai ? {} : taskSettings),
+    ...(endpoint.service === "nvidia" || jinaai || voyageai || openshiftai ? {} : taskSettings),
     ...(endpoint.service === "azureopenai" ? {} : { model: openAiModelId(endpoint) }),
   };
   if (endpoint.task_type === "text_embedding" || endpoint.task_type === "embedding") {
@@ -1385,6 +1553,11 @@ export async function executeOpenAiInference(
       }
       payload.input_type = request.input_type;
     }
+    if (openshiftai && request.input_type !== undefined
+      && (typeof request.input_type !== "string"
+        || !["unspecified", "internal"].includes(request.input_type.toLowerCase()))) {
+      throw badRequest("OpenShift AI [input_type] must be [unspecified] or [internal]");
+    }
     if (endpoint.service === "nvidia") {
       const configuredInputType = request.input_type ?? taskSettings.input_type ?? "search";
       if (typeof configuredInputType !== "string" || !["ingest", "search"].includes(configuredInputType.toLowerCase())) {
@@ -1399,12 +1572,13 @@ export async function executeOpenAiInference(
     }
     const embeddings: unknown[] = [];
     const truncationFlags: boolean[] = [];
-    const maxInputTokens = (mistral || llama || endpoint.service === "azureopenai")
+    const maxInputTokens = (mistral || llama || openshiftai || endpoint.service === "azureopenai")
       && typeof endpoint.service_settings.max_input_tokens === "number"
       ? endpoint.service_settings.max_input_tokens
       : undefined;
     const batchSize = mistral ? 96
       : llama ? 20
+        : openshiftai ? 20
         : jinaai ? (taskSettings.late_chunking === true ? 1 : 2_048)
           : voyageai ? voyageAiEmbeddingBatchSize(endpoint) : inputs.length;
     for (let start = 0; start < inputs.length; start += batchSize) {
@@ -1420,6 +1594,7 @@ export async function executeOpenAiInference(
             ? jinaAiEmbeddingsPayload(endpoint, inputBatch, taskSettings, request)
             : voyageai
               ? voyageAiEmbeddingsPayload(endpoint, inputBatch as string[], taskSettings, request)
+            : openshiftai ? { ...payload, input: truncatedInputs }
             : payload;
       const response = await sendOpenAiRequest(endpoint, batchPayload, timeoutMs, request);
       if (llama) {
@@ -1436,7 +1611,7 @@ export async function executeOpenAiInference(
         const data = Array.isArray(raw?.data)
           ? raw.data.map(object).filter((value): value is Record<string, unknown> => value !== undefined)
           : [];
-        if ((mistral || jinaai || voyageai || endpoint.service === "azureopenai") && data.length !== inputBatch.length) {
+        if ((mistral || jinaai || voyageai || openshiftai || endpoint.service === "azureopenai") && data.length !== inputBatch.length) {
           throw new ApiError(502, "inference_exception", `${providerName} inference service returned an invalid number of embeddings`);
         }
         const ordered = jinaai || voyageai
@@ -1458,7 +1633,7 @@ export async function executeOpenAiInference(
     const responseField = endpoint.task_type === "embedding" ? "embeddings" : "text_embedding";
     return { [responseField]: embeddings.map((embedding, index) => ({
       embedding,
-      ...(mistral || llama || endpoint.service === "azureopenai" ? { is_truncated: truncationFlags[index] ?? false } : {}),
+      ...(mistral || llama || openshiftai || endpoint.service === "azureopenai" ? { is_truncated: truncationFlags[index] ?? false } : {}),
     })) };
   }
   if (endpoint.task_type === "completion") {
@@ -1600,7 +1775,9 @@ async function executeHuggingFaceInference(
     if (!Array.isArray(messages) || messages.length === 0 || messages.some((message) => object(message) === undefined)) {
       throw badRequest("chat_completion inference requires a non-empty [messages] array of objects");
     }
-    const taskSettings = openAiTaskSettings(endpoint, request);
+    const taskSettings = endpoint.service === "openshift_ai"
+      ? openShiftAiTaskSettings(endpoint, request)
+      : openAiTaskSettings(endpoint, request);
     const payload: Record<string, unknown> = { ...taskSettings, ...request, messages };
     const modelId = huggingFaceModelId(endpoint, request);
     if (modelId === undefined) delete payload.model;
@@ -1975,7 +2152,9 @@ export async function openAiChatCompletionStream(
   if (!Array.isArray(request.messages) || request.messages.length === 0) {
     throw badRequest("chat_completion inference requires a non-empty [messages] array");
   }
-  const taskSettings = openAiTaskSettings(endpoint, request);
+  const taskSettings = endpoint.service === "openshift_ai"
+    ? openShiftAiTaskSettings(endpoint, request)
+    : openAiTaskSettings(endpoint, request);
   const modelId = endpoint.service === "hugging_face" ? huggingFaceModelId(endpoint, request) : undefined;
   const payload = {
     ...taskSettings,
@@ -1983,7 +2162,7 @@ export async function openAiChatCompletionStream(
     ...(endpoint.service === "azureopenai" ? {} : {
       ...(endpoint.service === "hugging_face"
         ? modelId === undefined ? {} : { model: modelId }
-        : { model: typeof request.model === "string" ? request.model : openAiModelId(endpoint) }),
+        : { model: openAiRequestModelId(endpoint, request) }),
     }),
     stream: true,
   };
@@ -2020,7 +2199,9 @@ export async function openAiCompletionStream(
   if (endpoint.task_type !== "completion") throw badRequest("streaming completion inference requires a [completion] endpoint");
   if (typeof request.input !== "string") throw badRequest("completion inference accepts a single string [input]");
   const providerName = inferenceProviderName(endpoint);
-  const taskSettings = openAiTaskSettings(endpoint, request);
+  const taskSettings = endpoint.service === "openshift_ai"
+    ? openShiftAiTaskSettings(endpoint, request)
+    : openAiTaskSettings(endpoint, request);
   const modelId = endpoint.service === "hugging_face" ? huggingFaceModelId(endpoint, request) : undefined;
   const payload: Record<string, unknown> = {
     ...taskSettings,

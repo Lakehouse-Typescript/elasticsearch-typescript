@@ -1,6 +1,8 @@
 import { isIP } from "node:net";
 import { ApiError } from "./errors.js";
 import { isSafePathSegment } from "./safe-path.js";
+import { compileSafeRegex } from "./safe-regex.js";
+import { compileSimplePainlessRegex } from "./lucene-regex.js";
 
 export const PAINLESS_EXECUTION_CONTEXTS = [
   "painless_test",
@@ -265,7 +267,9 @@ class Parser {
     let left = this.#prefix();
     left = this.#postfix(left);
     while (true) {
-      const operator = this.#peek().value;
+      const token = this.#peek();
+      if (token.kind !== "operator" && token.kind !== "identifier") break;
+      const operator = token.value;
       if (operator === "?" && minimum <= 2) {
         this.#advance();
         const whenTrue = this.#expression();
@@ -291,7 +295,7 @@ class Parser {
 
   #prefix(): Expression {
     const token = this.#peek();
-    if (["!", "~", "+", "-", "++", "--"].includes(token.value)) {
+    if (token.kind === "operator" && ["!", "~", "+", "-", "++", "--"].includes(token.value)) {
       this.#advance();
       return { kind: "unary", operator: token.value, operand: this.#expression(13), prefix: true };
     }
@@ -424,7 +428,10 @@ class Parser {
   }
 
   #peek(): Token { return this.#tokens[this.#cursor]!; }
-  #is(value: string): boolean { return this.#peek().value === value; }
+  #is(value: string): boolean {
+    const token = this.#peek();
+    return token.kind !== "string" && token.kind !== "number" && token.value === value;
+  }
   #match(value: string): boolean { if (!this.#is(value)) return false; this.#cursor += 1; return true; }
   #expect(value: string): Token { if (this.#is(value)) return this.#advance(); throw scriptError(`expected [${value}] at offset [${this.#peek().position}]`); }
   #expectIdentifier(): Token { const token = this.#peek(); if (token.kind !== "identifier") throw scriptError(`expected identifier at offset [${token.position}]`); return this.#advance(); }
@@ -818,7 +825,10 @@ class Interpreter {
     if (target instanceof Map) return target.get(index);
     if (target instanceof Set) return [...target][Number(index)];
     if (Array.isArray(target) || typeof target === "string") return target[Number(index)];
-    if (isRecord(target)) return target[String(index)];
+    if (isRecord(target)) {
+      const key = String(index);
+      return Object.hasOwn(target, key) ? target[key] : undefined;
+    }
     throw scriptError(`value of type [${typeof target}] does not support indexing`);
   }
 
@@ -902,9 +912,13 @@ class Interpreter {
       case "trim": return receiver.trim();
       case "strip": return receiver.trim();
       case "replace": return receiver.replaceAll(String(args[0]), String(args[1]));
-      case "replaceAll": return receiver.replace(new RegExp(String(args[0]), "g"), String(args[1]));
+      case "replaceAll": return receiver.replace(compileSafeRegex(String(args[0]), "gu", "Painless regex"), String(args[1]));
       case "split": return receiver.split(String(args[0]));
-      case "matches": return new RegExp(`^(?:${String(args[0])})$`).test(receiver);
+      case "matches": {
+        const pattern = String(args[0]);
+        const automaton = compileSimplePainlessRegex(pattern);
+        return automaton ? automaton.test(receiver) : compileSafeRegex(`^(?:${pattern})$`, "u", "Painless regex").test(receiver);
+      }
       case "toString": return receiver;
       case "getBytes": return [...new TextEncoder().encode(receiver)];
       default: throw scriptError(`string method [${method}] is not available`);

@@ -1,6 +1,46 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { badRequest, conflict, notFound } from "../core/errors.js";
 import {
+  ELASTIC_INFERENCE_TASK_TYPES,
+  executeElasticInference,
+  executeElasticInferenceStream,
+  mergeElasticInferenceTaskSettings,
+  normalizedElasticInferenceTaskSettings,
+  validateElasticInferenceServiceSettings,
+} from "../core/elastic-inference.js";
+import {
+  executeElserInference,
+  normalizedElserTaskSettings,
+  validateElserChunkingSettings,
+  validateElserServiceSettings,
+} from "../core/elser-inference.js";
+import {
+  ALIBABACLOUD_AI_SEARCH_TASK_TYPES,
+  executeAlibabaCloudInference,
+  normalizedAlibabaCloudServiceSettings,
+  normalizedAlibabaCloudTaskSettings,
+  validateAlibabaCloudServiceSettings,
+} from "../core/alibabacloud-inference.js";
+import {
+  AZURE_AI_STUDIO_TASK_TYPES,
+  azureAiStudioCompletionStream,
+  executeAzureAiStudioInference,
+  normalizedAzureAiStudioServiceSettings,
+  normalizedAzureAiStudioTaskSettings,
+  validateAzureAiStudioServiceSettings,
+  wrapAzureAiStudioCompletionStream,
+} from "../core/azure-ai-studio-inference.js";
+import {
+  amazonSageMakerChatCompletionStream,
+  amazonSageMakerCompletionStream,
+  amazonSageMakerResponseHeaders,
+  executeAmazonSageMakerInference,
+  normalizedAmazonSageMakerServiceSettings,
+  normalizedAmazonSageMakerTaskSettings,
+  validateAmazonSageMakerServiceSettings,
+  wrapAmazonSageMakerElasticCompletionStream,
+} from "../core/amazon-sagemaker-inference.js";
+import {
   amazonBedrockChatCompletionStream,
   amazonBedrockCompletionStream,
   executeAmazonBedrockInference,
@@ -12,6 +52,25 @@ import {
   googleAiStudioCompletionStream,
   wrapGoogleAiStudioCompletionStream,
 } from "../core/google-ai-studio-inference.js";
+import {
+  GOOGLE_VERTEX_AI_TASK_TYPES,
+  executeGoogleVertexAiInference,
+  googleVertexAiChatCompletionStream,
+  googleVertexAiCompletionStream,
+  normalizedGoogleVertexAiServiceSettings,
+  normalizedGoogleVertexAiTaskSettings,
+  validateGoogleVertexAiServiceSettings,
+  wrapGoogleVertexAiStream,
+} from "../core/google-vertex-ai-inference.js";
+import {
+  WATSONXAI_TASK_TYPES,
+  executeWatsonxInference,
+  normalizedWatsonxServiceSettings,
+  normalizedWatsonxTaskSettings,
+  validateWatsonxServiceSettings,
+  watsonxChatCompletionStream,
+  watsonxCompletionStream,
+} from "../core/watsonx-inference.js";
 import {
   anthropicChatCompletionStream,
   anthropicCompletionStream,
@@ -37,9 +96,11 @@ const TASK_TYPES = new Set([
 ]);
 const CUSTOM_TASK_TYPES = new Set(["sparse_embedding", "text_embedding", "rerank", "completion"]);
 const OPENAI_TASK_TYPES = new Set(["text_embedding", "embedding", "completion", "chat_completion"]);
+const AI21_TASK_TYPES = new Set(["completion", "chat_completion"]);
 const COHERE_TASK_TYPES = new Set(["text_embedding", "rerank", "completion"]);
 const ANTHROPIC_TASK_TYPES = new Set(["completion", "chat_completion"]);
 const AMAZON_BEDROCK_TASK_TYPES = new Set(["text_embedding", "completion", "chat_completion"]);
+const AMAZON_SAGEMAKER_TASK_TYPES = new Set(["text_embedding", "completion", "chat_completion", "sparse_embedding", "rerank"]);
 const AMAZON_BEDROCK_PROVIDERS = new Set(["amazontitan", "anthropic", "ai21labs", "cohere", "meta", "mistral"]);
 const AZURE_OPENAI_TASK_TYPES = new Set(["text_embedding", "completion", "chat_completion"]);
 const DEEPSEEK_TASK_TYPES = new Set(["completion", "chat_completion"]);
@@ -52,7 +113,10 @@ const JINAAI_TASK_TYPES = new Set(["text_embedding", "embedding", "rerank"]);
 const VOYAGEAI_TASK_TYPES = new Set(["text_embedding", "rerank"]);
 const HUGGING_FACE_TASK_TYPES = new Set(["text_embedding", "sparse_embedding", "rerank", "completion", "chat_completion"]);
 const GOOGLE_AI_STUDIO_TASK_TYPES = new Set(["text_embedding", "completion"]);
+const OPENSHIFT_AI_TASK_TYPES = new Set(["text_embedding", "completion", "chat_completion", "rerank"]);
+const CONTEXTUAL_AI_TASK_TYPES = new Set(["rerank"]);
 const OPENAI_COMPATIBLE_TASK_TYPES: Record<string, Set<string>> = {
+  ai21: AI21_TASK_TYPES,
   deepseek: DEEPSEEK_TASK_TYPES,
   fireworksai: FIREWORKSAI_TASK_TYPES,
   groq: GROQ_TASK_TYPES,
@@ -63,8 +127,11 @@ const OPENAI_COMPATIBLE_TASK_TYPES: Record<string, Set<string>> = {
   voyageai: VOYAGEAI_TASK_TYPES,
   hugging_face: HUGGING_FACE_TASK_TYPES,
   azureopenai: AZURE_OPENAI_TASK_TYPES,
+  openshift_ai: OPENSHIFT_AI_TASK_TYPES,
+  contextualai: CONTEXTUAL_AI_TASK_TYPES,
 };
 const OPENAI_COMPATIBLE_SETTINGS: Record<string, { required: string[]; optional: string[] }> = {
+  ai21: { required: ["model_id"], optional: ["api_key", "rate_limit"] },
   deepseek: { required: ["api_key", "model_id"], optional: ["url"] },
   fireworksai: {
     required: ["api_key", "model_id"],
@@ -86,6 +153,10 @@ const OPENAI_COMPATIBLE_SETTINGS: Record<string, { required: string[]; optional:
   hugging_face: {
     required: ["api_key", "url"],
     optional: ["model_id", "dimensions", "max_input_tokens", "rate_limit", "similarity"],
+  },
+  openshift_ai: {
+    required: ["url", "api_key"],
+    optional: ["model_id", "rate_limit"],
   },
 };
 
@@ -134,6 +205,33 @@ function mergeJinaAiTaskSettings(
   return Object.keys(merged).length === 0 ? undefined : merged;
 }
 
+function mergeContextualAiTaskSettings(
+  current: Record<string, unknown> | undefined,
+  incoming: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const merged = structuredClone(current ?? {});
+  for (const [field, value] of Object.entries(incoming)) {
+    if (value === null) delete merged[field];
+    else merged[field] = structuredClone(value);
+  }
+  return Object.keys(merged).length === 0 ? undefined : merged;
+}
+
+function mergeAlibabaCloudTaskSettings(
+  current: Record<string, unknown> | undefined,
+  incoming: Record<string, unknown>,
+  taskType: string,
+): Record<string, unknown> | undefined {
+  const merged = structuredClone(current ?? {});
+  for (const [field, value] of Object.entries(incoming)) {
+    if (value === null) delete merged[field];
+    else if (field === "parameters" && object(merged.parameters) && object(value)) {
+      merged.parameters = mergeObjects(object(merged.parameters)!, object(value)!);
+    } else merged[field] = structuredClone(value);
+  }
+  return normalizedAlibabaCloudTaskSettings(taskType, merged);
+}
+
 function validTaskSettings(value: unknown, field: string): Record<string, unknown> | undefined {
   if (value === undefined) return undefined;
   const settings = object(value);
@@ -177,7 +275,11 @@ function normalizeRegionPolicy(value: unknown): InferenceRegionPolicy {
 function validateOpenAiCompatibleSettings(service: string, settings: Record<string, unknown>, taskType?: string): void {
   const definition = OPENAI_COMPATIBLE_SETTINGS[service];
   if (!definition) throw badRequest(`inference service [${service}] is not supported`);
-  const optional = service === "hugging_face"
+  const optional = service === "openshift_ai"
+    ? taskType === "text_embedding"
+      ? [...definition.optional, "dimensions", "max_input_tokens", "similarity", "dimensions_set_by_user"]
+      : definition.optional
+    : service === "hugging_face"
     ? taskType === "text_embedding"
       ? ["dimensions", "max_input_tokens", "rate_limit", "similarity"]
       : taskType === "completion" || taskType === "chat_completion"
@@ -197,6 +299,14 @@ function validateOpenAiCompatibleSettings(service: string, settings: Record<stri
     if (settings[field] !== undefined && typeof settings[field] !== "string") {
       throw badRequest(`[service_settings.${field}] must be a string`);
     }
+  }
+  if (service === "openshift_ai" && settings.model_id !== undefined
+    && (typeof settings.model_id !== "string" || settings.model_id.length === 0)) {
+    throw badRequest("OpenShift AI [service_settings.model_id] must be a non-empty string when provided");
+  }
+  if (service === "openshift_ai" && settings.dimensions_set_by_user !== undefined
+    && typeof settings.dimensions_set_by_user !== "boolean") {
+    throw badRequest("OpenShift AI [service_settings.dimensions_set_by_user] must be a boolean");
   }
   const unknownField = Object.keys(settings).find((field) =>
     !definition.required.includes(field) && !optional.includes(field));
@@ -230,7 +340,10 @@ function validateOpenAiCompatibleSettings(service: string, settings: Record<stri
     && settings.max_input_tokens !== undefined && settings.max_input_tokens !== 512) {
     throw badRequest("Hugging Face sparse_embedding [max_input_tokens] is fixed at [512]");
   }
-  if (settings.similarity !== undefined && !["cosine", "dot_product", "l2_norm"].includes(String(settings.similarity))) {
+  const similarity = service === "openshift_ai" && typeof settings.similarity === "string"
+    ? settings.similarity.toLowerCase()
+    : settings.similarity;
+  if (similarity !== undefined && !["cosine", "dot_product", "l2_norm"].includes(String(similarity))) {
     throw badRequest("[service_settings.similarity] must be [cosine], [dot_product], or [l2_norm]");
   }
   if (settings.rate_limit !== undefined) {
@@ -298,6 +411,27 @@ function validateAnthropicServiceSettings(settings: Record<string, unknown>): vo
     if (!rateLimit || Object.keys(rateLimit).some((field) => field !== "requests_per_minute")
       || !Number.isSafeInteger(rateLimit.requests_per_minute) || (rateLimit.requests_per_minute as number) <= 0) {
       throw badRequest("Anthropic [service_settings.rate_limit] requires a positive integer [requests_per_minute]");
+    }
+  }
+}
+
+function validateContextualAiServiceSettings(taskType: string, settings: Record<string, unknown>): void {
+  if (taskType !== "rerank") {
+    throw badRequest(`[task_type] [${taskType}] is not supported by the Contextual AI inference service`);
+  }
+  for (const field of ["api_key", "model_id"]) {
+    if (typeof settings[field] !== "string" || settings[field].length === 0) {
+      throw badRequest(`Contextual AI inference service requires [service_settings.${field}]`);
+    }
+  }
+  const allowed = ["api_key", "model_id", "rate_limit"];
+  const unknownField = Object.keys(settings).find((field) => !allowed.includes(field));
+  if (unknownField) throw badRequest(`Contextual AI service settings do not support [${unknownField}]`);
+  if (settings.rate_limit !== undefined) {
+    const rateLimit = object(settings.rate_limit);
+    if (!rateLimit || Object.keys(rateLimit).some((field) => field !== "requests_per_minute")
+      || !Number.isSafeInteger(rateLimit.requests_per_minute) || (rateLimit.requests_per_minute as number) <= 0) {
+      throw badRequest("Contextual AI [service_settings.rate_limit] requires a positive integer [requests_per_minute]");
     }
   }
 }
@@ -530,6 +664,34 @@ function normalizedAnthropicTaskSettings(taskSettings: Record<string, unknown> |
   return structuredClone(taskSettings);
 }
 
+function normalizedContextualAiTaskSettings(
+  taskSettings: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (taskSettings === undefined) return undefined;
+  const normalized = structuredClone(taskSettings);
+  const allowed = ["instruction", "top_n", "top_k", "return_documents"];
+  const unknownField = Object.keys(normalized).find((field) => !allowed.includes(field));
+  if (unknownField) throw badRequest(`Contextual AI rerank task settings do not support [${unknownField}]`);
+  if (normalized.top_n !== undefined && normalized.top_k !== undefined && normalized.top_n !== normalized.top_k) {
+    throw badRequest("Contextual AI [task_settings.top_n] and [task_settings.top_k] must match when both are provided");
+  }
+  const topN = normalized.top_n ?? normalized.top_k;
+  delete normalized.top_k;
+  if (topN !== undefined) {
+    if (!Number.isSafeInteger(topN) || (topN as number) <= 0) {
+      throw badRequest("Contextual AI [task_settings.top_n] must be a positive integer");
+    }
+    normalized.top_n = topN;
+  }
+  if (normalized.instruction !== undefined && typeof normalized.instruction !== "string") {
+    throw badRequest("Contextual AI [task_settings.instruction] must be a string");
+  }
+  if (normalized.return_documents !== undefined && typeof normalized.return_documents !== "boolean") {
+    throw badRequest("Contextual AI [task_settings.return_documents] must be a boolean");
+  }
+  return normalized;
+}
+
 function validateJinaAiServiceSettings(taskType: string, settings: Record<string, unknown>): void {
   for (const field of ["api_key", "model_id"]) {
     if (typeof settings[field] !== "string" || settings[field].length === 0) {
@@ -657,6 +819,7 @@ function normalizedServiceSettings(
 ): Record<string, unknown> {
   const normalized = structuredClone(settings);
   const defaults: Record<string, number> = {
+    ai21: 200,
     fireworksai: 6_000,
     groq: 1_000,
     nvidia: 3_000,
@@ -664,9 +827,12 @@ function normalizedServiceSettings(
     llama: 3_000,
     jinaai: 2_000,
     voyageai: 2_000,
+    openshift_ai: 3_000,
     hugging_face: 3_000,
     googleaistudio: 360,
     cohere: 10_000,
+    contextualai: 1_000,
+    "alibabacloud-ai-search": 1_000,
   };
   if (service === "openai") {
     defaults.openai = taskType === "text_embedding" || taskType === "embedding" ? 3_000 : 500;
@@ -681,6 +847,11 @@ function normalizedServiceSettings(
     if (taskType === "text_embedding") normalized.similarity ??= "cosine";
   }
   if (service === "hugging_face" && taskType === "sparse_embedding") normalized.max_input_tokens ??= 512;
+  if (service === "openshift_ai" && taskType === "text_embedding") {
+    if (typeof normalized.similarity === "string") normalized.similarity = normalized.similarity.toLowerCase();
+    normalized.similarity ??= "dot_product";
+    normalized.dimensions_set_by_user = normalized.dimensions !== undefined;
+  }
   if (service === "cohere" && taskType === "text_embedding") normalized.embedding_type ??= "float";
   return normalized;
 }
@@ -793,6 +964,24 @@ function normalizedHuggingFaceTaskSettings(
     throw badRequest("Hugging Face [task_settings.return_documents] must be a boolean");
   }
   return taskSettings;
+}
+
+function normalizedOpenShiftAiTaskSettings(
+  taskType: string,
+  taskSettings: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (taskSettings === undefined) return undefined;
+  const normalized = structuredClone(taskSettings);
+  const allowed = taskType === "rerank" ? ["top_n", "return_documents"] : [];
+  const unknownField = Object.keys(normalized).find((field) => !allowed.includes(field));
+  if (unknownField) throw badRequest(`OpenShift AI [${taskType}] task settings do not support [${unknownField}]`);
+  if (normalized.top_n !== undefined && (!Number.isSafeInteger(normalized.top_n) || (normalized.top_n as number) <= 0)) {
+    throw badRequest("OpenShift AI [task_settings.top_n] must be a positive integer");
+  }
+  if (normalized.return_documents !== undefined && typeof normalized.return_documents !== "boolean") {
+    throw badRequest("OpenShift AI [task_settings.return_documents] must be a boolean");
+  }
+  return normalized;
 }
 
 function normalizedCohereTaskSettings(
@@ -940,15 +1129,28 @@ export async function dispatchInferenceRequest(
     const body = object(await helpers.readJson(request, helpers.maxRequestBytes));
     if (!body) throw badRequest("chat_completion inference request body must be an object");
     const endpoint = engine.getInferenceEndpointForExecution(parts[2]!, "chat_completion");
-    if (endpoint.service !== "amazonbedrock" && endpoint.service !== "anthropic" && endpoint.service !== "openai"
+    if (endpoint.service !== "elastic" && endpoint.service !== "amazonbedrock" && endpoint.service !== "amazon_sagemaker" && endpoint.service !== "anthropic" && endpoint.service !== "openai"
+      && endpoint.service !== "googlevertexai"
+      && endpoint.service !== "watsonxai"
       && !OPENAI_COMPATIBLE_TASK_TYPES[endpoint.service]?.has("chat_completion")) {
       throw badRequest("streaming chat_completion requires a supported chat inference endpoint");
     }
-    const upstream = endpoint.service === "amazonbedrock"
+    const upstream = endpoint.service === "elastic"
+      ? await executeElasticInferenceStream(endpoint, body, inferenceTimeout(url, endpoint.task_type), engine.getInferenceRegionPolicy())
+      : endpoint.service === "amazonbedrock"
       ? await amazonBedrockChatCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type))
+      : endpoint.service === "googlevertexai"
+        ? await googleVertexAiChatCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type))
+      : endpoint.service === "watsonxai"
+        ? await watsonxChatCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type))
+      : endpoint.service === "amazon_sagemaker"
+        ? await amazonSageMakerChatCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type))
       : endpoint.service === "anthropic"
         ? await anthropicChatCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type))
         : await openAiChatCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type));
+    if (endpoint.service === "amazon_sagemaker") {
+      for (const [name, value] of Object.entries(amazonSageMakerResponseHeaders(upstream))) response.setHeader(name, value);
+    }
     response.statusCode = 200;
     response.setHeader("content-type", "text/event-stream; charset=utf-8");
     response.setHeader("cache-control", "no-cache");
@@ -957,6 +1159,12 @@ export async function dispatchInferenceRequest(
     try {
       const chunks = endpoint.service === "amazonbedrock"
         ? wrapAmazonBedrockChatCompletionStream(upstream.body!, endpoint)
+        : endpoint.service === "googlevertexai"
+          ? wrapGoogleVertexAiStream(upstream.body!, endpoint.task_type, body)
+        : endpoint.service === "watsonxai"
+          ? wrapOpenAiChatCompletionStream(upstream.body!)
+        : endpoint.service === "amazon_sagemaker"
+          ? wrapOpenAiChatCompletionStream(upstream.body!)
         : endpoint.service === "anthropic"
           ? wrapAnthropicChatCompletionStream(upstream.body!)
           : wrapOpenAiChatCompletionStream(upstream.body!);
@@ -974,30 +1182,54 @@ export async function dispatchInferenceRequest(
     const body = object(await helpers.readJson(request, helpers.maxRequestBytes));
     if (!body) throw badRequest("completion inference request body must be an object");
     const endpoint = engine.getInferenceEndpointForExecution(parts[2]!, "completion");
-    if (endpoint.service !== "amazonbedrock" && endpoint.service !== "cohere" && endpoint.service !== "anthropic"
+    if (endpoint.service !== "elastic" && endpoint.service !== "amazonbedrock" && endpoint.service !== "amazon_sagemaker" && endpoint.service !== "cohere" && endpoint.service !== "anthropic"
       && endpoint.service !== "googleaistudio" && endpoint.service !== "openai"
+      && endpoint.service !== "azureaistudio"
+      && endpoint.service !== "googlevertexai"
+      && endpoint.service !== "watsonxai"
       && !OPENAI_COMPATIBLE_TASK_TYPES[endpoint.service]?.has("completion")) {
       throw badRequest("streaming completion requires a supported completion inference endpoint");
     }
-    const upstream = endpoint.service === "googleaistudio"
+    const upstream = endpoint.service === "elastic"
+      ? await executeElasticInferenceStream(endpoint, body, inferenceTimeout(url, endpoint.task_type, 30_000), engine.getInferenceRegionPolicy())
+      : endpoint.service === "azureaistudio"
+      ? await azureAiStudioCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type, 30_000))
+      : endpoint.service === "googleaistudio"
       ? await googleAiStudioCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type, 30_000))
+      : endpoint.service === "googlevertexai"
+        ? await googleVertexAiCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type, 30_000))
+      : endpoint.service === "watsonxai"
+        ? await watsonxCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type, 30_000))
       : endpoint.service === "amazonbedrock"
         ? await amazonBedrockCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type, 30_000))
+        : endpoint.service === "amazon_sagemaker"
+          ? await amazonSageMakerCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type, 30_000))
       : endpoint.service === "cohere"
         ? await cohereCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type, 30_000))
       : endpoint.service === "anthropic"
         ? await anthropicCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type, 30_000))
         : await openAiCompletionStream(endpoint, body, inferenceTimeout(url, endpoint.task_type, 30_000));
+    if (endpoint.service === "amazon_sagemaker") {
+      for (const [name, value] of Object.entries(amazonSageMakerResponseHeaders(upstream))) response.setHeader(name, value);
+    }
     response.statusCode = 200;
     response.setHeader("content-type", "text/event-stream; charset=utf-8");
     response.setHeader("cache-control", "no-cache");
     response.setHeader("connection", "keep-alive");
     response.setHeader("x-elastic-product", "Elasticsearch");
     try {
-      const chunks = endpoint.service === "googleaistudio"
+      const chunks = endpoint.service === "azureaistudio"
+        ? wrapAzureAiStudioCompletionStream(upstream.body!)
+        : endpoint.service === "googleaistudio"
         ? wrapGoogleAiStudioCompletionStream(upstream.body!)
+        : endpoint.service === "googlevertexai"
+          ? wrapGoogleVertexAiStream(upstream.body!, endpoint.task_type, body)
+        : endpoint.service === "watsonxai"
+          ? wrapOpenAiCompletionStream(upstream.body!)
         : endpoint.service === "amazonbedrock"
           ? wrapAmazonBedrockCompletionStream(upstream.body!)
+          : endpoint.service === "amazon_sagemaker" && endpoint.service_settings.api === "elastic"
+            ? wrapAmazonSageMakerElasticCompletionStream(upstream.body!)
         : endpoint.service === "cohere"
           ? wrapCohereCompletionStream(upstream.body!)
         : endpoint.service === "anthropic"
@@ -1087,6 +1319,22 @@ export async function dispatchInferenceRequest(
       const immutableField = Object.keys(serviceSettingsUpdate).find((field) => !mutableFields.includes(field));
       if (immutableField) throw badRequest(`Amazon Bedrock service setting [${immutableField}] cannot be updated`);
     }
+    if (existing.service === "amazon_sagemaker" && serviceSettingsUpdate !== undefined) {
+      const mutableFields = ["access_key", "secret_key", "batch_size"];
+      if (existing.task_type === "text_embedding") mutableFields.push("dimensions");
+      const immutableField = Object.keys(serviceSettingsUpdate).find((field) => !mutableFields.includes(field));
+      if (immutableField) throw badRequest("Amazon SageMaker service setting [" + immutableField + "] cannot be updated");
+    }
+    if (existing.service === "elastic" && serviceSettingsUpdate !== undefined && Object.keys(serviceSettingsUpdate).length > 0) {
+      const mutableFields = existing.task_type === "sparse_embedding" ? ["max_batch_size"] : [];
+      const immutableField = Object.keys(serviceSettingsUpdate).find((field) => !mutableFields.includes(field));
+      if (immutableField) throw badRequest(`Elastic inference service setting [${immutableField}] cannot be updated`);
+    }
+    if (existing.service === "elser" && serviceSettingsUpdate !== undefined) {
+      const mutableFields = ["num_allocations", "adaptive_allocations"];
+      const immutableField = Object.keys(serviceSettingsUpdate).find((field) => !mutableFields.includes(field));
+      if (immutableField) throw badRequest(`ELSER service setting [${immutableField}] cannot be updated`);
+    }
     if (existing.service === "azureopenai" && serviceSettingsUpdate !== undefined) {
       const mutableFields = ["api_key", "entra_id", "client_secret", "client_id", "scopes", "tenant_id", "rate_limit"];
       if (existing.task_type === "text_embedding") mutableFields.push("max_input_tokens");
@@ -1129,9 +1377,55 @@ export async function dispatchInferenceRequest(
       const immutableField = Object.keys(serviceSettingsUpdate).find((field) => !mutableFields.includes(field));
       if (immutableField) throw badRequest(`Llama service setting [${immutableField}] cannot be updated`);
     }
+    if (existing.service === "openshift_ai" && serviceSettingsUpdate !== undefined) {
+      const mutableFields = ["api_key", "rate_limit"];
+      if (existing.task_type === "text_embedding") mutableFields.push("max_input_tokens");
+      const immutableField = Object.keys(serviceSettingsUpdate).find((field) => !mutableFields.includes(field));
+      if (immutableField) throw badRequest(`OpenShift AI service setting [${immutableField}] cannot be updated`);
+    }
+    if (existing.service === "googlevertexai" && serviceSettingsUpdate !== undefined) {
+      const mutableFields = ["service_account_json", "rate_limit"];
+      if (existing.task_type === "text_embedding") mutableFields.push("max_input_tokens", "max_batch_size");
+      const immutableField = Object.keys(serviceSettingsUpdate).find((field) => !mutableFields.includes(field));
+      if (immutableField) throw badRequest(`Google Vertex AI service setting [${immutableField}] cannot be updated`);
+      for (const field of mutableFields) {
+        if (serviceSettingsUpdate[field] === null) delete serviceSettingsUpdate[field];
+      }
+    }
+    if (existing.service === "contextualai" && serviceSettingsUpdate !== undefined) {
+      const mutableFields = ["api_key", "rate_limit"];
+      const immutableField = Object.keys(serviceSettingsUpdate).find((field) => !mutableFields.includes(field));
+      if (immutableField) throw badRequest(`Contextual AI service setting [${immutableField}] cannot be updated`);
+    }
+    if (existing.service === "alibabacloud-ai-search" && serviceSettingsUpdate !== undefined) {
+      const mutableFields = ["api_key", "rate_limit"];
+      const immutableField = Object.keys(serviceSettingsUpdate).find((field) => !mutableFields.includes(field));
+      if (immutableField) throw badRequest(`AlibabaCloud AI Search service setting [${immutableField}] cannot be updated`);
+    }
+    if (existing.service === "watsonxai" && serviceSettingsUpdate !== undefined) {
+      const mutableFields = ["api_key", "rate_limit"];
+      const immutableField = Object.keys(serviceSettingsUpdate).find((field) => !mutableFields.includes(field));
+      if (immutableField) throw badRequest(`IBM watsonx service setting [${immutableField}] cannot be updated`);
+    }
+    if (existing.service === "azureaistudio" && serviceSettingsUpdate !== undefined) {
+      const mutableFields = ["api_key", "rate_limit"];
+      if (existing.task_type === "text_embedding") mutableFields.push("max_input_tokens");
+      const immutableField = Object.keys(serviceSettingsUpdate).find((field) => !mutableFields.includes(field));
+      if (immutableField) throw badRequest(`Azure AI Studio service setting [${immutableField}] cannot be updated`);
+    }
     const serviceSettings = body.service_settings === undefined
       ? fullServiceSettings
       : mergeObjects(fullServiceSettings, serviceSettingsUpdate!);
+    if (existing.service === "elser" && serviceSettingsUpdate?.adaptive_allocations !== undefined
+      && object(serviceSettingsUpdate.adaptive_allocations)?.enabled === true
+      && serviceSettingsUpdate.num_allocations === undefined) {
+      delete serviceSettings.num_allocations;
+    }
+    if (existing.service === "elser") validateElserServiceSettings(existing.task_type, serviceSettings);
+    if (existing.service === "elastic" && existing.task_type === "sparse_embedding"
+      && serviceSettingsUpdate?.max_batch_size === null) {
+      delete serviceSettings.max_batch_size;
+    }
     if (existing.service === "jinaai") {
       if (serviceSettings.rate_limit === null) delete serviceSettings.rate_limit;
       if (serviceSettings.max_input_tokens === null) delete serviceSettings.max_input_tokens;
@@ -1157,19 +1451,79 @@ export async function dispatchInferenceRequest(
       if (serviceSettings.rate_limit === null) delete serviceSettings.rate_limit;
       if (serviceSettings.max_input_tokens === null) delete serviceSettings.max_input_tokens;
     }
+    if (existing.service === "openshift_ai") {
+      if (serviceSettings.rate_limit === null) delete serviceSettings.rate_limit;
+      if (serviceSettings.max_input_tokens === null) delete serviceSettings.max_input_tokens;
+    }
+    if (existing.service === "googlevertexai") {
+      if (serviceSettings.rate_limit === null) delete serviceSettings.rate_limit;
+      if (serviceSettings.max_input_tokens === null) delete serviceSettings.max_input_tokens;
+      if (serviceSettings.max_batch_size === null) delete serviceSettings.max_batch_size;
+      const validationSettings = structuredClone(serviceSettings);
+      delete validationSettings.dimensions_set_by_user;
+      validateGoogleVertexAiServiceSettings(existing.task_type, validationSettings);
+    }
+    if (existing.service === "contextualai") {
+      if (serviceSettings.rate_limit === null) delete serviceSettings.rate_limit;
+      validateContextualAiServiceSettings(existing.task_type, serviceSettings);
+    }
+    if (existing.service === "alibabacloud-ai-search") {
+      if (serviceSettings.rate_limit === null) delete serviceSettings.rate_limit;
+      validateAlibabaCloudServiceSettings(existing.task_type, serviceSettings);
+    }
+    if (existing.service === "watsonxai") {
+      if (serviceSettings.rate_limit === null) delete serviceSettings.rate_limit;
+      validateWatsonxServiceSettings(existing.task_type, serviceSettings);
+    }
+    if (existing.service === "azureaistudio") {
+      if (serviceSettings.rate_limit === null) delete serviceSettings.rate_limit;
+      if (serviceSettings.max_input_tokens === null) delete serviceSettings.max_input_tokens;
+      validateAzureAiStudioServiceSettings(existing.task_type, serviceSettings, true);
+    }
     const taskSettingsUpdate = body.task_settings === undefined
       ? undefined
       : validTaskSettings(body.task_settings, "task_settings");
+    if (existing.service === "amazon_sagemaker" && taskSettingsUpdate !== undefined) {
+      if (existing.service_settings.api === "elastic") {
+        throw badRequest("Amazon SageMaker elastic task settings can only be set on an inference request");
+      }
+      const immutableField = Object.keys(taskSettingsUpdate).find((field) => field !== "user");
+      if (immutableField) throw badRequest("Amazon SageMaker task setting [" + immutableField + "] cannot be updated");
+    }
     const taskSettings = body.task_settings === undefined
       ? existing.task_settings
       : existing.service === "azureopenai"
         ? mergeAzureOpenAiTaskSettings(existing.task_settings, taskSettingsUpdate!)
       : existing.service === "jinaai" || existing.service === "voyageai"
         ? mergeJinaAiTaskSettings(existing.task_settings, taskSettingsUpdate!)
+      : existing.service === "openshift_ai"
+        ? mergeJinaAiTaskSettings(existing.task_settings, taskSettingsUpdate!)
+      : existing.service === "googlevertexai"
+        ? mergeJinaAiTaskSettings(existing.task_settings, taskSettingsUpdate!)
+      : existing.service === "contextualai"
+        ? mergeContextualAiTaskSettings(existing.task_settings, taskSettingsUpdate!)
+      : existing.service === "alibabacloud-ai-search"
+        ? mergeAlibabaCloudTaskSettings(existing.task_settings, taskSettingsUpdate!, existing.task_type)
+      : existing.service === "watsonxai"
+        ? mergeObjects(existing.task_settings ?? {}, taskSettingsUpdate!)
+      : existing.service === "azureaistudio"
+        ? mergeJinaAiTaskSettings(existing.task_settings, taskSettingsUpdate!)
+      : existing.service === "elastic"
+        ? mergeElasticInferenceTaskSettings(existing.task_type, existing.task_settings, taskSettingsUpdate!)
+      : existing.service === "elser"
+        ? normalizedElserTaskSettings(taskSettingsUpdate)
         : mergeObjects(existing.task_settings ?? {}, taskSettingsUpdate!);
-    const chunkingSettings = body.chunking_settings === undefined
+    const inputChunkingSettings = body.chunking_settings === undefined
       ? existing.chunking_settings
       : validTaskSettings(body.chunking_settings, "chunking_settings");
+    const chunkingSettings = existing.service === "elser" && inputChunkingSettings !== undefined
+      ? validateElserChunkingSettings(inputChunkingSettings)
+      : inputChunkingSettings;
+    if (existing.service === "amazon_sagemaker") {
+      if (serviceSettings.batch_size === null) delete serviceSettings.batch_size;
+      if (serviceSettings.dimensions === null) delete serviceSettings.dimensions;
+      validateAmazonSageMakerServiceSettings(existing.task_type, serviceSettings);
+    }
     if (OPENAI_COMPATIBLE_SETTINGS[existing.service]) {
       validateOpenAiCompatibleSettings(existing.service, serviceSettings, existing.task_type);
     }
@@ -1177,6 +1531,11 @@ export async function dispatchInferenceRequest(
     if (existing.service === "anthropic") validateAnthropicServiceSettings(serviceSettings);
     if (existing.service === "amazonbedrock") validateAmazonBedrockServiceSettings(existing.task_type, serviceSettings);
     if (existing.service === "googleaistudio") validateGoogleAiStudioServiceSettings(existing.task_type, serviceSettings);
+    if (existing.service === "googlevertexai") validateGoogleVertexAiServiceSettings(existing.task_type, serviceSettings);
+    if (existing.service === "contextualai") validateContextualAiServiceSettings(existing.task_type, serviceSettings);
+    if (existing.service === "alibabacloud-ai-search") validateAlibabaCloudServiceSettings(existing.task_type, serviceSettings);
+    if (existing.service === "watsonxai") validateWatsonxServiceSettings(existing.task_type, serviceSettings);
+    if (existing.service === "azureaistudio") validateAzureAiStudioServiceSettings(existing.task_type, serviceSettings, true);
     if (existing.service === "azureopenai") validateAzureOpenAiServiceSettings(existing.task_type, serviceSettings);
     const normalizedTaskSettings = existing.service === "cohere"
       ? normalizedCohereTaskSettings(existing.task_type, taskSettings)
@@ -1184,6 +1543,8 @@ export async function dispatchInferenceRequest(
         ? normalizedAnthropicTaskSettings(taskSettings)
       : existing.service === "amazonbedrock"
         ? normalizedAmazonBedrockTaskSettings(existing.task_type, String(serviceSettings.provider).toLowerCase(), taskSettings)
+      : existing.service === "amazon_sagemaker"
+        ? normalizedAmazonSageMakerTaskSettings(String(serviceSettings.api), taskSettings)
       : existing.service === "azureopenai"
         ? normalizedAzureOpenAiTaskSettings(taskSettings)
       : existing.service === "jinaai"
@@ -1194,6 +1555,20 @@ export async function dispatchInferenceRequest(
           ? normalizedHuggingFaceTaskSettings(existing.task_type, taskSettings)
         : existing.service === "googleaistudio"
           ? normalizedGoogleAiStudioTaskSettings(taskSettings)
+      : existing.service === "googlevertexai"
+        ? normalizedGoogleVertexAiTaskSettings(existing.task_type, taskSettings)
+      : existing.service === "contextualai"
+        ? normalizedContextualAiTaskSettings(taskSettings)
+      : existing.service === "alibabacloud-ai-search"
+        ? normalizedAlibabaCloudTaskSettings(existing.task_type, taskSettings)
+      : existing.service === "watsonxai"
+        ? normalizedWatsonxTaskSettings(existing.task_type, taskSettings)
+      : existing.service === "azureaistudio"
+        ? normalizedAzureAiStudioTaskSettings(existing.task_type, taskSettings)
+      : existing.service === "openshift_ai"
+        ? normalizedOpenShiftAiTaskSettings(existing.task_type, taskSettings)
+      : existing.service === "elastic"
+        ? normalizedElasticInferenceTaskSettings(existing.task_type, taskSettings)
           : normalizedNvidiaTaskSettings(existing.service, existing.task_type, taskSettings);
     const saved = await engine.saveInferenceEndpoint({
       inference_id: existing.inference_id,
@@ -1205,6 +1580,8 @@ export async function dispatchInferenceRequest(
           ? normalizedAnthropicServiceSettings(serviceSettings)
         : existing.service === "amazonbedrock"
           ? normalizedAmazonBedrockServiceSettings(existing.task_type, serviceSettings)
+        : existing.service === "amazon_sagemaker"
+          ? normalizedAmazonSageMakerServiceSettings(existing.task_type, serviceSettings)
         : existing.service === "azureopenai"
           ? normalizedAzureOpenAiServiceSettings(existing.task_type, serviceSettings)
         : existing.service === "jinaai"
@@ -1215,6 +1592,16 @@ export async function dispatchInferenceRequest(
             ? normalizedServiceSettings("hugging_face", existing.task_type, serviceSettings)
           : existing.service === "googleaistudio"
             ? normalizedGoogleAiStudioServiceSettings(existing.task_type, serviceSettings)
+          : existing.service === "googlevertexai"
+            ? normalizedGoogleVertexAiServiceSettings(existing.task_type, serviceSettings)
+          : existing.service === "watsonxai"
+            ? normalizedWatsonxServiceSettings(existing.task_type, serviceSettings)
+        : existing.service === "azureaistudio"
+          ? normalizedAzureAiStudioServiceSettings(existing.task_type, serviceSettings)
+          : existing.service === "openshift_ai"
+            ? normalizedServiceSettings("openshift_ai", existing.task_type, serviceSettings)
+        : existing.service === "elastic"
+          ? validateElasticInferenceServiceSettings(existing.task_type, serviceSettings)
             : serviceSettings,
       ...(normalizedTaskSettings === undefined ? {} : { task_settings: normalizedTaskSettings }),
       ...(chunkingSettings === undefined ? {} : { chunking_settings: chunkingSettings }),
@@ -1247,6 +1634,24 @@ export async function dispatchInferenceRequest(
     if (body.service === "openai" && !OPENAI_TASK_TYPES.has(taskTypeValue)) {
       throw badRequest(`[task_type] [${taskTypeValue}] is not supported by the OpenAI inference service`);
     }
+    if (body.service === "elastic" && !ELASTIC_INFERENCE_TASK_TYPES.has(taskTypeValue)) {
+      throw badRequest(`[task_type] [${taskTypeValue}] is not supported by the Elastic inference service`);
+    }
+    if (body.service === "elser" && taskTypeValue !== "sparse_embedding") {
+      throw badRequest(`[task_type] [${taskTypeValue}] is not supported by the ELSER inference service`);
+    }
+    if (body.service === "googlevertexai" && !GOOGLE_VERTEX_AI_TASK_TYPES.has(taskTypeValue)) {
+      throw badRequest(`[task_type] [${taskTypeValue}] is not supported by the Google Vertex AI inference service`);
+    }
+    if (body.service === "azureaistudio" && !AZURE_AI_STUDIO_TASK_TYPES.has(taskTypeValue)) {
+      throw badRequest(`[task_type] [${taskTypeValue}] is not supported by the Azure AI Studio inference service`);
+    }
+    if (body.service === "watsonxai" && !WATSONXAI_TASK_TYPES.has(taskTypeValue)) {
+      throw badRequest(`[task_type] [${taskTypeValue}] is not supported by the IBM watsonx inference service`);
+    }
+    if (body.service === "alibabacloud-ai-search" && !ALIBABACLOUD_AI_SEARCH_TASK_TYPES.has(taskTypeValue)) {
+      throw badRequest(`[task_type] [${taskTypeValue}] is not supported by the AlibabaCloud AI Search inference service`);
+    }
     if (body.service === "googleaistudio" && !GOOGLE_AI_STUDIO_TASK_TYPES.has(taskTypeValue)) {
       throw badRequest(`[task_type] [${taskTypeValue}] is not supported by the Google AI Studio inference service`);
     }
@@ -1255,6 +1660,9 @@ export async function dispatchInferenceRequest(
     }
     if (body.service === "amazonbedrock" && !AMAZON_BEDROCK_TASK_TYPES.has(taskTypeValue)) {
       throw badRequest(`[task_type] [${taskTypeValue}] is not supported by the Amazon Bedrock inference service`);
+    }
+    if (body.service === "amazon_sagemaker" && !AMAZON_SAGEMAKER_TASK_TYPES.has(taskTypeValue)) {
+      throw badRequest("[task_type] [" + taskTypeValue + "] is not supported by the Amazon SageMaker inference service");
     }
     if (body.service === "azureopenai" && !AZURE_OPENAI_TASK_TYPES.has(taskTypeValue)) {
       throw badRequest(`[task_type] [${taskTypeValue}] is not supported by the Azure OpenAI inference service`);
@@ -1271,9 +1679,16 @@ export async function dispatchInferenceRequest(
     }
     if (body.service !== "custom" && body.service !== "openai" && body.service !== "cohere" && body.service !== "anthropic"
       && body.service !== "amazonbedrock"
+      && body.service !== "amazon_sagemaker"
       && body.service !== "googleaistudio"
+      && body.service !== "googlevertexai"
+      && body.service !== "watsonxai"
+      && body.service !== "alibabacloud-ai-search"
+      && body.service !== "elser"
+      && body.service !== "azureaistudio"
+      && body.service !== "elastic"
       && !OPENAI_COMPATIBLE_TASK_TYPES[body.service as string]) {
-      throw badRequest("this inference server currently supports the [custom], [openai], [cohere], [anthropic], [amazonbedrock], [azureopenai], [deepseek], [fireworksai], [googleaistudio], [groq], [hugging_face], [jinaai], [llama], [mistral], [nvidia], and [voyageai] services");
+      throw badRequest("this inference server currently supports the [ai21], [custom], [openai], [cohere], [anthropic], [amazonbedrock], [amazon_sagemaker], [azureaistudio], [azureopenai], [contextualai], [alibabacloud-ai-search], [deepseek], [elastic], [elser], [fireworksai], [googleaistudio], [googlevertexai], [groq], [hugging_face], [jinaai], [llama], [mistral], [nvidia], [openshift_ai], [voyageai], and [watsonxai] services");
     }
     const serviceSettings = object(body.service_settings);
     if (!serviceSettings) throw badRequest("[service_settings] must be an object");
@@ -1295,9 +1710,20 @@ export async function dispatchInferenceRequest(
         }
       }
     }
+    if (body.service === "openshift_ai" && Object.hasOwn(serviceSettings, "dimensions_set_by_user")) {
+      throw badRequest("OpenShift AI [service_settings.dimensions_set_by_user] is managed by the inference service");
+    }
     if (body.service === "anthropic") validateAnthropicServiceSettings(serviceSettings);
     if (body.service === "amazonbedrock") validateAmazonBedrockServiceSettings(taskTypeValue, serviceSettings);
+    if (body.service === "amazon_sagemaker") validateAmazonSageMakerServiceSettings(taskTypeValue, serviceSettings);
     if (body.service === "googleaistudio") validateGoogleAiStudioServiceSettings(taskTypeValue, serviceSettings);
+    if (body.service === "googlevertexai") validateGoogleVertexAiServiceSettings(taskTypeValue, serviceSettings);
+    if (body.service === "azureaistudio") validateAzureAiStudioServiceSettings(taskTypeValue, serviceSettings);
+    if (body.service === "watsonxai") validateWatsonxServiceSettings(taskTypeValue, serviceSettings);
+    if (body.service === "contextualai") validateContextualAiServiceSettings(taskTypeValue, serviceSettings);
+    if (body.service === "alibabacloud-ai-search") validateAlibabaCloudServiceSettings(taskTypeValue, serviceSettings);
+    if (body.service === "elastic") validateElasticInferenceServiceSettings(taskTypeValue, serviceSettings);
+    if (body.service === "elser") validateElserServiceSettings(taskTypeValue, serviceSettings);
     if (body.service === "azureopenai") validateAzureOpenAiServiceSettings(taskTypeValue, serviceSettings);
     if (typeof body.service === "string" && OPENAI_COMPATIBLE_SETTINGS[body.service]) {
       validateOpenAiCompatibleSettings(body.service, serviceSettings, taskTypeValue);
@@ -1312,6 +1738,8 @@ export async function dispatchInferenceRequest(
         ? normalizedAnthropicTaskSettings(inputTaskSettings)
       : body.service === "amazonbedrock"
         ? normalizedAmazonBedrockTaskSettings(taskTypeValue, String(serviceSettings.provider).toLowerCase(), inputTaskSettings)
+      : body.service === "amazon_sagemaker"
+        ? normalizedAmazonSageMakerTaskSettings(String(serviceSettings.api), inputTaskSettings)
       : body.service === "azureopenai"
         ? normalizedAzureOpenAiTaskSettings(inputTaskSettings)
       : body.service === "jinaai"
@@ -1322,8 +1750,27 @@ export async function dispatchInferenceRequest(
           ? normalizedHuggingFaceTaskSettings(taskTypeValue, inputTaskSettings)
         : body.service === "googleaistudio"
           ? normalizedGoogleAiStudioTaskSettings(inputTaskSettings)
+      : body.service === "googlevertexai"
+        ? normalizedGoogleVertexAiTaskSettings(taskTypeValue, inputTaskSettings)
+      : body.service === "contextualai"
+        ? normalizedContextualAiTaskSettings(inputTaskSettings)
+      : body.service === "alibabacloud-ai-search"
+        ? normalizedAlibabaCloudTaskSettings(taskTypeValue, inputTaskSettings)
+      : body.service === "watsonxai"
+        ? normalizedWatsonxTaskSettings(taskTypeValue, inputTaskSettings)
+      : body.service === "azureaistudio"
+        ? normalizedAzureAiStudioTaskSettings(taskTypeValue, inputTaskSettings)
+      : body.service === "openshift_ai"
+        ? normalizedOpenShiftAiTaskSettings(taskTypeValue, inputTaskSettings)
+      : body.service === "elastic"
+        ? normalizedElasticInferenceTaskSettings(taskTypeValue, inputTaskSettings)
+      : body.service === "elser"
+        ? normalizedElserTaskSettings(inputTaskSettings)
           : normalizedNvidiaTaskSettings(body.service, taskTypeValue, inputTaskSettings);
-    const chunkingSettings = validTaskSettings(body.chunking_settings, "chunking_settings");
+    const inputChunkingSettings = validTaskSettings(body.chunking_settings, "chunking_settings");
+    const chunkingSettings = body.service === "elser" && inputChunkingSettings !== undefined
+      ? validateElserChunkingSettings(inputChunkingSettings)
+      : inputChunkingSettings;
     const saved = await engine.saveInferenceEndpoint({
       inference_id: endpointPath.inferenceId,
       task_type: taskTypeValue,
@@ -1334,6 +1781,8 @@ export async function dispatchInferenceRequest(
           ? normalizedAnthropicServiceSettings(serviceSettings)
         : body.service === "amazonbedrock"
           ? normalizedAmazonBedrockServiceSettings(taskTypeValue, serviceSettings)
+        : body.service === "amazon_sagemaker"
+          ? normalizedAmazonSageMakerServiceSettings(taskTypeValue, serviceSettings)
         : body.service === "azureopenai"
           ? normalizedAzureOpenAiServiceSettings(taskTypeValue, serviceSettings)
         : body.service === "jinaai"
@@ -1344,6 +1793,20 @@ export async function dispatchInferenceRequest(
               ? normalizedServiceSettings("hugging_face", taskTypeValue, serviceSettings)
             : body.service === "googleaistudio"
               ? normalizedGoogleAiStudioServiceSettings(taskTypeValue, serviceSettings)
+            : body.service === "googlevertexai"
+              ? normalizedGoogleVertexAiServiceSettings(taskTypeValue, serviceSettings)
+            : body.service === "watsonxai"
+              ? normalizedWatsonxServiceSettings(taskTypeValue, serviceSettings)
+            : body.service === "azureaistudio"
+              ? normalizedAzureAiStudioServiceSettings(taskTypeValue, serviceSettings)
+            : body.service === "alibabacloud-ai-search"
+              ? normalizedAlibabaCloudServiceSettings(serviceSettings)
+            : body.service === "openshift_ai"
+              ? normalizedServiceSettings("openshift_ai", taskTypeValue, serviceSettings)
+      : body.service === "elastic"
+        ? validateElasticInferenceServiceSettings(taskTypeValue, serviceSettings)
+      : body.service === "elser"
+        ? validateElserServiceSettings(taskTypeValue, serviceSettings)
             : normalizedServiceSettings(body.service, taskTypeValue, serviceSettings),
       ...(taskSettings === undefined ? {} : { task_settings: taskSettings }),
       ...(chunkingSettings === undefined ? {} : { chunking_settings: chunkingSettings }),
@@ -1375,11 +1838,36 @@ export async function dispatchInferenceRequest(
     const body = object(await helpers.readJson(request, helpers.maxRequestBytes));
     if (!body) throw badRequest("inference request body must be an object");
     const endpoint = engine.getInferenceEndpointForExecution(endpointPath.inferenceId, endpointPath.taskType);
-    const timeoutMs = inferenceTimeout(url, endpoint.task_type);
+    const timeoutMs = inferenceTimeout(url, endpoint.task_type,
+      endpoint.task_type === "document_extraction" ? 120_000 : undefined);
+    if (endpoint.service === "elser") {
+      const result = await executeElserInference(endpoint, body, timeoutMs);
+      sendJson(response, 200, result);
+      return true;
+    }
+    if (endpoint.service === "elastic") {
+      const result = await executeElasticInference(endpoint, body, timeoutMs, engine.getInferenceRegionPolicy());
+      sendJson(response, 200, result);
+      return true;
+    }
+    if (endpoint.service === "amazon_sagemaker") {
+      const result = await executeAmazonSageMakerInference(endpoint, body, timeoutMs);
+      for (const [name, value] of Object.entries(result.headers)) response.setHeader(name, value);
+      sendJson(response, 200, result.body);
+      return true;
+    }
     const result = endpoint.service === "custom"
       ? await executeCustomInference(endpoint, body, timeoutMs)
+      : endpoint.service === "alibabacloud-ai-search"
+        ? await executeAlibabaCloudInference(endpoint, body, timeoutMs)
       : endpoint.service === "googleaistudio"
         ? await executeGoogleAiStudioInference(endpoint, body, timeoutMs)
+      : endpoint.service === "googlevertexai"
+        ? await executeGoogleVertexAiInference(endpoint, body, timeoutMs)
+      : endpoint.service === "watsonxai"
+        ? await executeWatsonxInference(endpoint, body, timeoutMs)
+      : endpoint.service === "azureaistudio"
+        ? await executeAzureAiStudioInference(endpoint, body, timeoutMs)
       : endpoint.service === "cohere"
         ? await executeCohereInference(endpoint, body, timeoutMs)
       : endpoint.service === "anthropic"

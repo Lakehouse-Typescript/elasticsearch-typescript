@@ -1,3 +1,4 @@
+import { compileSafeRegex } from "./safe-regex.js";
 import { badRequest } from "./errors.js";
 
 type TokenKind = "word" | "identifier" | "string" | "number" | "parameter" | "symbol";
@@ -8,6 +9,15 @@ interface Token {
 }
 
 type SqlLiteral = string | number | boolean | null;
+export type SqlAggregateOperation = "COUNT" | "SUM" | "AVG" | "MIN" | "MAX";
+
+export type SqlExpression =
+  | { kind: "literal"; value: SqlLiteral }
+  | { kind: "field"; field: string }
+  | { kind: "unary"; operator: "+" | "-"; expression: SqlExpression }
+  | { kind: "binary"; operator: "+" | "-" | "*" | "/" | "%" | "||"; left: SqlExpression; right: SqlExpression }
+  | { kind: "function"; name: string; args: SqlExpression[] }
+  | { kind: "aggregate"; operation: SqlAggregateOperation; field: string; distinct: boolean };
 
 export type SqlPredicate =
   | { kind: "logical"; operator: "AND" | "OR"; left: SqlPredicate; right: SqlPredicate }
@@ -19,11 +29,71 @@ export type SqlPredicate =
   | { kind: "null"; field: string; not: boolean };
 
 export interface SqlProjection {
-  kind: "field" | "star" | "aggregate";
+  kind: "field" | "star" | "aggregate" | "expression";
   name: string;
   field?: string;
-  operation?: "COUNT" | "SUM" | "AVG" | "MIN" | "MAX";
+  operation?: SqlAggregateOperation;
   distinct?: boolean;
+  expression?: SqlExpression;
+}
+
+export function sqlAggregateReference(projection: SqlProjection): string | undefined {
+  if (projection.kind !== "aggregate" || !projection.operation) return undefined;
+  const field = projection.field ?? "*";
+  return `${projection.operation}(${projection.distinct ? "DISTINCT " : ""}${field})`;
+}
+
+export function sqlExpressionAggregates(expression: SqlExpression): SqlProjection[] {
+  if (expression.kind === "aggregate") {
+    const projection: SqlProjection = {
+      kind: "aggregate",
+      operation: expression.operation,
+      name: "",
+      field: expression.field,
+      distinct: expression.distinct,
+    };
+    projection.name = sqlAggregateReference(projection)!;
+    return [projection];
+  }
+  if (expression.kind === "unary") return sqlExpressionAggregates(expression.expression);
+  if (expression.kind === "binary") return [...sqlExpressionAggregates(expression.left), ...sqlExpressionAggregates(expression.right)];
+  if (expression.kind === "function") return expression.args.flatMap(sqlExpressionAggregates);
+  return [];
+}
+
+export function sqlProjectionAggregates(projection: SqlProjection): SqlProjection[] {
+  if (projection.kind === "aggregate") return [projection];
+  return projection.kind === "expression" && projection.expression ? sqlExpressionAggregates(projection.expression) : [];
+}
+
+export function sqlExpressionFields(expression: SqlExpression, includeAggregateFields = true): string[] {
+  if (expression.kind === "field") return [expression.field];
+  if (expression.kind === "aggregate") return includeAggregateFields ? [expression.field].filter((field) => field !== "*") : [];
+  if (expression.kind === "unary") return sqlExpressionFields(expression.expression, includeAggregateFields);
+  if (expression.kind === "binary") return [
+    ...sqlExpressionFields(expression.left, includeAggregateFields),
+    ...sqlExpressionFields(expression.right, includeAggregateFields),
+  ];
+  if (expression.kind === "function") return expression.args.flatMap((argument) => sqlExpressionFields(argument, includeAggregateFields));
+  return [];
+}
+
+export function sqlProjectionFields(projection: SqlProjection, includeAggregateFields = true): string[] {
+  if (projection.kind === "field") return projection.field ? [projection.field] : [];
+  if (projection.kind === "aggregate") return includeAggregateFields && projection.field && projection.field !== "*" ? [projection.field] : [];
+  return projection.kind === "expression" && projection.expression
+    ? sqlExpressionFields(projection.expression, includeAggregateFields)
+    : [];
+}
+
+export function sqlPlanAggregates(plan: SqlPlan): SqlProjection[] {
+  const projections = [...plan.projections.flatMap(sqlProjectionAggregates), ...(plan.havingAggregates ?? [])];
+  const unique = new Map<string, SqlProjection>();
+  for (const projection of projections) {
+    const reference = sqlAggregateReference(projection);
+    if (reference && !unique.has(reference)) unique.set(reference, projection);
+  }
+  return [...unique.values()];
 }
 
 export interface SqlOrder {
@@ -37,6 +107,8 @@ export interface SqlPlan {
   projections: SqlProjection[];
   distinct: boolean;
   predicate?: SqlPredicate;
+  having?: SqlPredicate;
+  havingAggregates?: SqlProjection[];
   groupBy: string[];
   orderBy: SqlOrder[];
   limit?: number;
@@ -113,7 +185,7 @@ function tokenize(sql: string): Token[] {
       continue;
     }
     const twoCharacter = sql.slice(index, index + 2);
-    if (["<=", ">=", "<>", "!="].includes(twoCharacter)) {
+    if (["<=", ">=", "<>", "!=", "||"].includes(twoCharacter)) {
       tokens.push({ kind: "symbol", value: twoCharacter });
       index += 2;
       continue;
@@ -128,12 +200,63 @@ function tokenize(sql: string): Token[] {
   return tokens;
 }
 
+const SQL_AGGREGATES = new Set<SqlAggregateOperation>(["COUNT", "SUM", "AVG", "MIN", "MAX"]);
+const SQL_SCALAR_FUNCTIONS = new Set([
+  "ABS", "CEIL", "CEILING", "FLOOR", "ROUND", "LOWER", "LCASE", "UPPER", "UCASE", "LENGTH", "CHAR_LENGTH",
+  "CONCAT", "COALESCE", "IFNULL", "NULLIF", "SUBSTRING", "SUBSTR", "TRIM", "SQRT", "POWER", "MOD",
+]);
+
+function sqlExpressionName(expression: SqlExpression): string {
+  if (expression.kind === "literal") return expression.value === null ? "NULL" : String(expression.value);
+  if (expression.kind === "field") return expression.field;
+  if (expression.kind === "aggregate") {
+    return `${expression.operation}(${expression.distinct ? "DISTINCT " : ""}${expression.field})`;
+  }
+  if (expression.kind === "unary") return `${expression.operator}${sqlExpressionName(expression.expression)}`;
+  if (expression.kind === "binary") return `${sqlExpressionName(expression.left)} ${expression.operator} ${sqlExpressionName(expression.right)}`;
+  return `${expression.name}(${expression.args.map(sqlExpressionName).join(", ")})`;
+}
+
+function sqlExpressionTopAggregate(expression: SqlExpression): SqlProjection | undefined {
+  if (expression.kind !== "aggregate") return undefined;
+  const projection: SqlProjection = {
+    kind: "aggregate",
+    operation: expression.operation,
+    name: "",
+    field: expression.field,
+    distinct: expression.distinct,
+  };
+  projection.name = sqlAggregateReference(projection)!;
+  return projection;
+}
+
+function sqlExpressionWithoutTableAlias(expression: SqlExpression, alias: string): SqlExpression {
+  if (expression.kind === "field") {
+    return expression.field.startsWith(`${alias}.`)
+      ? { ...expression, field: expression.field.slice(alias.length + 1) }
+      : expression;
+  }
+  if (expression.kind === "unary") return { ...expression, expression: sqlExpressionWithoutTableAlias(expression.expression, alias) };
+  if (expression.kind === "binary") return {
+    ...expression,
+    left: sqlExpressionWithoutTableAlias(expression.left, alias),
+    right: sqlExpressionWithoutTableAlias(expression.right, alias),
+  };
+  if (expression.kind === "function") return { ...expression, args: expression.args.map((argument) => sqlExpressionWithoutTableAlias(argument, alias)) };
+  if (expression.kind === "aggregate" && expression.field.startsWith(`${alias}.`)) {
+    return { ...expression, field: expression.field.slice(alias.length + 1) };
+  }
+  return expression;
+}
+
 class Parser {
   readonly #tokens: Token[];
   readonly #parameters: unknown[];
   #position = 0;
   #parameterPosition = 0;
   #tableAlias: string | undefined;
+  #allowAggregatePredicate = false;
+  #havingAggregates: SqlProjection[] = [];
 
   constructor(sql: string, parameters: unknown[]) {
     this.#tokens = tokenize(sql);
@@ -195,6 +318,40 @@ class Parser {
     return parts.join(".");
   }
 
+  #normalizedIdentifierPath(first: string): string {
+    const parts = [first];
+    while (this.#consumeSymbol(".")) parts.push(this.#identifier());
+    if (this.#tableAlias && parts[0] === this.#tableAlias && parts.length > 1) parts.shift();
+    return parts.join(".");
+  }
+
+  #aggregatePredicateReference(): string | undefined {
+    const token = this.#current();
+    if (!this.#allowAggregatePredicate || token?.kind !== "word" || !this.#symbolAt(1, "(")) return undefined;
+    const operation = token.value.toUpperCase();
+    if (!["COUNT", "SUM", "AVG", "MIN", "MAX"].includes(operation)) return undefined;
+    this.#position += 1;
+    this.#expectSymbol("(");
+    const distinct = this.#consumeWord("DISTINCT");
+    const field = this.#consumeSymbol("*") ? "*" : this.#identifierPath();
+    this.#expectSymbol(")");
+    const projection: SqlProjection = {
+      kind: "aggregate",
+      operation: operation as NonNullable<SqlProjection["operation"]>,
+      name: "",
+      field,
+      distinct,
+    };
+    projection.name = sqlAggregateReference(projection)!;
+    this.#havingAggregates.push(projection);
+    return projection.name;
+  }
+
+  #symbolAt(offset: number, value: string): boolean {
+    const token = this.#tokens[this.#position + offset];
+    return token?.kind === "symbol" && token.value === value;
+  }
+
   #value(): SqlLiteral {
     let negative = false;
     if (this.#consumeSymbol("-")) negative = true;
@@ -222,30 +379,84 @@ class Parser {
 
   #projection(): SqlProjection {
     if (this.#consumeSymbol("*")) return { kind: "star", name: "*" };
-    const first = this.#identifier();
-    if (this.#consumeSymbol("(")) {
-      const operation = first.toUpperCase();
-      if (!["COUNT", "SUM", "AVG", "MIN", "MAX"].includes(operation)) {
-        throw badRequest(`SQL function [${first}] is not supported`);
-      }
-      const distinct = this.#consumeWord("DISTINCT");
-      const field = this.#consumeSymbol("*") ? "*" : this.#identifierPath();
-      this.#expectSymbol(")");
-      const projection: SqlProjection = {
-        kind: "aggregate",
-        operation: operation as NonNullable<SqlProjection["operation"]>,
-        name: `${operation}(${distinct ? "DISTINCT " : ""}${field})`,
-        field,
-        distinct,
-      };
-      return this.#projectionAlias(projection);
+    const expression = this.#expression();
+    const aggregate = sqlExpressionTopAggregate(expression);
+    const projection = expression.kind === "field"
+      ? { kind: "field" as const, field: expression.field, name: expression.field }
+      : aggregate ?? { kind: "expression" as const, expression, name: sqlExpressionName(expression) };
+    return this.#projectionAlias(projection);
+  }
+
+  #expression(minimumPrecedence = 0): SqlExpression {
+    let left = this.#expressionPrefix();
+    for (;;) {
+      const token = this.#current();
+      if (token?.kind !== "symbol") break;
+      const precedence = token.value === "||" ? 1 : ["+", "-"].includes(token.value) ? 2 : ["*", "/", "%"].includes(token.value) ? 3 : -1;
+      if (precedence < minimumPrecedence || precedence < 0) break;
+      const operator = this.#take().value as Extract<SqlExpression, { kind: "binary" }> ["operator"];
+      left = { kind: "binary", operator, left, right: this.#expression(precedence + 1) };
     }
-    const pathParts = [first];
-    while (this.#consumeSymbol(".")) pathParts.push(this.#identifier());
-    const field = this.#tableAlias && pathParts[0] === this.#tableAlias && pathParts.length > 1
-      ? pathParts.slice(1).join(".")
-      : pathParts.join(".");
-    return this.#projectionAlias({ kind: "field", field, name: field });
+    return left;
+  }
+
+  #expressionPrefix(): SqlExpression {
+    if (this.#consumeSymbol("+")) return { kind: "unary", operator: "+", expression: this.#expressionPrefix() };
+    if (this.#consumeSymbol("-")) return { kind: "unary", operator: "-", expression: this.#expressionPrefix() };
+    if (this.#consumeSymbol("(")) {
+      const expression = this.#expression();
+      this.#expectSymbol(")");
+      return expression;
+    }
+    const token = this.#take();
+    if (token.kind === "number") return { kind: "literal", value: Number(token.value) };
+    if (token.kind === "string") return { kind: "literal", value: token.value };
+    if (token.kind === "parameter") {
+      this.#position -= 1;
+      return { kind: "literal", value: this.#value() };
+    }
+    if (token.kind !== "word" && token.kind !== "identifier") {
+      throw badRequest(`SQL expected an expression but found [${token.value}]`);
+    }
+    const keyword = token.value.toUpperCase();
+    if (token.kind === "word" && ["NULL", "TRUE", "FALSE"].includes(keyword)) {
+      return { kind: "literal", value: keyword === "NULL" ? null : keyword === "TRUE" };
+    }
+    if (!this.#consumeSymbol("(")) {
+      return { kind: "field", field: this.#normalizedIdentifierPath(token.value) };
+    }
+    if (SQL_AGGREGATES.has(keyword as SqlAggregateOperation)) {
+      const distinct = this.#consumeWord("DISTINCT");
+      let field: string;
+      if (this.#consumeSymbol("*")) field = "*";
+      else {
+        const fieldToken = this.#take();
+        if (fieldToken.kind !== "word" && fieldToken.kind !== "identifier") {
+          throw badRequest(`SQL aggregate [${keyword}] requires a field name`);
+        }
+        field = this.#normalizedIdentifierPath(fieldToken.value);
+      }
+      if (field === "*" && distinct) throw badRequest(`SQL aggregate [${keyword}] cannot use DISTINCT with *`);
+      this.#expectSymbol(")");
+      return { kind: "aggregate", operation: keyword as SqlAggregateOperation, field, distinct };
+    }
+    if (!SQL_SCALAR_FUNCTIONS.has(keyword)) throw badRequest(`SQL function [${token.value}] is not supported`);
+    const args: SqlExpression[] = [];
+    if (!this.#consumeSymbol(")")) {
+      do args.push(this.#expression()); while (this.#consumeSymbol(","));
+      this.#expectSymbol(")");
+    }
+    this.#validateFunctionArity(keyword, args.length);
+    return { kind: "function", name: keyword, args };
+  }
+
+  #validateFunctionArity(name: string, count: number): void {
+    const valid = name === "CONCAT" ? count >= 1
+      : name === "COALESCE" ? count >= 1
+        : name === "ROUND" || name === "SUBSTRING" || name === "SUBSTR" ? count === 2 || count === 3
+          : name === "IFNULL" || name === "NULLIF" || name === "POWER" || name === "MOD" ? count === 2
+            : count === 1;
+    if (!valid) throw badRequest(`SQL function [${name}] received an invalid number of arguments`);
   }
 
   #projectionAlias(projection: SqlProjection): SqlProjection {
@@ -285,7 +496,7 @@ class Parser {
   }
 
   #comparisonPredicate(): SqlPredicate {
-    const field = this.#identifierPath();
+    const field = this.#aggregatePredicateReference() ?? this.#identifierPath();
     let not = false;
     if (this.#consumeWord("NOT")) not = true;
     if (this.#consumeWord("IS")) {
@@ -343,6 +554,15 @@ class Parser {
       this.#expectWord("BY");
       do groupBy.push(this.#identifierPath()); while (this.#consumeSymbol(","));
     }
+    let having: SqlPredicate | undefined;
+    if (this.#consumeWord("HAVING")) {
+      this.#allowAggregatePredicate = true;
+      try {
+        having = this.#predicate();
+      } finally {
+        this.#allowAggregatePredicate = false;
+      }
+    }
     const orderBy: SqlOrder[] = [];
     if (this.#consumeWord("ORDER")) {
       this.#expectWord("BY");
@@ -372,19 +592,56 @@ class Parser {
     this.#consumeSymbol(";");
     if (this.#current()) throw badRequest(`SQL clause or token [${this.#current()!.value}] is not supported here`);
     if (this.#parameterPosition !== this.#parameters.length) throw badRequest("SQL query has more parameter values than placeholders");
-    const hasAggregate = projections.some((projection) => projection.kind === "aggregate");
+    const hasAggregate = projections.some((projection) => sqlProjectionAggregates(projection).length > 0);
     if (hasAggregate && projections.some((projection) => projection.kind === "star")) {
       throw badRequest("SQL SELECT * cannot be combined with aggregate functions");
     }
-    if ((hasAggregate || groupBy.length > 0) && projections.some((projection) =>
-      projection.kind === "field" && !groupBy.includes(projection.field!))) {
+    const selectedFields = projections.flatMap((projection) => sqlProjectionFields(projection, false)).map((field) =>
+      this.#tableAlias && field.startsWith(`${this.#tableAlias}.`) ? field.slice(this.#tableAlias.length + 1) : field);
+    if ((hasAggregate || groupBy.length > 0) && selectedFields.some((field) => !groupBy.includes(field))) {
       throw badRequest("SQL selected fields must appear in GROUP BY when aggregate functions are used");
     }
     if (distinct && hasAggregate) throw badRequest("SQL DISTINCT cannot be combined with aggregate functions");
+    if (having && ((!hasAggregate && this.#havingAggregates.length === 0) || groupBy.length === 0)) {
+      throw badRequest("SQL HAVING requires GROUP BY and aggregate functions");
+    }
+    if (having) {
+      const availableHavingFields = new Set([
+        ...groupBy,
+        ...projections.flatMap((projection) => [projection.name, projection.field, sqlAggregateReference(projection)].filter((field): field is string => field !== undefined)),
+        ...this.#havingAggregates.map((projection) => sqlAggregateReference(projection)!),
+      ]);
+      for (const field of sqlPredicateFields(having)) {
+        if (![...availableHavingFields].some((available) => available.toLowerCase() === field.toLowerCase())) {
+          throw badRequest(`SQL HAVING field [${field}] must refer to a grouped or aggregate column`);
+        }
+      }
+    }
+    const projectedAggregateReferences = new Set(projections.flatMap(sqlProjectionAggregates)
+      .map((projection) => sqlAggregateReference(projection)!));
+    const havingAggregates = this.#havingAggregates.filter((projection, position, all) => {
+      const reference = sqlAggregateReference(projection)!;
+      return !projectedAggregateReferences.has(reference) && all.findIndex((candidate) => sqlAggregateReference(candidate) === reference) === position;
+    });
     const normalizedProjections = this.#tableAlias
-      ? projections.map((projection) => projection.field?.startsWith(`${this.#tableAlias}.`)
-        ? { ...projection, field: projection.field.slice(this.#tableAlias!.length + 1) }
-        : projection)
+      ? projections.map((projection) => {
+        const originalAggregateReference = sqlAggregateReference(projection);
+        const originalExpressionName = projection.expression ? sqlExpressionName(projection.expression) : undefined;
+        const field = projection.field?.startsWith(`${this.#tableAlias}.`)
+          ? projection.field.slice(this.#tableAlias!.length + 1)
+          : projection.field;
+        const expression = projection.expression
+          ? sqlExpressionWithoutTableAlias(projection.expression, this.#tableAlias!)
+          : undefined;
+        const normalized = { ...projection, ...(field !== undefined ? { field } : {}), ...(expression ? { expression } : {}) };
+        if (normalized.kind === "aggregate" && projection.name === originalAggregateReference) {
+          normalized.name = sqlAggregateReference(normalized)!;
+        }
+        if (normalized.kind === "expression" && expression && projection.name === originalExpressionName) {
+          normalized.name = sqlExpressionName(expression);
+        }
+        return normalized;
+      })
       : projections;
     return {
       query: "",
@@ -392,6 +649,8 @@ class Parser {
       projections: normalizedProjections,
       distinct,
       ...(predicate ? { predicate } : {}),
+      ...(having ? { having } : {}),
+      ...(havingAggregates.length > 0 ? { havingAggregates } : {}),
       groupBy,
       orderBy,
       ...(limit !== undefined ? { limit } : {}),
@@ -451,6 +710,81 @@ function predicateQuery(predicate: SqlPredicate): unknown {
   }
 }
 
+function sqlPredicateFields(predicate: SqlPredicate): string[] {
+  if (predicate.kind === "logical") return [...sqlPredicateFields(predicate.left), ...sqlPredicateFields(predicate.right)];
+  if (predicate.kind === "not") return sqlPredicateFields(predicate.predicate);
+  return [predicate.field];
+}
+
+function sqlFieldValue(fields: Record<string, unknown>, name: string): unknown {
+  if (Object.hasOwn(fields, name)) return fields[name];
+  const matchingName = Object.keys(fields).find((field) => field.toLowerCase() === name.toLowerCase());
+  return matchingName === undefined ? undefined : fields[matchingName];
+}
+
+function compareSqlValues(left: unknown, right: unknown): number {
+  if (typeof left === "number" && typeof right === "number") return left < right ? -1 : left > right ? 1 : 0;
+  if (typeof left === "boolean" && typeof right === "boolean") return Number(left) - Number(right);
+  return Buffer.compare(Buffer.from(String(left), "utf8"), Buffer.from(String(right), "utf8"));
+}
+
+function sqlLikeExpression(pattern: string): RegExp {
+  let source = "^";
+  for (const character of pattern) {
+    if (character === "%") source += ".*";
+    else if (character === "_") source += ".";
+    else source += character.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+  return compileSafeRegex(`${source}$`, "su", "SQL LIKE pattern");
+}
+
+function evaluateSqlPredicate(predicate: SqlPredicate, fields: Record<string, unknown>): boolean | null {
+  if (predicate.kind === "logical") {
+    const left = evaluateSqlPredicate(predicate.left, fields);
+    const right = evaluateSqlPredicate(predicate.right, fields);
+    if (predicate.operator === "AND") {
+      if (left === false || right === false) return false;
+      return left === null || right === null ? null : true;
+    }
+    if (left === true || right === true) return true;
+    return left === null || right === null ? null : false;
+  }
+  if (predicate.kind === "not") {
+    const value = evaluateSqlPredicate(predicate.predicate, fields);
+    return value === null ? null : !value;
+  }
+  const value = sqlFieldValue(fields, predicate.field);
+  if (predicate.kind === "null") return (value === null || value === undefined) === !predicate.not;
+  if (value === null || value === undefined) return null;
+  if (predicate.kind === "comparison") {
+    if (predicate.value === null) return null;
+    const comparison = compareSqlValues(value, predicate.value);
+    if (predicate.operator === "=") return comparison === 0;
+    if (predicate.operator === "!=" || predicate.operator === "<>") return comparison !== 0;
+    if (predicate.operator === ">") return comparison > 0;
+    if (predicate.operator === ">=") return comparison >= 0;
+    if (predicate.operator === "<") return comparison < 0;
+    return comparison <= 0;
+  }
+  if (predicate.kind === "in") {
+    const matches = predicate.values.some((candidate) => candidate !== null && compareSqlValues(value, candidate) === 0);
+    if (matches) return !predicate.not;
+    if (predicate.values.includes(null)) return null;
+    return predicate.not;
+  }
+  if (predicate.kind === "like") {
+    const matches = sqlLikeExpression(predicate.pattern).test(String(value));
+    return predicate.not ? !matches : matches;
+  }
+  if (predicate.lower === null || predicate.upper === null) return null;
+  const matches = compareSqlValues(value, predicate.lower) >= 0 && compareSqlValues(value, predicate.upper) <= 0;
+  return predicate.not ? !matches : matches;
+}
+
+export function matchesSqlPredicate(predicate: SqlPredicate, fields: Record<string, unknown>): boolean {
+  return evaluateSqlPredicate(predicate, fields) === true;
+}
+
 export function parseSqlQuery(query: string, parameters: unknown[] = []): SqlPlan {
   if (typeof query !== "string" || query.trim().length === 0) throw badRequest("SQL query is required");
   const plan = new Parser(query, parameters).parse();
@@ -462,16 +796,20 @@ export function compileSqlQuery(plan: SqlPlan, fetchSize = 1_000): Record<string
   if (!Number.isSafeInteger(fetchSize) || fetchSize <= 0) throw badRequest("SQL fetch_size must be a positive integer");
   const groupFields = plan.groupBy.length > 0
     ? plan.groupBy
-    : plan.distinct ? plan.projections.filter((projection) => projection.kind === "field").map((projection) => projection.field!) : [];
-  const metrics = plan.projections.filter((projection) => projection.kind === "aggregate");
+    : plan.distinct ? [...new Set(plan.projections.flatMap((projection) => sqlProjectionFields(projection, false)))] : [];
+  const selectedMetrics = plan.projections.flatMap(sqlProjectionAggregates);
+  const metrics = sqlPlanAggregates(plan);
+  const computedSort = plan.orderBy.some(({ field }) => plan.projections.some((projection) =>
+    projection.name.toLowerCase() === field.toLowerCase() && projection.kind === "expression"));
+  const computedSortSize = Math.min(10_000, Math.max(fetchSize, plan.offset + (plan.limit ?? fetchSize)));
   const request: Record<string, unknown> = {
     query: plan.predicate ? predicateQuery(plan.predicate) : { match_all: {} },
-    size: Math.min(fetchSize, plan.limit ?? fetchSize),
-    from: plan.offset,
+    size: computedSort ? computedSortSize : Math.min(fetchSize, plan.limit ?? fetchSize),
+    from: computedSort || plan.distinct && groupFields.length === 0 ? 0 : plan.offset,
     _source: false,
     track_total_hits: true,
   };
-  if (plan.orderBy.length > 0) {
+  if (plan.orderBy.length > 0 && !computedSort) {
     request.sort = plan.orderBy.map(({ field, order }) => {
       const projection = plan.projections.find((candidate) => candidate.name === field);
       const resolved = projection?.field ?? field;
@@ -489,11 +827,11 @@ export function compileSqlQuery(plan: SqlPlan, fetchSize = 1_000): Record<string
         return (projection?.field ?? field) === groupFields[position];
       });
       const metricOrder = position === groupFields.length - 1
-        ? plan.orderBy.find(({ field }) => metrics.some((metric) => metric.name === field))
+        ? plan.orderBy.find(({ field }) => selectedMetrics.some((metric) => metric.name === field || sqlAggregateReference(metric) === field))
         : undefined;
-      const orderedMetric = metricOrder
-        ? metrics.findIndex((metric) => metric.name === metricOrder.field)
-        : -1;
+      const orderedProjection = metricOrder ? selectedMetrics.find((metric) => metric.name === metricOrder.field || sqlAggregateReference(metric) === metricOrder.field) : undefined;
+      const orderedReference = orderedProjection ? sqlAggregateReference(orderedProjection) : undefined;
+      const orderedMetric = orderedReference ? metrics.findIndex((metric) => sqlAggregateReference(metric) === orderedReference) : -1;
       const termsOrder: Record<string, string> = requestedOrder
         ? { _key: requestedOrder.order }
         : orderedMetric >= 0 ? { [`sql_metric_${orderedMetric}`]: metricOrder!.order }
@@ -505,12 +843,13 @@ export function compileSqlQuery(plan: SqlPlan, fetchSize = 1_000): Record<string
       const definition: Record<string, unknown> = {
         terms: {
           field: groupFields[position],
-          size: Math.max(1, Math.min(10_000, (plan.limit ?? 10_000) + plan.offset)),
+          size: Math.max(1, Math.min(10_000, plan.having || computedSort ? 10_000 : (plan.limit ?? 10_000) + plan.offset)),
           order: termsOrder,
         },
       };
       const children: Record<string, unknown> = {};
-      if (position < groupFields.length - 1 || metrics.length > 0) {
+      const hasMetricAggregations = metrics.some((metric) => !(metric.operation === "COUNT" && metric.field === "*"));
+      if (position < groupFields.length - 1 || hasMetricAggregations) {
         definition.aggs = children;
         parent[name] = definition;
         parent = children;
@@ -528,7 +867,9 @@ export function compileSqlQuery(plan: SqlPlan, fetchSize = 1_000): Record<string
     }
     if (Object.keys(aggregations).length > 0) request.aggs = aggregations;
   } else {
-    const fields = plan.projections.flatMap((projection) => projection.kind === "field" ? [{ field: projection.field }] : []);
+    const fields = [...new Set(plan.projections.flatMap((projection) => sqlProjectionFields(projection, false)))]
+      .filter((field) => !["_id", "_index", "_score"].includes(field))
+      .map((field) => ({ field }));
     if (fields.length > 0) request.fields = fields;
   }
   return request;

@@ -99,7 +99,8 @@ export function normalizeSecurityRole(value: unknown): SecurityRoleDefinition | 
     if (rawPrivilege === null || typeof rawPrivilege !== "object" || Array.isArray(rawPrivilege)) return undefined;
     const privilege = rawPrivilege as Record<string, unknown>;
     if (!Array.isArray(privilege.names) || !privilege.names.every((name) => typeof name === "string")
-      || !Array.isArray(privilege.privileges) || !privilege.privileges.every((name) => typeof name === "string")) return undefined;
+      || !Array.isArray(privilege.privileges) || !privilege.privileges.every((name) => typeof name === "string")
+      || privilege.field_security !== undefined && !asRecord(privilege.field_security)) return undefined;
     normalizedIndices.push({
       names: [...privilege.names] as string[],
       privileges: [...privilege.privileges] as string[],
