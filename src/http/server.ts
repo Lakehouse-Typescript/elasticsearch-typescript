@@ -964,6 +964,7 @@ function authorizeResolvedIndexRead(
   principal: AuthenticatedPrincipal,
   selector: string | undefined,
   indices: import("../core/types.js").IndexMetadata[],
+  privilege: "read" | "view_index_metadata",
 ): Map<string, IndexReadPolicy> {
   const selectors = (selector ?? "*").split(",").map((part) => part.trim() === "_all" ? "*" : part.trim()).filter(Boolean);
   const streams = context.engine.getDataStreams("*", { allowNoMatch: true });
@@ -989,7 +990,7 @@ function authorizeResolvedIndexRead(
       for (const role of roles) {
         for (const entry of role.indices) {
           for (const candidate of names) {
-            if (!roleGrantsIndex({ ...role, indices: [entry] }, candidate.name, "read")) continue;
+            if (!roleGrantsIndex({ ...role, indices: [entry] }, candidate.name, privilege)) continue;
             matched = true;
             try {
               const query = entry.query === undefined ? undefined : validateDocumentSecurityQuery(entry.query);
@@ -1005,7 +1006,7 @@ function authorizeResolvedIndexRead(
           }
         }
       }
-      if (!matched) throw securityException(`action requires index privilege [read] for index [${index.name}]`, 403);
+      if (!matched) throw securityException(`action requires index privilege [${privilege}] for index [${index.name}]`, 403);
       if (!unrestrictedDocuments) policy.documentFilters.push(filters);
       if (!unrestrictedFields) policy.fieldGrants.push(grants);
     }
@@ -2212,6 +2213,13 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
     return;
   }
   if (first === "_query" || first === "_rank_eval" || first === "_async_search" || first === "_eql") return;
+  if (first === "_search" && second === "scroll" || first === "_pit" && method === "DELETE") return;
+  if (first === "_search" && parts.length === 1 && (method === "GET" || method === "POST")) {
+    const hasBody = Number(request.headers["content-length"] ?? 0) > 0 || request.headers["transfer-encoding"] !== undefined;
+    const body = hasBody ? asObject(await readJson(request, context.maxRequestBytes))
+      : urlSource ? asObject(JSON.parse(urlSource)) : undefined;
+    if (asObject(body?.pit)?.id !== undefined) return;
+  }
   if (!first || first.startsWith("_")) {
     const readOnly = method === "GET" || method === "HEAD";
     if (["_search", "_count", "_field_caps", "_terms_enum"].includes(first ?? "")) {
@@ -4535,7 +4543,7 @@ function sqlExpressionType(expression: SqlExpression, fields: Map<string, string
 }
 
 function resolveSqlColumns(engine: ElasticsearchEngine, plan: SqlPlan): SqlColumn[] {
-  const indices = engine.listIndices(plan.index);
+  const indices = engine.listReadableIndices(plan.index);
   if (indices.length === 0) throw notFound("index_not_found_exception", `no such index [${plan.index}]`);
   const fields = new Map<string, string>();
   for (const metadata of indices) {
@@ -4853,7 +4861,7 @@ async function clearSqlShardScrolls(context: RequestContext, shards: SqlShardScr
     if (!shard.scrollId) return;
     try {
       if (shard.node.id === context.cluster.localNode.id) {
-        context.engine.clearScroll(shard.scrollId);
+        context.engine.releaseScroll(shard.scrollId);
       } else {
         await requestNodeJson(
           shard.node,
@@ -4870,8 +4878,9 @@ async function clearSqlShardScrolls(context: RequestContext, shards: SqlShardScr
 }
 
 async function clearSqlCursor(context: RequestContext, id: string, cursor?: SqlCursorContext): Promise<void> {
+  if (!cursor) return;
   if (cursor?.distributed) await clearSqlShardScrolls(context, cursor.distributed.shards);
-  else context.engine.clearScroll(id);
+  else context.engine.releaseScroll(id);
 }
 
 async function pruneSqlAsyncSearches(context: RequestContext, now = Date.now()): Promise<void> {
@@ -17137,8 +17146,7 @@ async function dispatch(
     if (cursor) assertSqlSearchAccess(context, principal, cursor.ownerUsername);
     context.sqlCursors.delete(body.cursor);
     await clearSqlCursor(context, body.cursor, cursor);
-    const cleared = context.engine.clearScroll(body.cursor);
-    sendJson(response, 200, { succeeded: cleared.succeeded || cursor !== undefined });
+    sendJson(response, 200, { succeeded: cursor !== undefined });
     return;
   }
   if (first === "_sql" && parts.length === 1 && (method === "GET" || method === "POST")) {
@@ -18723,7 +18731,7 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
         }
         if (context.securityEnabled && principal && principal.authenticationType !== "internal") {
           await context.engine.withIndexReadAuthorization(
-            (selector, indices) => authorizeResolvedIndexRead(context, principal, selector, indices),
+            (selector, indices, privilege) => authorizeResolvedIndexRead(context, principal, selector, indices, privilege),
             principalIdentity(principal),
             () => dispatch(context, request, response, principal),
           );

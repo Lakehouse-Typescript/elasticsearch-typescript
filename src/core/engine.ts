@@ -19,7 +19,7 @@ import {
   type InferenceEncryptionKeyMaterial,
 } from "./inference-secrets.js";
 import { createInvertedIndex, indexDocument, removeDocument } from "./inverted-index.js";
-import { applyIndexReadPolicy, type IndexReadPolicy } from "./index-read-policy.js";
+import { applyDocumentReadPolicy, applyIndexReadPolicy, projectMappings, type IndexReadPolicy } from "./index-read-policy.js";
 import { buildTermVectors, type TermVectorOptions } from "./termvectors.js";
 import { aggregateDocuments, matchesStoredQuery, moreLikeThisReferenceIndices, searchIndices, shouldExcludeVectorSource, sourceForHit, vectorSimilarity } from "./query.js";
 import { emptyFieldUsageCounter, incrementFieldUsageCounter, searchFieldUsage, sumFieldUsageCounters, type FieldUsageCounter } from "./field-usage.js";
@@ -1613,7 +1613,8 @@ interface AsyncSearchContext {
   completion: Promise<void>;
 }
 
-type IndexReadAuthorization = (selector: string | undefined, indices: IndexMetadata[]) => Map<string, IndexReadPolicy>;
+type IndexReadPrivilege = "read" | "view_index_metadata";
+type IndexReadAuthorization = (selector: string | undefined, indices: IndexMetadata[], privilege: IndexReadPrivilege) => Map<string, IndexReadPolicy>;
 interface EventLogShardCheckpoint {
   index: string;
   uuid: string | undefined;
@@ -1709,8 +1710,8 @@ export class ElasticsearchEngine {
     return this.#indexReadAuthorization.run({ authorize, owner }, operation);
   }
 
-  #authorizeIndexRead(selector: string | undefined, indices: IndexMetadata[]): Map<string, IndexReadPolicy> {
-    return this.#indexReadAuthorization.getStore()?.authorize(selector, indices) ?? new Map();
+  #authorizeIndexRead(selector: string | undefined, indices: IndexMetadata[], privilege: IndexReadPrivilege = "read"): Map<string, IndexReadPolicy> {
+    return this.#indexReadAuthorization.getStore()?.authorize(selector, indices, privilege) ?? new Map();
   }
 
   #readableIndices(selector: string | undefined, states: IndexState[]): IndexState[] {
@@ -1742,6 +1743,12 @@ export class ElasticsearchEngine {
   hasRestrictedIndexReads(selector?: string): boolean {
     const indices = this.listIndices(selector);
     return this.#authorizeIndexRead(selector, indices).size > 0;
+  }
+
+  listReadableIndices(selector?: string, privilege: IndexReadPrivilege = "read"): IndexMetadata[] {
+    const indices = this.listIndices(selector);
+    const policies = this.#authorizeIndexRead(selector, indices, privilege);
+    return indices.map((index) => ({ ...index, mappings: projectMappings(index.mappings, policies.get(index.name)) }));
   }
 
   #snapshotIndices(states: IndexState[]): IndexState[] {
@@ -4707,7 +4714,7 @@ export class ElasticsearchEngine {
   }
 
   getMappings(patterns?: string): Record<string, unknown> {
-    return Object.fromEntries(this.listIndices(patterns).map((metadata) => {
+    return Object.fromEntries(this.listReadableIndices(patterns, "view_index_metadata").map((metadata) => {
       this.#assertIndexMetadataReadable(metadata);
       return [metadata.name, { mappings: clone(metadata.mappings) }];
     }));
@@ -12488,12 +12495,12 @@ export class ElasticsearchEngine {
     let state: IndexState | undefined;
     let document: StoredDocument | undefined;
     for (const target of targets) {
-      const original = this.#indices.get(target);
-      if (!original) continue;
-      const candidate = applyIndexReadPolicy(original, policies.get(target));
+      const candidate = this.#indices.get(target);
+      if (!candidate) continue;
       this.#assertIndexReadable(candidate);
       const shard = shardContainingDocument(candidate, id, routing);
-      const found = shard?.documents.get(id);
+      const stored = shard?.documents.get(id);
+      const found = stored && applyDocumentReadPolicy(stored, candidate.metadata, policies.get(target));
       if (found) {
         targetName = target;
         state = candidate;
@@ -13394,17 +13401,26 @@ export class ElasticsearchEngine {
   clearScroll(ids?: unknown): { succeeded: boolean; num_freed: number } {
     this.#pruneScrolls();
     if (ids === undefined || ids === "_all") {
-      const numFreed = this.#scrolls.size;
-      this.#scrolls.clear();
+      const owner = this.#indexReadAuthorization.getStore()?.owner;
+      let numFreed = 0;
+      for (const [id, context] of this.#scrolls) {
+        if (context.owner === owner && this.#scrolls.delete(id)) numFreed += 1;
+      }
       return { succeeded: true, num_freed: numFreed };
     }
     const requested = Array.isArray(ids) ? ids : [ids];
     if (!requested.every((id) => typeof id === "string")) throw badRequest("scroll_id must be a string or an array of strings");
     let numFreed = 0;
     for (const id of requested as string[]) {
+      const context = this.#scrolls.get(id);
+      if (context) this.#assertSearchContextOwner(context.owner);
       if (this.#scrolls.delete(id)) numFreed += 1;
     }
     return { succeeded: numFreed > 0, num_freed: numFreed };
+  }
+
+  releaseScroll(id: string): void {
+    this.#scrolls.delete(id);
   }
 
   async submitAsyncSearch(
@@ -13680,6 +13696,7 @@ export class ElasticsearchEngine {
     this.#prunePointInTimes();
     const pointInTime = this.#pointInTimes.get(id);
     if (!pointInTime) return { succeeded: false, num_freed: 0 };
+    this.#assertSearchContextOwner(pointInTime.owner);
     this.#pointInTimes.delete(id);
     return { succeeded: true, num_freed: searchStatesForIndices(pointInTime.indices, pointInTime.routing).length };
   }
@@ -13860,9 +13877,12 @@ export class ElasticsearchEngine {
     const resolveGeoShape = this.#createGeoShapeResolver();
     return this.#mutex.runExclusive(async () => {
       let deleted = 0;
-      for (const metadata of this.listIndices(patterns)) {
-        const state = this.#indices.get(metadata.name);
-        if (!state) continue;
+      const indices = this.listIndices(patterns);
+      const policies = this.#authorizeIndexRead(patterns, indices);
+      for (const metadata of indices) {
+        const original = this.#indices.get(metadata.name);
+        if (!original) continue;
+        const state = applyIndexReadPolicy(original, policies.get(metadata.name));
         this.#assertIndexReadable(state);
         this.#assertIndexWritable(state);
         const documents = shardsForIndex(state, routing).flatMap((shard) => [...shard.documents.values()]);
@@ -13910,9 +13930,12 @@ export class ElasticsearchEngine {
     const resolveGeoShape = this.#createGeoShapeResolver();
     return this.#mutex.runExclusive(async () => {
       let updated = 0;
-      for (const metadata of this.listIndices(patterns)) {
-        const state = this.#indices.get(metadata.name);
-        if (!state) continue;
+      const indices = this.listIndices(patterns);
+      const policies = this.#authorizeIndexRead(patterns, indices);
+      for (const metadata of indices) {
+        const original = this.#indices.get(metadata.name);
+        if (!original) continue;
+        const state = applyIndexReadPolicy(original, policies.get(metadata.name));
         this.#assertIndexReadable(state);
         this.#assertIndexWritable(state);
         const documents = shardsForIndex(state, routing).flatMap((shard) => [...shard.documents.values()]);
@@ -13925,7 +13948,8 @@ export class ElasticsearchEngine {
               : {}),
             resolveGeoShape,
           })) continue;
-          await this.#putDocumentUnlocked(metadata.name, document.id, mergeObjects(document.source, partial), document.routing === undefined ? {} : { routing: document.routing });
+          const stored = shardFor(original, document.id, document.routing).documents.get(document.id)!;
+          await this.#putDocumentUnlocked(metadata.name, document.id, mergeObjects(stored.source, partial), document.routing === undefined ? {} : { routing: document.routing });
           updated += 1;
         }
       }
@@ -13957,25 +13981,25 @@ export class ElasticsearchEngine {
     const policies = this.#authorizeIndexRead(sourcePattern, sources);
     const documents = sources.flatMap((metadata) => {
       const state = this.#indices.get(metadata.name);
-      return state ? documentsForIndex(applyIndexReadPolicy(state, policies.get(metadata.name)))
-        .map((document) => ({ metadata, document })) : [];
+      if (!state) return [];
+      const readable = applyIndexReadPolicy(state, policies.get(metadata.name));
+      const sourceDocuments = documentsForIndex(readable);
+      return sourceDocuments.map((document) => ({ metadata, document, sourceDocuments, state: readable }));
     });
     let created = 0;
     let updated = 0;
     let total = 0;
     const resolveGeoShape = this.#createGeoShapeResolver();
-    for (const { metadata, document } of documents) {
-      const sourceState = this.#indices.get(metadata.name);
-      if (sourceState) this.#assertIndexReadable(sourceState);
-      const sourceDocuments = sourceState ? documentsForIndex(applyIndexReadPolicy(sourceState, policies.get(metadata.name))) : [];
-      if (query && !matchesStoredQuery(document, query, sourceDocuments, sourceState?.metadata.mappings, sourceState ? {
-        mappings: sourceState.metadata.mappings,
-        settings: sourceState.metadata.settings,
-        ...(this.#loadedSynonymSetsByIndex.has(sourceState.metadata.name)
-          ? { synonymSets: this.#loadedSynonymSetsByIndex.get(sourceState.metadata.name)! }
+    for (const { metadata, document, sourceDocuments, state } of documents) {
+      this.#assertIndexReadable(state);
+      if (query && !matchesStoredQuery(document, query, sourceDocuments, state.metadata.mappings, {
+        mappings: state.metadata.mappings,
+        settings: state.metadata.settings,
+        ...(this.#loadedSynonymSetsByIndex.has(state.metadata.name)
+          ? { synonymSets: this.#loadedSynonymSetsByIndex.get(state.metadata.name)! }
           : {}),
         resolveGeoShape,
-      } : {})) continue;
+      })) continue;
       total += 1;
       const result = await this.indexDocument(destination, document.id, document.source, {
         opType,

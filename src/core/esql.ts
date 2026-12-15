@@ -3206,7 +3206,7 @@ function fetchFromTable(
   maxRows: number,
 ): EsqlTable {
   const pattern = indices.join(",");
-  const indexMetadata = engine.listIndices(pattern);
+  const indexMetadata = engine.listReadableIndices(pattern);
   if (indexMetadata.length === 0) throw notFound("index_not_found_exception", `no such index [${pattern}]`);
   const fieldTypes = new Map<string, string>();
   for (const metadata of indexMetadata) {

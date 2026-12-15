@@ -1,7 +1,7 @@
 import { badRequest } from "./errors.js";
 import { createInvertedIndex, indexDocument } from "./inverted-index.js";
 import { matchesStoredQuery } from "./query.js";
-import type { DocumentSource, IndexState, StoredDocument } from "./types.js";
+import type { DocumentSource, IndexMetadata, IndexState, StoredDocument } from "./types.js";
 
 export interface FieldGrant {
   grant: string[];
@@ -73,20 +73,54 @@ export function projectDocumentSource(source: DocumentSource, groups: FieldGrant
   return project(source, "") as DocumentSource | undefined ?? {};
 }
 
+export function projectMappings(mappings: Record<string, unknown>, policy: IndexReadPolicy | undefined): Record<string, unknown> {
+  if (!policy?.fieldGrants.length) return mappings;
+  const groups = policy.fieldGrants;
+  const projectFields = (value: unknown, prefix: string): Record<string, unknown> => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+    return Object.fromEntries(Object.entries(value).flatMap(([name, raw]) => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+      const field = raw as Record<string, unknown>;
+      const path = prefix ? `${prefix}.${name}` : name;
+      const properties = projectFields(field.properties, path);
+      const fields = projectFields(field.fields, path);
+      const allowed = fieldAllowed(path, groups);
+      if (!allowed && !Object.keys(properties).length && !Object.keys(fields).length) return [];
+      const projected: Record<string, unknown> = allowed ? { ...field } : typeof field.type === "string" ? { type: field.type } : {};
+      delete projected.properties;
+      delete projected.fields;
+      delete projected.copy_to;
+      if (Object.keys(properties).length) projected.properties = properties;
+      if (Object.keys(fields).length) projected.fields = fields;
+      return [[name, projected]];
+    }));
+  };
+  return { properties: projectFields(mappings.properties, ""), runtime: projectFields(mappings.runtime, "") };
+}
+
+export function applyDocumentReadPolicy(
+  document: StoredDocument,
+  metadata: IndexMetadata,
+  policy: IndexReadPolicy | undefined,
+): StoredDocument | undefined {
+  if (!policy) return document;
+  if (!policy.documentFilters.every((group) => group.some((query) =>
+    matchesStoredQuery(document, query, [document], metadata.mappings, {
+      mappings: metadata.mappings, settings: metadata.settings,
+    })))) return undefined;
+  return policy.fieldGrants.length ? { ...document, source: projectDocumentSource(document.source, policy.fieldGrants) } : document;
+}
+
 export function applyIndexReadPolicy(state: IndexState, policy: IndexReadPolicy | undefined): IndexState {
   if (!policy || policy.documentFilters.length === 0 && policy.fieldGrants.length === 0) return state;
   return {
     metadata: state.metadata,
     shards: state.shards.map((shard) => {
-      const allDocuments = [...shard.documents.values()];
       const documents = new Map<string, StoredDocument>();
       const invertedIndex = createInvertedIndex();
-      for (const document of allDocuments) {
-        if (!policy.documentFilters.every((group) => group.some((query) =>
-          matchesStoredQuery(document, query, allDocuments, state.metadata.mappings, {
-            mappings: state.metadata.mappings, settings: state.metadata.settings,
-          })))) continue;
-        const projected = { ...document, source: projectDocumentSource(document.source, policy.fieldGrants) };
+      for (const document of shard.documents.values()) {
+        const projected = applyDocumentReadPolicy(document, state.metadata, policy);
+        if (!projected) continue;
         documents.set(document.id, projected);
         indexDocument(invertedIndex, projected.id, projected.source, state.metadata.mappings, state.metadata.settings);
       }
