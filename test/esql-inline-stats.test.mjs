@@ -1,0 +1,135 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { listenElasticsearchServer } from "../dist/index.js";
+
+async function close(server) {
+  await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+}
+
+async function request(baseUrl, path, method, body) {
+  const response = await fetch(`${baseUrl}${path}`, {
+    method,
+    headers: { "content-type": "application/json" },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  return { status: response.status, body: await response.json() };
+}
+
+function rowsByColumn(result) {
+  return result.values.map((values) => Object.fromEntries(result.columns.map((column, position) => [column.name, values[position]])));
+}
+
+test("ES|QL INLINE STATS preserves rows and applies grouped and filtered aggregates", async () => {
+  const dataPath = await mkdtemp(join(tmpdir(), "elasticsearch-ts-esql-inline-stats-"));
+  const server = await listenElasticsearchServer({
+    dataPath,
+    host: "127.0.0.1",
+    port: 0,
+    transportHost: "127.0.0.1",
+    transportPort: 0,
+    securityEnabled: false,
+    httpTls: false,
+    transportTls: false,
+  });
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    const created = await request(baseUrl, "/inline-stats-events", "PUT", {
+      mappings: { properties: { team: { type: "keyword" }, score: { type: "integer" }, active: { type: "boolean" } } },
+    });
+    assert.equal(created.status, 200, JSON.stringify(created.body));
+    for (const [id, document] of [
+      ["1", { team: "a", score: 10, active: true }],
+      ["2", { team: "b", score: 5, active: true }],
+      ["3", { team: "a", score: 30, active: false }],
+      ["4", { team: "b", score: 15, active: false }],
+    ]) {
+      const indexed = await request(baseUrl, `/inline-stats-events/_doc/${id}?refresh=true`, "PUT", document);
+      assert.equal(indexed.status, 201, JSON.stringify(indexed.body));
+    }
+
+    const input = await request(baseUrl, "/_query", "POST", { query: "FROM inline-stats-events | KEEP team, score" });
+    assert.equal(input.status, 200, JSON.stringify(input.body));
+    const grouped = await request(baseUrl, "/_query", "POST", {
+      query: "FROM inline-stats-events | KEEP team, score | INLINE STATS team_total = SUM(score) BY team",
+    });
+    assert.equal(grouped.status, 200, JSON.stringify(grouped.body));
+    assert.deepEqual(grouped.body.columns.map((column) => column.name), ["team", "score", "team_total"]);
+    assert.deepEqual(grouped.body.values.map((row) => row.slice(0, 2)), input.body.values);
+    assert.deepEqual(rowsByColumn(grouped.body).map(({ team, team_total }) => [team, team_total]), [
+      ["a", 40], ["b", 20], ["a", 40], ["b", 20],
+    ]);
+
+    const filtered = await request(baseUrl, "/_query", "POST", {
+      query: "FROM inline-stats-events | KEEP team, score, active | INLINE STATS active_total = SUM(score) WHERE active, high_scores = COUNT(*) WHERE score >= 10 BY team",
+    });
+    assert.equal(filtered.status, 200, JSON.stringify(filtered.body));
+    assert.deepEqual(rowsByColumn(filtered.body).map(({ active_total, high_scores }) => [active_total, high_scores]), [
+      [10, 2], [5, 1], [10, 2], [5, 1],
+    ]);
+
+    const stats = await request(baseUrl, "/_query", "POST", {
+      query: "FROM inline-stats-events | STATS active_total = SUM(score) WHERE active, high_scores = COUNT(*) WHERE score >= 10 BY team",
+    });
+    assert.equal(stats.status, 200, JSON.stringify(stats.body));
+    assert.deepEqual(rowsByColumn(stats.body)
+      .map(({ team, active_total, high_scores }) => [team, active_total, high_scores])
+      .sort(([left], [right]) => left.localeCompare(right)), [
+        ["a", 10, 2], ["b", 5, 1],
+      ]);
+
+    const wrappedStats = await request(baseUrl, "/_query", "POST", {
+      query: "FROM inline-stats-events | STATS rounded_average = ROUND(AVG(score), 1), ratio = SUM(score) / COUNT(*)",
+    });
+    assert.equal(wrappedStats.status, 200, JSON.stringify(wrappedStats.body));
+    assert.deepEqual(wrappedStats.body.values, [[15, 15]]);
+    assert.deepEqual(wrappedStats.body.columns.map((column) => column.type), ["double", "double"]);
+
+    const global = await request(baseUrl, "/_query", "POST", {
+      query: "FROM inline-stats-events | KEEP score | INLINE STATS rounded_average = ROUND(AVG(score), 1)",
+    });
+    assert.equal(global.status, 200, JSON.stringify(global.body));
+    assert.deepEqual(global.body.values.map((row) => row[1]), [15, 15, 15, 15]);
+    assert.equal(global.body.columns[1].type, "double");
+
+    const overwrites = await request(baseUrl, "/_query", "POST", {
+      query: "FROM inline-stats-events | KEEP team, score | INLINE STATS team = COUNT(*), same = SUM(score), same = MAX(score) BY team = team",
+    });
+    assert.equal(overwrites.status, 200, JSON.stringify(overwrites.body));
+    assert.equal(overwrites.body.columns.filter((column) => column.name === "team").length, 1);
+    assert.deepEqual(rowsByColumn(overwrites.body).map(({ team, same }) => [team, same]), [
+      ["a", 30], ["b", 15], ["a", 30], ["b", 15],
+    ]);
+
+    const emptyCreated = await request(baseUrl, "/inline-stats-empty", "PUT", {
+      mappings: { properties: { team: { type: "keyword" }, score: { type: "integer" } } },
+    });
+    assert.equal(emptyCreated.status, 200, JSON.stringify(emptyCreated.body));
+    const empty = await request(baseUrl, "/_query", "POST", {
+      query: "FROM inline-stats-empty | KEEP team, score | INLINE STATS count_all = COUNT(*)",
+    });
+    assert.equal(empty.status, 200, JSON.stringify(empty.body));
+    assert.deepEqual(empty.body.columns.map((column) => column.name), ["team", "score", "count_all"]);
+    assert.deepEqual(empty.body.values, []);
+
+    const emptyStats = await request(baseUrl, "/_query", "POST", {
+      query: "FROM inline-stats-empty | STATS count_all = COUNT(*)",
+    });
+    assert.equal(emptyStats.status, 200, JSON.stringify(emptyStats.body));
+    assert.deepEqual(emptyStats.body.values, [[0]]);
+
+    const invalidAggregate = await request(baseUrl, "/_query", "POST", {
+      query: "FROM inline-stats-events | INLINE STATS invalid = AVG(*)",
+    });
+    assert.equal(invalidAggregate.status, 400);
+  } finally {
+    await close(server);
+    await rm(dataPath, { recursive: true, force: true });
+  }
+});
