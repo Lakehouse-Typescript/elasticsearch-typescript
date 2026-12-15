@@ -80,7 +80,7 @@ test("document, field and alias restrictions apply across reads", async () => {
       })).status, 201);
     }
     const roles = {
-      limited: { indices: [{ names: ["records"], privileges: ["read"],
+      limited: { cluster: ["manage_own_api_key"], indices: [{ names: ["records"], privileges: ["read"],
         query: { term: { tenant: "red" } },
         field_security: { grant: ["name", "profile.*"], except: ["profile.secret"] },
       }] },
@@ -123,6 +123,35 @@ test("document, field and alias restrictions apply across reads", async () => {
     const sql = await request("/_sql", "POST", { query: 'SELECT name FROM "records"' }, "limited");
     assert.equal(sql.status, 200, JSON.stringify(sql.body));
     assert.deepEqual(sql.body.rows, [["a"]]);
+    const mappings = await request("/records/_mapping", "GET", undefined, "limited");
+    assert.equal(mappings.status, 200);
+    assert.equal(mappings.body.records.mappings.properties.tenant, undefined);
+    assert.equal(mappings.body.records.mappings.properties.profile.properties.secret, undefined);
+    const star = await request("/_sql", "POST", { query: 'SELECT * FROM "records"' }, "limited");
+    assert.equal(star.status, 200);
+    assert.deepEqual(star.body.columns.map((column) => column.name).sort(), ["name", "profile.city"]);
+    const key = await request("/_security/api_key", "POST", {
+      name: "blue", role_descriptors: { blue: { indices: [{ names: ["records"], privileges: ["read"],
+        query: { term: { tenant: "blue" } },
+      }] } },
+    }, "limited");
+    assert.equal(key.status, 200, JSON.stringify(key.body));
+    const keyCount = await fetch(`http://127.0.0.1:${server.address().port}/records/_count`, {
+      headers: { authorization: `ApiKey ${key.body.encoded}` },
+    });
+    assert.equal(keyCount.status, 200);
+    assert.equal((await keyCount.json()).count, 0);
+    const pit = await request("/records/_pit?keep_alive=1m", "POST", undefined, "limited");
+    assert.equal(pit.status, 200);
+    const pitSearch = await request("/_search", "POST", { pit: { id: pit.body.id } }, "limited");
+    assert.equal(pitSearch.body.hits.total.value, 1);
+    assert.equal((await request("/_search", "POST", { pit: { id: pit.body.id } }, "union")).status, 403);
+    const scroll = await request("/records/_search?scroll=1m", "POST", { size: 1 }, "limited");
+    assert.equal(scroll.status, 200);
+    assert.equal((await request("/_search/scroll", "POST", { scroll_id: scroll.body._scroll_id }, "union")).status, 403);
+    assert.equal((await request("/_search/scroll", "DELETE", { scroll_id: scroll.body._scroll_id }, "union")).status, 403);
+    assert.equal((await request("/_search/scroll", "DELETE", { scroll_id: scroll.body._scroll_id }, "limited")).status, 200);
+    assert.equal((await request("/_pit", "DELETE", { id: pit.body.id }, "limited")).status, 200);
   } finally {
     await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     await rm(dataPath, { recursive: true, force: true });
