@@ -44,18 +44,33 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node scripts/verify-generated-tls.mjs",
+    "test": "npm run build && node --test test/*.test.mjs && node scripts/verify-generated-tls.mjs",
     "start": "node dist/cli.js",
     "prepack": "npm run build"
   },
   "devDependencies": {
     "@types/node": "^24.19.4",
-    "typescript": "^7.0.2"
+    "@types/xml-encryption": "^1.2.4",
+    "hyparquet-writer": "^0.18.9",
+    "typescript": "^7.0.2",
+    "xml-crypto": "^6.4.0",
+    "xml-encryption": "^3.1.0"
   },
   "dependencies": {
+    "@node-saml/node-saml": "^5.2.0",
     "@peculiar/x509": "^3.1.0",
+    "@xmldom/xmldom": "^0.9.12",
+    "apache-arrow": "21.2.0",
+    "cbor2": "2.4.2",
     "h3-js": "^4.5.0",
+    "hyparquet": "^1.35.1",
+    "hyparquet-compressors": "^1.1.5",
+    "jks-js": "^1.1.7",
     "maxmind": "5.1.1",
-    "reflect-metadata": "^0.2.2"
+    "pkijs": "^4.0.1",
+    "re2js": "^2.11.0",
+    "reflect-metadata": "^0.2.2",
+    "smile-js": "0.10.1",
+    "yaml": "^2.9.1"
   }
 }
