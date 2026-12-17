@@ -1,8 +1,9 @@
-import type { DocumentSource, MlTrainedModelRecord, NestedSearchHitIdentity, SearchIndexState, SearchHit, SearchInnerHits, SearchRequest, SearchResult, StoredDocument, StoredScriptDefinition } from "./types.js";
+import { isIP } from "node:net";
+import type { DocumentSource, MlTrainedModelRecord, NestedSearchHitIdentity, SearchIndexState, SearchHit, SearchInnerHits, SearchRequest, SearchResult, StoredDocument, StoredScriptDefinition, VectorIndexSegment } from "./types.js";
 import { ApiError, badRequest, notFound } from "./errors.js";
 import { inferMlTrainedModel } from "./ml-trained-model.js";
 import { formatJavaDate } from "./esql.js";
-import { intervalsQueryScore } from "./intervals.js";
+import { intervalsQueryScore, spanQueryScore } from "./intervals.js";
 import { evaluateParentJoinQuery, parentJoinChildrenForAggregation } from "./parent-join.js";
 import { indexedTokenVariants, queryTokenVariants, type SearchIndexAnalysisContext, type SynonymAnalysisContext } from "./analysis.js";
 import { executePainlessScript, validatePainlessScript, type PainlessExecutionContext } from "./painless.js";
@@ -10,9 +11,21 @@ import { safePathSegments, setSafePathValue } from "./safe-path.js";
 import { runSuggesters } from "./suggest.js";
 import { renderSearchTemplateSource } from "./templates.js";
 import { geoDistanceMeters, parseDistanceMeters, parseGeoPoints, pointInPolygon, type GeoPoint } from "./geo.js";
-import { geoShapeFromPoints, matchesGeoShapeRelation, parseGeoShape, type GeoShapeGeometry, type GeoShapeRelation } from "./geo-shape.js";
-import { isHnswIndexType, numericVector, searchHnswVectorField, vectorSimilarity, type VectorScore } from "./vector-index.js";
-import { compileSafeRegex } from "./safe-regex.js";
+import { geoShapeFieldCandidates, geoShapeFromPoints, indexedGeoShape, matchesGeoShapeRelation, parseGeoShape, type GeoShapeGeometry, type GeoShapeRelation } from "./geo-shape.js";
+import {
+  floatToBfloat16Bits,
+  isUnitVector,
+  isHnswIndexType,
+  numericVector,
+  searchDiskBbqVectorField,
+  searchHnswVectorField,
+  searchScalarQuantizedFlatVectorField,
+  storedDenseVector,
+  vectorSquaredMagnitude,
+  vectorSimilarity,
+  type VectorScore,
+} from "./vector-index.js";
+import { compileQueryLuceneRegex } from "./lucene-regex.js";
 import {
   averageFieldLength,
   documentFrequency,
@@ -24,10 +37,28 @@ import {
 
 export { vectorSimilarity, type VectorScore } from "./vector-index.js";
 
+type PercolatorCandidateRequirement =
+  | { kind: "always" }
+  | { kind: "never" }
+  | { kind: "all"; children: PercolatorCandidateRequirement[] }
+  | { kind: "any"; children: PercolatorCandidateRequirement[] }
+  | { kind: "at_least"; minimum: number; children: PercolatorCandidateRequirement[] }
+  | { kind: "field_values"; field: string; values: unknown[]; caseInsensitive: boolean; text: boolean }
+  | { kind: "field_exists"; field: string }
+  | { kind: "token_any"; field: string; tokens: string[] };
+
+const ALWAYS_PERCOLATOR_CANDIDATE: PercolatorCandidateRequirement = { kind: "always" };
+const NEVER_PERCOLATOR_CANDIDATE: PercolatorCandidateRequirement = { kind: "never" };
+const percolatorRequirementCache = new WeakMap<object, Map<string, PercolatorCandidateRequirement>>();
+const percolatorCandidateDocumentCache = new WeakMap<object, WeakMap<object, Map<string, WeakMap<object, Set<StoredDocument>>>>>();
+const percolatorCacheObjectIds = new WeakMap<object, number>();
+let nextPercolatorCacheObjectId = 1;
+
 interface MatchResult {
   matched: boolean;
   score: number;
   inner_hits?: Record<string, SearchInnerHits>;
+  fields?: Record<string, unknown[]>;
 }
 
 interface Candidate {
@@ -38,6 +69,7 @@ interface Candidate {
   score: number;
   sortValues: unknown[];
   inner_hits?: Record<string, SearchInnerHits>;
+  fields?: Record<string, unknown[]>;
 }
 
 interface InnerHitCandidate {
@@ -68,6 +100,19 @@ function mergeInnerHits(...sources: Array<Record<string, SearchInnerHits> | unde
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
+function mergeQueryFields(...sources: Array<Record<string, unknown[]> | undefined>): Record<string, unknown[]> | undefined {
+  const merged: Record<string, unknown[]> = {};
+  for (const source of sources) {
+    for (const [field, values] of Object.entries(source ?? {})) {
+      const target = merged[field] ?? (merged[field] = []);
+      for (const value of values) {
+        if (!target.some((current) => JSON.stringify(current) === JSON.stringify(value))) target.push(value);
+      }
+    }
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
 function fieldValue(source: DocumentSource, path: string): unknown {
   let current: unknown = source;
   for (const segment of path.split(".")) {
@@ -80,6 +125,27 @@ function fieldValue(source: DocumentSource, path: string): unknown {
     current = object[segment];
   }
   return current;
+}
+
+function termsLookupReference(value: unknown): { index: string; id: string; path: string; routing?: string } | undefined {
+  const options = asObject(value);
+  if (!options || !["index", "id", "path"].some((field) => Object.hasOwn(options, field))) return undefined;
+  const unsupported = Object.keys(options).find((field) => !["index", "id", "path", "routing"].includes(field));
+  if (unsupported) throw badRequest(`terms lookup has unknown field [${unsupported}]`);
+  for (const field of ["index", "id", "path"] as const) {
+    if (typeof options[field] !== "string" || options[field].length === 0) {
+      throw badRequest(`terms lookup requires a non-empty [${field}]`);
+    }
+  }
+  if (options.routing !== undefined && (typeof options.routing !== "string" || options.routing.length === 0)) {
+    throw badRequest("terms lookup [routing] must be a non-empty string");
+  }
+  return {
+    index: options.index as string,
+    id: options.id as string,
+    path: options.path as string,
+    ...(options.routing === undefined ? {} : { routing: options.routing as string }),
+  };
 }
 
 function sourceFieldNames(value: unknown, prefix = ""): string[] {
@@ -123,10 +189,15 @@ function compareValues(left: unknown, right: unknown): number {
   if (left === undefined || left === null) return -1;
   if (right === undefined || right === null) return 1;
   if (typeof left === "number" && typeof right === "number") return left - right;
-  const leftDate = Date.parse(String(left));
-  const rightDate = Date.parse(String(right));
-  if (Number.isFinite(leftDate) && Number.isFinite(rightDate)) return leftDate - rightDate;
-  return String(left).localeCompare(String(right));
+  const leftString = String(left);
+  const rightString = String(right);
+  const isoDate = /^\d{4}-\d{2}-\d{2}(?:[Tt ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]+)?)?(?:[Zz]|[+-][0-9]{2}:?[0-9]{2})?)?$/;
+  if (isoDate.test(leftString) && isoDate.test(rightString)) {
+    const leftDate = Date.parse(leftString);
+    const rightDate = Date.parse(rightString);
+    if (Number.isFinite(leftDate) && Number.isFinite(rightDate)) return leftDate - rightDate;
+  }
+  return leftString.localeCompare(rightString);
 }
 
 function compareMappedValues(left: unknown, right: unknown, mapping: Record<string, unknown> | undefined, now = Date.now()): number {
@@ -311,7 +382,18 @@ function globMatches(pattern: string, value: string, caseInsensitive = false): b
     pattern = pattern.toLocaleLowerCase();
     value = value.toLocaleLowerCase();
   }
-  const patternCharacters = Array.from(pattern);
+  const patternCharacters: Array<{ kind: "literal" | "star" | "any"; value?: string }> = [];
+  const rawPatternCharacters = Array.from(pattern);
+  for (let index = 0; index < rawPatternCharacters.length; index += 1) {
+    const character = rawPatternCharacters[index]!;
+    const next = rawPatternCharacters[index + 1];
+    if (character === "\\" && next !== undefined && ["*", "?", "\\"].includes(next)) {
+      patternCharacters.push({ kind: "literal", value: next });
+      index += 1;
+    } else if (character === "*") patternCharacters.push({ kind: "star" });
+    else if (character === "?") patternCharacters.push({ kind: "any" });
+    else patternCharacters.push({ kind: "literal", value: character });
+  }
   const valueCharacters = Array.from(value);
   if (patternCharacters.length * valueCharacters.length > 10_000_000) {
     throw badRequest("wildcard pattern and field value exceed the matching complexity limit");
@@ -322,10 +404,11 @@ function globMatches(pattern: string, value: string, caseInsensitive = false): b
   let starValueIndex = 0;
   while (valueIndex < valueCharacters.length) {
     if (patternIndex < patternCharacters.length
-      && (patternCharacters[patternIndex] === "?" || patternCharacters[patternIndex] === valueCharacters[valueIndex])) {
+      && (patternCharacters[patternIndex]!.kind === "any"
+        || (patternCharacters[patternIndex]!.kind === "literal" && patternCharacters[patternIndex]!.value === valueCharacters[valueIndex]))) {
       patternIndex += 1;
       valueIndex += 1;
-    } else if (patternCharacters[patternIndex] === "*") {
+    } else if (patternCharacters[patternIndex]?.kind === "star") {
       lastStar = patternIndex;
       patternIndex += 1;
       starValueIndex = valueIndex;
@@ -334,8 +417,24 @@ function globMatches(pattern: string, value: string, caseInsensitive = false): b
       valueIndex = ++starValueIndex;
     } else return false;
   }
-  while (patternCharacters[patternIndex] === "*") patternIndex += 1;
+  while (patternCharacters[patternIndex]?.kind === "star") patternIndex += 1;
   return patternIndex === patternCharacters.length;
+}
+
+function queryRegexpFlags(value: unknown): ReadonlySet<string> {
+  const all = new Set(["ANYSTRING", "COMPLEMENT", "EMPTY", "INTERSECTION", "INTERVAL"]);
+  if (value === undefined || value === null || value === "") return all;
+  if (typeof value !== "string") throw badRequest("regexp [flags] must be a string");
+  const flags = new Set<string>();
+  for (const name of value.split("|")) {
+    if (name.length === 0) continue;
+    const flag = name.toUpperCase();
+    if (flag === "ALL") return all;
+    if (flag === "NONE") continue;
+    if (!all.has(flag)) throw badRequest("Unknown regexp flag [" + name + "]");
+    flags.add(flag);
+  }
+  return flags;
 }
 
 function fieldsMatching(source: DocumentSource, pattern: string): string[] {
@@ -348,12 +447,80 @@ function parseQueryString(query: unknown, options: Record<string, unknown>): unk
   const defaultOperator = String(options.default_operator ?? "OR").toUpperCase() === "AND" ? "AND" : "OR";
   const configuredFields = Array.isArray(options.fields) ? options.fields.map(String) : [];
   const defaultField = String(options.default_field ?? (configuredFields.length ? "" : "*"));
-  let pendingField: string | undefined;
-  let pendingNegation = false;
-  let connector = defaultOperator;
-  let explicitOr = false;
-  const groups: Array<{ positive: unknown[]; negative: unknown[] }> = [{ positive: [], negative: [] }];
-  const tokensInQuery = text.match(/"(?:\\.|[^"\\])*"|&&|\|\||\(|\)|\S+/g) ?? [];
+  const tokensInQuery: string[] = [];
+  for (let offset = 0; offset < text.length;) {
+    const character = text[offset]!;
+    if (/\s/u.test(character)) {
+      offset += 1;
+      continue;
+    }
+    if (character === "(" || character === ")" || character === "^") {
+      tokensInQuery.push(character);
+      offset += 1;
+      continue;
+    }
+    if (text.startsWith("&&", offset) || text.startsWith("||", offset)) {
+      tokensInQuery.push(text.slice(offset, offset + 2));
+      offset += 2;
+      continue;
+    }
+    if (character === "[" || character === "{") {
+      let end = offset + 1;
+      let quoted = false;
+      let escaped = false;
+      while (end < text.length) {
+        const next = text[end]!;
+        if (!escaped && next === '"') quoted = !quoted;
+        else if (!quoted && !escaped && (next === "]" || next === "}")) break;
+        if (!escaped && next === "\\") escaped = true;
+        else escaped = false;
+        end += 1;
+      }
+      if (end >= text.length) throw badRequest("query_string contains an unterminated range");
+      tokensInQuery.push(text.slice(offset, end + 1));
+      offset = end + 1;
+      continue;
+    }
+    if (character === '"' || character === "/") {
+      let end = offset + 1;
+      let escaped = false;
+      while (end < text.length) {
+        const next = text[end]!;
+        if (!escaped && next === character) break;
+        if (!escaped && next === "\\") escaped = true;
+        else escaped = false;
+        end += 1;
+      }
+      if (end >= text.length) throw badRequest(`query_string contains an unterminated ${character === '"' ? "phrase" : "regular expression"}`);
+      tokensInQuery.push(text.slice(offset, end + 1));
+      offset = end + 1;
+      continue;
+    }
+    if (character === "+" || character === "-" || character === "!") {
+      tokensInQuery.push(character);
+      offset += 1;
+      continue;
+    }
+    let end = offset;
+    while (end < text.length) {
+      const next = text[end]!;
+      if (/\s/u.test(next) || next === "(" || next === ")" || next === "^" || next === "[" || next === "{"
+        || next === '"' || next === "/" || next === "!") break;
+      if ((text.startsWith("&&", end) || text.startsWith("||", end)) && end > offset) break;
+      if (next === "\\" && end + 1 < text.length) {
+        end += 2;
+        continue;
+      }
+      end += 1;
+    }
+    if (end === offset) {
+      tokensInQuery.push(character);
+      offset += 1;
+    } else {
+      tokensInQuery.push(text.slice(offset, end));
+      offset = end;
+    }
+  }
   const fieldsForTerm = (field: string | undefined): string[] => field
     ? [field]
     : configuredFields.length > 0 ? configuredFields : [defaultField || "*"];
@@ -361,12 +528,49 @@ function parseQueryString(query: unknown, options: Record<string, unknown>): unk
     let term = rawTerm;
     const phrase = term.startsWith('"') && term.endsWith('"');
     if (phrase) term = term.slice(1, -1).replaceAll('\\"', '"').replaceAll("\\\\", "\\");
-    else term = term.replaceAll("\\\\", "");
+    if (!phrase && field === "_exists_") return { exists: { field: term } };
+    if (!phrase && term === "*") return field && field !== "*" ? { exists: { field } } : { match_all: {} };
+    const range = !phrase ? /^([\[{])([\s\S]*)([\]}])$/u.exec(term) : undefined;
+    const oneSidedRange = !phrase && field ? /^(>=|>|<=|<)(.+)$/u.exec(term) : undefined;
+    if (range || oneSidedRange) {
+      const bounds: Record<string, string> = {};
+      if (range) {
+        const rangeParts = /^\s*("(?:\\.|[^"\\])*"|\S+)\s+TO\s+("(?:\\.|[^"\\])*"|\S+)\s*$/iu.exec(range[2]!);
+        if (!rangeParts) throw badRequest("query_string range must use [lower TO upper] syntax");
+        const unquote = (value: string): string => value.startsWith('"') && value.endsWith('"')
+          ? value.slice(1, -1).replace(/\\(.)/gsu, "$1")
+          : value.replace(/\\(.)/gsu, "$1");
+        const lower = unquote(rangeParts[1]!);
+        const upper = unquote(rangeParts[2]!);
+        if (lower !== "*") bounds[range[1] === "[" ? "gte" : "gt"] = lower;
+        if (upper !== "*") bounds[range[3] === "]" ? "lte" : "lt"] = upper;
+      } else {
+        const operator = oneSidedRange![1]!;
+        bounds[operator === ">=" ? "gte" : operator === ">" ? "gt" : operator === "<=" ? "lte" : "lt"] =
+          oneSidedRange![2]!.replace(/\\(.)/gsu, "$1");
+      }
+      const queries = fieldsForTerm(field).map((entry) => {
+        const { field: target, boost } = queryFieldEntries({ fields: [entry] })[0]!;
+        const query = Object.keys(bounds).length === 0 ? { exists: { field: target } } : { range: { [target]: bounds } };
+        return boost === 1 ? query : { function_score: { query, boost } };
+      });
+      return queries.length === 1 ? queries[0] : { bool: { should: queries, minimum_should_match: 1 } };
+    }
+    const regexp = !phrase ? /^\/(.*)\/$/u.exec(term) : undefined;
+    if (regexp) term = regexp[1]!;
+    else if (!phrase) term = term.replaceAll("\\\\", "");
     if (!term) return { match_none: {} };
-    const fuzzy = !phrase ? /^(.*)~(\d*)$/.exec(term) : undefined;
-    if (fuzzy) term = fuzzy[1]!;
     const analyzer = typeof options.analyzer === "string" ? { analyzer: options.analyzer } : {};
     const explicitFields = fieldsForTerm(field);
+    if (regexp) {
+      const queries = explicitFields.map((entry) => {
+        const { field: target, boost } = queryFieldEntries({ fields: [entry] })[0]!;
+        return { regexp: { [target]: { value: term, boost } } };
+      });
+      return queries.length === 1 ? queries[0] : { bool: { should: queries, minimum_should_match: 1 } };
+    }
+    const fuzzy = !phrase ? /^(.*)~(\d*)$/.exec(term) : undefined;
+    if (fuzzy) term = fuzzy[1]!;
     const wildcard = !phrase && /[*?]/.test(term);
     if (wildcard) {
       const queries = explicitFields.map((entry) => {
@@ -379,7 +583,13 @@ function parseQueryString(query: unknown, options: Record<string, unknown>): unk
       return queries.length === 1 ? queries[0] : { bool: { should: queries, minimum_should_match: 1 } };
     }
     if (fuzzy) {
-      const fuzzyValue = { value: term, fuzziness: fuzzy[2] ? Number(fuzzy[2]) : "AUTO" };
+      const fuzzyValue = {
+        value: term,
+        fuzziness: fuzzy[2] ? Number(fuzzy[2]) : options.fuzziness ?? "AUTO",
+        ...(Number.isSafeInteger(options.fuzzy_prefix_length) ? { prefix_length: options.fuzzy_prefix_length } : {}),
+        ...(Number.isSafeInteger(options.fuzzy_max_expansions) ? { max_expansions: options.fuzzy_max_expansions } : {}),
+        ...(typeof options.fuzzy_transpositions === "boolean" ? { transpositions: options.fuzzy_transpositions } : {}),
+      };
       const queries = explicitFields.map((entry) => {
         const { field: target, boost } = queryFieldEntries({ fields: [entry] })[0]!;
         return { fuzzy: { [target]: { ...fuzzyValue, boost } } };
@@ -393,81 +603,502 @@ function parseQueryString(query: unknown, options: Record<string, unknown>): unk
     const analyzedQuery = Object.keys(analyzer).length > 0 ? { query: term, ...analyzer } : term;
     return phrase ? { match_phrase: { [target]: analyzedQuery } } : { match: { [target]: analyzedQuery } };
   };
-  for (const rawToken of tokensInQuery) {
-    if (rawToken === "(" || rawToken === ")") continue;
-    if (rawToken === "AND" || rawToken === "&&") {
-      connector = "AND";
-      explicitOr = false;
-      continue;
+  const unescape = (value: string): string => value.replace(/\\(.)/gsu, "$1");
+  const fieldColon = (value: string): number => {
+    let escaped = false;
+    for (let position = 0; position < value.length; position += 1) {
+      if (!escaped && value[position] === ":") return position;
+      if (!escaped && value[position] === "\\") escaped = true;
+      else escaped = false;
     }
-    if (rawToken === "OR" || rawToken === "||") {
-      connector = "OR";
-      explicitOr = true;
-      continue;
+    return -1;
+  };
+  const applyBoost = (clause: unknown): unknown => {
+    if (tokensInQuery[cursor] !== "^") return clause;
+    cursor += 1;
+    const rawBoost = tokensInQuery[cursor];
+    if (!rawBoost || !/^(?:\d+(?:\.\d*)?|\.\d+)$/u.test(rawBoost)) {
+      throw badRequest("query_string boost requires a positive number");
     }
-    if (rawToken === "NOT") {
-      pendingNegation = true;
-      continue;
-    }
-    let token = rawToken;
-    let forceAnd = false;
-    if (token.startsWith("+")) {
-      forceAnd = true;
-      token = token.slice(1);
-    } else if (token.startsWith("-")) {
-      pendingNegation = true;
-      token = token.slice(1);
-    }
-    const colon = token.indexOf(":");
-    let field = pendingField;
-    if (colon > 0) {
-      field = token.slice(0, colon);
-      token = token.slice(colon + 1);
-    }
-    if (field && !token) {
-      pendingField = field;
-      continue;
-    }
-    pendingField = undefined;
-    const clause = buildClause(field, token);
-    let group = groups.at(-1)!;
-    if (pendingNegation) {
-      if (explicitOr && (group.positive.length > 0 || group.negative.length > 0)) {
-        groups.push({ positive: [], negative: [] });
-        group = groups.at(-1)!;
-      }
-      group.negative.push(clause);
-    } else {
-      if (group.positive.length > 0 && (forceAnd ? false : connector === "OR")) groups.push({ positive: [], negative: [] });
-      groups.at(-1)!.positive.push(clause);
-    }
-    pendingNegation = false;
-    explicitOr = false;
-    connector = defaultOperator;
-  }
-  const builtGroups = groups.filter((group) => group.positive.length > 0 || group.negative.length > 0).map((group) => {
-    const positive = group.positive.length === 0 ? [{ match_all: {} }] : group.positive;
-    if (positive.length === 1 && group.negative.length === 0) return positive[0];
+    const boost = Number(rawBoost);
+    if (!Number.isFinite(boost) || boost <= 0) throw badRequest("query_string boost requires a positive number");
+    cursor += 1;
+    return { function_score: { query: clause, boost } };
+  };
+  type QueryStringClause = { query: unknown; required: boolean; prohibited: boolean };
+  const buildBoolean = (clauses: QueryStringClause[]): unknown => {
+    if (clauses.length === 0) return { match_none: {} };
+    const must = clauses.filter((clause) => clause.required && !clause.prohibited).map((clause) => clause.query);
+    const should = clauses.filter((clause) => !clause.required && !clause.prohibited).map((clause) => clause.query);
+    const mustNot = clauses.filter((clause) => clause.prohibited).map((clause) => clause.query);
+    if (must.length === 0 && should.length === 0) must.push({ match_all: {} });
+    if (must.length === 1 && should.length === 0 && mustNot.length === 0) return must[0];
     return {
       bool: {
-        must: positive,
-        ...(group.negative.length ? { must_not: group.negative } : {}),
+        ...(must.length ? { must } : {}),
+        ...(should.length ? { should } : {}),
+        ...(mustNot.length ? { must_not: mustNot } : {}),
+      },
+    };
+  };
+  let cursor = 0;
+  const parseGroup = (fieldScope?: string, nested = false): unknown => {
+    const clauses: QueryStringClause[] = [];
+    let pendingConjunction: "AND" | "OR" | undefined;
+    let pendingModifier: "required" | "prohibited" | undefined;
+    let pendingField: string | undefined;
+    const append = (queryClause: unknown): void => {
+      const previous = clauses.at(-1);
+      if (previous && pendingConjunction === "AND" && !previous.prohibited) previous.required = true;
+      if (previous && defaultOperator === "AND" && pendingConjunction === "OR" && !previous.prohibited) previous.required = false;
+      const prohibited = pendingModifier === "prohibited";
+      const required = !prohibited && (pendingModifier === "required"
+        || (defaultOperator === "OR" ? pendingConjunction === "AND" : pendingConjunction !== "OR"));
+      clauses.push({ query: queryClause, required, prohibited });
+      pendingConjunction = undefined;
+      pendingModifier = undefined;
+    };
+
+    while (cursor < tokensInQuery.length) {
+      const rawToken = tokensInQuery[cursor]!;
+      if (rawToken === ")") {
+        if (!nested) throw badRequest("query_string contains an unmatched closing parenthesis");
+        if (pendingConjunction !== undefined) throw badRequest(`query_string operator [${pendingConjunction}] is missing a clause`);
+        if (pendingModifier !== undefined) throw badRequest("query_string modifier is missing a clause");
+        cursor += 1;
+        if (pendingField) throw badRequest(`query_string field [${pendingField}] has no query`);
+        return buildBoolean(clauses);
+      }
+      if (rawToken === "(") {
+        cursor += 1;
+        const scopedField = pendingField ?? fieldScope;
+        pendingField = undefined;
+        const nestedQuery = parseGroup(scopedField, true);
+        append(applyBoost(nestedQuery));
+        continue;
+      }
+      if (rawToken === "AND" || rawToken === "&&" || rawToken === "OR" || rawToken === "||") {
+        if (clauses.length === 0 || pendingConjunction !== undefined) {
+          throw badRequest(`query_string operator [${rawToken}] is missing a preceding clause`);
+        }
+        pendingConjunction = rawToken === "AND" || rawToken === "&&" ? "AND" : "OR";
+        cursor += 1;
+        continue;
+      }
+      if (rawToken === "NOT" || rawToken === "!") {
+        pendingModifier = "prohibited";
+        cursor += 1;
+        continue;
+      }
+      if (rawToken === "+" || rawToken === "-") {
+        pendingModifier = rawToken === "+" ? "required" : "prohibited";
+        cursor += 1;
+        continue;
+      }
+      if (rawToken === "^") throw badRequest("query_string boost must follow a clause");
+      if (rawToken === "*:*") {
+        cursor += 1;
+        append(applyBoost({ match_all: {} }));
+        continue;
+      }
+
+      let token = rawToken;
+      let field = pendingField ?? fieldScope;
+      if (token.startsWith("+") || token.startsWith("-")) {
+        pendingModifier = token[0] === "+" ? "required" : "prohibited";
+        token = token.slice(1);
+      }
+      const colon = fieldColon(token);
+      if (colon > 0) {
+        field = unescape(token.slice(0, colon));
+        token = token.slice(colon + 1);
+      }
+      if (field && !token) {
+        pendingField = field;
+        cursor += 1;
+        continue;
+      }
+      if (!token) {
+        cursor += 1;
+        continue;
+      }
+      const clause = token === "*:*" ? { match_all: {} } : buildClause(field, unescape(token));
+      pendingField = undefined;
+      cursor += 1;
+      append(applyBoost(clause));
+    }
+    if (nested) throw badRequest("query_string contains an unmatched opening parenthesis");
+    if (pendingField) throw badRequest(`query_string field [${pendingField}] has no query`);
+    if (pendingConjunction !== undefined) throw badRequest(`query_string operator [${pendingConjunction}] is missing a clause`);
+    return buildBoolean(clauses);
+  };
+  let parsed = parseGroup();
+  const parsedObject = asObject(parsed);
+  const bool = asObject(parsedObject?.bool);
+  if (bool && Array.isArray(bool.should) && options.minimum_should_match !== undefined) {
+    parsed = { bool: { ...bool, minimum_should_match: options.minimum_should_match } };
+  }
+  return parsed;
+}
+
+export function queryFieldTargets(query: unknown): string[] {
+  const fields = new Set<string>();
+  const fieldKeyedQueries = new Set([
+    "combined_fields", "fuzzy", "intervals", "match", "match_bool_prefix", "match_phrase", "match_phrase_prefix",
+    "multi_match", "prefix", "range", "regexp", "span_term", "term", "terms", "wildcard",
+  ]);
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      value.forEach(visit);
+      return;
+    }
+    const object = asObject(value);
+    if (!object) return;
+    for (const [name, body] of Object.entries(object)) {
+      if (name === "exists") {
+        const field = asObject(body)?.field;
+        if (typeof field === "string") fields.add(field);
+      } else if (fieldKeyedQueries.has(name)) {
+        const options = asObject(body);
+        if (name === "combined_fields" || name === "multi_match") {
+          if (Array.isArray(options?.fields)) {
+            for (const field of options.fields) if (typeof field === "string") fields.add(field);
+          }
+        } else if (options) {
+          for (const field of Object.keys(options)) fields.add(field);
+        }
+      } else if (name !== "match_all" && name !== "match_none") visit(body);
+    }
+  };
+  visit(query);
+  return [...fields];
+}
+
+export function queryStringFieldTargets(query: unknown, options: Record<string, unknown>): string[] {
+  return queryFieldTargets(parseQueryString(query, options));
+}
+
+const simpleQueryStringFlagNames = [
+  "AND", "NOT", "OR", "PREFIX", "PHRASE", "PRECEDENCE", "ESCAPE", "WHITESPACE", "FUZZY", "NEAR", "SLOP",
+] as const;
+
+function simpleQueryStringFlags(value: unknown): Set<string> {
+  const all = new Set<string>(simpleQueryStringFlagNames);
+  if (value === undefined || value === null || value === "") return all;
+  if (typeof value !== "string") throw badRequest("simple_query_string [flags] must be a string");
+  const flags = new Set<string>();
+  for (const name of value.split("|")) {
+    if (name.length === 0) continue;
+    const flag = name.toUpperCase();
+    if (flag === "NONE") return new Set();
+    if (flag === "ALL") return all;
+    if (!all.has(flag as typeof simpleQueryStringFlagNames[number])) {
+      throw badRequest(`Unknown simple_query_string flag [${name}]`);
+    }
+    flags.add(flag);
+  }
+  return flags;
+}
+
+function simpleQueryStringClause(
+  kind: "term" | "phrase" | "prefix" | "fuzzy",
+  value: string,
+  fields: Array<{ field: string; boost: number }>,
+  options: Record<string, unknown>,
+  defaultOperator: "and" | "or",
+  slop = 0,
+): unknown {
+  const analyzer = typeof options.analyzer === "string" ? { analyzer: options.analyzer } : {};
+  const globalBoost = Number(options.boost ?? 1);
+  if (kind === "term" || kind === "phrase") {
+    const suffix = kind === "phrase" && typeof options.quote_field_suffix === "string"
+      ? options.quote_field_suffix
+      : "";
+    const fieldNames = fields.map(({ field, boost }) => {
+      const name = `${field}${suffix}`;
+      return boost === 1 ? name : `${name}^${boost}`;
+    });
+    return {
+      multi_match: {
+        query: value,
+        fields: fieldNames,
+        type: kind === "phrase" ? "phrase" : String(options.type ?? "best_fields"),
+        ...(kind === "term" ? { operator: defaultOperator } : { slop }),
+        ...analyzer,
+        ...(Number.isFinite(globalBoost) ? { boost: globalBoost } : {}),
+      },
+    };
+  }
+  const queries = fields.map(({ field, boost }) => {
+    const fieldBoost = boost * (Number.isFinite(globalBoost) ? globalBoost : 1);
+    if (kind === "prefix") {
+      return { prefix: { [field]: { value, boost: fieldBoost } } };
+    }
+    return {
+      fuzzy: {
+        [field]: {
+          value,
+          fuzziness: slop,
+          prefix_length: Number(options.fuzzy_prefix_length ?? 0),
+          max_expansions: Number(options.fuzzy_max_expansions ?? 50),
+          transpositions: options.fuzzy_transpositions !== false,
+          boost: fieldBoost,
+        },
       },
     };
   });
-  if (builtGroups.length === 0) return { match_none: {} };
-  if (builtGroups.length === 1 && options.minimum_should_match === undefined) return builtGroups[0];
-  return {
-    bool: {
-      should: builtGroups,
-      minimum_should_match: options.minimum_should_match ?? 1,
-    },
+  if (queries.length === 1) return queries[0];
+  return { dis_max: { queries, tie_breaker: 0 } };
+}
+
+function parseSimpleQueryString(
+  query: unknown,
+  options: Record<string, unknown>,
+  context: SynonymAnalysisContext,
+): unknown {
+  const text = String(query ?? "");
+  const flags = simpleQueryStringFlags(options.flags);
+  const operatorValue = String(options.default_operator ?? "OR").toUpperCase();
+  if (operatorValue !== "OR" && operatorValue !== "AND") {
+    throw badRequest(`simple_query_string [default_operator] must be [OR] or [AND], received [${operatorValue}]`);
+  }
+  const defaultOperator = operatorValue === "AND" ? "and" : "or";
+  if (text.trim() === "*") return { match_all: {} };
+  if (!text.trim()) return { match_none: {} };
+
+  const configuredFields = options.fields === undefined
+    ? searchIndexSetting(context.settings ?? {}, "index.query.default_field") ?? "*"
+    : options.fields;
+  if (options.fields !== undefined && (!Array.isArray(options.fields) || options.fields.some((field) => typeof field !== "string"))) {
+    throw badRequest("simple_query_string [fields] must be an array of strings");
+  }
+  const fields = queryFieldEntries({ fields: Array.isArray(configuredFields) ? configuredFields : [configuredFields] });
+  const resolvedFields = fields.length > 0 ? fields : [{ field: "*", boost: 1 }];
+  const minimumShouldMatch = options.minimum_should_match;
+  const isBoundary = (character: string): boolean =>
+    (character === "+" && flags.has("AND"))
+      || (character === "|" && flags.has("OR"))
+      || (character === '"' && flags.has("PHRASE"))
+      || ((character === "(" || character === ")") && flags.has("PRECEDENCE"))
+      || (/\s/u.test(character) && flags.has("WHITESPACE"));
+  const decodeEscaped = (value: string): string => {
+    if (!flags.has("ESCAPE")) return value;
+    return value.replace(/\\(.)/gsu, "$1");
   };
+  const parseSegment = (segment: string, depth = 0): unknown | undefined => {
+    if (depth > 64) throw badRequest("simple_query_string precedence nesting exceeds [64] levels");
+    let index = 0;
+    let top: unknown | undefined;
+    let currentOperator: "and" | "or" | undefined;
+    let negationCount = 0;
+    const append = (rawClause: unknown): void => {
+      const clause = negationCount % 2 === 1 ? { bool: { must_not: [rawClause] } } : rawClause;
+      if (top === undefined) top = clause;
+      else {
+        const operation = currentOperator ?? defaultOperator;
+        top = operation === "and"
+          ? { bool: { must: [top, clause] } }
+          : { bool: { should: [top, clause], minimum_should_match: 1 } };
+      }
+      currentOperator = undefined;
+      negationCount = 0;
+    };
+    const parseFuzziness = (start: number): { value: number; next: number } => {
+      let next = start + 1;
+      let raw = "";
+      while (next < segment.length && !isBoundary(segment[next]!)) {
+        raw += segment[next]!;
+        next += 1;
+      }
+      const parsed = raw.length === 0 ? 2 : Number.parseInt(raw, 10);
+      return { value: Number.isFinite(parsed) ? Math.min(2, Math.max(0, parsed)) : 0, next };
+    };
+    const matchingParenthesis = (start: number): number => {
+      let nesting = 1;
+      let escaped = false;
+      for (let position = start + 1; position < segment.length; position += 1) {
+        const character = segment[position]!;
+        if (!escaped && character === "\\" && flags.has("ESCAPE")) {
+          escaped = true;
+          continue;
+        }
+        if (!escaped && character === "(") nesting += 1;
+        else if (!escaped && character === ")") {
+          nesting -= 1;
+          if (nesting === 0) return position;
+        }
+        escaped = false;
+      }
+      return -1;
+    };
+
+    while (index < segment.length) {
+      const character = segment[index]!;
+      if (character === "(" && flags.has("PRECEDENCE")) {
+        const close = matchingParenthesis(index);
+        if (close < 0) {
+          index += 1;
+          continue;
+        }
+        const nested = parseSegment(segment.slice(index + 1, close), depth + 1);
+        if (nested !== undefined) append(nested);
+        index = close + 1;
+        continue;
+      }
+      if (character === ")" && flags.has("PRECEDENCE")) {
+        index += 1;
+        continue;
+      }
+      if (character === "+" && flags.has("AND")) {
+        if (currentOperator === undefined && top !== undefined) currentOperator = "and";
+        negationCount = 0;
+        index += 1;
+        continue;
+      }
+      if (character === "|" && flags.has("OR")) {
+        if (currentOperator === undefined && top !== undefined) currentOperator = "or";
+        negationCount = 0;
+        index += 1;
+        continue;
+      }
+      if (character === "-" && flags.has("NOT")) {
+        negationCount += 1;
+        index += 1;
+        continue;
+      }
+      if (/\s/u.test(character) && flags.has("WHITESPACE")) {
+        negationCount = 0;
+        index += 1;
+        continue;
+      }
+      if (character === '"' && flags.has("PHRASE")) {
+        let close = index + 1;
+        let escaped = false;
+        while (close < segment.length) {
+          if (!escaped && segment[close] === "\\" && flags.has("ESCAPE")) {
+            escaped = true;
+            close += 1;
+            continue;
+          }
+          if (!escaped && segment[close] === '"') break;
+          escaped = false;
+          close += 1;
+        }
+        if (close >= segment.length) {
+          index += 1;
+          negationCount = 0;
+          continue;
+        }
+        const phrase = decodeEscaped(segment.slice(index + 1, close));
+        let slop = 0;
+        index = close + 1;
+        if (flags.has("NEAR") && segment[index] === "~") {
+          const parsed = parseFuzziness(index);
+          slop = parsed.value;
+          index = parsed.next;
+        }
+        if (phrase.length > 0) append(simpleQueryStringClause("phrase", phrase, resolvedFields, options, defaultOperator, slop));
+        else negationCount = 0;
+        continue;
+      }
+
+      let token = "";
+      let prefix = false;
+      let fuzzy: number | undefined;
+      while (index < segment.length) {
+        const next = segment[index]!;
+        if (next === "\\" && flags.has("ESCAPE")) {
+          if (index + 1 < segment.length) {
+            token += segment[index + 1]!;
+            index += 2;
+            prefix = false;
+            continue;
+          }
+          index += 1;
+          break;
+        }
+        if (isBoundary(next)) break;
+        if (token.length > 0 && next === "~" && flags.has("FUZZY")) {
+          const parsed = parseFuzziness(index);
+          fuzzy = parsed.value;
+          index = parsed.next;
+          break;
+        }
+        prefix = token.length > 0 && next === "*" && flags.has("PREFIX");
+        token += next;
+        index += 1;
+      }
+      if (token.length === 0) {
+        index += 1;
+        negationCount = 0;
+        continue;
+      }
+      const clause = fuzzy !== undefined
+        ? simpleQueryStringClause("fuzzy", token, resolvedFields, options, defaultOperator, fuzzy)
+        : prefix
+          ? simpleQueryStringClause("prefix", token.slice(0, -1), resolvedFields, options, defaultOperator)
+          : simpleQueryStringClause("term", token, resolvedFields, options, defaultOperator);
+      append(clause);
+    }
+    return top;
+  };
+
+  let parsed = parseSegment(text);
+  if (parsed === undefined) return { match_none: {} };
+  const parsedObject = asObject(parsed);
+  const bool = asObject(parsedObject?.bool);
+  if (bool && Array.isArray(bool.should) && minimumShouldMatch !== undefined) {
+    parsed = { bool: { ...bool, minimum_should_match: minimumShouldMatch } };
+  }
+  return parsed;
 }
 
 interface VectorCandidate extends Candidate {
   rawSimilarity: number;
   similarity: string;
+}
+
+interface VectorSourceCandidate {
+  document: StoredDocument;
+  vector?: SemanticVectorValue;
+  approximate?: VectorScore;
+}
+
+function retainTopCandidates<T>(
+  heap: T[],
+  candidate: T,
+  maximum: number,
+  compare: (left: T, right: T) => number,
+): void {
+  if (maximum < 1) return;
+  if (heap.length < maximum) {
+    heap.push(candidate);
+    let position = heap.length - 1;
+    while (position > 0) {
+      const parent = Math.floor((position - 1) / 2);
+      if (compare(heap[position]!, heap[parent]!) <= 0) break;
+      [heap[position], heap[parent]] = [heap[parent]!, heap[position]!];
+      position = parent;
+    }
+    return;
+  }
+  if (compare(candidate, heap[0]!) >= 0) return;
+  heap[0] = candidate;
+  let position = 0;
+  while (true) {
+    const left = position * 2 + 1;
+    const right = left + 1;
+    let worst = position;
+    if (left < heap.length && compare(heap[left]!, heap[worst]!) > 0) worst = left;
+    if (right < heap.length && compare(heap[right]!, heap[worst]!) > 0) worst = right;
+    if (worst === position) break;
+    [heap[position], heap[worst]] = [heap[worst]!, heap[position]!];
+    position = worst;
+  }
+}
+
+function compareVectorCandidate(left: VectorCandidate, right: VectorCandidate): number {
+  return right.score - left.score || left.document.id.localeCompare(right.document.id);
 }
 
 function analysisContext(
@@ -476,6 +1107,9 @@ function analysisContext(
   storedScripts?: ReadonlyMap<string, StoredScriptDefinition>,
   resolveGeoShape?: SynonymAnalysisContext["resolveGeoShape"],
   now = Date.now(),
+  resolveTermsLookup?: SynonymAnalysisContext["resolveTermsLookup"],
+  resolvePercolateDocument?: SynonymAnalysisContext["resolvePercolateDocument"],
+  allowExpensiveQueries = true,
 ): SynonymAnalysisContext {
   return {
     now,
@@ -485,6 +1119,10 @@ function analysisContext(
     ...(index.synonymSets ? { synonymSets: index.synonymSets } : {}),
     ...(storedScripts ? { storedScripts } : {}),
     ...(resolveGeoShape ? { resolveGeoShape } : {}),
+    ...(resolveTermsLookup ? { resolveTermsLookup } : {}),
+    ...(resolvePercolateDocument ? { resolvePercolateDocument } : {}),
+    allowExpensiveQueries,
+    geoShapeIndexEnabled: mappings === index.metadata.mappings,
   };
 }
 
@@ -533,6 +1171,331 @@ function fieldMapping(
   return mapping;
 }
 
+function canonicalMatchIp(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const version = isIP(value);
+  if (version === 4) return value.split(".").map((segment) => String(Number(segment))).join(".");
+  if (version !== 6) return undefined;
+  try {
+    return new URL(`http://[${value}]/`).hostname.slice(1, -1).toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+function matchIntegerValue(value: unknown): bigint | undefined {
+  if (typeof value === "bigint") return value;
+  if (typeof value === "number") return Number.isSafeInteger(value) ? BigInt(value) : undefined;
+  if (typeof value !== "string" || !/^-?\d+$/.test(value.trim())) return undefined;
+  try {
+    return BigInt(value.trim());
+  } catch {
+    return undefined;
+  }
+}
+
+function matchScalarValue(value: unknown, type: string, now: number): string | number | bigint | boolean | undefined {
+  if (value === null || value === undefined) return undefined;
+  if (["byte", "short", "integer", "long", "unsigned_long"].includes(type)) {
+    const parsed = matchIntegerValue(value);
+    if (parsed === undefined) return undefined;
+    const bounds: Record<string, [bigint, bigint]> = {
+      byte: [-128n, 127n],
+      short: [-32_768n, 32_767n],
+      integer: [-2_147_483_648n, 2_147_483_647n],
+      long: [-9_223_372_036_854_775_808n, 9_223_372_036_854_775_807n],
+      unsigned_long: [0n, 18_446_744_073_709_551_615n],
+    };
+    const [minimum, maximum] = bounds[type]!;
+    return parsed >= minimum && parsed <= maximum ? parsed : undefined;
+  }
+  if (["half_float", "float", "double", "scaled_float"].includes(type)) {
+    const parsed = typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN;
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  if (type === "date") {
+    try {
+      return parseDateMathOrigin(value, now);
+    } catch {
+      return undefined;
+    }
+  }
+  if (type === "date_nanos") {
+    try {
+      return dateFeatureValueNanos(value) ?? parseDateFeatureOriginNanos(value, now);
+    } catch {
+      return undefined;
+    }
+  }
+  if (type === "boolean") {
+    if (typeof value === "boolean") return value;
+    if (typeof value !== "string") return undefined;
+    const normalized = value.trim().toLowerCase();
+    return normalized === "true" ? true : normalized === "false" ? false : undefined;
+  }
+  if (type === "ip") return canonicalMatchIp(value);
+  if (type === "version") return typeof value === "string" ? value : undefined;
+  return undefined;
+}
+
+function matchScalarField(
+  queryValue: unknown,
+  field: string,
+  options: Record<string, unknown> | undefined,
+  source: DocumentSource,
+  mappings: Record<string, unknown> | undefined,
+  now: number,
+): boolean | undefined {
+  const type = String(fieldMapping(mappings, field)?.type ?? "");
+  if (![
+    "byte", "short", "integer", "long", "unsigned_long", "half_float", "float", "double", "scaled_float",
+    "date", "date_nanos", "boolean", "ip", "version",
+  ].includes(type)) return undefined;
+  if (options?.lenient !== undefined && typeof options.lenient !== "boolean") {
+    throw badRequest("match query [lenient] must be a boolean");
+  }
+  const expected = matchScalarValue(queryValue, type, now);
+  if (expected === undefined) {
+    if (options?.lenient === true) return false;
+    throw badRequest(`match query value [${String(queryValue)}] cannot be parsed for field [${field}] of type [${type}]`);
+  }
+  const sourceField = sourceFieldPath(mappings, field);
+  return flatten(fieldValue(source, sourceField)).some((value) => matchScalarValue(value, type, now) === expected);
+}
+
+type SemanticVectorValue = number[] | Record<string, number>;
+
+const sparseVectorQueryCache = new WeakMap<object, WeakMap<object, Map<string, Record<string, number>>>>();
+const weightedTokensQueryOptionsCache = new WeakMap<object, Map<string, Record<string, unknown>>>();
+
+function sparseVector(value: unknown): Record<string, number> | undefined {
+  const object = asObject(value);
+  if (!object || Object.keys(object).length === 0
+    || Object.values(object).some((weight) => typeof weight !== "number" || !Number.isFinite(weight))) return undefined;
+  return object as Record<string, number>;
+}
+
+function sparseVectorValuesForDocument(
+  document: StoredDocument,
+  field: string,
+  mapping: Record<string, unknown>,
+  mappings: Record<string, unknown> | undefined,
+): Record<string, number>[] {
+  if (mapping.type === "semantic_text") {
+    const inference = document.inferenceFields?.[field];
+    if (inference?.taskType === "text_embedding") throw badRequest(`sparse_vector query requires sparse embeddings on field [${field}]`);
+    return (inference?.chunks ?? []).flatMap(({ embeddings }) => {
+      const vector = sparseVector(embeddings);
+      return vector ? [vector] : [];
+    });
+  }
+  const value = fieldValue(document.source, sourceFieldPath(mappings, field));
+  const vectors = flatten(value).flatMap((entry) => {
+    const vector = sparseVector(entry);
+    return vector ? [vector] : [];
+  });
+  if (mapping.type === "rank_features") {
+    return vectors.map((vector) => Object.fromEntries(
+      Object.entries(vector).map(([term, weight]) => [term, quantizeRankFeatureValue(weight)]),
+    ));
+  }
+  if (mapping.type !== "sparse_vector" || vectors.length < 2) return vectors;
+  const merged: Record<string, number> = {};
+  for (const vector of vectors) {
+    for (const [term, weight] of Object.entries(vector)) merged[term] = Math.max(merged[term] ?? -Infinity, weight);
+  }
+  return [merged];
+}
+
+function sparseVectorFrequencyStats(
+  field: string,
+  documents: StoredDocument[],
+  mapping: Record<string, unknown>,
+  mappings: Record<string, unknown> | undefined,
+): { frequencies: Map<string, number>; averageFrequency: number } {
+  const frequencies = new Map<string, number>();
+  for (const document of documents) {
+    const documentTerms = new Set(sparseVectorValuesForDocument(document, field, mapping, mappings).flatMap(Object.keys));
+    for (const term of documentTerms) frequencies.set(term, (frequencies.get(term) ?? 0) + 1);
+  }
+  const totalFrequency = [...frequencies.values()].reduce((sum, frequency) => sum + frequency, 0);
+  return { frequencies, averageFrequency: frequencies.size === 0 ? 0 : totalFrequency / frequencies.size };
+}
+
+function sparseVectorPruningConfig(
+  value: unknown,
+  field: string,
+  allowOnlyScorePrunedTokens: boolean,
+): { tokensFreqRatioThreshold: number; tokensWeightThreshold: number; onlyScorePrunedTokens: boolean } {
+  const options = value === undefined ? {} : asObject(value);
+  if (!options) throw badRequest(`[${field}] [pruning_config] must be an object`);
+  const allowed = allowOnlyScorePrunedTokens
+    ? ["tokens_freq_ratio_threshold", "tokens_weight_threshold", "only_score_pruned_tokens"]
+    : ["tokens_freq_ratio_threshold", "tokens_weight_threshold"];
+  const unsupported = Object.keys(options).find((name) => !allowed.includes(name));
+  if (unsupported) throw badRequest(`[${field}] [pruning_config] does not support [${unsupported}]`);
+  const frequencyRatio = options.tokens_freq_ratio_threshold ?? 5;
+  if (typeof frequencyRatio !== "number" || !Number.isSafeInteger(frequencyRatio) || frequencyRatio < 1 || frequencyRatio > 100) {
+    throw badRequest(`[${field}] [pruning_config.tokens_freq_ratio_threshold] must be an integer between [1] and [100]`);
+  }
+  const weightThreshold = options.tokens_weight_threshold ?? 0.4;
+  if (typeof weightThreshold !== "number" || !Number.isFinite(weightThreshold) || weightThreshold < 0 || weightThreshold > 1) {
+    throw badRequest(`[${field}] [pruning_config.tokens_weight_threshold] must be between [0] and [1]`);
+  }
+  const onlyScorePrunedTokens = options.only_score_pruned_tokens ?? false;
+  if (typeof onlyScorePrunedTokens !== "boolean") {
+    throw badRequest(`[${field}] [pruning_config.only_score_pruned_tokens] must be a boolean`);
+  }
+  return { tokensFreqRatioThreshold: frequencyRatio, tokensWeightThreshold: weightThreshold, onlyScorePrunedTokens };
+}
+
+function sparseVectorQueryTerms(
+  options: Record<string, unknown>,
+  allDocuments: StoredDocument[],
+  mappings: Record<string, unknown> | undefined,
+  field: string,
+  mapping: Record<string, unknown>,
+): Record<string, number> {
+  const rawVector = sparseVector(options.query_vector);
+  if (!rawVector || Object.values(rawVector).some((weight) => weight <= 0)) {
+    throw badRequest("sparse_vector [query_vector] must contain positive finite token weights");
+  }
+  const indexOptions = asObject(mapping.index_options) ?? {};
+  const fieldIndexOptions = mapping.type === "semantic_text"
+    ? asObject(indexOptions.sparse_vector) ?? {}
+    : indexOptions;
+  const pruningRequested = options.prune ?? fieldIndexOptions.prune ?? true;
+  if (typeof pruningRequested !== "boolean") throw badRequest("sparse_vector [prune] must be a boolean");
+  if (options.pruning_config !== undefined && pruningRequested === false) {
+    throw badRequest("sparse_vector [pruning_config] requires [prune] to be true");
+  }
+  if (!pruningRequested) return rawVector;
+  const configValue = options.pruning_config ?? fieldIndexOptions.pruning_config;
+  const config = sparseVectorPruningConfig(configValue, "sparse_vector", true);
+  const queryObject = asObject(options) ?? {};
+  let byDocuments = sparseVectorQueryCache.get(queryObject);
+  if (!byDocuments) {
+    byDocuments = new WeakMap<object, Map<string, Record<string, number>>>();
+    sparseVectorQueryCache.set(queryObject, byDocuments);
+  }
+  let byField = byDocuments.get(allDocuments);
+  if (!byField) {
+    byField = new Map<string, Record<string, number>>();
+    byDocuments.set(allDocuments, byField);
+  }
+  const cacheKey = `${field}\u0000${JSON.stringify([config.tokensFreqRatioThreshold, config.tokensWeightThreshold, config.onlyScorePrunedTokens, rawVector])}`;
+  const cached = byField.get(cacheKey);
+  if (cached) return cached;
+  const { frequencies, averageFrequency } = sparseVectorFrequencyStats(field, allDocuments, mapping, mappings);
+  const pruned: Record<string, number> = {};
+  const retained: Record<string, number> = {};
+  for (const [term, weight] of Object.entries(rawVector)) {
+    const isPruned = (frequencies.get(term) ?? 0) > averageFrequency * config.tokensFreqRatioThreshold
+      && weight < config.tokensWeightThreshold;
+    if (isPruned) pruned[term] = weight;
+    else retained[term] = weight;
+  }
+  const result = config.onlyScorePrunedTokens ? pruned : retained;
+  byField.set(cacheKey, result);
+  return result;
+}
+
+function sparseVectorQueryClause(
+  body: unknown,
+  document: StoredDocument,
+  allDocuments: StoredDocument[],
+  mappings: Record<string, unknown> | undefined,
+  allowRankFeatures = false,
+): MatchResult {
+  const options = asObject(body) ?? {};
+  const allowed = new Set(["field", "inference_id", "query", "query_vector", "prune", "pruning_config", "boost", "_name"]);
+  const unsupported = Object.keys(options).find((name) => !allowed.has(name));
+  if (unsupported) throw badRequest(`sparse_vector query does not support [${unsupported}]`);
+  const field = options.field;
+  if (typeof field !== "string" || field.length === 0) throw badRequest("sparse_vector query requires a non-empty [field]");
+  if (options._name !== undefined && typeof options._name !== "string") throw badRequest("sparse_vector [_name] must be a string");
+  if (options.inference_id !== undefined || options.query !== undefined) {
+    throw badRequest("sparse_vector [query] and [inference_id] must be resolved by the search API before query evaluation");
+  }
+  if (options.query_vector === undefined) throw badRequest("sparse_vector query requires [query_vector] or an inference-generated query");
+  const mapping = fieldMapping(mappings, field);
+  const supportedMappings = allowRankFeatures
+    ? ["sparse_vector", "rank_features"]
+    : ["sparse_vector", "semantic_text"];
+  if (!mapping || !supportedMappings.includes(String(mapping.type))) {
+    throw badRequest(`field [${field}] must be mapped as [${supportedMappings.join("] or [")}] for a sparse vector query`);
+  }
+  const queryVector = sparseVectorQueryTerms(options, allDocuments, mappings, field, mapping);
+  if (Object.keys(queryVector).length === 0) return { matched: false, score: 0 };
+  const vectors = sparseVectorValuesForDocument(document, field, mapping, mappings);
+  let score = 0;
+  for (const vector of vectors) {
+    let current = 0;
+    for (const [term, weight] of Object.entries(queryVector)) current += weight * (vector[term] ?? 0);
+    score = Math.max(score, current);
+  }
+  const boost = options.boost ?? 1;
+  if (typeof boost !== "number" || !Number.isFinite(boost) || boost < 0) {
+    throw badRequest("sparse_vector [boost] must be a non-negative finite number");
+  }
+  return score > 0 ? { matched: true, score: score * boost } : { matched: false, score: 0 };
+}
+
+function weightedTokensQueryClause(
+  body: unknown,
+  document: StoredDocument,
+  allDocuments: StoredDocument[],
+  mappings: Record<string, unknown> | undefined,
+): MatchResult {
+  const fields = asObject(body) ?? {};
+  const entries = Object.entries(fields);
+  if (entries.length !== 1) throw badRequest("weighted_tokens query requires exactly one field");
+  const [field, rawOptions] = entries[0]!;
+  const options = asObject(rawOptions);
+  if (!options) throw badRequest(`weighted_tokens query for [${field}] must be an object`);
+  const allowed = new Set(["tokens", "pruning_config", "boost", "_name"]);
+  const unsupported = Object.keys(options).find((name) => !allowed.has(name));
+  if (unsupported) throw badRequest(`weighted_tokens query does not support [${unsupported}]`);
+  const tokens = sparseVector(options.tokens);
+  if (!tokens || Object.values(tokens).some((weight) => weight <= 0)) {
+    throw badRequest("weighted_tokens [tokens] must contain positive finite token weights");
+  }
+  let normalizedByField = weightedTokensQueryOptionsCache.get(fields);
+  if (!normalizedByField) {
+    normalizedByField = new Map<string, Record<string, unknown>>();
+    weightedTokensQueryOptionsCache.set(fields, normalizedByField);
+  }
+  let normalized = normalizedByField.get(field);
+  if (!normalized) {
+    normalized = {
+      field,
+      query_vector: tokens,
+      prune: options.pruning_config === undefined ? false : true,
+      ...(options.pruning_config === undefined ? {} : { pruning_config: options.pruning_config }),
+      ...(options.boost === undefined ? {} : { boost: options.boost }),
+      ...(options._name === undefined ? {} : { _name: options._name }),
+    };
+    normalizedByField.set(field, normalized);
+  }
+  return sparseVectorQueryClause(normalized, document, allDocuments, mappings, true);
+}
+
+function semanticVectorSimilarity(
+  query: SemanticVectorValue,
+  vector: SemanticVectorValue,
+  similarity: string,
+  elementType = "float",
+  dimensions = Array.isArray(query) ? query.length : 0,
+): VectorScore | undefined {
+  if (Array.isArray(query) && Array.isArray(vector)) {
+    return vectorSimilarity(query, vector, similarity, elementType, dimensions);
+  }
+  if (Array.isArray(query) || Array.isArray(vector)) return undefined;
+  let dot = 0;
+  for (const [term, weight] of Object.entries(query)) dot += weight * (vector[term] ?? 0);
+  return { rawSimilarity: dot, score: dot + 1 };
+}
+
 function sourceFieldPath(mappings: Record<string, unknown> | undefined, path: string, aliases = new Set<string>()): string {
   if (!mappings || Object.hasOwn(asObject(mappings.runtime) ?? {}, path)) return path;
   let mapping: Record<string, unknown> = mappings;
@@ -561,6 +1524,25 @@ function sourceFieldPath(mappings: Record<string, unknown> | undefined, path: st
     return sourceFieldPath(mappings, mapping.path, aliases);
   }
   return usedMultiField ? sourceSegments.join(".") : path;
+}
+
+function docValueFieldPath(mappings: Record<string, unknown> | undefined, path: string, aliases = new Set<string>()): string {
+  if (!mappings || Object.hasOwn(asObject(mappings.runtime) ?? {}, path)) return path;
+  let mapping: Record<string, unknown> = mappings;
+  for (const segment of path.split(".")) {
+    const properties = asObject(mapping.properties) ?? {};
+    const fields = asObject(mapping.fields) ?? {};
+    const child = Object.hasOwn(properties, segment) ? asObject(properties[segment])
+      : Object.hasOwn(fields, segment) ? asObject(fields[segment]) : undefined;
+    if (!child) return path;
+    mapping = child;
+  }
+  if (mapping.type === "alias" && typeof mapping.path === "string") {
+    if (aliases.has(path)) return path;
+    aliases.add(path);
+    return docValueFieldPath(mappings, mapping.path, aliases);
+  }
+  return path;
 }
 
 function mappedFieldNames(mappings: Record<string, unknown> | undefined, prefix = ""): string[] {
@@ -693,7 +1675,7 @@ function runtimeSourceForDocument(
 
 function vectorOptions(index: SearchIndexState, rawOptions: unknown, allowUnindexed: boolean): {
   field: string;
-  queryVector: number[];
+  queryVector: SemanticVectorValue;
   similarity: string;
   mapping: Record<string, unknown>;
 } {
@@ -702,28 +1684,45 @@ function vectorOptions(index: SearchIndexState, rawOptions: unknown, allowUninde
   if (!field) throw badRequest("kNN search requires a vector field");
   if (options.query_vector_builder !== undefined) throw badRequest("query_vector_builder requires an inference service");
   const mapping = fieldMapping(index.metadata.mappings, field);
-  if (!mapping || mapping.type !== "dense_vector") throw badRequest(`field [${field}] is not mapped as [dense_vector]`);
-  if (!allowUnindexed && mapping.index === false) throw badRequest(`field [${field}] is not indexed for kNN search`);
-  const queryVector = numericVector(options.query_vector, String(mapping.element_type ?? "float"));
-  if (!queryVector) throw badRequest("query_vector must be a non-empty vector array or encoded vector string");
-  if (["byte", "bit"].includes(String(mapping.element_type))
-    && !queryVector.every((value) => Number.isInteger(value) && value >= -128 && value <= 127)) {
-    throw badRequest(`query_vector for [${mapping.element_type}] fields must contain integers between [-128] and [127]`);
+  if (!mapping || !["dense_vector", "semantic_text", "semantic"].includes(String(mapping.type))) {
+    throw badRequest(`field [${field}] is not mapped as [dense_vector], [semantic_text], or [semantic]`);
   }
+  if (!allowUnindexed && mapping.type === "dense_vector" && mapping.index === false) throw badRequest(`field [${field}] is not indexed for kNN search`);
+  const semanticDenseOptions = mapping.type === "semantic"
+    ? asObject(asObject(mapping.index_options)?.dense_vector) ?? {}
+    : {};
+  const storedInference = mapping.type === "semantic" || mapping.type === "semantic_text"
+    ? [...index.documents.values()].map((document) => document.inferenceFields?.[field]).find(Boolean)
+    : undefined;
+  const elementType = String(semanticDenseOptions.element_type ?? storedInference?.elementType
+    ?? (mapping.type === "semantic" ? "bfloat16" : mapping.element_type ?? "float"));
   const dimensions = Number(mapping.dims);
-  const vectorLength = mapping.element_type === "bit" ? dimensions / 8 : dimensions;
-  if (Number.isFinite(dimensions) && dimensions > 0 && queryVector.length !== vectorLength) {
+  const knownDimensions = Number.isSafeInteger(dimensions) && dimensions > 0 ? dimensions : undefined;
+  const queryVector = numericVector(options.query_vector, elementType, knownDimensions)
+    ?? (mapping.type === "semantic_text" ? sparseVector(options.query_vector) : undefined);
+  if (!queryVector) throw badRequest("query_vector must be a non-empty vector array or encoded vector string");
+  const sparse = !Array.isArray(queryVector);
+  if (sparse && mapping.type !== "semantic_text") throw badRequest("sparse query vectors require a [semantic_text] field");
+  if (Array.isArray(queryVector) && ["byte", "bit"].includes(elementType)
+    && !queryVector.every((value) => Number.isInteger(value) && value >= -128 && value <= 127)) {
+    throw badRequest(`query_vector for [${elementType}] fields must contain integers between [-128] and [127]`);
+  }
+  const vectorLength = elementType === "bit" ? dimensions / 8 : dimensions;
+  if (Array.isArray(queryVector) && Number.isFinite(dimensions) && dimensions > 0 && queryVector.length !== vectorLength) {
     throw badRequest(`query_vector has [${queryVector.length}] dimensions but field [${field}] has [${dimensions}]`);
   }
-  const similarity = String(options.similarity_function ?? mapping.similarity ?? (mapping.element_type === "bit" ? "l2_norm" : "cosine"));
+  const similarity = String(options.similarity_function ?? storedInference?.similarity ?? mapping.similarity
+    ?? (sparse ? "dot_product" : elementType === "bit" ? "l2_norm" : "cosine"));
   if (!["cosine", "dot_product", "l2_norm", "max_inner_product"].includes(similarity)) {
     throw badRequest(`unsupported dense_vector similarity [${similarity}]`);
   }
-  if (mapping.element_type === "bit" && similarity !== "l2_norm") throw badRequest("bit vectors only support [l2_norm] similarity");
-  const queryMagnitude = Math.sqrt(queryVector.reduce((sum, value) => sum + value * value, 0));
-  if (similarity === "cosine" && queryMagnitude === 0) throw badRequest("query_vector cannot be a zero vector with [cosine] similarity");
-  if (similarity === "dot_product" && mapping.element_type !== "byte") {
-    if (Math.abs(queryMagnitude - 1) > 0.001) throw badRequest("query_vector must have unit length for [dot_product] similarity");
+  if (Array.isArray(queryVector) && elementType === "bit" && similarity !== "l2_norm") throw badRequest("bit vectors only support [l2_norm] similarity");
+  const queryMagnitudeSquared = Array.isArray(queryVector) ? vectorSquaredMagnitude(queryVector) : undefined;
+  if (queryMagnitudeSquared === 0 && similarity === "cosine") throw badRequest("query_vector cannot be a zero vector with [cosine] similarity");
+  if (queryMagnitudeSquared !== undefined && similarity === "dot_product" && elementType !== "byte") {
+    if (!isUnitVector(queryVector as number[], elementType)) {
+      throw badRequest("query_vector must have unit length for [dot_product] similarity");
+    }
   }
   return { field, queryVector, similarity, mapping };
 }
@@ -756,6 +1755,11 @@ function vectorSearchCandidates(
   if (!Number.isSafeInteger(requestedNumCandidates) || requestedNumCandidates < k || requestedNumCandidates > 10_000) {
     throw badRequest(`num_candidates must be an integer between [${k}] and [10000]`);
   }
+  if (options.visit_percentage !== undefined
+    && (typeof options.visit_percentage !== "number" || !Number.isFinite(options.visit_percentage)
+      || options.visit_percentage < 0 || options.visit_percentage > 100)) {
+    throw badRequest("visit_percentage must be a number between [0] and [100]");
+  }
   const candidates: VectorCandidate[] = [];
   for (const index of indices) {
     const configuration = vectorOptions(index, options, allowUnindexed);
@@ -774,35 +1778,218 @@ function vectorSearchCandidates(
     const documentById = index.documents;
     const indexOptions = asObject(configuration.mapping.index_options) ?? {};
     const indexType = String(indexOptions.type ?? "hnsw");
-    const fieldIndex = index.invertedIndex.vectorFields.get(configuration.field);
-    const useHnsw = !allowUnindexed
-      && configuration.mapping.index !== false
-      && isHnswIndexType(indexType)
-      && fieldIndex !== undefined
-      && fieldIndex.similarity === configuration.similarity;
-    const vectorCandidates = useHnsw
-      ? searchHnswVectorField(fieldIndex, configuration.queryVector, requestedNumCandidates, eligibleIds)
-        .flatMap(({ documentId, vector }) => {
-          const document = documentById.get(documentId);
-          return document ? [{ document, vector }] : [];
-        })
-      : (eligibleDocuments ?? [...index.documents.values()]).flatMap((document) => {
-        const vector = numericVector(fieldValue(document.source, configuration.field), String(configuration.mapping.element_type ?? "float"));
-        return vector ? [{ document, vector }] : [];
+    const vectorSegments: VectorIndexSegment[] = [...index.invertedIndex.vectorSegments];
+    if (index.invertedIndex.vectorDocumentSequenceNumbers.size > 0) {
+      vectorSegments.push({
+        documentSequenceNumbers: index.invertedIndex.vectorDocumentSequenceNumbers,
+        vectorFields: index.invertedIndex.vectorFields,
+        diskBbqFields: index.invertedIndex.diskBbqFields,
+        scalarQuantizedFlatFields: index.invertedIndex.scalarQuantizedFlatFields,
+        liveDocumentCount: index.invertedIndex.vectorDocumentSequenceNumbers.size,
       });
+    }
+    const segmentEligibility = (segment: VectorIndexSegment) => (documentId: string): boolean => {
+      const document = documentById.get(documentId);
+      return document !== undefined
+        && document.seqNo === segment.documentSequenceNumbers.get(documentId)
+        && (eligibleIds === undefined || eligibleIds.has(documentId));
+    };
+    const canUseIndexedVectorSearch = !allowUnindexed
+      && Array.isArray(configuration.queryVector)
+      && configuration.mapping.index !== false
+      && (eligibleIds === undefined || eligibleIds.size > 0);
+    const hnswSegments = canUseIndexedVectorSearch && isHnswIndexType(indexType)
+      ? vectorSegments.flatMap((segment) => {
+        const fieldIndex = segment.vectorFields.get(configuration.field);
+        return fieldIndex && fieldIndex.similarity === configuration.similarity
+          ? [{ fieldIndex, isEligibleDocument: segmentEligibility(segment) }]
+          : [];
+      })
+      : [];
+    const diskBbqSegments = canUseIndexedVectorSearch && indexType === "bbq_disk"
+      ? vectorSegments.flatMap((segment) => {
+        const fieldIndex = segment.diskBbqFields.get(configuration.field);
+        return fieldIndex && fieldIndex.similarity === configuration.similarity
+          ? [{ fieldIndex, isEligibleDocument: segmentEligibility(segment) }]
+          : [];
+      })
+      : [];
+    const scalarQuantizedFlatSegments = canUseIndexedVectorSearch && (indexType === "int8_flat" || indexType === "int4_flat")
+      ? vectorSegments.flatMap((segment) => {
+        const fieldIndex = segment.scalarQuantizedFlatFields.get(configuration.field);
+        return fieldIndex && fieldIndex.similarity === configuration.similarity
+          ? [{ fieldIndex, isEligibleDocument: segmentEligibility(segment) }]
+          : [];
+      })
+      : [];
+    const diskBbqIndex = diskBbqSegments[0]?.fieldIndex;
+    const useHnsw = hnswSegments.length > 0;
+    const useDiskBbq = diskBbqSegments.length > 0;
+    const useScalarQuantizedFlat = scalarQuantizedFlatSegments.length > 0;
+    const explicitRescore = asObject(options.rescore_vector);
+    if (options.rescore_vector !== undefined && (!explicitRescore
+      || Object.keys(explicitRescore).some((key) => key !== "oversample")
+      || typeof explicitRescore.oversample !== "number"
+      || !Number.isFinite(explicitRescore.oversample)
+      || explicitRescore.oversample < 1 && explicitRescore.oversample !== 0
+      || explicitRescore.oversample > 10)) {
+      throw badRequest("rescore_vector requires an [oversample] value greater than or equal to [1] or exactly [0], up to [10]");
+    }
+    const mappingRescore = asObject(indexOptions.rescore_vector);
+    const quantizedHnsw = hnswSegments.some(({ fieldIndex }) => fieldIndex.quantizationBits > 0);
+    const rescoreOversample = explicitRescore?.oversample === undefined
+      ? useDiskBbq
+        ? diskBbqIndex?.rescoreOversample ?? Number(mappingRescore?.oversample ?? 0)
+        : mappingRescore?.oversample === undefined ? indexType === "bbq_hnsw" ? 3 : 0 : Number(mappingRescore.oversample)
+      : Number(explicitRescore.oversample);
+    const rescoreEnabled = (quantizedHnsw || useDiskBbq) && rescoreOversample > 0;
+    const searchNumCandidates = rescoreEnabled
+      ? Math.min(10_000, Math.max(requestedNumCandidates, Math.ceil(k * rescoreOversample)))
+      : requestedNumCandidates;
+    const rescoreWindow = rescoreEnabled
+      ? Math.min(searchNumCandidates, Math.max(k, Math.ceil(k * rescoreOversample)))
+      : k;
+    const visitPercentage = Number(options.visit_percentage ?? indexOptions.default_visit_percentage ?? 0);
+    const vectorSourceCandidates = function* (): Generator<VectorSourceCandidate> {
+      if (useHnsw) {
+        const rescoreHnsw = quantizedHnsw && rescoreEnabled;
+        const approximateCandidates: Array<{ documentId: string; score: number; rawSimilarity: number }> = [];
+        const compareApproximateCandidates = (
+          left: { documentId: string; score: number },
+          right: { documentId: string; score: number },
+        ): number => right.score - left.score || left.documentId.localeCompare(right.documentId);
+        for (const { fieldIndex: segmentIndex, isEligibleDocument } of hnswSegments) {
+          for (const candidate of searchHnswVectorField(
+            segmentIndex,
+            configuration.queryVector as number[],
+            searchNumCandidates,
+            isEligibleDocument,
+            !rescoreHnsw && options.similarity !== undefined && options.similarity !== null,
+          )) {
+            if (!rescoreHnsw
+              && !passesSimilarityThreshold(candidate.rawSimilarity, configuration.similarity, options.similarity)) continue;
+            retainTopCandidates(approximateCandidates, candidate, rescoreHnsw ? rescoreWindow : k, compareApproximateCandidates);
+          }
+        }
+        for (const { documentId, score, rawSimilarity } of approximateCandidates) {
+          const document = documentById.get(documentId);
+          if (!document) continue;
+          if (rescoreHnsw) {
+            const vector = storedDenseVector(
+              fieldValue(document.source, configuration.field),
+              String(configuration.mapping.element_type ?? "float"),
+              Number(configuration.mapping.dims),
+            );
+            if (vector) yield { document, vector };
+          } else {
+            yield { document, approximate: { score, rawSimilarity } };
+          }
+        }
+        return;
+      }
+      if (useDiskBbq) {
+        const approximateCandidates: Array<{ documentId: string; score: number; rawSimilarity: number }> = [];
+        const compareApproximateCandidates = (
+          left: { documentId: string; score: number },
+          right: { documentId: string; score: number },
+        ): number => right.score - left.score || left.documentId.localeCompare(right.documentId);
+        for (const { fieldIndex: segmentIndex, isEligibleDocument } of diskBbqSegments) {
+          for (const candidate of searchDiskBbqVectorField(
+            segmentIndex,
+            configuration.queryVector as number[],
+            searchNumCandidates,
+            k,
+            visitPercentage,
+            isEligibleDocument,
+          )) {
+            if (!rescoreEnabled
+              && !passesSimilarityThreshold(candidate.rawSimilarity, configuration.similarity, options.similarity)) continue;
+            retainTopCandidates(approximateCandidates, candidate, rescoreWindow, compareApproximateCandidates);
+          }
+        }
+        for (const { documentId, score, rawSimilarity } of approximateCandidates) {
+          const document = documentById.get(documentId);
+          if (!document) continue;
+          const vector = storedDenseVector(fieldValue(document.source, configuration.field), String(configuration.mapping.element_type ?? "float"), Number(configuration.mapping.dims));
+          if (!vector) continue;
+          yield !rescoreEnabled
+            ? { document, vector, approximate: { score, rawSimilarity } }
+            : { document, vector };
+        }
+        return;
+      }
+      if (useScalarQuantizedFlat) {
+        const indexedDocumentIds = new Set<string>();
+        for (const { fieldIndex: segmentIndex, isEligibleDocument } of scalarQuantizedFlatSegments) {
+          for (const candidate of searchScalarQuantizedFlatVectorField(
+            segmentIndex,
+            configuration.queryVector as number[],
+            isEligibleDocument,
+          )) {
+            const document = documentById.get(candidate.documentId);
+            if (!document) continue;
+            const vector = storedDenseVector(
+              fieldValue(document.source, configuration.field),
+              String(configuration.mapping.element_type ?? "float"),
+              Number(configuration.mapping.dims),
+            );
+            if (!vector) continue;
+            indexedDocumentIds.add(candidate.documentId);
+            yield {
+              document,
+              vector,
+              approximate: { score: candidate.score, rawSimilarity: candidate.rawSimilarity },
+            };
+          }
+        }
+        for (const document of eligibleDocuments ?? index.documents.values()) {
+          if (indexedDocumentIds.has(document.id)) continue;
+          const vector = storedDenseVector(
+            fieldValue(document.source, configuration.field),
+            String(configuration.mapping.element_type ?? "float"),
+            Number(configuration.mapping.dims),
+          );
+          if (vector) yield { document, vector };
+        }
+        return;
+      }
+      if (configuration.mapping.type === "semantic_text" || configuration.mapping.type === "semantic") {
+        for (const document of eligibleDocuments ?? index.documents.values()) {
+          const inference = document.inferenceFields?.[configuration.field];
+          const vectors = inference?.chunks.map((chunk) => chunk.embeddings) ?? [];
+          let best: { vector: SemanticVectorValue; score: number } | undefined;
+          for (const vector of vectors) {
+            const score = semanticVectorSimilarity(
+              configuration.queryVector,
+              vector,
+              configuration.similarity,
+              inference?.elementType ?? "float",
+              Array.isArray(configuration.queryVector) ? configuration.queryVector.length : 0,
+            )?.score;
+            if (score !== undefined && (best === undefined || score > best.score)) best = { vector, score };
+          }
+          if (best) yield { document, vector: best.vector };
+        }
+        return;
+      }
+      for (const document of eligibleDocuments ?? index.documents.values()) {
+        const vector = storedDenseVector(fieldValue(document.source, configuration.field), String(configuration.mapping.element_type ?? "float"), Number(configuration.mapping.dims));
+        if (vector) yield { document, vector };
+      }
+    };
     const shardCandidates: VectorCandidate[] = [];
-    for (const { document, vector } of vectorCandidates) {
-      if (!vector) continue;
-      const result = vectorSimilarity(
+    for (const { document, vector, approximate } of vectorSourceCandidates()) {
+      if (!vector && !approximate) continue;
+      const result = approximate ?? (vector ? semanticVectorSimilarity(
         configuration.queryVector,
         vector,
         configuration.similarity,
         String(configuration.mapping.element_type ?? "float"),
-        Number(configuration.mapping.dims ?? configuration.queryVector.length),
-      );
+        Number(configuration.mapping.dims ?? (Array.isArray(configuration.queryVector) ? configuration.queryVector.length : 0)),
+      ) : undefined);
       if (!result) continue;
       if (!passesSimilarityThreshold(result.rawSimilarity, configuration.similarity, options.similarity)) continue;
-      shardCandidates.push({
+      retainTopCandidates(shardCandidates, {
         index: index.metadata.name,
         shardId: index.shardId,
         document,
@@ -810,10 +1997,9 @@ function vectorSearchCandidates(
         rawSimilarity: result.rawSimilarity,
         similarity: configuration.similarity,
         sortValues: [],
-      });
+      }, k, compareVectorCandidate);
     }
-    shardCandidates.sort((left, right) => right.score - left.score || left.document.id.localeCompare(right.document.id));
-    for (const candidate of shardCandidates.slice(0, k)) candidates.push(candidate);
+    candidates.push(...shardCandidates);
   }
   candidates.sort((left, right) => right.score - left.score
     || left.index.localeCompare(right.index)
@@ -1233,7 +2419,73 @@ function documentGeoShape(
   return parseGeoShape(value, {
     coerce: mapping?.coerce === true,
     ignoreZ: mapping?.ignore_z_value !== false,
+    orientation: mapping?.orientation,
   });
+}
+
+interface GeoShapeQueryPlan {
+  shape: GeoShapeGeometry;
+  candidateIds?: Set<string>;
+}
+
+const geoShapeQueryPlanCache = new WeakMap<
+  SynonymAnalysisContext,
+  WeakMap<object, WeakMap<object, Map<string, GeoShapeQueryPlan>>>
+>();
+
+function geoShapeQueryPlan(
+  body: unknown,
+  field: string,
+  fieldOptions: Record<string, unknown>,
+  rawValue: unknown,
+  mappings: Record<string, unknown> | undefined,
+  context: SynonymAnalysisContext,
+  invertedIndex?: SearchIndexState["invertedIndex"],
+): GeoShapeQueryPlan {
+  const build = (): GeoShapeQueryPlan => {
+    let shape: GeoShapeGeometry;
+    if (fieldOptions.indexed_shape !== undefined) {
+      const reference = asObject(fieldOptions.indexed_shape);
+      if (!reference || typeof reference.id !== "string" || reference.id.length === 0) {
+        throw badRequest("geo_shape [indexed_shape] requires a document [id]");
+      }
+      if (reference.index !== undefined && typeof reference.index !== "string") throw badRequest("geo_shape [indexed_shape] [index] must be a string");
+      if (reference.path !== undefined && typeof reference.path !== "string") throw badRequest("geo_shape [indexed_shape] [path] must be a string");
+      if (reference.routing !== undefined && typeof reference.routing !== "string") throw badRequest("geo_shape [indexed_shape] [routing] must be a string");
+      if (!context.resolveGeoShape) throw badRequest("geo_shape [indexed_shape] requires a searchable index context");
+      shape = context.resolveGeoShape({
+        index: (reference.index as string | undefined) ?? "shapes",
+        id: reference.id,
+        path: (reference.path as string | undefined) ?? "shape",
+        ...(reference.routing ? { routing: reference.routing } : {}),
+      });
+    } else {
+      const value = fieldOptions.shape ?? ("type" in fieldOptions && "coordinates" in fieldOptions ? fieldOptions : rawValue);
+      try {
+        shape = parseGeoShape(value, { ignoreZ: fieldOptions.ignore_z_value !== false });
+      } catch (error) {
+        throw badRequest(error instanceof Error ? error.message : String(error));
+      }
+    }
+    const fieldIndex = context.geoShapeIndexEnabled === false ? undefined : invertedIndex?.geoShapeFields.get(field);
+    return {
+      shape,
+      ...(fieldIndex ? { candidateIds: geoShapeFieldCandidates(fieldIndex, shape) } : {}),
+    };
+  };
+  const bodyObject = asObject(body);
+  if (!bodyObject || !invertedIndex) return build();
+  const byBody = geoShapeQueryPlanCache.get(context) ?? new WeakMap<object, WeakMap<object, Map<string, GeoShapeQueryPlan>>>();
+  geoShapeQueryPlanCache.set(context, byBody);
+  const byIndex = byBody.get(bodyObject) ?? new WeakMap<object, Map<string, GeoShapeQueryPlan>>();
+  byBody.set(bodyObject, byIndex);
+  const plans = byIndex.get(invertedIndex) ?? new Map<string, GeoShapeQueryPlan>();
+  byIndex.set(invertedIndex, plans);
+  const cached = plans.get(field);
+  if (cached) return cached;
+  const plan = build();
+  plans.set(field, plan);
+  return plan;
 }
 
 function geoShapeClause(
@@ -1241,6 +2493,7 @@ function geoShapeClause(
   document: StoredDocument,
   mappings: Record<string, unknown> | undefined,
   context: SynonymAnalysisContext,
+  invertedIndex?: SearchIndexState["invertedIndex"],
 ): MatchResult {
   const options = asObject(body) ?? {};
   const optionNames = ["relation", "ignore_unmapped", "ignore_z_value", "boost", "_name", "strategy"];
@@ -1256,37 +2509,23 @@ function geoShapeClause(
       throw badRequest(`unsupported geo_shape relation [${relationValue}]`);
     }
     const relation = relationValue as GeoShapeRelation;
-    let queryShape: GeoShapeGeometry;
-    if (fieldOptions.indexed_shape !== undefined) {
-      const reference = asObject(fieldOptions.indexed_shape);
-      if (!reference || typeof reference.id !== "string" || reference.id.length === 0) {
-        throw badRequest("geo_shape [indexed_shape] requires a document [id]");
-      }
-      if (reference.index !== undefined && typeof reference.index !== "string") throw badRequest("geo_shape [indexed_shape] [index] must be a string");
-      if (reference.path !== undefined && typeof reference.path !== "string") throw badRequest("geo_shape [indexed_shape] [path] must be a string");
-      if (reference.routing !== undefined && typeof reference.routing !== "string") throw badRequest("geo_shape [indexed_shape] [routing] must be a string");
-      if (!context.resolveGeoShape) throw badRequest("geo_shape [indexed_shape] requires a searchable index context");
-      queryShape = context.resolveGeoShape({
-        index: (reference.index as string | undefined) ?? "shapes",
-        id: reference.id,
-        path: (reference.path as string | undefined) ?? "shape",
-        ...(reference.routing ? { routing: reference.routing } : {}),
-      });
-    } else {
-      const shapeValue = fieldOptions.shape ?? ("type" in fieldOptions && "coordinates" in fieldOptions ? fieldOptions : rawValue);
+    const plan = geoShapeQueryPlan(body, field, fieldOptions, rawValue, mappings, context, invertedIndex);
+    const indexedEntry = context.geoShapeIndexEnabled === false ? undefined : indexedGeoShape(invertedIndex?.geoShapeFields, field, document.id);
+    let indexedShape = indexedEntry?.source === document.source ? indexedEntry.shape : undefined;
+    if (!indexedShape) {
       try {
-        queryShape = parseGeoShape(shapeValue, { ignoreZ: fieldOptions.ignore_z_value !== false });
+        indexedShape = documentGeoShape(document, field, mapping);
       } catch (error) {
-        throw badRequest(error instanceof Error ? error.message : String(error));
+        throw badRequest(`field [${field}] contains an invalid geo_shape: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    let indexedShape: GeoShapeGeometry | undefined;
-    try {
-      indexedShape = documentGeoShape(document, field, mapping);
-    } catch (error) {
-      throw badRequest(`field [${field}] contains an invalid geo_shape: ${error instanceof Error ? error.message : String(error)}`);
+    if (!indexedShape) continue;
+    const couldIntersect = plan.candidateIds?.has(document.id);
+    if (plan.candidateIds && relation === "disjoint" && !couldIntersect) {
+      return { matched: true, score: Number(fieldOptions.boost ?? options.boost ?? 1) };
     }
-    if (indexedShape && matchesGeoShapeRelation(indexedShape, queryShape, relation)) {
+    if (plan.candidateIds && relation !== "disjoint" && !couldIntersect) continue;
+    if (matchesGeoShapeRelation(indexedShape, plan.shape, relation)) {
       return { matched: true, score: Number(fieldOptions.boost ?? options.boost ?? 1) };
     }
   }
@@ -2191,8 +3430,11 @@ function functionScoreClause(
   const queryResult = matchClause(query, document, allDocuments, invertedIndex, mappings, context);
   if (!queryResult.matched) return { matched: false, score: 0 };
   const matches: Array<{ score: number; weight: number }> = [];
+  const matchedFields: Array<Record<string, unknown[]> | undefined> = [queryResult.fields];
   for (const entry of entries) {
-    if (!matchClause(entry.filter, document, allDocuments, invertedIndex, mappings, context).matched) continue;
+    const filterResult = matchClause(entry.filter, document, allDocuments, invertedIndex, mappings, context);
+    if (!filterResult.matched) continue;
+    matchedFields.push(filterResult.fields);
     const score = functionScoreValue(entry, document, allDocuments, mappings, context, queryResult.score) * entry.weight;
     if (!Number.isFinite(score) || score < 0) throw badRequest(`function_score function [${entry.name}] returned an invalid score [${score}]`);
     matches.push({ score, weight: entry.weight });
@@ -2218,11 +3460,280 @@ function functionScoreClause(
             : Math.min(queryResult.score, cappedScore);
   if (!Number.isFinite(combinedScore) || combinedScore < 0) throw badRequest(`function_score returned an invalid score [${combinedScore}]`);
   if (minScore !== undefined && combinedScore < minScore) return { matched: false, score: 0 };
+  const fields = mergeQueryFields(...matchedFields);
   return {
     matched: true,
     score: combinedScore * Number(options.boost ?? 1),
     ...(queryResult.inner_hits ? { inner_hits: queryResult.inner_hits } : {}),
+    ...(fields ? { fields } : {}),
   };
+}
+
+function percolatorCacheObjectId(value: object | undefined): number {
+  if (!value) return 0;
+  const existing = percolatorCacheObjectIds.get(value);
+  if (existing !== undefined) return existing;
+  const next = nextPercolatorCacheObjectId++;
+  percolatorCacheObjectIds.set(value, next);
+  return next;
+}
+
+function percolatorCandidateContextKey(
+  field: string,
+  mappings: Record<string, unknown> | undefined,
+  context: SynonymAnalysisContext,
+): string {
+  return [field, percolatorCacheObjectId(mappings), percolatorCacheObjectId(context.settings),
+    percolatorCacheObjectId(context.synonymSets)].join(":");
+}
+
+function combinePercolatorCandidates(
+  kind: "all" | "any",
+  children: PercolatorCandidateRequirement[],
+): PercolatorCandidateRequirement {
+  if (kind === "all") {
+    if (children.some((child) => child.kind === "never")) return NEVER_PERCOLATOR_CANDIDATE;
+    const remaining = children.filter((child) => child.kind !== "always");
+    if (remaining.length === 0) return ALWAYS_PERCOLATOR_CANDIDATE;
+    if (remaining.length === 1) return remaining[0]!;
+    return { kind, children: remaining };
+  }
+  if (children.some((child) => child.kind === "always")) return ALWAYS_PERCOLATOR_CANDIDATE;
+  const remaining = children.filter((child) => child.kind !== "never");
+  if (remaining.length === 0) return NEVER_PERCOLATOR_CANDIDATE;
+  if (remaining.length === 1) return remaining[0]!;
+  return { kind, children: remaining };
+}
+
+function atLeastPercolatorCandidates(
+  minimum: number,
+  children: PercolatorCandidateRequirement[],
+): PercolatorCandidateRequirement {
+  const required = Math.max(0, Math.floor(minimum));
+  if (required === 0) return ALWAYS_PERCOLATOR_CANDIDATE;
+  const alwaysCount = children.filter((child) => child.kind === "always").length;
+  const remaining = children.filter((child) => child.kind !== "always" && child.kind !== "never");
+  const remainingMinimum = required - alwaysCount;
+  if (remainingMinimum <= 0) return ALWAYS_PERCOLATOR_CANDIDATE;
+  if (remainingMinimum > remaining.length) return NEVER_PERCOLATOR_CANDIDATE;
+  if (remaining.length === 1 && remainingMinimum === 1) return remaining[0]!;
+  return { kind: "at_least", minimum: remainingMinimum, children: remaining };
+}
+
+function compilePercolatorCandidateRequirement(
+  query: unknown,
+  mappings: Record<string, unknown> | undefined,
+  context: SynonymAnalysisContext,
+): PercolatorCandidateRequirement {
+  const object = asObject(query);
+  if (!object) return ALWAYS_PERCOLATOR_CANDIDATE;
+  const clauses = Object.entries(object);
+  if (clauses.length !== 1) return ALWAYS_PERCOLATOR_CANDIDATE;
+  const [name, body] = clauses[0]!;
+  if (name === "match_all") return ALWAYS_PERCOLATOR_CANDIDATE;
+  if (name === "match_none") return NEVER_PERCOLATOR_CANDIDATE;
+  if (name === "term" || name === "terms") {
+    const fields = asObject(body);
+    if (!fields) return ALWAYS_PERCOLATOR_CANDIDATE;
+    const entries = Object.entries(fields).filter(([field]) => name !== "terms" || field !== "boost");
+    const requirements = entries.map(([field, expected]) => {
+      if (name === "terms" && termsLookupReference(expected)) return ALWAYS_PERCOLATOR_CANDIDATE;
+      const options = asObject(expected);
+      const wanted = options && "value" in options ? options.value : expected;
+      const values = name === "terms" && Array.isArray(wanted) ? flatten(wanted) : [wanted];
+      const mapping = fieldMapping(mappings, field);
+      if (name === "term" && mapping?.type === "rank_features") return ALWAYS_PERCOLATOR_CANDIDATE;
+      return {
+        kind: "field_values" as const,
+        field: sourceFieldPath(mappings, field),
+        values,
+        caseInsensitive: options?.case_insensitive === true,
+        text: mapping?.type === "text",
+      };
+    });
+    return combinePercolatorCandidates("all", requirements);
+  }
+  if (name === "match" || name === "match_phrase") {
+    const fields = asObject(body);
+    if (!fields) return ALWAYS_PERCOLATOR_CANDIDATE;
+    const fieldRequirements: PercolatorCandidateRequirement[] = [];
+    const analysis = resolvedAnalysisContext(context, mappings);
+    for (const [field, rawQuery] of Object.entries(fields)) {
+      const options = asObject(rawQuery);
+      if (name === "match" && options?.fuzziness !== undefined) return ALWAYS_PERCOLATOR_CANDIDATE;
+      const queryText = options && "query" in options ? options.query : rawQuery;
+      const queryPaths = queryTokenVariants(queryText, field, options ?? {}, analysis);
+      if (queryPaths.every((path) => path.length === 0)) {
+        if (options?.zero_terms_query === "all") return ALWAYS_PERCOLATOR_CANDIDATE;
+        continue;
+      }
+      const pathRequirements = queryPaths.filter((path) => path.length > 0).map((path) => {
+        const tokensForPath = path.map((token) => ({ kind: "token_any" as const, field, tokens: [token] }));
+        if (name === "match_phrase") return combinePercolatorCandidates("all", tokensForPath);
+        const operator = String(options?.operator ?? "or").toLowerCase();
+        const minimum = minimumShouldMatch(path.length, options?.minimum_should_match, operator === "and" ? path.length : 1, 1);
+        return atLeastPercolatorCandidates(minimum, tokensForPath);
+      });
+      fieldRequirements.push(combinePercolatorCandidates("any", pathRequirements));
+    }
+    return combinePercolatorCandidates("any", fieldRequirements);
+  }
+  if (name === "match_bool_prefix" || name === "match_phrase_prefix") return ALWAYS_PERCOLATOR_CANDIDATE;
+  if (name === "exists") {
+    const field = asObject(body)?.field;
+    return typeof field === "string" && field.length > 0
+      ? { kind: "field_exists", field }
+      : ALWAYS_PERCOLATOR_CANDIDATE;
+  }
+  if (name === "range") {
+    const fields = asObject(body);
+    if (!fields) return ALWAYS_PERCOLATOR_CANDIDATE;
+    const requirements = Object.entries(fields).map(([field, bounds]) => asObject(bounds)
+      ? { kind: "field_exists" as const, field: sourceFieldPath(mappings, field) }
+      : ALWAYS_PERCOLATOR_CANDIDATE);
+    return combinePercolatorCandidates("all", requirements);
+  }
+  if (name === "bool") {
+    const bool = asObject(body) ?? {};
+    const must = toClauses(bool.must);
+    const filter = toClauses(bool.filter);
+    const should = toClauses(bool.should);
+    const minimum = minimumShouldMatch(
+      should.length,
+      bool.minimum_should_match,
+      must.length + filter.length > 0 ? 0 : should.length > 0 ? 1 : 0,
+      must.length + filter.length === 0 && should.length > 0 ? 1 : 0,
+    );
+    const requirements = [...must, ...filter].map((clause) =>
+      compilePercolatorCandidateRequirement(clause, mappings, context));
+    if (minimum > 0) {
+      requirements.push(atLeastPercolatorCandidates(
+        minimum,
+        should.map((clause) => compilePercolatorCandidateRequirement(clause, mappings, context)),
+      ));
+    }
+    return combinePercolatorCandidates("all", requirements);
+  }
+  if (name === "constant_score") {
+    return compilePercolatorCandidateRequirement(asObject(body)?.filter, mappings, context);
+  }
+  if (name === "boosting") {
+    return compilePercolatorCandidateRequirement(asObject(body)?.positive, mappings, context);
+  }
+  if (name === "script_score" || name === "function_score") {
+    const innerQuery = asObject(body)?.query;
+    return innerQuery === undefined
+      ? ALWAYS_PERCOLATOR_CANDIDATE
+      : compilePercolatorCandidateRequirement(innerQuery, mappings, context);
+  }
+  if (name === "dis_max") {
+    const queries = toClauses(asObject(body)?.queries);
+    return combinePercolatorCandidates("any", queries.map((clause) =>
+      compilePercolatorCandidateRequirement(clause, mappings, context)));
+  }
+  return ALWAYS_PERCOLATOR_CANDIDATE;
+}
+
+function percolatorCandidateRequirement(
+  query: unknown,
+  mappings: Record<string, unknown> | undefined,
+  context: SynonymAnalysisContext,
+): PercolatorCandidateRequirement {
+  const object = asObject(query);
+  if (!object) return ALWAYS_PERCOLATOR_CANDIDATE;
+  const key = percolatorCandidateContextKey("", mappings, context);
+  const cached = percolatorRequirementCache.get(object)?.get(key);
+  if (cached) return cached;
+  let requirement: PercolatorCandidateRequirement;
+  try {
+    requirement = compilePercolatorCandidateRequirement(query, mappings, context);
+  } catch {
+    requirement = ALWAYS_PERCOLATOR_CANDIDATE;
+  }
+  const requirements = percolatorRequirementCache.get(object) ?? new Map<string, PercolatorCandidateRequirement>();
+  requirements.set(key, requirement);
+  percolatorRequirementCache.set(object, requirements);
+  return requirement;
+}
+
+function percolatorCandidateMayMatch(
+  requirement: PercolatorCandidateRequirement,
+  source: DocumentSource,
+  context: SynonymAnalysisContext,
+  tokenCache: Map<string, string[]>,
+): boolean {
+  try {
+    switch (requirement.kind) {
+      case "always": return true;
+      case "never": return false;
+      case "all": return requirement.children.every((child) =>
+        percolatorCandidateMayMatch(child, source, context, tokenCache));
+      case "any": return requirement.children.some((child) =>
+        percolatorCandidateMayMatch(child, source, context, tokenCache));
+      case "at_least": return requirement.children.filter((child) =>
+        percolatorCandidateMayMatch(child, source, context, tokenCache)).length >= requirement.minimum;
+      case "field_exists": {
+        const value = fieldValue(source, requirement.field);
+        return value !== undefined && value !== null;
+      }
+      case "field_values": {
+        const actualValues = flatten(fieldValue(source, requirement.field));
+        if (requirement.text) {
+          const actualTerms = tokenCache.get(requirement.field) ?? analyzedDocumentTokens(source, requirement.field, context);
+          tokenCache.set(requirement.field, actualTerms);
+          return actualTerms.some((actual) => requirement.values.some((value) => requirement.caseInsensitive
+            ? actual.toLocaleLowerCase() === String(value ?? "").toLocaleLowerCase()
+            : actual === String(value ?? "")));
+        }
+        return actualValues.some((actual) => requirement.values.some((value) =>
+          requirement.caseInsensitive && typeof actual === "string" && typeof value === "string"
+            ? actual.toLowerCase() === value.toLowerCase()
+            : valuesEqual(actual, value)));
+      }
+      case "token_any": {
+        const actualTerms = tokenCache.get(requirement.field) ?? analyzedDocumentTokens(source, requirement.field, context);
+        tokenCache.set(requirement.field, actualTerms);
+        return requirement.tokens.some((token) => actualTerms.includes(token));
+      }
+    }
+  } catch {
+    return true;
+  }
+}
+
+function percolatorCandidateDocuments(
+  queryOptions: Record<string, unknown>,
+  documents: StoredDocument[],
+  source: DocumentSource,
+  field: string,
+  mappings: Record<string, unknown> | undefined,
+  context: SynonymAnalysisContext,
+): Set<StoredDocument> {
+  const key = percolatorCandidateContextKey(field, mappings, context);
+  const byDocuments = percolatorCandidateDocumentCache.get(queryOptions) ?? new WeakMap<object, Map<string, WeakMap<object, Set<StoredDocument>>>>();
+  percolatorCandidateDocumentCache.set(queryOptions, byDocuments);
+  const byContext = byDocuments.get(documents) ?? new Map<string, WeakMap<object, Set<StoredDocument>>>();
+  byDocuments.set(documents, byContext);
+  const bySource = byContext.get(key) ?? new WeakMap<object, Set<StoredDocument>>();
+  byContext.set(key, bySource);
+  const cached = bySource.get(source);
+  if (cached) return cached;
+
+  const candidates = new Set<StoredDocument>();
+  const storedField = sourceFieldPath(mappings, field);
+  const tokenCache = new Map<string, string[]>();
+  for (const rule of documents) {
+    const storedQueries = flatten(fieldValue(rule.source, storedField))
+      .filter((storedQuery) => asObject(storedQuery) !== undefined);
+    if (storedQueries.some((storedQuery) => percolatorCandidateMayMatch(
+      percolatorCandidateRequirement(storedQuery, mappings, context),
+      source,
+      context,
+      tokenCache,
+    ))) candidates.add(rule);
+  }
+  bySource.set(source, candidates);
+  return candidates;
 }
 
 function matchClause(
@@ -2241,6 +3752,125 @@ function matchClause(
   for (const [name, body] of clauses) {
     if (name === "match_all") return { matched: true, score: Number(asObject(body)?.boost ?? 1) };
     if (name === "match_none") return { matched: false, score: 0 };
+    if (name === "percolate") {
+      if (context.allowExpensiveQueries === false) {
+        throw badRequest("queries cannot be executed when [search.allow_expensive_queries] is set to [false]");
+      }
+      const options = asObject(body);
+      if (!options) throw badRequest("percolate query must be an object");
+      const supported = new Set([
+        "field", "name", "document", "documents", "index", "id", "routing", "preference", "version", "boost", "_name",
+      ]);
+      const unsupported = Object.keys(options).find((field) => !supported.has(field));
+      if (unsupported) throw badRequest(`percolate query does not support [${unsupported}]`);
+      if (typeof options.field !== "string" || options.field.length === 0) {
+        throw badRequest("percolate query requires a non-empty [field]");
+      }
+      if (fieldMapping(mappings, options.field)?.type !== "percolator") {
+        throw badRequest(`field [${options.field}] is not mapped as [percolator]`);
+      }
+      if (options.name !== undefined && typeof options.name !== "string") {
+        throw badRequest("percolate query [name] must be a string");
+      }
+      const hasDocument = Object.hasOwn(options, "document");
+      const hasDocuments = Object.hasOwn(options, "documents");
+      const hasIndex = Object.hasOwn(options, "index");
+      const hasId = Object.hasOwn(options, "id");
+      const hasStoredReference = hasIndex || hasId;
+      const hasInlineDocument = hasDocument || hasDocuments;
+      if (hasDocument && hasDocuments) throw badRequest("percolate query accepts either [document] or [documents], not both");
+      if (hasStoredReference && hasInlineDocument) {
+        throw badRequest("percolate query accepts stored-document options or inline documents, not both");
+      }
+      if (Number(hasStoredReference) + Number(hasInlineDocument) !== 1) {
+        throw badRequest("percolate query requires either [document], [documents], or [index] and [id]");
+      }
+      let documentSources: Array<{ source: Record<string, unknown>; slot: number }>;
+      if (hasStoredReference) {
+        if (typeof options.index !== "string" || options.index.length === 0
+          || typeof options.id !== "string" || options.id.length === 0) {
+          throw badRequest("percolate query requires non-empty [index] and [id] for stored documents");
+        }
+        if (options.routing !== undefined && (typeof options.routing !== "string" || options.routing.length === 0)) {
+          throw badRequest("percolate query [routing] must be a non-empty string");
+        }
+        if (options.preference !== undefined && typeof options.preference !== "string") {
+          throw badRequest("percolate query [preference] must be a string");
+        }
+        if (options.version !== undefined && (!Number.isSafeInteger(options.version) || Number(options.version) < 1)) {
+          throw badRequest("percolate query [version] must be a positive integer");
+        }
+        if (!context.resolvePercolateDocument) {
+          throw badRequest("percolate query stored-document lookup is unavailable in this query context");
+        }
+        const resolved = context.resolvePercolateDocument({
+          index: options.index,
+          id: options.id,
+          ...(typeof options.routing === "string" ? { routing: options.routing } : {}),
+          ...(typeof options.preference === "string" ? { preference: options.preference } : {}),
+          ...(typeof options.version === "number" ? { version: options.version } : {}),
+        });
+        if (typeof options.version === "number" && resolved.version !== options.version) {
+          throw new ApiError(409, "version_conflict_engine_exception",
+            `document [${options.id}] has version [${resolved.version}] but version [${options.version}] was requested`);
+        }
+        documentSources = [{ source: resolved.source, slot: 0 }];
+      } else if (hasDocument) {
+        const source = asObject(options.document);
+        if (!source) throw badRequest("percolate query [document] must be an object");
+        documentSources = [{ source, slot: 0 }];
+      } else {
+        if (!Array.isArray(options.documents) || options.documents.some((source) => !asObject(source))) {
+          throw badRequest("percolate query [documents] must be an array of objects");
+        }
+        documentSources = options.documents.map((source, slot) => ({ source: source as Record<string, unknown>, slot }));
+      }
+      if (hasStoredReference && (hasDocument || hasDocuments)
+        || !hasStoredReference && (options.routing !== undefined || options.preference !== undefined || options.version !== undefined)) {
+        throw badRequest("percolate query stored-document options require [index] and [id] without inline documents");
+      }
+      const boost = Number(options.boost ?? 1);
+      if (!Number.isFinite(boost) || boost < 0) throw badRequest("percolate query [boost] must be a non-negative finite number");
+      const storedQueries = flatten(fieldValue(document.source, sourceFieldPath(mappings, options.field)))
+        .filter((storedQuery) => asObject(storedQuery) !== undefined);
+      const candidateDocumentsBySlot = new Map(documentSources.map(({ source, slot }) => [slot, percolatorCandidateDocuments(
+        options,
+        allDocuments,
+        source,
+        options.field as string,
+        mappings,
+        context,
+      )]));
+      const slots: number[] = [];
+      let score = 0;
+      for (const { source, slot } of documentSources) {
+        const percolatedDocument: StoredDocument = {
+          id: `percolate:${slot}`,
+          source,
+          version: 1,
+          seqNo: slot,
+          primaryTerm: 1,
+          indexedAt: "",
+        };
+        let matched = false;
+        const candidateDocuments = candidateDocumentsBySlot.get(slot);
+        if (candidateDocuments && allDocuments.includes(document) && !candidateDocuments.has(document)) continue;
+        for (const storedQuery of storedQueries) {
+          const result = matchClause(storedQuery, percolatedDocument, [percolatedDocument], undefined, mappings, context);
+          if (!result.matched) continue;
+          matched = true;
+          score = Math.max(score, result.score);
+        }
+        if (matched) slots.push(slot);
+      }
+      if (slots.length === 0) return { matched: false, score: 0 };
+      const slotField = `_percolator_document_slot${options.name ? `_${options.name}` : ""}`;
+      return {
+        matched: true,
+        score: score * boost,
+        fields: { [slotField]: slots },
+      };
+    }
     if (name === "script") {
       const options = asObject(body) ?? {};
       const result = runQueryScript(options.script, "filter", document, context);
@@ -2256,7 +3886,12 @@ function matchClause(
       const score = runQueryScript(options.script, "score", document, context, inner.score);
       const boostedScore = Number(score) * Number(options.boost ?? 1);
       if (options.min_score !== undefined && boostedScore < Number(options.min_score)) return { matched: false, score: 0 };
-      return { matched: true, score: boostedScore, ...(inner.inner_hits ? { inner_hits: inner.inner_hits } : {}) };
+      return {
+        matched: true,
+        score: boostedScore,
+        ...(inner.inner_hits ? { inner_hits: inner.inner_hits } : {}),
+        ...(inner.fields ? { fields: inner.fields } : {}),
+      };
     }
     if (name === "function_score") return functionScoreClause(body, document, allDocuments, invertedIndex, mappings, context);
     if (name === "has_child" || name === "has_parent" || name === "parent_id") {
@@ -2299,6 +3934,21 @@ function matchClause(
       );
       return score === undefined ? { matched: false, score: 0 } : { matched: true, score };
     }
+    if (name.startsWith("span_")) {
+      const score = spanQueryScore(
+        { [name]: body },
+        document,
+        mappings,
+        context,
+        (field, term) => termScore(field, term, document, allDocuments, invertedIndex),
+      );
+      return score === undefined ? { matched: false, score: 0 } : { matched: true, score };
+    }
+    if (name === "sparse_vector") return sparseVectorQueryClause(body, document, allDocuments, mappings);
+    if (name === "weighted_tokens") return weightedTokensQueryClause(body, document, allDocuments, mappings);
+    if (name === "text_expansion") {
+      throw badRequest("text_expansion query requires an inference endpoint and must be resolved by the search API");
+    }
     if (name === "__query_rules") {
       const options = asObject(body) ?? {};
       const matchesDocument = (raw: unknown): boolean => {
@@ -2321,25 +3971,51 @@ function matchClause(
       const options = asObject(body) ?? {};
       const field = String(options.field ?? "");
       const mapping = fieldMapping(mappings, field);
-      const queryVector = numericVector(options.query_vector, String(mapping?.element_type ?? "float"));
-      if (!field || !queryVector || (mappings && (!mapping || mapping.type !== "dense_vector"))) return { matched: false, score: 0 };
-      if (["byte", "bit"].includes(String(mapping?.element_type))
-        && !queryVector.every((value) => Number.isInteger(value) && value >= -128 && value <= 127)) return { matched: false, score: 0 };
-      if (name === "knn" && mapping?.index === false) return { matched: false, score: 0 };
+      const storedInference = mapping?.type === "semantic" || mapping?.type === "semantic_text"
+        ? document.inferenceFields?.[field]
+        : undefined;
+      const semanticDenseOptions = mapping?.type === "semantic"
+        ? asObject(asObject(mapping.index_options)?.dense_vector) ?? {}
+        : {};
+      const elementType = String(semanticDenseOptions.element_type ?? storedInference?.elementType
+        ?? (mapping?.type === "semantic" ? "bfloat16" : mapping?.element_type ?? "float"));
       const dimensions = Number(mapping?.dims);
-      const vectorLength = mapping?.element_type === "bit" ? dimensions / 8 : dimensions;
-      if (Number.isFinite(dimensions) && dimensions > 0 && queryVector.length !== vectorLength) return { matched: false, score: 0 };
-      const similarity = String(options.similarity_function ?? mapping?.similarity ?? (mapping?.element_type === "bit" ? "l2_norm" : "cosine"));
-      if (!["cosine", "dot_product", "l2_norm", "max_inner_product"].includes(similarity)) return { matched: false, score: 0 };
-      if (mapping?.element_type === "bit" && similarity !== "l2_norm") return { matched: false, score: 0 };
-      const queryMagnitude = Math.sqrt(queryVector.reduce((sum, value) => sum + value * value, 0));
-      if (similarity === "cosine" && queryMagnitude === 0) return { matched: false, score: 0 };
-      if (similarity === "dot_product" && mapping?.element_type !== "byte") {
-        if (Math.abs(queryMagnitude - 1) > 0.001) return { matched: false, score: 0 };
+      const knownDimensions = Number.isSafeInteger(dimensions) && dimensions > 0 ? dimensions : undefined;
+      const queryVector = numericVector(options.query_vector, elementType, knownDimensions)
+        ?? (mapping?.type === "semantic_text" ? sparseVector(options.query_vector) : undefined);
+      if (!field || !queryVector || (mappings && (!mapping || !["dense_vector", "semantic_text", "semantic"].includes(String(mapping.type))))) {
+        return { matched: false, score: 0 };
       }
-      const vector = numericVector(fieldValue(document.source, field), String(mapping?.element_type ?? "float"));
-      if (!vector) return { matched: false, score: 0 };
-      const result = vectorSimilarity(queryVector, vector, similarity, String(mapping?.element_type ?? "float"), Number(mapping?.dims ?? queryVector.length));
+      if (Array.isArray(queryVector) && ["byte", "bit"].includes(elementType)
+        && !queryVector.every((value) => Number.isInteger(value) && value >= -128 && value <= 127)) return { matched: false, score: 0 };
+      if (name === "knn" && mapping?.type === "dense_vector" && mapping.index === false) return { matched: false, score: 0 };
+      const vectorLength = elementType === "bit" ? dimensions / 8 : dimensions;
+      if (Array.isArray(queryVector) && Number.isFinite(dimensions) && dimensions > 0 && queryVector.length !== vectorLength) return { matched: false, score: 0 };
+      const sparse = !Array.isArray(queryVector);
+      const similarity = String(options.similarity_function ?? storedInference?.similarity ?? mapping?.similarity
+        ?? (sparse ? "dot_product" : elementType === "bit" ? "l2_norm" : "cosine"));
+      if (!["cosine", "dot_product", "l2_norm", "max_inner_product"].includes(similarity)) return { matched: false, score: 0 };
+      if (Array.isArray(queryVector) && elementType === "bit" && similarity !== "l2_norm") return { matched: false, score: 0 };
+      const queryMagnitudeSquared = Array.isArray(queryVector) ? vectorSquaredMagnitude(queryVector) : undefined;
+      if (similarity === "cosine" && queryMagnitudeSquared === 0) return { matched: false, score: 0 };
+      if (queryMagnitudeSquared !== undefined && similarity === "dot_product" && elementType !== "byte") {
+        if (!isUnitVector(queryVector as number[], elementType)) return { matched: false, score: 0 };
+      }
+      const vectors: SemanticVectorValue[] = mapping?.type === "semantic_text" || mapping?.type === "semantic"
+        ? document.inferenceFields?.[field]?.chunks.map((chunk) => chunk.embeddings) ?? []
+        : [storedDenseVector(fieldValue(document.source, field), elementType, dimensions)].filter((vector): vector is number[] => vector !== undefined);
+      const results = vectors.flatMap((vector) => {
+        const result = semanticVectorSimilarity(
+          queryVector,
+          vector,
+          similarity,
+          elementType,
+          Number(mapping?.dims ?? (Array.isArray(queryVector) ? queryVector.length : 0)),
+        );
+        return result === undefined ? [] : [result];
+      });
+      const result = results.reduce<typeof results[number] | undefined>((best, candidate) =>
+        best === undefined || candidate.score > best.score ? candidate : best, undefined);
       if (!result) return { matched: false, score: 0 };
       if (name === "knn") {
         const filters = toClauses(options.filter);
@@ -2357,14 +4033,36 @@ function matchClause(
     if (name === "more_like_this") return moreLikeThisClause(body, document, allDocuments, invertedIndex, mappings, context);
     if (name === "geo_bounding_box") return geoBoundingBoxClause(body, document, mappings);
     if (name === "geo_polygon") return geoPolygonClause(body, document, mappings);
-    if (name === "geo_shape") return geoShapeClause(body, document, mappings, context);
+    if (name === "geo_shape") return geoShapeClause(body, document, mappings, context, invertedIndex);
     if (name === "term" || name === "terms") {
       const fields = asObject(body);
       if (!fields) return { matched: false, score: 0 };
+      const queryBoost = name === "terms" && fields.boost !== undefined ? Number(fields.boost) : 1;
+      if (!Number.isFinite(queryBoost)) throw badRequest("terms query [boost] must be a finite number");
+      const fieldEntries = Object.entries(fields).filter(([field]) => name !== "terms" || field !== "boost");
+      if (name === "terms" && fieldEntries.length !== 1) {
+        throw badRequest("terms query requires exactly one field and an optional [boost]");
+      }
       let score = 0;
-      for (const [field, expected] of Object.entries(fields)) {
+      for (const [field, expected] of fieldEntries) {
+        if (fieldMapping(mappings, field)?.type === "semantic") {
+          throw badRequest(`semantic field [${field}] does not support [${name}] queries`);
+        }
         const options = asObject(expected);
-        const wanted = options && "value" in options ? options.value : expected;
+        const lookup = name === "terms" ? termsLookupReference(expected) : undefined;
+        const wanted = lookup
+          ? context.resolveTermsLookup?.(lookup)
+          : options && "value" in options ? options.value : expected;
+        if (lookup && !context.resolveTermsLookup) {
+          throw badRequest("terms lookup is unavailable in this query context");
+        }
+        const wantedValues = name === "terms" && Array.isArray(wanted) ? flatten(wanted) : [wanted];
+        if (name === "terms") {
+          const maximum = termsQueryMaximum(context);
+          if (wantedValues.length > maximum) {
+            throw badRequest(`terms query contains [${wantedValues.length}] terms, exceeding [index.max_terms_count] [${maximum}]`);
+          }
+        }
         const mapping = fieldMapping(mappings, field);
         const sourceField = sourceFieldPath(mappings, field);
         if (name === "term" && mapping?.type === "rank_features") {
@@ -2378,7 +4076,6 @@ function matchClause(
           continue;
         }
         const actualValues = flatten(fieldValue(document.source, sourceField));
-        const wantedValues = name === "terms" && Array.isArray(wanted) ? wanted : [wanted];
         const caseInsensitive = options?.case_insensitive === true;
         const matched = mapping?.type === "text"
           ? (() => {
@@ -2392,15 +4089,18 @@ function matchClause(
             ? actual.toLowerCase() === value.toLowerCase()
             : valuesEqual(actual, value)));
         if (!matched) return { matched: false, score: 0 };
-        score += Number(options?.boost ?? 1);
+        score += name === "terms" ? 1 : Number(options?.boost ?? 1);
       }
-      return { matched: true, score };
+      return { matched: true, score: score * queryBoost };
     }
     if (name === "terms_set") {
       const fields = asObject(body);
       const entries = Object.entries(fields ?? {});
       if (entries.length !== 1) throw badRequest("terms_set requires exactly one field");
       const [field, rawOptions] = entries[0]!;
+      if (fieldMapping(mappings, field)?.type === "semantic") {
+        throw badRequest(`semantic field [${field}] does not support [terms_set] queries`);
+      }
       const options = asObject(rawOptions);
       const terms = options?.terms;
       if (!Array.isArray(terms) || terms.length === 0) throw badRequest("terms_set requires a non-empty [terms] array");
@@ -2443,6 +4143,15 @@ function matchClause(
       for (const [field, rawQuery] of Object.entries(fields)) {
         const options = asObject(rawQuery);
         const queryText = options && "query" in options ? options.query : rawQuery;
+        const scalarMatch = name === "match"
+          ? matchScalarField(queryText, field, options, document.source, mappings, context.now ?? Date.now())
+          : undefined;
+        if (scalarMatch !== undefined) {
+          if (!scalarMatch) continue;
+          anyMatch = true;
+          totalScore += Number(options?.boost ?? 1);
+          continue;
+        }
         const queryPaths = queryTokenVariants(queryText, field, options ?? {}, resolvedAnalysisContext(context, mappings));
         const actualTokens = analyzedDocumentTokens(document.source, field, resolvedAnalysisContext(context, mappings));
         if (queryPaths.every((path) => path.length === 0)) {
@@ -2564,6 +4273,9 @@ function matchClause(
       if (!fields) return { matched: false, score: 0 };
       let bestScore = 0;
       for (const [field, rawValue] of Object.entries(fields)) {
+        if (fieldMapping(mappings, field)?.type === "semantic") {
+          throw badRequest(`semantic field [${field}] does not support [fuzzy] queries`);
+        }
         const options = asObject(rawValue);
         const termValue = options && "value" in options ? options.value : rawValue;
         const queryTerm = tokens(termValue)[0] ?? String(termValue ?? "").toLowerCase();
@@ -2582,12 +4294,38 @@ function matchClause(
       const fields = asObject(body);
       if (!fields) return { matched: false, score: 0 };
       for (const [field, rawValue] of Object.entries(fields)) {
+        if (fieldMapping(mappings, field)?.type === "semantic") {
+          throw badRequest(`semantic field [${field}] does not support [regexp] queries`);
+        }
         const options = asObject(rawValue);
         const pattern = String(options && "value" in options ? options.value : rawValue);
-        const flags = options?.case_insensitive === true ? "iu" : "u";
-        const expression = compileSafeRegex(`^(?:${pattern})$`, flags, "regexp query");
-        const values = fieldsMatching(document.source, field).flatMap((target) => flatten(fieldValue(document.source, target)));
-        if (values.some((value) => expression.test(String(value ?? "")))) {
+        if (options?.case_insensitive !== undefined && typeof options.case_insensitive !== "boolean") {
+          throw badRequest("regexp [case_insensitive] must be a boolean");
+        }
+        const caseInsensitive = options?.case_insensitive === true;
+        const maximumStates = Number(options?.max_determinized_states ?? 10_000);
+        if (!Number.isSafeInteger(maximumStates) || maximumStates < 1) {
+          throw badRequest("regexp [max_determinized_states] must be a positive integer");
+        }
+        const flags = queryRegexpFlags(options?.flags);
+        const expression = compileQueryLuceneRegex(
+          caseInsensitive ? pattern.toLowerCase() : pattern,
+          flags,
+          maximumStates,
+        );
+        const targetFields = /[*?]/.test(field)
+          ? (mappings ? mappedFieldNames(mappings) : sourceFieldNames(document.source)).filter((target) => globMatches(field, target))
+          : [field];
+        const values = targetFields.flatMap((target) => {
+          const mapping = fieldMapping(mappings, target);
+          const sourceValues = flatten(fieldValue(document.source, sourceFieldPath(mappings, target)))
+            .filter((value) => value !== undefined && value !== null);
+          const indexedValues = mapping?.type === "text"
+            ? sourceValues.flatMap((value) => indexedTokenVariants(String(value), target, context).flat())
+            : sourceValues.map(String);
+          return indexedValues;
+        });
+        if (values.some((value) => expression.test(caseInsensitive ? value.toLowerCase() : value))) {
           return { matched: true, score: Number(options?.boost ?? 1) };
         }
       }
@@ -2595,13 +4333,21 @@ function matchClause(
     }
     if (name === "query_string" || name === "simple_query_string") {
       const options = asObject(body) ?? {};
-      const parsed = parseQueryString(options.query, options);
-      return matchClause(parsed, document, allDocuments, invertedIndex, mappings, context);
+      const parsed = name === "simple_query_string"
+        ? parseSimpleQueryString(options.query, options, context)
+        : parseQueryString(options.query, options);
+      const executable = name === "simple_query_string" && context.allowExpensiveQueries === false && options.lenient === true
+        ? rewriteLenientSimpleQuery(parsed, context)
+        : parsed;
+      return matchClause(executable, document, allDocuments, invertedIndex, mappings, context);
     }
     if (name === "range") {
       const fields = asObject(body);
       if (!fields) return { matched: false, score: 0 };
       for (const [field, bounds] of Object.entries(fields)) {
+        if (fieldMapping(mappings, field)?.type === "semantic") {
+          throw badRequest(`semantic field [${field}] does not support [range] queries`);
+        }
         const options = asObject(bounds);
         if (!options) return { matched: false, score: 0 };
         const actual = fieldValue(document.source, sourceFieldPath(mappings, field));
@@ -2621,8 +4367,11 @@ function matchClause(
     }
     if (name === "exists") {
       const field = String(asObject(body)?.field ?? "");
+      if (fieldMapping(mappings, field)?.type === "semantic") {
+        throw badRequest(`semantic field [${field}] does not support [exists] queries`);
+      }
       const value = fieldValue(document.source, field);
-      return { matched: value !== undefined && value !== null, score: 1 };
+      return { matched: flatten(value).some((entry) => entry !== undefined && entry !== null), score: 1 };
     }
     if (name === "prefix" || name === "wildcard") {
       const fields = asObject(body);
@@ -2630,7 +4379,23 @@ function matchClause(
       for (const [field, rawPattern] of Object.entries(fields)) {
         const options = asObject(rawPattern);
         const pattern = String(options && "value" in options ? options.value : rawPattern);
-        const values = fieldsMatching(document.source, field).flatMap((target) => flatten(fieldValue(document.source, target))).map((value) => String(value ?? ""));
+        const targetFields = /[*?]/.test(field)
+          ? (mappings ? mappedFieldNames(mappings) : sourceFieldNames(document.source)).filter((target) => globMatches(field, target))
+          : [field];
+        for (const target of targetFields) {
+          if (fieldMapping(mappings, target)?.type === "semantic") {
+            throw badRequest(`semantic field [${target}] does not support [${name}] queries`);
+          }
+        }
+        const values = targetFields.flatMap((target) => {
+          const mapping = fieldMapping(mappings, target);
+          const sourceField = sourceFieldPath(mappings, target);
+          const sourceValues = flatten(fieldValue(document.source, sourceField));
+          const indexedValues = name === "prefix" && mapping?.type === "text"
+            ? sourceValues.flatMap((value) => indexedTokenVariants(String(value ?? ""), target, context).flat())
+            : sourceValues;
+          return indexedValues.map((value) => String(value ?? ""));
+        });
         if (name === "prefix") {
           if (!values.some((value) => options?.case_insensitive === true
             ? value.toLowerCase().startsWith(pattern.toLowerCase())
@@ -2656,10 +4421,12 @@ function matchClause(
       const best = Math.max(...scores);
       const total = scores.reduce((sum, score) => sum + score, 0);
       const innerHits = mergeInnerHits(...results.map((result) => result.inner_hits));
+      const fields = mergeQueryFields(...results.map((result) => result.fields));
       return {
         matched: true,
         score: (best + tieBreaker * (total - best)) * Number(options.boost ?? 1),
         ...(innerHits ? { inner_hits: innerHits } : {}),
+        ...(fields ? { fields } : {}),
       };
     }
     if (name === "boosting") {
@@ -2670,7 +4437,12 @@ function matchClause(
       if (!Number.isFinite(negativeBoost) || negativeBoost < 0 || negativeBoost > 1) throw badRequest("boosting negative_boost must be between 0 and 1");
       const negative = matchClause(options.negative, document, allDocuments, invertedIndex, mappings, context);
       const score = positive.score * (negative.matched ? negativeBoost : 1) * Number(options.boost ?? 1);
-      return { matched: true, score, ...(positive.inner_hits ? { inner_hits: positive.inner_hits } : {}) };
+      return {
+        matched: true,
+        score,
+        ...(positive.inner_hits ? { inner_hits: positive.inner_hits } : {}),
+        ...(positive.fields ? { fields: positive.fields } : {}),
+      };
     }
     if (name === "nested") return nestedClause(body, document, allDocuments, mappings, context);
     if (name === "bool") {
@@ -2681,22 +4453,31 @@ function matchClause(
       const mustNot = toClauses(bool.must_not);
       let score = 0;
       const innerHitSets: Array<Record<string, SearchInnerHits> | undefined> = [];
+      const queryFieldSets: Array<Record<string, unknown[]> | undefined> = [];
       for (const clause of [...must, ...filter]) {
         const result = matchClause(clause, document, allDocuments, invertedIndex, mappings, context);
         if (!result.matched) return { matched: false, score: 0 };
         if (must.includes(clause)) score += result.score;
         innerHitSets.push(result.inner_hits);
+        queryFieldSets.push(result.fields);
       }
       if (mustNot.some((clause) => matchClause(clause, document, allDocuments, invertedIndex, mappings, context).matched)) return { matched: false, score: 0 };
       const shouldMatches = should.map((clause) => matchClause(clause, document, allDocuments, invertedIndex, mappings, context)).filter((result) => result.matched);
       innerHitSets.push(...shouldMatches.map((result) => result.inner_hits));
+      queryFieldSets.push(...shouldMatches.map((result) => result.fields));
       const defaultMinimum = must.length + filter.length > 0 ? 0 : should.length > 0 ? 1 : 0;
       const minimum = minimumShouldMatch(should.length, bool.minimum_should_match, defaultMinimum,
         must.length + filter.length === 0 && should.length > 0 ? 1 : 0);
       if (shouldMatches.length < minimum) return { matched: false, score: 0 };
       score += shouldMatches.reduce((sum, result) => sum + result.score, 0);
       const innerHits = mergeInnerHits(...innerHitSets);
-      return { matched: true, score: score || 1, ...(innerHits ? { inner_hits: innerHits } : {}) };
+      const fields = mergeQueryFields(...queryFieldSets);
+      return {
+        matched: true,
+        score: score || 1,
+        ...(innerHits ? { inner_hits: innerHits } : {}),
+        ...(fields ? { fields } : {}),
+      };
     }
     if (name === "constant_score") {
       const constant = asObject(body) ?? {};
@@ -2705,6 +4486,7 @@ function matchClause(
         matched: result.matched,
         score: Number(constant.boost ?? 1),
         ...(result.inner_hits ? { inner_hits: result.inner_hits } : {}),
+        ...(result.fields ? { fields: result.fields } : {}),
       };
     }
   }
@@ -2753,7 +4535,11 @@ function candidateIds(query: unknown, index: SearchIndexState, defaultK = 10): S
     const fields = asObject(body);
     if (!fields) return undefined;
     let result: Set<string> | undefined;
-    for (const [field, expected] of Object.entries(fields)) {
+    for (const [field, expected] of Object.entries(fields).filter(([field]) => name !== "terms" || field !== "boost")) {
+      if (fieldMapping(index.metadata.mappings, field)?.type === "semantic") {
+        throw badRequest(`semantic field [${field}] does not support [${name}] queries`);
+      }
+      if (name === "terms" && termsLookupReference(expected)) return undefined;
       const options = asObject(expected);
       if (options?.case_insensitive === true) return undefined;
       const wanted = options && "value" in options ? options.value : expected;
@@ -2772,6 +4558,9 @@ function candidateIds(query: unknown, index: SearchIndexState, defaultK = 10): S
     const entries = Object.entries(fields ?? {});
     if (entries.length !== 1) return undefined;
     const [field, rawOptions] = entries[0]!;
+    if (fieldMapping(index.metadata.mappings, field)?.type === "semantic") {
+      throw badRequest(`semantic field [${field}] does not support [terms_set] queries`);
+    }
     const options = asObject(rawOptions);
     const terms = options?.terms;
     if (!Array.isArray(terms) || options?.minimum_should_match_field !== undefined
@@ -2901,7 +4690,7 @@ function vectorFieldNames(mappings: Record<string, unknown> | undefined, prefix 
     const mapping = asObject(rawMapping);
     if (!mapping) return [];
     const path = prefix ? `${prefix}.${field}` : field;
-    return mapping.type === "dense_vector" ? [path] : vectorFieldNames(mapping, path);
+    return mapping.type === "dense_vector" || mapping.type === "sparse_vector" ? [path] : vectorFieldNames(mapping, path);
   });
 }
 
@@ -2935,6 +4724,11 @@ function requestedFields(value: unknown): Array<{ field: string; format?: string
 
 function vectorBinaryValue(vector: number[], elementType: string): string {
   if (elementType === "byte" || elementType === "bit") return Buffer.from(vector.map((value) => value & 0xff)).toString("base64");
+  if (elementType === "bfloat16") {
+    const bytes = Buffer.alloc(vector.length * 2);
+    vector.forEach((value, index) => bytes.writeUInt16BE(floatToBfloat16Bits(value), index * 2));
+    return bytes.toString("base64");
+  }
   const bytes = Buffer.alloc(vector.length * 4);
   vector.forEach((value, index) => bytes.writeFloatBE(value, index * 4));
   return bytes.toString("base64");
@@ -2956,21 +4750,47 @@ function fieldsForHit(
   fieldsSelector: unknown,
   docValueSelector: unknown,
   mappings?: Record<string, unknown>,
+  docValues?: Record<string, string[]>,
+  inferenceFields?: StoredDocument["inferenceFields"],
 ): Record<string, unknown[]> | undefined {
-  const selectors = [...requestedFields(fieldsSelector), ...requestedFields(docValueSelector)];
+  const selectors = [
+    ...requestedFields(fieldsSelector).map((selector) => ({ ...selector, docValueField: false })),
+    ...requestedFields(docValueSelector).map((selector) => ({ ...selector, docValueField: true })),
+  ];
   if (selectors.length === 0) return undefined;
   const available = new Set([...sourceFieldNames(source), ...mappedFieldNames(mappings)]);
   const result: Record<string, unknown[]> = {};
   for (const selector of selectors) {
     const matchedFields = [...available].filter((field) => globMatches(selector.field, field));
     for (const field of matchedFields) {
-      const value = fieldValue(source, sourceFieldPath(mappings, field));
-      if (value === undefined) continue;
       const mapping = fieldMapping(mappings, field);
+      const useDecodedDocValues = selector.docValueField
+        && docValues !== undefined
+        && mapping?.type === "keyword"
+        && mapping.doc_values !== false
+        && !Object.hasOwn(asObject(mappings?.runtime) ?? {}, field);
+      const docValuePath = docValueFieldPath(mappings, field);
+      const value = useDecodedDocValues
+        ? Object.hasOwn(docValues, docValuePath) ? docValues[docValuePath] : []
+        : fieldValue(source, sourceFieldPath(mappings, field));
+      if (value === undefined) continue;
+      if (selector.format === "chunks" && (mapping?.type === "semantic" || mapping?.type === "semantic_text")) {
+        const inference = inferenceFields?.[field];
+        if (!inference) continue;
+        const sourceValues = flatten(fieldValue(source, sourceFieldPath(mappings, field)));
+        const chunks = inference.chunks.flatMap((chunk) => {
+          const sourceValue = sourceValues[chunk.valueIndex];
+          if (typeof sourceValue === "string") return [sourceValue.slice(chunk.startOffset, chunk.endOffset)];
+          return sourceValue === undefined || sourceValue === null ? [] : [structuredClone(sourceValue)];
+        });
+        if (chunks.length > 0) result[field] = chunks;
+        continue;
+      }
       if (mapping?.type === "dense_vector") {
-        const vector = numericVector(value, String(mapping.element_type ?? "float"));
+        const vector = storedDenseVector(value, String(mapping.element_type ?? "float"), Number(mapping.dims));
         if (!vector) continue;
-        result[field] = [selector.format === "binary" ? vectorBinaryValue(vector, String(mapping.element_type ?? "float")) : structuredClone(vector)];
+        const elementType = String(mapping.element_type ?? "float");
+        result[field] = [selector.format === "binary" ? vectorBinaryValue(vector, elementType) : structuredClone(vector)];
       } else {
         const values = flatten(value).filter((entry) => entry !== undefined && entry !== null);
         result[field] = values.map((entry) => mapping && (mapping.type === "date" || mapping.type === "date_nanos") && selector.format
@@ -2987,6 +4807,7 @@ export function sourceForHit(
   selector: SearchRequest["_source"],
   mappings?: Record<string, unknown>,
   excludeVectorsByDefault = true,
+  inferenceFields?: StoredDocument["inferenceFields"],
 ): DocumentSource | undefined {
   if (selector === false) return undefined;
   let includes: string[] = [];
@@ -3018,6 +4839,21 @@ export function sourceForHit(
     ? excludeVectorsByDefault
     : selectorObject.exclude_vectors === true;
   if (excludeVectors) for (const field of vectorFieldNames(mappings)) removeField(result, field);
+  else if (inferenceFields && Object.keys(inferenceFields).length > 0) {
+    result._inference_fields = Object.fromEntries(Object.entries(inferenceFields).map(([field, inference]) => [field, {
+      inference: {
+        inference_id: inference.inferenceId,
+        model_settings: { service: inference.service, task_type: inference.taskType },
+        chunks: {
+          [field]: inference.chunks.map((chunk) => ({
+            start_offset: chunk.startOffset,
+            end_offset: chunk.endOffset,
+            embeddings: structuredClone(chunk.embeddings),
+          })),
+        },
+      },
+    }]));
+  }
   return result;
 }
 
@@ -3056,7 +4892,10 @@ function highlightTerms(query: unknown, field?: string, terms = new Set<string>(
       highlightTerms(asObject(body)?.query, field, terms);
     } else if (name === "query_string" || name === "simple_query_string") {
       const options = asObject(body) ?? {};
-      highlightTerms(parseQueryString(options.query, options), field, terms);
+      const parsed = name === "simple_query_string"
+        ? parseSimpleQueryString(options.query, options, {})
+        : parseQueryString(options.query, options);
+      highlightTerms(parsed, field, terms);
     }
   }
   return terms;
@@ -3066,7 +4905,92 @@ function htmlEncode(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#x27;");
 }
 
-function highlightForHit(source: DocumentSource, query: unknown, rawHighlight: unknown): Record<string, string[]> | undefined {
+function semanticQueryVectors(value: unknown, field: string, vectors: unknown[] = []): unknown[] {
+  if (Array.isArray(value)) {
+    for (const entry of value) semanticQueryVectors(entry, field, vectors);
+    return vectors;
+  }
+  const object = asObject(value);
+  if (!object) return vectors;
+  if (object.field === field && object.query_vector !== undefined) vectors.push(object.query_vector);
+  for (const [key, entry] of Object.entries(object)) {
+    if (key !== "query_vector") semanticQueryVectors(entry, field, vectors);
+  }
+  return vectors;
+}
+
+function isMatchAllHighlightQuery(query: unknown): boolean {
+  const object = asObject(query);
+  return object !== undefined && Object.keys(object).length === 1 && object.match_all !== undefined;
+}
+
+function semanticHighlightForField(
+  source: DocumentSource,
+  field: string,
+  fieldOptions: Record<string, unknown>,
+  mappings: Record<string, unknown> | undefined,
+  inferenceFields: StoredDocument["inferenceFields"] | undefined,
+  highlightQuery: unknown,
+  extraQueries: unknown[],
+  hasExplicitHighlightQuery: boolean,
+): string[] | undefined {
+  const mapping = fieldMapping(mappings, field);
+  if (mapping?.type !== "semantic" && mapping?.type !== "semantic_text") return undefined;
+  const inference = inferenceFields?.[field];
+  if (!inference) return undefined;
+  const sourceValues = flatten(fieldValue(source, sourceFieldPath(mappings, field)));
+  const candidates = inference.chunks.flatMap((chunk, position) => {
+    const sourceValue = sourceValues[chunk.valueIndex];
+    if (typeof sourceValue === "string") {
+      return [{ position, value: sourceValue.slice(chunk.startOffset, chunk.endOffset), embedding: chunk.embeddings }];
+    }
+    const input = asObject(sourceValue);
+    if (typeof input?.value === "string") {
+      return [{ position, value: input.value, embedding: chunk.embeddings }];
+    }
+    return [];
+  });
+  if (candidates.length === 0) return undefined;
+
+  const querySources = hasExplicitHighlightQuery
+    ? [highlightQuery]
+    : [highlightQuery, ...extraQueries];
+  const rawVectors = querySources.flatMap((query) => semanticQueryVectors(query, field));
+  const elementType = inference.elementType
+    ?? String(asObject(asObject(mapping.index_options)?.dense_vector)?.element_type ?? "float");
+  const queryVector = rawVectors.map((raw) => Array.isArray(raw) || typeof raw === "string"
+    ? numericVector(raw, elementType)
+    : sparseVector(raw)).find((vector): vector is SemanticVectorValue => vector !== undefined);
+  const similarity = inference.similarity ?? (queryVector && !Array.isArray(queryVector) ? "dot_product" : "cosine");
+  const dimensions = candidates.find((candidate) => Array.isArray(candidate.embedding))?.embedding.length
+    ?? (Array.isArray(queryVector) ? queryVector.length : 0);
+  const ranked = queryVector === undefined || isMatchAllHighlightQuery(highlightQuery)
+    ? candidates
+    : candidates.map((candidate) => ({
+      ...candidate,
+      score: semanticVectorSimilarity(
+        queryVector,
+        candidate.embedding,
+        similarity,
+        elementType,
+        dimensions,
+      )?.rawSimilarity ?? Number.NEGATIVE_INFINITY,
+    }));
+  if (queryVector !== undefined && fieldOptions.order === "score" && !isMatchAllHighlightQuery(highlightQuery)) {
+    ranked.sort((left, right) => Number("score" in right ? right.score : 0) - Number("score" in left ? left.score : 0)
+      || left.position - right.position);
+  }
+  return ranked.map(({ value }) => value);
+}
+
+function highlightForHit(
+  source: DocumentSource,
+  query: unknown,
+  rawHighlight: unknown,
+  mappings?: Record<string, unknown>,
+  inferenceFields?: StoredDocument["inferenceFields"],
+  extraQueries: unknown[] = [],
+): Record<string, string[]> | undefined {
   const highlight = asObject(rawHighlight);
   if (!highlight) return undefined;
   const fields = asObject(highlight?.fields);
@@ -3076,7 +5000,27 @@ function highlightForHit(source: DocumentSource, query: unknown, rawHighlight: u
   const result: Record<string, string[]> = {};
   for (const [field, rawOptions] of Object.entries(fields)) {
     const fieldOptions = asObject(rawOptions) ?? {};
-    const highlightQuery = fieldOptions.highlight_query ?? highlight.highlight_query ?? query;
+    const explicitHighlightQuery = fieldOptions.highlight_query ?? highlight.highlight_query;
+    const highlightQuery = explicitHighlightQuery ?? query;
+    const mapping = fieldMapping(mappings, field);
+    if (fieldOptions.type === "semantic"
+      || (fieldOptions.type === undefined && (mapping?.type === "semantic" || mapping?.type === "semantic_text"))) {
+      const fragments = semanticHighlightForField(
+        source,
+        field,
+        fieldOptions,
+        mappings,
+        inferenceFields,
+        highlightQuery,
+        extraQueries,
+        explicitHighlightQuery !== undefined,
+      );
+      if (fragments && fragments.length > 0) {
+        const count = Math.max(0, Math.floor(Number(fieldOptions.number_of_fragments ?? highlight.number_of_fragments ?? 5)));
+        result[field] = count === 0 ? fragments : fragments.slice(0, count);
+      }
+      continue;
+    }
     const terms = [...highlightTerms(highlightQuery, field)].sort((left, right) => right.length - left.length);
     if (terms.length === 0 && highlight.require_field_match !== false) continue;
     const fallbackTerms = terms.length ? terms : [...highlightTerms(highlightQuery)].sort((left, right) => right.length - left.length);
@@ -3370,6 +5314,162 @@ function numericValues(
   return valuesForField(documents, field, resolveFieldValue).map(Number).filter(Number.isFinite);
 }
 
+interface CompensatedSumState {
+  sum: number;
+  compensation: number;
+}
+
+function addCompensatedSum(state: CompensatedSumState, value: number): void {
+  const adjustedValue = value - state.compensation;
+  const nextSum = state.sum + adjustedValue;
+  state.compensation = (nextSum - state.sum) - adjustedValue;
+  state.sum = nextSum;
+}
+
+function compensatedSum(values: Iterable<number>): number {
+  const state: CompensatedSumState = { sum: 0, compensation: 0 };
+  for (const value of values) addCompensatedSum(state, value);
+  return state.sum;
+}
+
+interface WeightedAvgValueSource {
+  field?: string;
+  script?: unknown;
+  missing?: unknown;
+  hasMissing: boolean;
+}
+
+function weightedAvgNumericValues(
+  source: WeightedAvgValueSource,
+  document: StoredDocument,
+  context: SynonymAnalysisContext,
+  resolveFieldValue: AggregationFieldValueResolver,
+): number[] {
+  const rawValues = source.field !== undefined
+    ? resolveFieldValue(document, source.field)
+    : runQueryScript(source.script, "double_field", document, context);
+  const values = flatten(rawValues).filter((value) => value !== undefined && value !== null).map(Number).filter(Number.isFinite);
+  if (values.length > 0 || !source.hasMissing) return values;
+  return flatten(source.missing).filter((value) => value !== undefined && value !== null).map(Number).filter(Number.isFinite);
+}
+
+function multiTermsKeyCompare(left: unknown, right: unknown): number {
+  const leftValues = Array.isArray(left) ? left : [];
+  const rightValues = Array.isArray(right) ? right : [];
+  for (let index = 0; index < Math.max(leftValues.length, rightValues.length); index += 1) {
+    const comparison = compareValues(leftValues[index], rightValues[index]);
+    if (comparison !== 0) return comparison;
+  }
+  return leftValues.length - rightValues.length;
+}
+
+function multiTermsOrderCriteria(value: unknown): Array<{ field: string; direction: number }> {
+  const objectValue = asObject(value);
+  const definitions = Array.isArray(value)
+    ? value
+    : objectValue
+      ? Object.entries(objectValue).map(([field, direction]) => ({ [field]: direction }))
+      : value === undefined
+        ? [{ _count: "desc" }]
+        : [value];
+  const criteria = definitions.flatMap((definition) => {
+    const entries = Object.entries(asObject(definition) ?? {});
+    if (entries.length !== 1) throw badRequest("multi_terms [order] entries must contain exactly one field");
+    const [field, rawDirection] = entries[0]!;
+    const direction = String(rawDirection).toLowerCase();
+    if (direction !== "asc" && direction !== "desc") {
+      throw badRequest("multi_terms [order] direction must be [asc] or [desc]");
+    }
+    return [{ field, direction: direction === "asc" ? 1 : -1 }];
+  });
+  return criteria.length > 0 ? criteria : [{ field: "_count", direction: -1 }];
+}
+
+function multiTermsOrderValue(bucket: Record<string, unknown>, field: string): unknown {
+  if (field === "_key") return bucket.key;
+  if (field === "_count") return bucket.doc_count ?? (Array.isArray(bucket.documents) ? bucket.documents.length : 0);
+  const [aggregationName, metricName] = field.split(".", 2);
+  const aggregation = asObject(bucket[aggregationName!])
+    ?? asObject(asObject(bucket.childAggregations)?.[aggregationName!]);
+  if (!aggregation) return undefined;
+  if (metricName) return aggregation[metricName];
+  return aggregation.value ?? aggregation.doc_count;
+}
+
+function compareMultiTermsBuckets(
+  left: Record<string, unknown>,
+  right: Record<string, unknown>,
+  criteria: Array<{ field: string; direction: number }>,
+): number {
+  for (const criterion of criteria) {
+    const comparison = criterion.field === "_key"
+      ? multiTermsKeyCompare(left.key, right.key)
+      : compareValues(multiTermsOrderValue(left, criterion.field), multiTermsOrderValue(right, criterion.field));
+    if (comparison !== 0) return comparison * criterion.direction;
+  }
+  return multiTermsKeyCompare(left.key, right.key);
+}
+
+function multiTermsDateTimestamp(value: unknown): number | undefined {
+  if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+  if (typeof value !== "string") return undefined;
+  const timestamp = /^-?\d+(?:\.\d+)?$/u.test(value) ? Number(value) : Date.parse(value);
+  return Number.isFinite(timestamp) ? timestamp : undefined;
+}
+
+function multiTermsTimeZoneOffset(timestamp: number, timeZone: string | number | undefined): number {
+  if (timeZone === undefined) return 0;
+  if (typeof timeZone === "number") return timeZone * 3_600_000;
+  const fixedOffset = /^(?:Z|([+-])(\d{2}):?(\d{2}))$/iu.exec(timeZone);
+  if (fixedOffset) {
+    if (!fixedOffset[1]) return 0;
+    const hours = Number(fixedOffset[2]);
+    const minutePart = Number(fixedOffset[3]);
+    if (hours > 18 || minutePart > 59 || hours === 18 && minutePart !== 0) {
+      throw badRequest(`invalid multi_terms time_zone [${timeZone}]`);
+    }
+    const minutes = hours * 60 + minutePart;
+    return (fixedOffset[1] === "+" ? 1 : -1) * minutes * 60_000;
+  }
+  const date = new Date(timestamp);
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  const localAsUtc = Date.UTC(Number(values.year), Number(values.month) - 1, Number(values.day), Number(values.hour), Number(values.minute), Number(values.second));
+  return localAsUtc - Math.floor(timestamp / 1_000) * 1_000;
+}
+
+function formatMultiTermsDateKey(value: unknown, format: string | undefined, timeZone: string | number | undefined): string {
+  const timestamp = multiTermsDateTimestamp(value);
+  if (timestamp === undefined) return String(value);
+  if (format?.toLowerCase() === "epoch_millis" || format?.toLowerCase() === "epoch_second") {
+    return formatJavaDate(new Date(timestamp), format, "Search API");
+  }
+  const offset = multiTermsTimeZoneOffset(timestamp, timeZone);
+  const formatted = formatJavaDate(new Date(timestamp + offset), format ?? "strict_date_optional_time", "Search API");
+  if (offset === 0) return formatted;
+  const token = /([XxZOz]+)$/u.exec(format ?? "X")?.[1];
+  if (!token || !formatted.endsWith("Z")) return formatted;
+  const sign = offset < 0 ? "-" : "+";
+  const totalMinutes = Math.abs(Math.trunc(offset / 60_000));
+  const hours = String(Math.floor(totalMinutes / 60)).padStart(2, "0");
+  const minutes = String(totalMinutes % 60).padStart(2, "0");
+  const zone = token[0] === "z" ? `UTC${sign}${hours}:${minutes}`
+    : token[0] === "O" ? `GMT${sign}${hours}:${minutes}`
+      : token[0] === "Z" && token.length < 4 ? `${sign}${hours}${minutes}`
+        : token[0] === "X" && token.length === 1 ? `${sign}${hours}`
+          : token.length === 1 ? `${sign}${hours}` : `${sign}${hours}:${minutes}`;
+  return `${formatted.slice(0, -1)}${zone}`;
+}
+
 function statsFor(values: number[]): Record<string, number | null> {
   if (values.length === 0) return { count: 0, min: null, max: null, avg: null, sum: 0 };
   const sum = values.reduce((total, value) => total + value, 0);
@@ -3398,6 +5498,20 @@ function dateBucket(epoch: number, interval: string, calendar: boolean): number 
   return date.getTime();
 }
 
+function nextDateBucket(epoch: number, interval: string, calendar: boolean): number {
+  const fixedInterval = /^(\d+)(ms|s|m|h|d|w)$/u.exec(interval);
+  if (!calendar || fixedInterval) {
+    const amount = Number(fixedInterval?.[1] ?? 1);
+    const widths: Record<string, number> = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
+    return epoch + amount * (widths[fixedInterval?.[2] ?? "d"] ?? widths.d!);
+  }
+  const date = new Date(epoch);
+  if (["month", "1M", "M"].includes(interval)) date.setUTCMonth(date.getUTCMonth() + 1);
+  else if (["year", "1y", "y"].includes(interval)) date.setUTCFullYear(date.getUTCFullYear() + 1);
+  else date.setUTCDate(date.getUTCDate() + 1);
+  return date.getTime();
+}
+
 function runAggregations(
   definitions: Record<string, unknown>,
   documents: StoredDocument[],
@@ -3407,6 +5521,8 @@ function runAggregations(
   includeShardAggregationState = false,
   aggregationScope?: AggregationExecutionScope,
   currentNestedPath: string | null = null,
+  currentBucketDocCount?: number,
+  currentParentIsMultiBucket = false,
 ): Record<string, unknown> {
   const executionScope = aggregationScope ?? {
     nestedScopes: new WeakMap<StoredDocument, NestedAggregationDocumentScope>(),
@@ -3425,7 +5541,18 @@ function runAggregations(
       childNestedPath: string | null = currentNestedPath,
     ): Record<string, unknown> => ({
       ...base,
-      ...(children ? runAggregations(children, bucketDocs, allDocuments, context, resolveFieldValue, includeShardAggregationState, executionScope, childNestedPath) : {}),
+      ...(children ? runAggregations(
+        children,
+        bucketDocs,
+        allDocuments,
+        context,
+        resolveFieldValue,
+        includeShardAggregationState,
+        executionScope,
+        childNestedPath,
+        typeof base.doc_count === "number" ? finiteNumber(base.doc_count) : bucketDocs.length,
+        multiBucketAggregationTypes.has(type ?? ""),
+      ) : {}),
     });
 
     if (type === "nested") {
@@ -3507,6 +5634,181 @@ function runAggregations(
       continue;
     }
 
+    if (type === "multi_terms") {
+      const allowedOptions = new Set([
+        "terms", "size", "shard_size", "min_doc_count", "shard_min_doc_count", "show_term_doc_count_error", "order", "collect_mode",
+      ]);
+      const unsupported = Object.keys(options).find((key) => !allowedOptions.has(key));
+      if (unsupported) throw badRequest(`[multi_terms] aggregation does not support [${unsupported}]`);
+      const rawSources = Array.isArray(options.terms) ? options.terms : [];
+      if (rawSources.length < 2) {
+        throw badRequest(`[multi_terms] aggregation [${name}] requires at least [2] fields or scripts`);
+      }
+      if (rawSources.length > 128) {
+        throw badRequest(`[multi_terms] aggregation [${name}] supports at most [128] fields or scripts`);
+      }
+      const sources = rawSources.map((rawSource, index) => {
+        const source = asObject(rawSource);
+        if (!source) throw badRequest(`[multi_terms] aggregation [${name}] term source [${index}] must be an object`);
+        const unsupportedSourceOption = Object.keys(source).find((key) => ![
+          "field", "missing", "script", "value_type", "format", "time_zone",
+        ].includes(key));
+        if (unsupportedSourceOption) {
+          throw badRequest(`[multi_terms] aggregation [${name}] term source [${index}] does not support [${unsupportedSourceOption}]`);
+        }
+        const field = typeof source.field === "string" && source.field.length > 0 ? source.field : undefined;
+        const hasScript = source.script !== undefined;
+        if (field === undefined && !hasScript) {
+          throw badRequest(`[multi_terms] aggregation [${name}] term source [${index}] requires [field] or [script]`);
+        }
+        if (field !== undefined && hasScript) {
+          throw badRequest(`[multi_terms] aggregation [${name}] term source [${index}] cannot contain both [field] and [script]`);
+        }
+        if (source.format !== undefined && typeof source.format !== "string") {
+          throw badRequest(`[multi_terms] aggregation [${name}] term source [${index}] [format] must be a string`);
+        }
+        if (source.time_zone !== undefined && typeof source.time_zone !== "string" && typeof source.time_zone !== "number") {
+          throw badRequest(`[multi_terms] aggregation [${name}] term source [${index}] [time_zone] must be a string or integer offset`);
+        }
+        if (typeof source.time_zone === "number" && (!Number.isSafeInteger(source.time_zone) || Math.abs(source.time_zone) > 18)) {
+          throw badRequest(`[multi_terms] aggregation [${name}] term source [${index}] [time_zone] must be an integer offset between [-18] and [18]`);
+        }
+        if (typeof source.time_zone === "string") {
+          try {
+            multiTermsTimeZoneOffset(Date.now(), source.time_zone);
+          } catch {
+            throw badRequest(`[multi_terms] aggregation [${name}] term source [${index}] has invalid [time_zone] [${source.time_zone}]`);
+          }
+        }
+        if (source.value_type !== undefined && typeof source.value_type !== "string") {
+          throw badRequest(`[multi_terms] aggregation [${name}] term source [${index}] [value_type] must be a string`);
+        }
+        let scriptContext: PainlessExecutionContext | undefined;
+        if (hasScript) {
+          const valueType = typeof source.value_type === "string" ? source.value_type.toLowerCase() : "";
+          const contextTypes: Record<string, PainlessExecutionContext> = {
+            string: "keyword_field", keyword: "keyword_field", long: "long_field", integer: "long_field", short: "long_field", byte: "long_field",
+            double: "double_field", float: "double_field", half_float: "double_field", scaled_float: "double_field",
+            date: "date_field", date_nanos: "date_field", boolean: "boolean_field", ip: "ip_field",
+          };
+          scriptContext = contextTypes[valueType];
+          if (!scriptContext) {
+            throw badRequest(`[multi_terms] aggregation [${name}] script term source [${index}] requires a supported [value_type]`);
+          }
+        }
+        return {
+          field,
+          script: source.script,
+          scriptContext,
+          missing: source.missing,
+          hasMissing: Object.hasOwn(source, "missing"),
+          format: typeof source.format === "string" ? source.format : undefined,
+          timeZone: typeof source.time_zone === "string" || typeof source.time_zone === "number" ? source.time_zone : undefined,
+          valueType: typeof source.value_type === "string" ? source.value_type.toLowerCase() : undefined,
+        };
+      });
+      const readPositiveInteger = (option: string, defaultValue: number): number => {
+        const value = options[option] ?? defaultValue;
+        if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+          throw badRequest(`[multi_terms] aggregation [${name}] [${option}] must be a positive integer`);
+        }
+        return value;
+      };
+      const size = readPositiveInteger("size", 10);
+      if (options.shard_size !== undefined) readPositiveInteger("shard_size", size);
+      const minimumDocumentCount = options.min_doc_count;
+      if (minimumDocumentCount !== undefined
+        && (typeof minimumDocumentCount !== "number" || !Number.isSafeInteger(minimumDocumentCount) || minimumDocumentCount < 1)) {
+        throw badRequest(`[multi_terms] aggregation [${name}] [min_doc_count] must be a positive integer`);
+      }
+      const minimumShardDocumentCount = options.shard_min_doc_count;
+      if (minimumShardDocumentCount !== undefined
+        && (typeof minimumShardDocumentCount !== "number" || !Number.isSafeInteger(minimumShardDocumentCount) || minimumShardDocumentCount < 0)) {
+        throw badRequest(`[multi_terms] aggregation [${name}] [shard_min_doc_count] must be a non-negative integer`);
+      }
+      if (options.show_term_doc_count_error !== undefined && typeof options.show_term_doc_count_error !== "boolean") {
+        throw badRequest(`[multi_terms] aggregation [${name}] [show_term_doc_count_error] must be a boolean`);
+      }
+      if (options.collect_mode !== undefined && !["depth_first", "breadth_first"].includes(String(options.collect_mode))) {
+        throw badRequest(`[multi_terms] aggregation [${name}] [collect_mode] must be [depth_first] or [breadth_first]`);
+      }
+      const orderCriteria = multiTermsOrderCriteria(options.order);
+      const buckets = new Map<string, {
+        key: unknown[];
+        key_as_string?: string;
+        documents: StoredDocument[];
+        childAggregations?: Record<string, unknown>;
+      }>();
+      for (const document of documents) {
+        const nestedScope = executionScope.nestedScopes.get(document);
+        const root = nestedScope?.root ?? document;
+        const mappings = aggregationMappingsForDocument(root, executionScope);
+        let combinations: unknown[][] = [[]];
+        const keyTypes: Array<string | undefined> = [];
+        for (const source of sources) {
+          const mappingType = source.valueType ?? (source.field ? fieldMapping(mappings, source.field)?.type : undefined);
+          keyTypes.push(typeof mappingType === "string" ? mappingType : undefined);
+          const rawValues = source.field
+            ? resolveFieldValue(document, source.field)
+            : runQueryScript(source.script, source.scriptContext!, document, context);
+          let values = uniqueValues(flatten(rawValues).filter((value) => value !== undefined && value !== null));
+          if (values.length === 0 && source.hasMissing) {
+            values = uniqueValues(flatten(source.missing).filter((value) => value !== undefined));
+          }
+          if (mappingType === "date" || mappingType === "date_nanos") {
+            values = values.map((value) => multiTermsDateTimestamp(value) ?? value);
+          }
+          if (values.length === 0) {
+            combinations = [];
+            break;
+          }
+          combinations = combinations.flatMap((combination) => values.map((value) => [...combination, value]));
+        }
+        const documentKeys = new Set<string>();
+        for (const key of combinations) {
+          const encoded = JSON.stringify(key);
+          if (documentKeys.has(encoded)) continue;
+          documentKeys.add(encoded);
+          const keyAsString = key.map((value, index) => {
+            const source = sources[index]!;
+            const type = keyTypes[index];
+            if (type === "date" || type === "date_nanos") return formatMultiTermsDateKey(value, source.format, source.timeZone);
+            return String(value);
+          }).join("|");
+          const bucket = buckets.get(encoded) ?? { key, key_as_string: keyAsString, documents: [] };
+          if (!bucket.documents.includes(document)) bucket.documents.push(document);
+          buckets.set(encoded, bucket);
+        }
+      }
+      const minimum = includeShardAggregationState ? 0 : Number(options.min_doc_count ?? 1);
+      const aggregateForSort = Boolean(children) && orderCriteria.some(({ field: orderField }) => orderField !== "_key" && orderField !== "_count");
+      const ordered = [...buckets.values()]
+        .filter((bucket) => bucket.documents.length >= minimum)
+        .map((bucket) => ({
+          ...bucket,
+          childAggregations: aggregateForSort
+            ? runAggregations(children!, bucket.documents, allDocuments, context, resolveFieldValue, includeShardAggregationState, executionScope, currentNestedPath, bucket.documents.length, true)
+            : undefined,
+        }))
+        .sort((left, right) => compareMultiTermsBuckets(left, right, orderCriteria));
+      const selected = includeShardAggregationState ? ordered : ordered.slice(0, size);
+      const showBucketError = options.show_term_doc_count_error === true;
+      results[name] = {
+        doc_count_error_upper_bound: 0,
+        sum_other_doc_count: includeShardAggregationState ? 0 : ordered.slice(size).reduce((sum, bucket) => sum + bucket.documents.length, 0),
+        buckets: selected.map((bucket) => ({
+          key: bucket.key,
+          ...(typeof bucket.key_as_string === "string" ? { key_as_string: bucket.key_as_string } : {}),
+          doc_count: bucket.documents.length,
+          ...(showBucketError ? { doc_count_error_upper_bound: 0 } : {}),
+          ...(bucket.childAggregations ?? (children
+            ? runAggregations(children, bucket.documents, allDocuments, context, resolveFieldValue, includeShardAggregationState, executionScope, currentNestedPath, bucket.documents.length, true)
+            : {})),
+        })),
+      };
+      continue;
+    }
+
     if (type === "terms") {
       const buckets = new Map<string, { key: unknown; documents: StoredDocument[] }>();
       for (const document of documents) {
@@ -3527,7 +5829,7 @@ function runAggregations(
         .filter((bucket) => bucket.documents.length >= minimum)
         .map((bucket) => ({
           ...bucket,
-          childAggregations: aggregateForSort ? runAggregations(children!, bucket.documents, allDocuments, context, resolveFieldValue, includeShardAggregationState, executionScope, currentNestedPath) : undefined,
+          childAggregations: aggregateForSort ? runAggregations(children!, bucket.documents, allDocuments, context, resolveFieldValue, includeShardAggregationState, executionScope, currentNestedPath, bucket.documents.length, true) : undefined,
         }))
         .sort((left, right) => {
           if (orderField === "_key") return compareValues(left.key, right.key) * direction;
@@ -3547,8 +5849,97 @@ function runAggregations(
         buckets: selected.map((bucket) => ({
           key: bucket.key,
           doc_count: bucket.documents.length,
-          ...(bucket.childAggregations ?? (children ? runAggregations(children, bucket.documents, allDocuments, context, resolveFieldValue, includeShardAggregationState, executionScope, currentNestedPath) : {})),
+          ...(bucket.childAggregations ?? (children ? runAggregations(children, bucket.documents, allDocuments, context, resolveFieldValue, includeShardAggregationState, executionScope, currentNestedPath, bucket.documents.length, true) : {})),
         })),
+      };
+      continue;
+    }
+
+    if (type === "weighted_avg") {
+      if (children) throw badRequest(`[weighted_avg] aggregation [${name}] cannot have sub-aggregations`);
+      const allowedOptions = new Set(["value", "weight", "format", "value_type"]);
+      const unsupported = Object.keys(options).find((key) => !allowedOptions.has(key));
+      if (unsupported) throw badRequest(`[weighted_avg] aggregation [${name}] does not support [${unsupported}]`);
+      if (options.format !== undefined && typeof options.format !== "string") {
+        throw badRequest(`[weighted_avg] aggregation [${name}] [format] must be a string`);
+      }
+      const numericValueTypes = new Set(["byte", "short", "integer", "long", "float", "double", "number", "numeric"]);
+      if (options.value_type !== undefined
+        && (typeof options.value_type !== "string" || !numericValueTypes.has(options.value_type))) {
+        throw badRequest(`[weighted_avg] aggregation [${name}] [value_type] must be numeric`);
+      }
+      const parseSource = (sourceName: "value" | "weight"): WeightedAvgValueSource => {
+        const source = asObject(options[sourceName]);
+        if (!source) throw badRequest(`[weighted_avg] aggregation [${name}] requires [${sourceName}] to be an object`);
+        const unsupportedSourceOption = Object.keys(source).find((key) => !["field", "script", "missing"].includes(key));
+        if (unsupportedSourceOption) {
+          throw badRequest(`[weighted_avg] aggregation [${name}] [${sourceName}] does not support [${unsupportedSourceOption}]`);
+        }
+        const field = typeof source.field === "string" && source.field.length > 0 ? source.field : undefined;
+        if (source.field !== undefined && field === undefined) {
+          throw badRequest(`[weighted_avg] aggregation [${name}] [${sourceName}.field] must be a non-empty string`);
+        }
+        const hasScript = source.script !== undefined;
+        if ((field !== undefined) === hasScript) {
+          throw badRequest(`[weighted_avg] aggregation [${name}] [${sourceName}] requires either [field] or [script]`);
+        }
+        if (field !== undefined) {
+          const numericMappingTypes = new Set([
+            "byte", "short", "integer", "long", "unsigned_long", "half_float", "float", "double", "scaled_float", "token_count",
+          ]);
+          for (const document of documents) {
+            const mapping = fieldMapping(aggregationMappingsForDocument(document, executionScope), field);
+            if (typeof mapping?.type === "string" && !numericMappingTypes.has(mapping.type)) {
+              throw badRequest(`[weighted_avg] aggregation [${name}] [${sourceName}] field [${field}] must be numeric`);
+            }
+          }
+        }
+        if (hasScript) {
+          const script = typeof source.script === "string" ? undefined : asObject(source.script);
+          if (source.script !== undefined && typeof source.script !== "string" && !script) {
+            throw badRequest(`[weighted_avg] aggregation [${name}] [${sourceName}.script] must be a source string or script object`);
+          }
+          if (script?.params !== undefined && !asObject(script.params)) {
+            throw badRequest(`[weighted_avg] aggregation [${name}] [${sourceName}.script.params] must be an object`);
+          }
+          painlessScriptInput(source.script, context);
+        }
+        return {
+          ...(field === undefined ? {} : { field }),
+          ...(hasScript ? { script: source.script } : {}),
+          ...(Object.hasOwn(source, "missing") ? { missing: source.missing } : {}),
+          hasMissing: Object.hasOwn(source, "missing"),
+        };
+      };
+      const valueSource = parseSource("value");
+      const weightSource = parseSource("weight");
+      const weightedValueTotal: CompensatedSumState = { sum: 0, compensation: 0 };
+      const weightTotal: CompensatedSumState = { sum: 0, compensation: 0 };
+      for (const document of documents) {
+        const values = weightedAvgNumericValues(valueSource, document, context, resolveFieldValue);
+        const weights = weightedAvgNumericValues(weightSource, document, context, resolveFieldValue);
+        if (values.length === 0 || weights.length === 0) continue;
+        if (weights.length > 1) {
+          throw badRequest("[weighted_avg] encountered more than one weight for a single document; use a script to combine multiple weights-per-doc into a single value");
+        }
+        const weight = weights[0]!;
+        for (const value of values) {
+          addCompensatedSum(weightedValueTotal, value * weight);
+          addCompensatedSum(weightTotal, weight);
+        }
+      }
+      const weightedValueSum = weightedValueTotal.sum;
+      const weightSum = weightTotal.sum;
+      const value = weightSum === 0 ? null : weightedValueSum / weightSum;
+      const valueAsString = value === null || typeof options.format !== "string"
+        ? undefined
+        : formattedPipelineValue(value, options.format);
+      results[name] = {
+        value,
+        ...(valueAsString === undefined ? {} : { value_as_string: valueAsString }),
+        ...(includeShardAggregationState ? {
+          [internalShardAggregationStateKey]: { weighted_value_sum: weightedValueSum, weight_sum: weightSum },
+        } : {}),
       };
       continue;
     }
@@ -3742,7 +6133,7 @@ function runAggregations(
         buckets: selected.map((bucket) => ({
           key: bucket.key,
           doc_count: bucket.documents.length,
-      ...(children ? runAggregations(children, bucket.documents, allDocuments, context, resolveFieldValue, includeShardAggregationState, executionScope, currentNestedPath) : {}),
+      ...(children ? runAggregations(children, bucket.documents, allDocuments, context, resolveFieldValue, includeShardAggregationState, executionScope, currentNestedPath, bucket.documents.length, true) : {}),
         })),
         ...(selected.length > 0 && remaining.length > selected.length ? { after_key: selected.at(-1)!.key } : {}),
       };
@@ -3766,7 +6157,7 @@ function runAggregations(
       }
       const minKey = buckets.size ? minimumNumber(buckets.keys()) : undefined;
       const maxKey = buckets.size ? maximumNumber(buckets.keys()) : undefined;
-      if (options.min_doc_count === 0 && minKey !== undefined && maxKey !== undefined) {
+      if ((options.min_doc_count ?? 0) === 0 && minKey !== undefined && maxKey !== undefined) {
         for (let key = minKey; key <= maxKey; key += interval) if (!buckets.has(key)) buckets.set(key, []);
       }
       results[name] = {
@@ -3788,6 +6179,16 @@ function runAggregations(
           const bucket = buckets.get(key) ?? [];
           if (!bucket.includes(document)) bucket.push(document);
           buckets.set(key, bucket);
+        }
+      }
+      if ((options.min_doc_count ?? 0) === 0 && buckets.size > 0) {
+        const minKey = minimumNumber(buckets.keys());
+        const maxKey = maximumNumber(buckets.keys());
+        for (let key = minKey; key <= maxKey;) {
+          if (!buckets.has(key)) buckets.set(key, []);
+          const nextKey = nextDateBucket(key, interval, calendar);
+          if (nextKey <= key) break;
+          key = nextKey;
         }
       }
       results[name] = {
@@ -3840,6 +6241,8 @@ function runAggregations(
               nestedScope?.source ?? document.source,
               options._source === undefined ? true : options._source as SearchRequest["_source"],
               mappings,
+              true,
+              document.inferenceFields,
             );
             if (source !== undefined) hit._source = source;
             if (options.version === true) hit._version = document.version;
@@ -3854,7 +6257,14 @@ function runAggregations(
       continue;
     }
   }
-  return results;
+  if (includeShardAggregationState) return results;
+  return applyPipelineAggregations(
+    applyParentBucketPipelines(results, definitions),
+    definitions,
+    context,
+    currentBucketDocCount,
+    currentParentIsMultiBucket,
+  );
 }
 
 const internalShardAggregationStateKey = "__internal_shard_aggregation_state";
@@ -3873,13 +6283,15 @@ function aggregationDefinition(
 
 export function supportsAggregationShardReduction(definitions: Record<string, unknown>): boolean {
   const supportedTypes = new Set([
-    "terms", "value_count", "sum", "avg", "min", "max", "stats", "extended_stats", "cardinality",
+    "terms", "multi_terms", "value_count", "sum", "avg", "min", "max", "stats", "extended_stats", "weighted_avg", "cardinality",
     "percentiles", "range", "date_range", "composite", "histogram", "date_histogram", "filter", "filters",
     "global", "missing", "top_hits", "nested", "reverse_nested", "children",
+    "avg_bucket", "bucket_script", "bucket_selector", "bucket_sort", "cumulative_sum", "derivative", "serial_diff", "extended_stats_bucket", "max_bucket", "min_bucket", "percentiles_bucket", "stats_bucket", "sum_bucket",
   ]);
   for (const rawDefinition of Object.values(definitions)) {
     const parsed = aggregationDefinition(rawDefinition);
     if (!parsed || !supportedTypes.has(parsed.type)) return false;
+    if (pipelineAggregationTypes.has(parsed.type) && parsed.children) return false;
     if (parsed.children && !supportsAggregationShardReduction(parsed.children)) return false;
     if (parsed.type === "composite") {
       const sources = Array.isArray(parsed.options.sources) ? parsed.options.sources : [];
@@ -3890,6 +6302,17 @@ export function supportsAggregationShardReduction(definitions: Record<string, un
         const [sourceType, rawSourceOptions] = Object.entries(sourceDefinition ?? {})[0] ?? [];
         if (!sourceName || !["terms", "histogram", "date_histogram", "range"].includes(String(sourceType))
           || !asObject(rawSourceOptions)) return false;
+      }
+    }
+    if (parsed.type === "multi_terms") {
+      const sources = Array.isArray(parsed.options.terms) ? parsed.options.terms : [];
+      if (sources.length < 2 || sources.length > 128) return false;
+      for (const rawSource of sources) {
+        const source = asObject(rawSource);
+        if (!source) return false;
+        const hasField = typeof source.field === "string" && source.field.length > 0;
+        const hasScript = source.script !== undefined;
+        if (hasField === hasScript || hasScript && typeof source.value_type !== "string") return false;
       }
     }
     if (parsed.type === "nested" && (typeof parsed.options.path !== "string" || parsed.options.path.length === 0)) return false;
@@ -3918,10 +6341,804 @@ function aggregationBucketRows(value: unknown): Record<string, unknown>[] {
   return keyed ? Object.values(keyed).map(asObject).filter((bucket): bucket is Record<string, unknown> => bucket !== undefined) : [];
 }
 
+const siblingPipelineAggregationTypes = new Set([
+  "avg_bucket", "extended_stats_bucket", "max_bucket", "min_bucket", "percentiles_bucket", "stats_bucket", "sum_bucket",
+]);
+const parentBucketPipelineAggregationTypes = new Set(["bucket_script", "bucket_selector"]);
+const pipelineAggregationTypes = new Set([...siblingPipelineAggregationTypes, ...parentBucketPipelineAggregationTypes, "bucket_sort", "cumulative_sum", "derivative", "serial_diff"]);
+const multiBucketAggregationTypes = new Set([
+  "composite", "date_histogram", "date_range", "filters", "histogram", "multi_terms", "range", "terms",
+]);
+const bucketSelectorDecisionField = "__internal_bucket_selector_keep";
+
+interface PipelinePathNode {
+  value: unknown;
+  docCount?: number;
+  gapPolicyApplies?: boolean;
+}
+
+function pipelinePathSegment(value: string): { name: string; bucketKey?: string; metric?: string } {
+  const match = /^([^.[\]]+)(?:\[(?:"([^"]*)"|'([^']*)'|([^\]]+))\])?(?:\.([^.]+))?$/u.exec(value);
+  if (!match) throw badRequest(`invalid aggregation buckets_path segment [${value}]`);
+  const bucketKey = match[2] ?? match[3] ?? match[4];
+  return {
+    name: match[1]!,
+    ...(bucketKey === undefined ? {} : { bucketKey }),
+    ...(match[5] === undefined ? {} : { metric: match[5] }),
+  };
+}
+
+function pipelineMetricValue(value: unknown): unknown {
+  const object = asObject(value);
+  return object && Object.hasOwn(object, "value") ? object.value : value;
+}
+
+function pipelinePathNodes(
+  aggregations: Record<string, unknown>,
+  path: string,
+  currentBucketDocCount?: number,
+  missingAggregationNames?: ReadonlySet<string>,
+): PipelinePathNode[] {
+  const segments = path.split(">");
+  if (segments.length === 0 || segments.some((segment) => segment.trim().length === 0)) {
+    throw badRequest("aggregation [buckets_path] must be a non-empty path");
+  }
+  let nodes: PipelinePathNode[] = [{
+    value: aggregations,
+    ...(currentBucketDocCount === undefined ? {} : { docCount: currentBucketDocCount }),
+  }];
+  for (const rawSegment of segments) {
+    const segment = pipelinePathSegment(rawSegment.trim());
+    const next: PipelinePathNode[] = [];
+    for (const node of nodes) {
+      const parent = asObject(node.value);
+      if (!parent) continue;
+      if (segment.name === "_count" && segment.metric === undefined) {
+        next.push({
+          value: parent.doc_count ?? node.docCount,
+          gapPolicyApplies: false,
+          ...(node.docCount === undefined ? {} : { docCount: node.docCount }),
+        });
+        continue;
+      }
+      const aggregation = asObject(parent[segment.name]);
+      if (!aggregation) {
+        if (missingAggregationNames?.has(segment.name)) {
+          next.push({ value: undefined, ...(node.docCount === undefined ? {} : { docCount: node.docCount }) });
+          continue;
+        }
+        throw badRequest(`aggregation [${segment.name}] not found for buckets_path [${path}]`);
+      }
+      const hasBuckets = Object.hasOwn(aggregation, "buckets");
+      const buckets = hasBuckets ? aggregationBucketRows(aggregation) : [];
+      if (segment.metric === "_bucket_count") {
+        next.push({
+          value: buckets.length,
+          gapPolicyApplies: false,
+          ...(node.docCount === undefined ? {} : { docCount: node.docCount }),
+        });
+        continue;
+      }
+      if (segment.bucketKey !== undefined && !hasBuckets) {
+        const values = asObject(aggregation.values);
+        const value = values && Object.hasOwn(values, segment.bucketKey)
+          ? values[segment.bucketKey]
+          : aggregation[segment.bucketKey];
+        next.push({ value: pipelineMetricValue(value), ...(node.docCount === undefined ? {} : { docCount: node.docCount }) });
+        continue;
+      }
+      if (hasBuckets) {
+        const selectedBuckets = segment.bucketKey === undefined
+          ? buckets
+          : buckets.filter((bucket) => String(bucket.key) === segment.bucketKey);
+        if (segment.metric === undefined) {
+          if (selectedBuckets.length === 0 && segment.bucketKey !== undefined) next.push({ value: undefined, docCount: 0 });
+          else selectedBuckets.forEach((bucket) => next.push({ value: bucket, docCount: finiteNumber(bucket.doc_count) }));
+          continue;
+        }
+        if (segment.metric === "_count") {
+          if (selectedBuckets.length === 0 && segment.bucketKey !== undefined) next.push({ value: undefined, docCount: 0 });
+          else selectedBuckets.forEach((bucket) => next.push({
+            value: bucket.doc_count,
+            docCount: finiteNumber(bucket.doc_count),
+            gapPolicyApplies: false,
+          }));
+          continue;
+        }
+        if (selectedBuckets.length === 0 && segment.bucketKey !== undefined) next.push({ value: undefined, docCount: 0 });
+        else selectedBuckets.forEach((bucket) => {
+          next.push({ value: pipelineMetricValue(bucket[segment.metric!]), docCount: finiteNumber(bucket.doc_count) });
+        });
+        continue;
+      }
+      const rawValue = segment.metric === undefined
+        ? aggregation.value ?? aggregation.doc_count ?? aggregation
+        : aggregation[segment.metric];
+      const docCount = typeof aggregation.doc_count === "number" ? aggregation.doc_count : node.docCount;
+      next.push({ value: pipelineMetricValue(rawValue), ...(docCount === undefined ? {} : { docCount }) });
+    }
+    nodes = next;
+  }
+  return nodes;
+}
+
+function pipelineNumericValues(nodes: PipelinePathNode[], gapPolicy: string): number[] {
+  const values: number[] = [];
+  for (const node of nodes) {
+    const value = node.value;
+    const numeric = value === null || value === undefined ? Number.NaN : Number(value);
+    const hasValue = Number.isFinite(numeric);
+    if (node.gapPolicyApplies === false) {
+      if (hasValue) values.push(numeric);
+      else if (gapPolicy === "insert_zeros") values.push(0);
+      continue;
+    }
+    const isGap = !hasValue || node.docCount === 0;
+    if (gapPolicy === "insert_zeros") values.push(isGap ? 0 : numeric);
+    else if (gapPolicy === "keep_values" && hasValue) values.push(numeric);
+    else if (gapPolicy === "skip" && hasValue && node.docCount !== 0) values.push(numeric);
+  }
+  return values;
+}
+
+function pipelineBucketPaths(rawPaths: unknown, name: string, type: string): Array<[string, string]> {
+  const entries = Array.isArray(rawPaths)
+    ? rawPaths.map((path, position) => [`_value${position}`, path] as const)
+    : Object.entries(asObject(rawPaths) ?? {});
+  if (entries.length === 0 || entries.some(([key, path]) => typeof key !== "string"
+    || key.length === 0 || typeof path !== "string" || path.trim().length === 0)) {
+    throw badRequest(`[${type}] aggregation [${name}] requires [buckets_path] with non-empty paths`);
+  }
+  return entries as Array<[string, string]>;
+}
+
+function pipelineBucketPathValue(node: PipelinePathNode, gapPolicy: string): number | undefined {
+  const value = node.value;
+  const numeric = value === null || value === undefined ? Number.NaN : Number(value);
+  const hasValue = Number.isFinite(numeric);
+  if (node.gapPolicyApplies === false) {
+    if (hasValue) return numeric;
+    return gapPolicy === "insert_zeros" ? 0 : undefined;
+  }
+  const isGap = !hasValue || node.docCount === 0;
+  if (gapPolicy === "insert_zeros") return isGap ? 0 : numeric;
+  if (gapPolicy === "keep_values") return hasValue ? numeric : undefined;
+  return hasValue && !isGap ? numeric : undefined;
+}
+
+interface BucketSortClause {
+  field: string;
+  order: "asc" | "desc";
+}
+
+interface ParentBucketRow {
+  key?: string;
+  bucket: Record<string, unknown>;
+}
+
+function bucketSortClauses(rawSort: unknown, name: string): BucketSortClause[] {
+  if (rawSort === undefined) return [];
+  const clauses = Array.isArray(rawSort) ? rawSort : [rawSort];
+  return clauses.map((rawClause) => {
+    if (typeof rawClause === "string" && rawClause.length > 0) {
+      return { field: rawClause, order: "asc" };
+    }
+    const clause = asObject(rawClause);
+    const [field, rawOptions] = Object.entries(clause ?? {})[0] ?? [];
+    if (!field || Object.keys(clause ?? {}).length !== 1) {
+      throw badRequest(`[bucket_sort] aggregation [${name}] [sort] must contain field-based sort clauses`);
+    }
+    if (rawOptions === null) {
+      throw badRequest(`[bucket_sort] aggregation [${name}] has invalid sort options for [${field}]`);
+    }
+    const sortOptions = asObject(rawOptions);
+    const order = typeof rawOptions === "string" ? rawOptions : sortOptions?.order ?? "asc";
+    if (order !== "asc" && order !== "desc") {
+      throw badRequest(`[bucket_sort] aggregation [${name}] has invalid sort order [${String(order)}]`);
+    }
+    return { field, order };
+  });
+}
+
+function bucketSortValue(
+  bucket: Record<string, unknown>,
+  field: string,
+  gapPolicy: string,
+  name: string,
+): unknown {
+  if (field === "_key") return bucket.key;
+  const docCount = finiteNumber(bucket.doc_count);
+  const nodes = pipelinePathNodes(bucket, field, docCount);
+  if (nodes.length !== 1) {
+    throw badRequest(`[bucket_sort] aggregation [${name}] sort path [${field}] must resolve to one value`);
+  }
+  const node = nodes[0]!;
+  if (node.value !== null && node.value !== undefined && typeof node.value !== "number") {
+    throw badRequest(`[bucket_sort] aggregation [${name}] sort path [${field}] must resolve to a numeric value`);
+  }
+  const numeric = node.value === null || node.value === undefined ? Number.NaN : Number(node.value);
+  const hasValue = Number.isFinite(numeric);
+  if (node.gapPolicyApplies === false) {
+    if (hasValue) return numeric;
+    return gapPolicy === "insert_zeros" ? 0 : undefined;
+  }
+  const isGap = !hasValue || node.docCount === 0;
+  if (gapPolicy === "insert_zeros") return isGap ? 0 : numeric;
+  if (gapPolicy === "keep_values") return hasValue ? numeric : undefined;
+  return hasValue && !isGap ? numeric : undefined;
+}
+
+function compareBucketSortValues(left: unknown, right: unknown): number {
+  if (left === right) return 0;
+  if (left === undefined || left === null) return 1;
+  if (right === undefined || right === null) return -1;
+  if (typeof left === "number" && typeof right === "number") return left - right;
+  if (typeof left === "string" && typeof right === "string") return left < right ? -1 : 1;
+  return compareValues(left, right);
+}
+
+function sortParentBucketRows(rows: ParentBucketRow[], options: Record<string, unknown>, name: string): ParentBucketRow[] {
+  const allowedOptions = new Set(["sort", "from", "size", "gap_policy"]);
+  const unsupported = Object.keys(options).find((key) => !allowedOptions.has(key));
+  if (unsupported) throw badRequest(`[bucket_sort] aggregation [${name}] does not support [${unsupported}]`);
+  const clauses = bucketSortClauses(options.sort, name);
+  const rawFrom = options.from ?? 0;
+  if (typeof rawFrom !== "number" || !Number.isSafeInteger(rawFrom) || rawFrom < 0) {
+    throw badRequest(`[bucket_sort] aggregation [${name}] [from] must be a non-negative integer`);
+  }
+  const rawSize = options.size;
+  if (rawSize !== undefined && (typeof rawSize !== "number" || !Number.isSafeInteger(rawSize) || rawSize <= 0)) {
+    throw badRequest(`[bucket_sort] aggregation [${name}] [size] must be a positive integer`);
+  }
+  if (clauses.length === 0 && rawSize === undefined && rawFrom === 0) {
+    throw badRequest(`[bucket_sort] aggregation [${name}] is configured to perform nothing`);
+  }
+  if (options.gap_policy !== undefined && typeof options.gap_policy !== "string") {
+    throw badRequest(`[bucket_sort] aggregation [${name}] [gap_policy] must be a string`);
+  }
+  const gapPolicy = typeof options.gap_policy === "string" ? options.gap_policy : "skip";
+  if (!["skip", "insert_zeros", "keep_values"].includes(gapPolicy)) {
+    throw badRequest(`[bucket_sort] aggregation [${name}] has invalid [gap_policy] [${gapPolicy}]`);
+  }
+  let orderedRows = rows;
+  if (clauses.length > 0) {
+    const sortableRows = rows.map((row) => ({
+      ...row,
+      values: clauses.map((clause) => bucketSortValue(row.bucket, clause.field, gapPolicy, name)),
+    })).filter((row) => row.values.some((value) => value !== undefined));
+    sortableRows.sort((left, right) => {
+      for (const [position, clause] of clauses.entries()) {
+        const leftValue = left.values[position];
+        const rightValue = right.values[position];
+        const comparison = compareBucketSortValues(leftValue, rightValue);
+        if (comparison !== 0) {
+          return leftValue === undefined || leftValue === null || rightValue === undefined || rightValue === null
+            ? comparison
+            : clause.order === "desc" ? -comparison : comparison;
+        }
+      }
+      return 0;
+    });
+    orderedRows = sortableRows;
+  }
+  return orderedRows.slice(rawFrom, rawSize === undefined ? undefined : rawFrom + rawSize)
+    .map(({ key, bucket }) => ({ ...(key === undefined ? {} : { key }), bucket }));
+}
+
+function cumulativeSumParentBucketRows(
+  rows: ParentBucketRow[],
+  options: Record<string, unknown>,
+  name: string,
+): ParentBucketRow[] {
+  const allowedOptions = new Set(["buckets_path", "format"]);
+  const unsupported = Object.keys(options).find((key) => !allowedOptions.has(key));
+  if (unsupported) throw badRequest(`[cumulative_sum] aggregation [${name}] does not support [${unsupported}]`);
+  const paths = typeof options.buckets_path === "string"
+    ? [options.buckets_path]
+    : Array.isArray(options.buckets_path) && options.buckets_path.every((path) => typeof path === "string")
+      ? options.buckets_path as string[]
+      : [];
+  if (paths.length !== 1 || paths[0]!.trim().length === 0) {
+    throw badRequest(`[cumulative_sum] aggregation [${name}] requires one non-empty [buckets_path]`);
+  }
+  if (options.format !== undefined && typeof options.format !== "string") {
+    throw badRequest(`[cumulative_sum] aggregation [${name}] [format] must be a string`);
+  }
+  const format = typeof options.format === "string" ? options.format : undefined;
+  let sum = 0;
+  return rows.map((row) => {
+    const nodes = pipelinePathNodes(row.bucket, paths[0]!, finiteNumber(row.bucket.doc_count));
+    if (nodes.length !== 1) {
+      throw badRequest(`[cumulative_sum] aggregation [${name}] [buckets_path] [${paths[0]}] must resolve to one value`);
+    }
+    const increment = pipelineBucketPathValue(nodes[0]!, "insert_zeros");
+    if (increment !== undefined && Number.isFinite(increment)) sum += increment;
+    const valueAsString = formattedPipelineValue(sum, format);
+    return {
+      ...row,
+      bucket: {
+        ...row.bucket,
+        [name]: { value: sum, ...(valueAsString === undefined ? {} : { value_as_string: valueAsString }) },
+      },
+    };
+  });
+}
+
+function serialDiffParentBucketRows(
+  rows: ParentBucketRow[],
+  options: Record<string, unknown>,
+  name: string,
+): ParentBucketRow[] {
+  const allowedOptions = new Set(["buckets_path", "gap_policy", "format", "lag"]);
+  const unsupported = Object.keys(options).find((key) => !allowedOptions.has(key));
+  if (unsupported) throw badRequest(`[serial_diff] aggregation [${name}] does not support [${unsupported}]`);
+  const paths = typeof options.buckets_path === "string"
+    ? [options.buckets_path]
+    : Array.isArray(options.buckets_path) && options.buckets_path.every((path) => typeof path === "string")
+      ? options.buckets_path as string[]
+      : [];
+  if (paths.length === 0 || paths[0]!.trim().length === 0) {
+    throw badRequest(`[serial_diff] aggregation [${name}] requires a non-empty [buckets_path]`);
+  }
+  const gapPolicy = options.gap_policy === undefined ? "skip" : options.gap_policy;
+  if (typeof gapPolicy !== "string" || !["skip", "insert_zeros", "keep_values"].includes(gapPolicy)) {
+    throw badRequest(`[serial_diff] aggregation [${name}] has invalid [gap_policy] [${String(gapPolicy)}]`);
+  }
+  if (options.format !== undefined && typeof options.format !== "string") {
+    throw badRequest(`[serial_diff] aggregation [${name}] [format] must be a string`);
+  }
+  const rawLag = options.lag ?? 1;
+  if (typeof rawLag !== "number" || !Number.isSafeInteger(rawLag) || rawLag <= 0) {
+    throw badRequest(`[serial_diff] aggregation [${name}] [lag] must be a positive integer`);
+  }
+  if (rawLag >= rows.length) return rows;
+  const format = typeof options.format === "string" ? options.format : undefined;
+  const previousValues: Array<number | undefined> = [];
+  return rows.map((row, position) => {
+    const nodes = pipelinePathNodes(row.bucket, paths[0]!, finiteNumber(row.bucket.doc_count));
+    if (nodes.length !== 1) {
+      throw badRequest(`[serial_diff] aggregation [${name}] [buckets_path] [${paths[0]}] must resolve to one value`);
+    }
+    const node = nodes[0]!;
+    if (node.value !== null && node.value !== undefined && typeof node.value !== "number") {
+      throw badRequest(`[serial_diff] aggregation [${name}] buckets_path [${paths[0]}] must resolve to a numeric value`);
+    }
+    const currentValue = pipelineBucketPathValue(node, gapPolicy);
+    const previousValue = position >= rawLag ? previousValues[position - rawLag] : undefined;
+    const bucket = { ...row.bucket };
+    if (currentValue !== undefined && previousValue !== undefined) {
+      const value = currentValue - previousValue;
+      const valueAsString = formattedPipelineValue(value, format);
+      bucket[name] = { value, ...(valueAsString === undefined ? {} : { value_as_string: valueAsString }) };
+    }
+    previousValues.push(currentValue);
+    return { ...row, bucket };
+  });
+}
+
+function derivativeUnitMillis(unit: unknown, name: string): number | undefined {
+  if (unit === undefined) return undefined;
+  if (typeof unit !== "string" || unit.length === 0) {
+    throw badRequest(`[derivative] aggregation [${name}] [unit] must be a time unit`);
+  }
+  const calendarUnits: Record<string, number> = {
+    year: 31_556_952_000,
+    "1y": 31_556_952_000,
+    years: 31_556_952_000,
+    quarter: 7_889_238_000,
+    "1q": 7_889_238_000,
+    month: 2_629_746_000,
+    "1M": 2_629_746_000,
+    months: 2_629_746_000,
+    week: 604_800_000,
+    "1w": 604_800_000,
+    day: 86_400_000,
+    "1d": 86_400_000,
+    hour: 3_600_000,
+    "1h": 3_600_000,
+    minute: 60_000,
+    "1m": 60_000,
+    second: 1_000,
+    "1s": 1_000,
+  };
+  const calendarMillis = calendarUnits[unit];
+  if (calendarMillis !== undefined) return calendarMillis;
+  const duration = /^(\d+)(ms|s|m|h|d|w)$/u.exec(unit);
+  if (!duration) throw badRequest(`[derivative] aggregation [${name}] has invalid [unit] [${unit}]`);
+  const amount = Number(duration[1]);
+  const unitMillis: Record<string, number> = {
+    ms: 1,
+    s: 1_000,
+    m: 60_000,
+    h: 3_600_000,
+    d: 86_400_000,
+    w: 604_800_000,
+  };
+  const baseUnitMillis = unitMillis[duration[2]!];
+  if (baseUnitMillis === undefined) throw badRequest(`[derivative] aggregation [${name}] has invalid [unit] [${unit}]`);
+  const millis = amount * baseUnitMillis;
+  if (!Number.isSafeInteger(millis) || millis <= 0) {
+    throw badRequest(`[derivative] aggregation [${name}] has invalid [unit] [${unit}]`);
+  }
+  return millis;
+}
+
+function derivativeOutputValue(
+  value: number,
+  normalizationFactor: number | undefined,
+  format: string | undefined,
+): Record<string, unknown> {
+  const result = pipelineOutputValue(value, format);
+  if (normalizationFactor === undefined || normalizationFactor <= 0) return result;
+  const normalizedValue = value / normalizationFactor;
+  return {
+    ...result,
+    normalized_value: Number.isFinite(normalizedValue) ? normalizedValue : null,
+    ...(Number.isFinite(normalizedValue) && format !== undefined
+      ? { normalized_value_as_string: formattedPipelineValue(normalizedValue, format) }
+      : {}),
+  };
+}
+
+function derivativeParentBucketRows(
+  rows: ParentBucketRow[],
+  options: Record<string, unknown>,
+  name: string,
+  missingAggregationNames: ReadonlySet<string>,
+): ParentBucketRow[] {
+  const allowedOptions = new Set(["buckets_path", "gap_policy", "format", "unit"]);
+  const unsupported = Object.keys(options).find((key) => !allowedOptions.has(key));
+  if (unsupported) throw badRequest(`[derivative] aggregation [${name}] does not support [${unsupported}]`);
+  const paths = typeof options.buckets_path === "string"
+    ? [options.buckets_path]
+    : Array.isArray(options.buckets_path) && options.buckets_path.every((path) => typeof path === "string")
+      ? options.buckets_path as string[]
+      : [];
+  if (paths.length !== 1 || paths[0]!.trim().length === 0) {
+    throw badRequest(`[derivative] aggregation [${name}] requires one non-empty [buckets_path]`);
+  }
+  const gapPolicy = options.gap_policy === undefined ? "skip" : options.gap_policy;
+  if (typeof gapPolicy !== "string" || !["skip", "insert_zeros", "keep_values"].includes(gapPolicy)) {
+    throw badRequest(`[derivative] aggregation [${name}] has invalid [gap_policy] [${String(gapPolicy)}]`);
+  }
+  if (options.format !== undefined && typeof options.format !== "string") {
+    throw badRequest(`[derivative] aggregation [${name}] [format] must be a string`);
+  }
+  const format = typeof options.format === "string" ? options.format : undefined;
+  const unitMillis = derivativeUnitMillis(options.unit, name);
+  let previousValue: number | undefined;
+  let previousKey: number | undefined;
+  return rows.map((row) => {
+    const nodes = pipelinePathNodes(row.bucket, paths[0]!, finiteNumber(row.bucket.doc_count), missingAggregationNames);
+    if (nodes.length !== 1) {
+      throw badRequest(`[derivative] aggregation [${name}] [buckets_path] [${paths[0]}] must resolve to one value`);
+    }
+    const node = nodes[0]!;
+    if (node.value !== null && node.value !== undefined && typeof node.value !== "number") {
+      throw badRequest(`[derivative] aggregation [${name}] [buckets_path] [${paths[0]}] must resolve to a numeric value`);
+    }
+    const currentValue = pipelineBucketPathValue(node, gapPolicy);
+    const currentKey = row.bucket.key;
+    if (typeof currentKey !== "number" || !Number.isFinite(currentKey)) {
+      throw badRequest(`[derivative] aggregation [${name}] parent bucket must have a numeric key`);
+    }
+    const bucket = { ...row.bucket };
+    if (currentValue !== undefined && previousValue !== undefined) {
+      const value = currentValue - previousValue;
+      const normalizationFactor = unitMillis === undefined || previousKey === undefined
+        ? undefined
+        : (currentKey - previousKey) / unitMillis;
+      bucket[name] = derivativeOutputValue(value, normalizationFactor, format);
+    }
+    previousValue = currentValue;
+    previousKey = currentKey;
+    return { ...row, bucket };
+  });
+}
+
+function applyParentBucketPipelines(
+  results: Record<string, unknown>,
+  definitions: Record<string, unknown>,
+): Record<string, unknown> {
+  for (const [name, rawDefinition] of Object.entries(definitions)) {
+    const parsed = aggregationDefinition(rawDefinition);
+    if (!parsed?.children) continue;
+    const pipelines = Object.entries(parsed.children).flatMap(([pipelineName, pipelineDefinition]) => {
+      const child = aggregationDefinition(pipelineDefinition);
+      return child && ["bucket_selector", "bucket_sort", "cumulative_sum", "derivative", "serial_diff"].includes(child.type)
+        ? [{ name: pipelineName, type: child.type, options: child.options }]
+        : [];
+    });
+    if (pipelines.length === 0) continue;
+    if (pipelines.some((pipeline) => pipeline.type === "bucket_sort") && !multiBucketAggregationTypes.has(parsed.type)) {
+      const sort = pipelines.find((pipeline) => pipeline.type === "bucket_sort")!;
+      throw badRequest(`[bucket_sort] aggregation [${sort.name}] must be inside a multi-bucket aggregation`);
+    }
+    const cumulativeSum = pipelines.find((pipeline) => pipeline.type === "cumulative_sum");
+    if (cumulativeSum && !["histogram", "date_histogram"].includes(parsed.type)) {
+      throw badRequest(`[cumulative_sum] aggregation [${cumulativeSum.name}] must have a histogram or date_histogram parent`);
+    }
+    if (cumulativeSum && parsed.options.min_doc_count !== undefined && parsed.options.min_doc_count !== 0) {
+      throw badRequest(`[cumulative_sum] parent histogram must have [min_doc_count] of [0]`);
+    }
+    const derivative = pipelines.find((pipeline) => pipeline.type === "derivative");
+    if (derivative && !["histogram", "date_histogram"].includes(parsed.type)) {
+      throw badRequest(`[derivative] aggregation [${derivative.name}] must have a histogram or date_histogram parent`);
+    }
+    if (derivative && parsed.options.min_doc_count !== undefined && parsed.options.min_doc_count !== 0) {
+      throw badRequest(`[derivative] parent histogram must have [min_doc_count] of [0]`);
+    }
+    const serialDiff = pipelines.find((pipeline) => pipeline.type === "serial_diff");
+    if (serialDiff && !["histogram", "date_histogram"].includes(parsed.type)) {
+      throw badRequest(`[serial_diff] aggregation [${serialDiff.name}] must have a histogram or date_histogram parent`);
+    }
+    const aggregation = asObject(results[name]);
+    const rawBuckets = aggregation?.buckets;
+    const rows: ParentBucketRow[] = Array.isArray(rawBuckets)
+      ? rawBuckets.map(asObject).flatMap((bucket) => bucket ? [{ bucket }] : [])
+      : Object.entries(asObject(rawBuckets) ?? {}).flatMap(([key, rawBucket]) => {
+        const bucket = asObject(rawBucket);
+        return bucket ? [{ key, bucket }] : [];
+      });
+    if (!aggregation || !Array.isArray(rawBuckets) && !asObject(rawBuckets)) {
+      const pipeline = pipelines[0]!;
+      throw badRequest(`[${pipeline.type}] aggregation [${pipeline.name}] must be inside a multi-bucket aggregation`);
+    }
+    let selectedRows = rows;
+    const missingPipelineMetrics = new Set(pipelines
+      .filter((pipeline) => !["bucket_selector", "bucket_sort"].includes(pipeline.type))
+      .map((pipeline) => pipeline.name));
+    for (const pipeline of pipelines) {
+      if (pipeline.type === "bucket_selector") {
+        selectedRows = selectedRows.flatMap((row) => {
+          const result = asObject(row.bucket[pipeline.name]);
+          if (typeof result?.[bucketSelectorDecisionField] !== "boolean") {
+            throw badRequest(`[bucket_selector] aggregation [${pipeline.name}] must be inside a multi-bucket aggregation`);
+          }
+          if (result[bucketSelectorDecisionField] !== true) return [];
+          const bucket = { ...row.bucket };
+          delete bucket[pipeline.name];
+          return [{ ...row, bucket }];
+        });
+      } else if (pipeline.type === "bucket_sort") {
+        selectedRows = sortParentBucketRows(selectedRows, pipeline.options, pipeline.name);
+      } else if (pipeline.type === "cumulative_sum") {
+        selectedRows = cumulativeSumParentBucketRows(selectedRows, pipeline.options, pipeline.name);
+      } else if (pipeline.type === "derivative") {
+        selectedRows = derivativeParentBucketRows(selectedRows, pipeline.options, pipeline.name, missingPipelineMetrics);
+      } else {
+        selectedRows = serialDiffParentBucketRows(selectedRows, pipeline.options, pipeline.name);
+      }
+    }
+    results[name] = {
+      ...aggregation,
+      buckets: Array.isArray(rawBuckets)
+        ? selectedRows.map((row) => row.bucket)
+        : Object.fromEntries(selectedRows.flatMap((row) => row.key === undefined ? [] : [[row.key, row.bucket]])),
+    };
+  }
+  return results;
+}
+
+function formattedPipelineValue(value: number, format: string | undefined): string | undefined {
+  if (format === undefined) return undefined;
+  const pattern = format.trim();
+  const numericPattern = pattern.replace(/[^0#,.%]/gu, "");
+  const fraction = numericPattern.split(".")[1]?.replace(/[^0#]/gu, "") ?? "";
+  const minimumFractionDigits = [...fraction].filter((digit) => digit === "0").length;
+  const maximumFractionDigits = Math.min(20, fraction.length);
+  const integerPattern = numericPattern.split(".")[0] ?? "0";
+  const minimumIntegerDigits = Math.max(1, [...integerPattern].filter((digit) => digit === "0").length);
+  const percentage = pattern.includes("%");
+  return `${new Intl.NumberFormat("en-US", {
+    useGrouping: pattern.includes(","),
+    minimumIntegerDigits,
+    minimumFractionDigits: Math.min(20, minimumFractionDigits),
+    maximumFractionDigits: Math.max(minimumFractionDigits, maximumFractionDigits),
+  }).format(percentage ? value * 100 : value)}${percentage ? "%" : ""}`;
+}
+
+function pipelineOutputValue(value: number | null, format: string | undefined): Record<string, unknown> {
+  return {
+    value,
+    ...(value === null ? {} : formattedPipelineValue(value, format) === undefined
+      ? {}
+      : { value_as_string: formattedPipelineValue(value, format) }),
+  };
+}
+
+function formattedPipelineStats(
+  stats: Record<string, number | null>,
+  format: string | undefined,
+): Record<string, unknown> {
+  if (format === undefined || stats.count === 0) return stats;
+  return {
+    ...stats,
+    min_as_string: formattedPipelineValue(stats.min!, format),
+    max_as_string: formattedPipelineValue(stats.max!, format),
+    avg_as_string: formattedPipelineValue(stats.avg!, format),
+    sum_as_string: formattedPipelineValue(stats.sum!, format),
+  };
+}
+
+function applyPipelineAggregations(
+  results: Record<string, unknown>,
+  definitions: Record<string, unknown>,
+  context: SynonymAnalysisContext,
+  currentBucketDocCount: number | undefined,
+  parentIsMultiBucket: boolean,
+): Record<string, unknown> {
+  for (const [name, rawDefinition] of Object.entries(definitions)) {
+    const parsed = aggregationDefinition(rawDefinition);
+    if (!parsed || !pipelineAggregationTypes.has(parsed.type)) continue;
+    const { type, options, children } = parsed;
+    if (children) throw badRequest(`[${type}] aggregation [${name}] cannot have sub-aggregations`);
+    if (type === "bucket_sort" || type === "cumulative_sum" || type === "derivative" || type === "serial_diff") {
+      if (!parentIsMultiBucket) {
+        throw badRequest(`[${type}] aggregation [${name}] must be inside a multi-bucket aggregation`);
+      }
+      continue;
+    }
+    if (parentBucketPipelineAggregationTypes.has(type)) {
+      if (!parentIsMultiBucket) throw badRequest(`[${type}] aggregation [${name}] must be inside a multi-bucket aggregation`);
+      const allowedOptions = new Set(["buckets_path", "script", "gap_policy"]);
+      if (type === "bucket_script") allowedOptions.add("format");
+      const unsupported = Object.keys(options).find((key) => !allowedOptions.has(key));
+      if (unsupported) throw badRequest(`[${type}] aggregation [${name}] does not support [${unsupported}]`);
+      const paths = pipelineBucketPaths(options.buckets_path, name, type);
+      const gapPolicy = typeof options.gap_policy === "string" ? options.gap_policy : "skip";
+      if (!["skip", "insert_zeros", "keep_values"].includes(gapPolicy)) {
+        throw badRequest(`[${type}] aggregation [${name}] has invalid [gap_policy] [${gapPolicy}]`);
+      }
+      if (options.format !== undefined && typeof options.format !== "string") {
+        throw badRequest(`[${type}] aggregation [${name}] [format] must be a string`);
+      }
+      const scriptObject = typeof options.script === "string" ? undefined : asObject(options.script);
+      if (scriptObject?.params !== undefined && !asObject(scriptObject.params)) {
+        throw badRequest(`[${type}] aggregation [${name}] [script.params] must be an object`);
+      }
+      const script = painlessScriptInput(options.script, context);
+      const params: Record<string, unknown> = {};
+      let skipBucket = false;
+      for (const [variable, path] of paths) {
+        const nodes = pipelinePathNodes(results, path, currentBucketDocCount);
+        if (nodes.length !== 1) {
+          throw badRequest(`[${type}] aggregation [${name}] [buckets_path] [${path}] must resolve to one numeric value`);
+        }
+        const value = pipelineBucketPathValue(nodes[0]!, gapPolicy);
+        if (value === undefined) {
+          skipBucket = true;
+          break;
+        }
+        params[variable] = value;
+      }
+      if (skipBucket) {
+        if (type === "bucket_selector") results[name] = { [bucketSelectorDecisionField]: true };
+        continue;
+      }
+      const output = executePainlessScript(script.source, {
+        context: type === "bucket_script" ? "bucket_script" : "bucket_selector",
+        params: { ...script.params, ...params },
+      });
+      if (type === "bucket_selector") {
+        results[name] = { [bucketSelectorDecisionField]: output };
+      } else if (output !== null && output !== undefined) {
+        results[name] = pipelineOutputValue(typeof output === "number" && Number.isFinite(output) ? output : null, typeof options.format === "string" ? options.format : undefined);
+      }
+      continue;
+    }
+    const allowedOptions = new Set(["buckets_path", "gap_policy", "format"]);
+    if (type === "extended_stats_bucket") allowedOptions.add("sigma");
+    if (type === "percentiles_bucket") {
+      allowedOptions.add("percents");
+      allowedOptions.add("keyed");
+    }
+    const unsupported = Object.keys(options).find((key) => !allowedOptions.has(key));
+    if (unsupported) throw badRequest(`[${type}] aggregation [${name}] does not support [${unsupported}]`);
+    const paths = typeof options.buckets_path === "string"
+      ? [options.buckets_path]
+      : Array.isArray(options.buckets_path) && options.buckets_path.every((path) => typeof path === "string")
+        ? options.buckets_path as string[]
+        : [];
+    if (paths.length === 0 || paths[0]!.trim().length === 0) {
+      throw badRequest(`[${type}] aggregation [${name}] requires [buckets_path]`);
+    }
+    const gapPolicy = typeof options.gap_policy === "string" ? options.gap_policy : "skip";
+    if (!["skip", "insert_zeros", "keep_values"].includes(gapPolicy)) {
+      throw badRequest(`[${type}] aggregation [${name}] has invalid [gap_policy] [${gapPolicy}]`);
+    }
+    if (options.format !== undefined && typeof options.format !== "string") {
+      throw badRequest(`[${type}] aggregation [${name}] [format] must be a string`);
+    }
+    const format = typeof options.format === "string" ? options.format : undefined;
+    const values = pipelineNumericValues(pipelinePathNodes(results, paths[0]!), gapPolicy);
+    if (type === "sum_bucket") {
+      const value = values.reduce((sum, current) => sum + current, 0);
+      results[name] = pipelineOutputValue(value, format);
+    } else if (type === "avg_bucket") {
+      const value = values.length > 0 ? values.reduce((sum, current) => sum + current, 0) / values.length : null;
+      results[name] = pipelineOutputValue(value, format);
+    } else if (type === "min_bucket" || type === "max_bucket") {
+      const value = values.length === 0 ? null : type === "min_bucket" ? minimumNumber(values) : maximumNumber(values);
+      results[name] = pipelineOutputValue(value, format);
+    } else if (type === "stats_bucket" || type === "extended_stats_bucket") {
+      const stats = statsFor(values);
+      if (type === "stats_bucket") {
+        results[name] = formattedPipelineStats(stats, format);
+        continue;
+      }
+      const average = typeof stats.avg === "number" ? stats.avg : null;
+      const sumOfSquares = values.reduce((sum, value) => sum + value * value, 0);
+      const squaredDeviationSum = average === null ? 0 : values.reduce((sum, value) => sum + (value - average) ** 2, 0);
+      const variance = values.length === 0 ? null : squaredDeviationSum / values.length;
+      const sampleVariance = values.length > 1 ? squaredDeviationSum / (values.length - 1) : null;
+      const standardDeviation = variance === null ? null : Math.sqrt(variance);
+      const sigma = options.sigma === undefined ? 2 : Number(options.sigma);
+      if (!Number.isFinite(sigma) || sigma < 0) throw badRequest(`[extended_stats_bucket] aggregation [${name}] [sigma] must be non-negative`);
+      results[name] = {
+        ...formattedPipelineStats(stats, format),
+        sum_of_squares: sumOfSquares,
+        variance,
+        variance_population: variance,
+        variance_sampling: sampleVariance,
+        std_deviation: standardDeviation,
+        std_deviation_population: standardDeviation,
+        std_deviation_sampling: sampleVariance === null ? null : Math.sqrt(sampleVariance),
+        std_deviation_bounds: average === null || standardDeviation === null ? null : {
+          upper: average + sigma * standardDeviation,
+          lower: average - sigma * standardDeviation,
+        },
+      };
+    } else {
+      const rawPercents = options.percents ?? [1, 5, 25, 50, 75, 95, 99];
+      if (!Array.isArray(rawPercents) || rawPercents.some((percent) => typeof percent !== "number" || !Number.isFinite(percent) || percent < 0 || percent > 100)) {
+        throw badRequest(`[percentiles_bucket] aggregation [${name}] [percents] must contain numbers from [0] to [100]`);
+      }
+      if (options.keyed !== undefined && typeof options.keyed !== "boolean") {
+        throw badRequest(`[percentiles_bucket] aggregation [${name}] [keyed] must be a boolean`);
+      }
+      values.sort((left, right) => left - right);
+      const percentileValuesByKey = Object.fromEntries(rawPercents.map((percent) => {
+        if (values.length === 0) return [String(percent), null];
+        const index = Math.round((percent / 100) * (values.length - 1));
+        return [String(percent), values[index]!];
+      }));
+      if (options.keyed === false) {
+        results[name] = {
+          values: rawPercents.map((percent) => {
+            const value = percentileValuesByKey[String(percent)] ?? null;
+            return {
+              key: percent,
+              value,
+              ...(value === null ? {} : formattedPipelineValue(value, format) === undefined
+                ? {}
+                : { value_as_string: formattedPipelineValue(value, format) }),
+            };
+          }),
+        };
+      } else {
+        const formattedPercentileValues: Record<string, unknown> = {};
+        for (const percent of rawPercents) {
+          const value = percentileValuesByKey[String(percent)] ?? null;
+          const key = Number.isInteger(percent) ? `${percent}.0` : String(percent);
+          formattedPercentileValues[key] = value;
+          if (value !== null) {
+            const valueAsString = formattedPipelineValue(value, format);
+            if (valueAsString !== undefined) formattedPercentileValues[`${key}_as_string`] = valueAsString;
+          }
+        }
+        results[name] = { values: formattedPercentileValues };
+      }
+    }
+  }
+  return results;
+}
+
 function mergeAggregationBucketRows(
   bucketLists: Record<string, unknown>[][],
   children: Record<string, unknown> | undefined,
   bucketKey: (bucket: Record<string, unknown>) => string,
+  context: SynonymAnalysisContext,
 ): Record<string, unknown>[] {
   const grouped = new Map<string, Record<string, unknown>[]>();
   for (const buckets of bucketLists) {
@@ -3932,26 +7149,33 @@ function mergeAggregationBucketRows(
       grouped.set(key, rows);
     }
   }
-  return [...grouped.values()].map((rows) => ({
-    ...rows[0],
-    doc_count: rows.reduce((sum, bucket) => sum + finiteNumber(bucket.doc_count), 0),
-    ...(children ? reduceAggregations(children, rows) : {}),
-  }));
+  return [...grouped.values()].map((rows) => {
+    const docCount = rows.reduce((sum, bucket) => sum + finiteNumber(bucket.doc_count), 0);
+    return {
+      ...rows[0],
+      doc_count: docCount,
+      ...(children ? reduceAggregations(children, rows, context, docCount, true) : {}),
+    };
+  });
 }
 
 function mergeAggregationBucketRowsByPosition(
   bucketLists: Record<string, unknown>[][],
   children: Record<string, unknown> | undefined,
+  context: SynonymAnalysisContext,
 ): Record<string, unknown>[] {
   const count = Math.max(0, ...bucketLists.map((buckets) => buckets.length));
   return Array.from({ length: count }, (_, position) => bucketLists
     .flatMap((buckets) => buckets[position] ? [buckets[position]!] : []))
     .filter((rows) => rows.length > 0)
-    .map((rows) => ({
-      ...rows[0],
-      doc_count: rows.reduce((sum, bucket) => sum + finiteNumber(bucket.doc_count), 0),
-      ...(children ? reduceAggregations(children, rows) : {}),
-    }));
+    .map((rows) => {
+      const docCount = rows.reduce((sum, bucket) => sum + finiteNumber(bucket.doc_count), 0);
+      return {
+        ...rows[0],
+        doc_count: docCount,
+        ...(children ? reduceAggregations(children, rows, context, docCount, true) : {}),
+      };
+    });
 }
 
 function percentileValues(values: number[], percents: number[]): Record<string, number | null> {
@@ -3967,6 +7191,9 @@ function percentileValues(values: number[], percents: number[]): Record<string, 
 export function reduceAggregations(
   definitions: Record<string, unknown>,
   shardAggregations: Array<Record<string, unknown> | undefined>,
+  context: SynonymAnalysisContext = {},
+  currentBucketDocCount?: number,
+  currentParentIsMultiBucket = false,
 ): Record<string, unknown> {
   const results: Record<string, unknown> = {};
   const availableAggregations = shardAggregations.filter((aggregation): aggregation is Record<string, unknown> => aggregation !== undefined);
@@ -3974,6 +7201,7 @@ export function reduceAggregations(
     const parsed = aggregationDefinition(rawDefinition);
     if (!parsed) continue;
     const { type, options, children } = parsed;
+    if (pipelineAggregationTypes.has(type)) continue;
     const partials = aggregationRows(availableAggregations, name);
 
     if (type === "value_count") {
@@ -3989,6 +7217,20 @@ export function reduceAggregations(
       const count = states.reduce((sum, state) => sum + finiteNumber(state.count), 0);
       const total = states.reduce((sum, state) => sum + finiteNumber(state.sum), 0);
       results[name] = { value: count === 0 ? null : total / count };
+      continue;
+    }
+    if (type === "weighted_avg") {
+      const states = partials.map((partial) => asObject(partial[internalShardAggregationStateKey]) ?? {});
+      const weightedValueSum = compensatedSum(states.map((state) => finiteNumber(state.weighted_value_sum)));
+      const weightSum = compensatedSum(states.map((state) => finiteNumber(state.weight_sum)));
+      const value = weightSum === 0 ? null : weightedValueSum / weightSum;
+      const valueAsString = value === null || typeof options.format !== "string"
+        ? undefined
+        : formattedPipelineValue(value, options.format);
+      results[name] = {
+        value,
+        ...(valueAsString === undefined ? {} : { value_as_string: valueAsString }),
+      };
       continue;
     }
     if (type === "min" || type === "max") {
@@ -4065,6 +7307,33 @@ export function reduceAggregations(
       results[name] = { value: uniqueValues(values).length };
       continue;
     }
+    if (type === "multi_terms") {
+      const buckets = mergeAggregationBucketRows(
+        partials.map(aggregationBucketRows),
+        children,
+        (bucket) => JSON.stringify(bucket.key) ?? String(bucket.key),
+        context,
+      );
+      const minimum = Number(options.min_doc_count ?? 1);
+      const eligible = buckets.filter((bucket) => finiteNumber(bucket.doc_count) >= minimum);
+      const orderCriteria = multiTermsOrderCriteria(options.order);
+      eligible.sort((left, right) => compareMultiTermsBuckets(left, right, orderCriteria));
+      const sizeValue = options.size ?? 10;
+      if (typeof sizeValue !== "number" || !Number.isSafeInteger(sizeValue) || sizeValue < 1) {
+        throw badRequest(`[multi_terms] aggregation [${name}] [size] must be a positive integer`);
+      }
+      const showBucketError = options.show_term_doc_count_error === true;
+      const selected = eligible.slice(0, sizeValue).map((bucket) => ({
+        ...bucket,
+        ...(showBucketError ? { doc_count_error_upper_bound: 0 } : {}),
+      }));
+      results[name] = {
+        doc_count_error_upper_bound: 0,
+        sum_other_doc_count: eligible.slice(sizeValue).reduce((sum, bucket) => sum + finiteNumber(bucket.doc_count), 0),
+        buckets: selected,
+      };
+      continue;
+    }
     if (type === "percentiles") {
       const values = partials.flatMap((partial) => {
         const state = asObject(partial[internalShardAggregationStateKey]);
@@ -4075,7 +7344,7 @@ export function reduceAggregations(
       continue;
     }
     if (type === "terms") {
-      const buckets = mergeAggregationBucketRows(partials.map(aggregationBucketRows), children, (bucket) => JSON.stringify(bucket.key) ?? String(bucket.key));
+      const buckets = mergeAggregationBucketRows(partials.map(aggregationBucketRows), children, (bucket) => JSON.stringify(bucket.key) ?? String(bucket.key), context);
       const minimum = Number(options.min_doc_count ?? 1);
       const eligible = buckets.filter((bucket) => finiteNumber(bucket.doc_count) >= minimum);
       const orderObject = asObject(options.order) ?? { _count: "desc" };
@@ -4103,8 +7372,8 @@ export function reduceAggregations(
     if (type === "range" || type === "date_range") {
       const bucketLists = partials.map(aggregationBucketRows);
       const rows = options.keyed === true
-        ? mergeAggregationBucketRows(bucketLists, children, (bucket) => String(bucket.key))
-        : mergeAggregationBucketRowsByPosition(bucketLists, children);
+        ? mergeAggregationBucketRows(bucketLists, children, (bucket) => String(bucket.key), context)
+        : mergeAggregationBucketRowsByPosition(bucketLists, children, context);
       results[name] = options.keyed === true
         ? { buckets: Object.fromEntries(rows.map((bucket) => [String(bucket.key), bucket])) }
         : { buckets: rows };
@@ -4118,9 +7387,10 @@ export function reduceAggregations(
           const row = asObject(partialBuckets[bucketName]);
           return row ? [row] : [];
         });
+        const docCount = rows.reduce((sum, row) => sum + finiteNumber(row.doc_count), 0);
         return [bucketName, {
-          doc_count: rows.reduce((sum, row) => sum + finiteNumber(row.doc_count), 0),
-          ...(children ? reduceAggregations(children, rows) : {}),
+          doc_count: docCount,
+          ...(children ? reduceAggregations(children, rows, context, docCount, true) : {}),
         }];
       }));
       results[name] = { buckets };
@@ -4128,15 +7398,16 @@ export function reduceAggregations(
     }
     if (type === "filter" || type === "global" || type === "missing"
       || type === "nested" || type === "reverse_nested" || type === "children") {
+      const docCount = partials.reduce((sum, partial) => sum + finiteNumber(partial.doc_count), 0);
       results[name] = {
-        doc_count: partials.reduce((sum, partial) => sum + finiteNumber(partial.doc_count), 0),
-        ...(children ? reduceAggregations(children, partials) : {}),
+        doc_count: docCount,
+        ...(children ? reduceAggregations(children, partials, context, docCount) : {}),
       };
       continue;
     }
     if (type === "histogram" || type === "date_histogram") {
-      const rows = mergeAggregationBucketRows(partials.map(aggregationBucketRows), children, (bucket) => String(bucket.key));
-      if (type === "histogram" && options.min_doc_count === 0 && rows.length > 0) {
+      const rows = mergeAggregationBucketRows(partials.map(aggregationBucketRows), children, (bucket) => String(bucket.key), context);
+      if (type === "histogram" && (options.min_doc_count ?? 0) === 0 && rows.length > 0) {
         const interval = Number(options.interval);
         if (Number.isFinite(interval) && interval > 0) {
           const offset = Number(options.offset ?? 0);
@@ -4148,12 +7419,33 @@ export function reduceAggregations(
               byKey.set(key, {
                 key: Math.floor((key - offset) / interval) * interval + offset,
                 doc_count: 0,
-                ...(children ? reduceAggregations(children, []) : {}),
+                ...(children ? reduceAggregations(children, [], context, 0, true) : {}),
               });
             }
           }
           rows.splice(0, rows.length, ...[...byKey.values()].sort((left, right) => Number(left.key) - Number(right.key)));
         }
+      }
+      if (type === "date_histogram" && (options.min_doc_count ?? 0) === 0 && rows.length > 0) {
+        const interval = String(options.fixed_interval ?? options.calendar_interval ?? "1d");
+        const calendar = options.fixed_interval === undefined;
+        const byKey = new Map(rows.map((row) => [Number(row.key), row]));
+        const minKey = minimumNumber(byKey.keys());
+        const maxKey = maximumNumber(byKey.keys());
+        for (let key = minKey; key <= maxKey;) {
+          if (!byKey.has(key)) {
+            byKey.set(key, {
+              key,
+              key_as_string: new Date(key).toISOString(),
+              doc_count: 0,
+              ...(children ? reduceAggregations(children, [], context, 0, true) : {}),
+            });
+          }
+          const nextKey = nextDateBucket(key, interval, calendar);
+          if (nextKey <= key) break;
+          key = nextKey;
+        }
+        rows.splice(0, rows.length, ...[...byKey.values()].sort((left, right) => Number(left.key) - Number(right.key)));
       }
       results[name] = { buckets: rows };
       continue;
@@ -4174,7 +7466,7 @@ export function reduceAggregations(
         }
         return 0;
       };
-      const rows = mergeAggregationBucketRows(partials.map(aggregationBucketRows), children, (bucket) => JSON.stringify(bucket.key) ?? String(bucket.key));
+      const rows = mergeAggregationBucketRows(partials.map(aggregationBucketRows), children, (bucket) => JSON.stringify(bucket.key) ?? String(bucket.key), context);
       const after = asObject(options.after);
       const remaining = rows.filter((bucket) => !after || compareKeys(asObject(bucket.key) ?? {}, after) > 0)
         .sort((left, right) => compareKeys(asObject(left.key) ?? {}, asObject(right.key) ?? {}));
@@ -4202,7 +7494,13 @@ export function reduceAggregations(
       };
     }
   }
-  return results;
+  return applyPipelineAggregations(
+    applyParentBucketPipelines(results, definitions),
+    definitions,
+    context,
+    currentBucketDocCount,
+    currentParentIsMultiBucket,
+  );
 }
 
 function sortValue(
@@ -4216,7 +7514,17 @@ function sortValue(
   if (field === "_id") return candidate.document.id;
   if (field === "_doc") return candidate.document.seqNo;
   if (field === "_shard_doc") return shardDocOrder?.get(`${candidate.index}\u0000${candidate.shardId}\u0000${candidate.document.id}`) ?? -1;
-  const value = fieldValue(candidate.runtimeSource ?? candidate.document.source, sourceFieldPath(mappings, field));
+  const mapping = fieldMapping(mappings, field);
+  if (mapping?.type === "semantic") throw badRequest(`semantic field [${field}] does not support sorting`);
+  const useDecodedDocValues = candidate.runtimeSource === undefined
+    && candidate.document.docValues !== undefined
+    && mapping?.type === "keyword"
+    && mapping.doc_values !== false
+    && !Object.hasOwn(asObject(mappings?.runtime) ?? {}, field);
+  const docValuePath = docValueFieldPath(mappings, field);
+  const value = useDecodedDocValues
+    ? Object.hasOwn(candidate.document.docValues!, docValuePath) ? candidate.document.docValues![docValuePath] : []
+    : fieldValue(candidate.runtimeSource ?? candidate.document.source, sourceFieldPath(mappings, field));
   const values = flatten(value).filter((entry) => entry !== null && entry !== undefined);
   if (values.length === 0) {
     return sorting.missing === undefined || sorting.missing === "_first" || sorting.missing === "_last"
@@ -4266,6 +7574,273 @@ function searchIndexSetting(settings: Record<string, unknown>, name: string): un
     value = object[segment];
   }
   return value;
+}
+
+function termsQueryMaximum(context: SynonymAnalysisContext): number {
+  const configured = searchIndexSetting(context.settings ?? {}, "index.max_terms_count");
+  const maximum = configured === undefined ? 65_536 : Number(configured);
+  if (!Number.isSafeInteger(maximum) || maximum < 1) {
+    throw badRequest("index setting [index.max_terms_count] must be a positive integer");
+  }
+  return maximum;
+}
+
+export function validateTermsLookups(query: unknown, context: SynonymAnalysisContext): void {
+  const visit = (candidate: unknown): void => {
+    if (Array.isArray(candidate)) {
+      candidate.forEach(visit);
+      return;
+    }
+    const object = asObject(candidate);
+    if (!object) return;
+    const fields = asObject(object.terms);
+    if (fields) {
+      const entries = Object.entries(fields).filter(([field]) => field !== "boost");
+      if (entries.length === 1) {
+        const maximum = termsQueryMaximum(context);
+        const [, expected] = entries[0]!;
+        const lookup = termsLookupReference(expected);
+        if (lookup && !context.resolveTermsLookup) {
+          throw badRequest("terms lookup is unavailable in this query context");
+        }
+        const options = asObject(expected);
+        const wanted = lookup
+          ? context.resolveTermsLookup!(lookup)
+          : options && "value" in options ? options.value : expected;
+        const count = Array.isArray(wanted) ? flatten(wanted).length : 1;
+        if (count > maximum) {
+          throw badRequest(`terms query contains [${count}] terms, exceeding [index.max_terms_count] [${maximum}]`);
+        }
+      }
+    }
+    Object.values(object).forEach(visit);
+  };
+  visit(query);
+}
+
+const expensiveQueryFieldClauses = new Set([
+  "term", "terms", "terms_set", "match", "match_phrase", "match_phrase_prefix", "match_bool_prefix",
+  "multi_match", "combined_fields", "exists", "range", "prefix", "wildcard", "regexp", "fuzzy",
+  "geo_distance", "geo_bounding_box", "geo_polygon", "geo_shape", "distance_feature", "rank_feature",
+  "rank_features", "more_like_this", "knn", "dense_vector", "intervals",
+]);
+
+const docValuesScanFieldTypes = new Set([
+  "byte", "short", "integer", "long", "unsigned_long", "half_float", "float", "double", "scaled_float",
+  "date", "date_nanos", "boolean", "ip", "geo_point", "keyword",
+]);
+
+function expensiveQueryDisabled(context: SynonymAnalysisContext): never {
+  throw badRequest("queries cannot be executed when [search.allow_expensive_queries] is set to [false]");
+}
+
+function mappingIsRuntimeField(mappings: Record<string, unknown> | undefined, field: string): boolean {
+  return Object.hasOwn(asObject(mappings?.runtime) ?? {}, field);
+}
+
+function queryFieldMappings(field: string, mappings: Record<string, unknown> | undefined): Array<{ field: string; mapping?: Record<string, unknown> }> {
+  const names = /[*?]/.test(field)
+    ? mappedFieldNames(mappings).filter((candidate) => globMatches(field, candidate))
+    : [field];
+  return names.map((name) => ({ field: name, ...(fieldMapping(mappings, name) ? { mapping: fieldMapping(mappings, name)! } : {}) }));
+}
+
+function queryFields(name: string, body: unknown, context: SynonymAnalysisContext): string[] {
+  const options = asObject(body) ?? {};
+  if (name === "exists") return typeof options.field === "string" ? [options.field] : [];
+  if (["knn", "dense_vector", "distance_feature", "rank_feature"].includes(name)) {
+    return typeof options.field === "string" ? [options.field] : [];
+  }
+  if (name === "multi_match" || name === "combined_fields") {
+    const explicit = queryFieldEntries(body).map(({ field }) => field);
+    if (explicit.length > 0) return explicit;
+    const configured = options.default_field ?? searchIndexSetting(context.settings ?? {}, "index.query.default_field") ?? "*";
+    return (Array.isArray(configured) ? configured : [configured]).map(String);
+  }
+  if (name === "more_like_this") {
+    if (Array.isArray(options.fields)) return options.fields.map(String);
+    return ["*"];
+  }
+  if (!expensiveQueryFieldClauses.has(name)) return [];
+  const ignored = new Set([
+    "boost", "_name", "field", "query", "value", "values", "fuzziness", "prefix_length", "max_expansions",
+    "fuzzy_transpositions", "fuzzy_rewrite", "case_insensitive", "rewrite", "relation", "ignore_unmapped",
+    "ignore_z_value", "strategy", "distance", "distance_type", "unit", "validation_method", "coerce",
+    "type", "default_field", "fields", "analyzer", "operator", "minimum_should_match", "slop", "zero_terms_query",
+  ]);
+  return Object.keys(options).filter((field) => !ignored.has(field));
+}
+
+function indexPrefixesRange(mapping: Record<string, unknown> | undefined): { min: number; max: number } | undefined {
+  if (mapping?.type !== "text") return undefined;
+  const prefixes = asObject(mapping.index_prefixes);
+  if (!prefixes) return undefined;
+  const min = Number(prefixes.min_chars ?? 2);
+  const max = Number(prefixes.max_chars ?? 5);
+  if (!Number.isInteger(min) || !Number.isInteger(max) || min < 1 || max < min) return undefined;
+  return { min, max };
+}
+
+function prefixLengthSupported(mapping: Record<string, unknown> | undefined, length: number, includeMinMinusOne: boolean): boolean {
+  const range = indexPrefixesRange(mapping);
+  return range !== undefined && length >= (includeMinMinusOne ? range.min - 1 : range.min) && length <= range.max;
+}
+
+function fieldQueryIsExpensive(name: string, body: unknown, context: SynonymAnalysisContext): boolean {
+  const mappings = context.mappings;
+  const options = asObject(body) ?? {};
+  const fields = queryFields(name, body, context);
+  if (fields.some((field) => queryFieldMappings(field, mappings).some(({ field: mappedName, mapping }) =>
+    mappingIsRuntimeField(mappings, mappedName)
+      || mapping !== undefined && mapping.index === false && mapping.doc_values !== false && docValuesScanFieldTypes.has(String(mapping.type))))) {
+    return true;
+  }
+  if (name === "range") {
+    return fields.some((field) => queryFieldMappings(field, mappings).some(({ mapping }) =>
+      mapping?.type === "text" || mapping?.type === "keyword"));
+  }
+  if (name === "fuzzy" || name === "regexp" || name === "wildcard" || name === "prefix") {
+    return fields.some((field) => queryFieldMappings(field, mappings).some(({ mapping }) => {
+      if (mapping?.type === "wildcard") return false;
+      if (name !== "prefix") return true;
+      const raw = options[field];
+      const fieldOptions = asObject(raw);
+      const prefix = String(fieldOptions && "value" in fieldOptions ? fieldOptions.value : raw ?? "");
+      return !prefixLengthSupported(mapping, prefix.length, true);
+    }));
+  }
+  if (name === "match" || name === "multi_match" || name === "match_bool_prefix") {
+    const fuzzyFields = fields.filter((field) => name === "multi_match"
+      ? options.fuzziness !== undefined
+      : asObject(options[field])?.fuzziness !== undefined);
+    if (fuzzyFields.some((field) => queryFieldMappings(field, mappings).some(({ mapping }) => mapping?.type !== "wildcard"))) {
+      return true;
+    }
+  }
+  if (name === "match_bool_prefix" || name === "multi_match" && options.type === "bool_prefix") {
+    const explicitFields = fields.length > 0 ? fields : ["*"];
+    return explicitFields.some((field) => queryFieldMappings(field, mappings).some(({ field: mappedName, mapping }) => {
+      if (mappingIsRuntimeField(mappings, mappedName)) return true;
+      if (mapping?.type === "wildcard") return false;
+      const rawFieldQuery = name === "match_bool_prefix" ? options[field] : options;
+      const fieldOptions = asObject(rawFieldQuery) ?? {};
+      const queryText = fieldOptions.query ?? rawFieldQuery ?? "";
+      let paths: string[][];
+      try {
+        paths = queryTokenVariants(queryText, mappedName, fieldOptions, resolvedAnalysisContext(context, mappings));
+      } catch {
+        paths = [];
+      }
+      const finalLengths = paths.map((path) => path.at(-1)?.length ?? 0).filter((length) => length > 0);
+      return finalLengths.some((length) => !prefixLengthSupported(mapping, length, false));
+    }));
+  }
+  return false;
+}
+
+function queryChildren(name: string, body: unknown): unknown[] {
+  const options = asObject(body) ?? {};
+  if (name === "bool") return [options.must, options.filter, options.should, options.must_not].filter((value) => value !== undefined);
+  if (["constant_score", "nested", "script_score"].includes(name)) return [options.filter ?? options.query].filter((value) => value !== undefined);
+  if (name === "boosting") return [options.positive, options.negative].filter((value) => value !== undefined);
+  if (name === "dis_max") return options.queries === undefined ? [] : [options.queries];
+  if (["has_child", "has_parent"].includes(name)) return options.query === undefined ? [] : [options.query];
+  if (name === "function_score") {
+    return [
+      ...(options.query === undefined ? [] : [options.query]),
+      ...(Array.isArray(options.functions) ? options.functions.flatMap((entry) => {
+        const filter = asObject(entry)?.filter;
+        return filter === undefined ? [] : [filter];
+      }) : []),
+    ];
+  }
+  if (name === "knn" && options.filter !== undefined) return [options.filter];
+  if (["span_multi"].includes(name)) return options.match === undefined ? [] : [options.match];
+  if (["span_near", "span_or"].includes(name)) return options.clauses === undefined ? [] : [options.clauses];
+  if (["span_not"].includes(name)) return [options.include, options.exclude].filter((value) => value !== undefined);
+  if (name === "span_first") return options.match === undefined ? [] : [options.match];
+  if (name === "span_field_masking") return options.query === undefined ? [] : [options.query];
+  if (["span_containing", "span_within"].includes(name)) return [options.big, options.little].filter((value) => value !== undefined);
+  return [];
+}
+
+function rewriteLenientSimpleQuery(query: unknown, context: SynonymAnalysisContext): unknown {
+  if (Array.isArray(query)) return query.map((child) => rewriteLenientSimpleQuery(child, context));
+  const object = asObject(query);
+  if (!object) return query;
+  const result: Record<string, unknown> = {};
+  for (const [name, body] of Object.entries(object)) {
+    if (["prefix", "fuzzy"].includes(name) && fieldQueryIsExpensive(name, body, context)) {
+      result.match_none = {};
+      continue;
+    }
+    const options = asObject(body);
+    if (name === "bool" && options) {
+      result[name] = Object.fromEntries(Object.entries(options).map(([key, value]) => [
+        key,
+        ["must", "filter", "should", "must_not"].includes(key) ? rewriteLenientSimpleQuery(value, context) : value,
+      ]));
+    } else if (name === "dis_max" && options) {
+      result[name] = { ...options, ...(options.queries === undefined ? {} : { queries: rewriteLenientSimpleQuery(options.queries, context) }) };
+    } else {
+      result[name] = body;
+    }
+  }
+  return result;
+}
+
+export function validateExpensiveQueries(query: unknown, context: SynonymAnalysisContext): void {
+  if (context.allowExpensiveQueries !== false) return;
+  const visit = (candidate: unknown): void => {
+    if (Array.isArray(candidate)) {
+      candidate.forEach(visit);
+      return;
+    }
+    const object = asObject(candidate);
+    if (!object) return;
+    for (const [name, body] of Object.entries(object)) {
+      const options = asObject(body) ?? {};
+      if (["script", "script_score", "percolate", "nested", "has_child", "has_parent", "parent_id"].includes(name)) {
+        expensiveQueryDisabled(context);
+      }
+      if (fieldQueryIsExpensive(name, body, context)) expensiveQueryDisabled(context);
+      if (name === "query_string" || name === "simple_query_string") {
+        const parsed = name === "simple_query_string"
+          ? parseSimpleQueryString(options.query, options, context)
+          : parseQueryString(options.query, options);
+        const queryToCheck = name === "simple_query_string" && options.lenient === true
+          ? rewriteLenientSimpleQuery(parsed, context)
+          : parsed;
+        visit(queryToCheck);
+        continue;
+      }
+      for (const child of queryChildren(name, body)) visit(child);
+    }
+  };
+  visit(query);
+}
+
+export function validatePercolateQueries(query: unknown, context: SynonymAnalysisContext): void {
+  validateExpensiveQueries(query, context);
+  const visit = (candidate: unknown): void => {
+    if (Array.isArray(candidate)) {
+      candidate.forEach(visit);
+      return;
+    }
+    const object = asObject(candidate);
+    if (!object) return;
+    if (Object.hasOwn(object, "percolate")) {
+      const options = asObject(object.percolate);
+      const field = typeof options?.field === "string" ? options.field : undefined;
+      const source: DocumentSource = {};
+      if (field) setSafePathValue(source, sourceFieldPath(context.mappings, field), { match_none: {} });
+      const document: StoredDocument = { id: "percolate:validation", source, version: 1, seqNo: 0, primaryTerm: 1, indexedAt: "" };
+      matchClause(object, document, [document], undefined, context.mappings, context);
+      return;
+    }
+    Object.values(object).forEach(visit);
+  };
+  visit(query);
 }
 
 type QueryRescoreScoreMode = "avg" | "max" | "min" | "multiply" | "total";
@@ -4572,6 +8147,27 @@ export function moreLikeThisReferenceIndices(value: unknown): Set<string> {
   return indices;
 }
 
+export function termsLookupReferenceIndices(value: unknown): Set<string> {
+  const indices = new Set<string>();
+  const visit = (candidate: unknown): void => {
+    if (Array.isArray(candidate)) {
+      candidate.forEach(visit);
+      return;
+    }
+    const object = asObject(candidate);
+    if (!object) return;
+    const fields = asObject(object.terms);
+    for (const [field, expected] of Object.entries(fields ?? {})) {
+      if (field === "boost") continue;
+      const reference = termsLookupReference(expected);
+      if (reference) indices.add(reference.index);
+    }
+    Object.values(object).forEach(visit);
+  };
+  visit(value);
+  return indices;
+}
+
 export function searchIndices(
   indices: SearchIndexState[],
   request: SearchRequest,
@@ -4581,6 +8177,9 @@ export function searchIndices(
   rankFeatureDocumentsByIndex?: ReadonlyMap<string, StoredDocument[]>,
   indexAnalysisContextsByName?: ReadonlyMap<string, SearchIndexAnalysisContext>,
   trainedModels?: ReadonlyMap<string, MlTrainedModelRecord>,
+  resolveTermsLookup?: SynonymAnalysisContext["resolveTermsLookup"],
+  resolvePercolateDocument?: SynonymAnalysisContext["resolvePercolateDocument"],
+  allowExpensiveQueries = true,
 ): SearchResult {
   const startedAt = performance.now();
   const searchNow = Date.now();
@@ -4610,6 +8209,10 @@ export function searchIndices(
   if (!Number.isSafeInteger(sizeValue) || sizeValue < 0) throw badRequest("[size] must be a non-negative integer");
   const from = fromValue;
   const size = sizeValue;
+  const minScore = request.min_score;
+  if (minScore !== undefined && (typeof minScore !== "number" || !Number.isFinite(minScore))) {
+    throw badRequest("[min_score] must be a finite number");
+  }
   for (let position = 0; position < rescores.length; position += 1) {
     const rescore = rescores[position]!;
     if (rescore.type !== "learning_to_rank") continue;
@@ -4637,8 +8240,6 @@ export function searchIndices(
   }
   const knnSearches = request.knn === undefined ? [] : Array.isArray(request.knn) ? request.knn : [request.knn];
   const query = request.query ?? (knnSearches.length > 0 ? { match_none: {} } : { match_all: {} });
-  const queryObject = asObject(query);
-  const directKnn = queryObject?.knn;
   const runtimeMappings = request.runtime_mappings === undefined ? {} : asObject(request.runtime_mappings);
   if (!runtimeMappings) throw badRequest("runtime_mappings must be an object");
   const hasRuntimeMappings = Object.keys(runtimeMappings).length > 0;
@@ -4649,6 +8250,33 @@ export function searchIndices(
     if (definition.script === undefined) throw badRequest(`runtime mapping [${name}] requires a script`);
     validatePainlessScript(painlessScriptInput(definition.script, { ...(storedScripts ? { storedScripts } : {}) }).source);
   }
+  for (const index of indices) {
+    const mappings = hasRuntimeMappings ? runtimeMappingsForIndex(index.metadata.mappings, runtimeMappings) : index.metadata.mappings;
+    const context = analysisContext(index, mappings, storedScripts, resolveGeoShape, searchNow, resolveTermsLookup, resolvePercolateDocument, allowExpensiveQueries);
+    validateTermsLookups(query, context);
+    validatePercolateQueries(query, context);
+    if (request.post_filter !== undefined) validateTermsLookups(request.post_filter, context);
+    if (request.post_filter !== undefined) validatePercolateQueries(request.post_filter, context);
+    for (const rawKnn of knnSearches) {
+      const knn = asObject(rawKnn);
+      if (knn?.filter !== undefined) validateTermsLookups(knn.filter, context);
+      if (knn?.filter !== undefined) validatePercolateQueries(knn.filter, context);
+    }
+    for (const rescore of rescores) {
+      if (rescore.type === "query") {
+        validateTermsLookups(rescore.query, context);
+        validatePercolateQueries(rescore.query, context);
+      }
+      else if (rescore.type === "learning_to_rank") {
+        for (const feature of rescore.queryFeatures) {
+          validateTermsLookups(feature.query, context);
+          validatePercolateQueries(feature.query, context);
+        }
+      }
+    }
+  }
+  const queryObject = asObject(query);
+  const directKnn = queryObject?.knn;
   const runtimeDocumentsByIndex = new Map<string, StoredDocument[]>();
   const runtimeMappingsByIndex = new Map<string, Record<string, unknown>>();
   const allDocuments: StoredDocument[] = [];
@@ -4665,7 +8293,7 @@ export function searchIndices(
     const mappings = hasRuntimeMappings ? runtimeMappingsForIndex(index.metadata.mappings, runtimeMappings) : index.metadata.mappings;
     runtimeMappingsByIndex.set(key, mappings);
     if (pureKnnRequest) continue;
-    const scriptContext = analysisContext(index, mappings, storedScripts, resolveGeoShape, searchNow);
+    const scriptContext = analysisContext(index, mappings, storedScripts, resolveGeoShape, searchNow, resolveTermsLookup, resolvePercolateDocument, allowExpensiveQueries);
     const documents = [...index.documents.values()].map((document) => {
       aggregationMappingsByDocument.set(document, index.metadata.mappings);
       aggregationIndexByDocument.set(document, index.metadata.name);
@@ -4702,12 +8330,12 @@ export function searchIndices(
     const candidates = hasRuntimeMappings
       ? documents
       : candidateDocuments(query, index, defaultK).map((document) => documentsById.get(document.id) ?? document);
+    const matchContext = {
+      ...analysisContext(index, mappings, storedScripts, resolveGeoShape, searchNow, resolveTermsLookup, resolvePercolateDocument, allowExpensiveQueries),
+      documentsByIndex: indexRankFeatureDocuments,
+      ...(indexAnalysisContextsByName ? { indexAnalysisContextsByName } : {}),
+    };
     for (const document of candidates) {
-      const matchContext = {
-        ...analysisContext(index, mappings, storedScripts, resolveGeoShape, searchNow),
-        documentsByIndex: indexRankFeatureDocuments,
-        ...(indexAnalysisContextsByName ? { indexAnalysisContextsByName } : {}),
-      };
       const result = matchClause(query, document, documents, index.invertedIndex, mappings, matchContext);
       if (result.matched) {
         const original = originalDocuments.get(document.id) ?? document;
@@ -4719,6 +8347,7 @@ export function searchIndices(
           score: result.score,
           sortValues: [],
           ...(result.inner_hits ? { inner_hits: result.inner_hits } : {}),
+          ...(result.fields ? { fields: result.fields } : {}),
         };
         candidatesByKey.set(`${candidate.index}\u0000${candidate.shardId}\u0000${document.id}`, candidate);
       }
@@ -4755,6 +8384,7 @@ export function searchIndices(
     }
   }
   let candidates = [...candidatesByKey.values()];
+  if (minScore !== undefined) candidates = candidates.filter((candidate) => candidate.score >= minScore);
   const aggregationCandidates = request.aggs !== undefined || request.aggregations !== undefined ? [...candidates] : [];
   if (request.post_filter !== undefined) {
     const matchingCandidates = candidates.filter((candidate) => {
@@ -4767,7 +8397,7 @@ export function searchIndices(
         ? { ...candidate.document, source: candidate.runtimeSource }
         : candidate.document;
       const context = {
-        ...analysisContext(index, mappings, storedScripts, resolveGeoShape, searchNow),
+        ...analysisContext(index, mappings, storedScripts, resolveGeoShape, searchNow, resolveTermsLookup, resolvePercolateDocument, allowExpensiveQueries),
         documentsByIndex: indexRankFeatureDocuments,
         ...(indexAnalysisContextsByName ? { indexAnalysisContextsByName } : {}),
       };
@@ -4790,7 +8420,7 @@ export function searchIndices(
       const mappings = runtimeMappingsByIndex.get(key) ?? index.metadata.mappings;
       const documents = runtimeDocumentsByIndex.get(key) ?? [...index.documents.values()];
       const context = {
-        ...analysisContext(index, mappings, storedScripts, resolveGeoShape, searchNow),
+        ...analysisContext(index, mappings, storedScripts, resolveGeoShape, searchNow, resolveTermsLookup, resolvePercolateDocument, allowExpensiveQueries),
         documentsByIndex: indexRankFeatureDocuments,
         ...(indexAnalysisContextsByName ? { indexAnalysisContextsByName } : {}),
       };
@@ -4916,6 +8546,7 @@ export function searchIndices(
       request._source,
       index?.metadata.mappings,
       index ? shouldExcludeVectorSource(index.metadata.settings) : true,
+      candidate.document.inferenceFields,
     );
     const hit: SearchHit = {
       _index: candidate.index,
@@ -4929,9 +8560,24 @@ export function searchIndices(
     if (source !== undefined) hit._source = source;
     const mappings = runtimeMappingsByIndex.get(`${candidate.index}\u0000${candidate.shardId}`) ?? index?.metadata.mappings;
     const searchSource = candidate.runtimeSource ?? candidate.document.source;
-    const fields = fieldsForHit(searchSource, request.fields, request.docvalue_fields, mappings);
-    if (fields) hit.fields = fields;
-    const highlight = highlightForHit(searchSource, query, request.highlight);
+    const fields = fieldsForHit(
+      searchSource,
+      request.fields,
+      request.docvalue_fields,
+      mappings,
+      candidate.runtimeSource === undefined ? candidate.document.docValues : undefined,
+      candidate.document.inferenceFields,
+    );
+    const responseFields = mergeQueryFields(fields, candidate.fields);
+    if (responseFields) hit.fields = responseFields;
+    const highlight = highlightForHit(
+      searchSource,
+      query,
+      request.highlight,
+      mappings,
+      candidate.document.inferenceFields,
+      [request.knn, request.retriever],
+    );
     if (highlight) hit.highlight = highlight;
     if (candidate.inner_hits) hit.inner_hits = candidate.inner_hits;
     return hit;
@@ -4956,7 +8602,7 @@ export function searchIndices(
         const documents = runtimeDocumentsByIndex.get(key) ?? [...index.documents.values()];
         const mappings = runtimeMappingsByIndex.get(key) ?? index.metadata.mappings;
         const context = {
-          ...analysisContext(index, mappings, storedScripts, resolveGeoShape, searchNow),
+          ...analysisContext(index, mappings, storedScripts, resolveGeoShape, searchNow, resolveTermsLookup, resolvePercolateDocument, allowExpensiveQueries),
           documentsByIndex: indexRankFeatureDocuments,
           ...(indexAnalysisContextsByName ? { indexAnalysisContextsByName } : {}),
         };
@@ -4975,27 +8621,59 @@ export function searchIndices(
   }
   const aggregationDefinitions = request.aggs ?? request.aggregations;
   if (aggregationDefinitions) {
+    const validateSemanticAggregationFields = (definitions: Record<string, unknown>): void => {
+      for (const rawDefinition of Object.values(definitions)) {
+        const definition = asObject(rawDefinition);
+        if (!definition) continue;
+        const aggregationEntry = Object.entries(definition).find(([key]) => !["aggs", "aggregations", "meta"].includes(key));
+        const aggregationOptions = aggregationEntry ? asObject(aggregationEntry[1]) : undefined;
+        const field = aggregationOptions?.field;
+        if (typeof field === "string" && indices.some((index) => fieldMapping(index.metadata.mappings, field)?.type === "semantic")) {
+          throw badRequest(`semantic field [${field}] does not support aggregations`);
+        }
+        const children = asObject(definition.aggs ?? definition.aggregations);
+        if (children) validateSemanticAggregationFields(children);
+      }
+    };
+    validateSemanticAggregationFields(aggregationDefinitions);
+    const aggregationDocumentsWithRuntimeSource = new WeakSet<StoredDocument>();
+    const aggregationExecutionScope: AggregationExecutionScope = {
+      nestedScopes: new WeakMap<StoredDocument, NestedAggregationDocumentScope>(),
+      nestedDocumentsByRoot: new WeakMap<StoredDocument, Map<string, StoredDocument>>(),
+      mappingsByDocument: aggregationMappingsByDocument,
+      indexByDocument: aggregationIndexByDocument,
+    };
     const aggregationDocuments = aggregationCandidates.map((candidate) => {
       const document = candidate.runtimeSource
         ? { ...candidate.document, source: candidate.runtimeSource }
         : candidate.document;
+      if (candidate.runtimeSource) aggregationDocumentsWithRuntimeSource.add(document);
       const index = indicesByName.get(candidate.index);
       const mappings = runtimeMappingsByIndex.get(`${candidate.index}\u0000${candidate.shardId}`) ?? index?.metadata.mappings;
       if (mappings) aggregationMappingsByDocument.set(document, mappings);
       aggregationIndexByDocument.set(document, candidate.index);
       return document;
     });
-    const resolveAggregationFieldValue: AggregationFieldValueResolver = (document, field) =>
-      fieldValue(document.source, sourceFieldPath(aggregationMappingsByDocument.get(document), field));
+    const resolveAggregationFieldValue: AggregationFieldValueResolver = (document, field) => {
+      const mappings = aggregationMappingsByDocument.get(document);
+      const mapping = fieldMapping(mappings, field);
+      const useDecodedDocValues = !aggregationDocumentsWithRuntimeSource.has(document)
+        && !aggregationExecutionScope.nestedScopes.has(document)
+        && document.docValues !== undefined
+        && mapping?.type === "keyword"
+        && mapping.doc_values !== false
+        && !Object.hasOwn(asObject(mappings?.runtime) ?? {}, field);
+      if (useDecodedDocValues) {
+        const docValuePath = docValueFieldPath(mappings, field);
+        return Object.hasOwn(document.docValues!, docValuePath) ? document.docValues![docValuePath] : [];
+      }
+      return fieldValue(document.source, sourceFieldPath(mappings, field));
+    };
     result.aggregations = runAggregations(aggregationDefinitions, aggregationDocuments, allDocuments, {
       now: searchNow,
+      ...(storedScripts ? { storedScripts } : {}),
       ...(resolveGeoShape ? { resolveGeoShape } : {}),
-    }, resolveAggregationFieldValue, includeShardAggregationState, {
-      nestedScopes: new WeakMap<StoredDocument, NestedAggregationDocumentScope>(),
-      nestedDocumentsByRoot: new WeakMap<StoredDocument, Map<string, StoredDocument>>(),
-      mappingsByDocument: aggregationMappingsByDocument,
-      indexByDocument: aggregationIndexByDocument,
-    });
+    }, resolveAggregationFieldValue, includeShardAggregationState, aggregationExecutionScope);
   }
   return result;
 }

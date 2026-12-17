@@ -84,6 +84,7 @@ test("SQL streams sorted rows and reduces aggregates across remote shard owners"
         position: { type: "integer" },
         team: { type: "keyword" },
         score: { type: "integer" },
+        vector: { type: "dense_vector", dims: 2 },
       } },
     });
     assert.equal(created.status, 200, JSON.stringify(created.body));
@@ -108,9 +109,34 @@ test("SQL streams sorted rows and reduces aggregates across remote shard owners"
         position,
         team: position % 2 === 0 ? "red" : "blue",
         score: position + 1,
+        ...(position < 4 ? { vector: [[1, 0], [0, 1], [0.99, 0.1], [0.95, 0.2]][position] } : {}),
       });
       assert.equal(indexed.status, 201, JSON.stringify(indexed.body));
     }
+
+    const retrieverSearch = await request(firstUrl, `/${index}/_search`, "POST", {
+      retriever: { standard: { query: { match_all: {} }, sort: { position: "asc" } } },
+      size: 8,
+    });
+    assert.equal(retrieverSearch.status, 200, JSON.stringify(retrieverSearch.body));
+    assert.equal(retrieverSearch.body._shards.successful, 2, JSON.stringify(retrieverSearch.body._shards));
+    assert.deepEqual(retrieverSearch.body.hits.hits.map(({ _source }) => _source.position), [0, 1, 2, 3, 4, 5, 6, 7]);
+    const diversifiedSearch = await request(firstUrl, `/${index}/_search`, "POST", {
+      retriever: {
+        diversify: {
+          retriever: { standard: { query: { match_all: {} }, sort: { position: "asc" } } },
+          type: "mmr",
+          field: "vector",
+          query_vector: [1, 0],
+          lambda: 0.3,
+          rank_window_size: 8,
+          size: 2,
+        },
+      },
+      size: 2,
+    });
+    assert.equal(diversifiedSearch.status, 200, JSON.stringify(diversifiedSearch.body));
+    assert.deepEqual(diversifiedSearch.body.hits.hits.map(({ _source }) => _source.position), [0, 1]);
 
     const firstPage = await request(firstUrl, "/_sql", "POST", {
       query: `SELECT position FROM "${index}" ORDER BY position`,

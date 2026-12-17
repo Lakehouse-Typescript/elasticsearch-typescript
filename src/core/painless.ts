@@ -7,6 +7,8 @@ import { compileSimplePainlessRegex } from "./lucene-regex.js";
 export const PAINLESS_EXECUTION_CONTEXTS = [
   "painless_test",
   "update",
+  "bucket_script",
+  "bucket_selector",
   "filter",
   "score",
   "boolean_field",
@@ -32,6 +34,8 @@ type Expression =
   | { kind: "member"; target: Expression; property: string }
   | { kind: "index"; target: Expression; index: Expression }
   | { kind: "call"; target: Expression; args: Expression[] }
+  | { kind: "lambda"; parameters: string[]; expression?: Expression; body?: Statement }
+  | { kind: "method_reference"; target: Expression; method: string }
   | { kind: "assignment"; operator: string; target: Expression; value: Expression }
   | { kind: "new"; className: string; args: Expression[]; initializer?: Expression[] };
 
@@ -51,7 +55,7 @@ const TYPE_NAMES = new Set([
   "Map", "HashMap", "LinkedHashMap", "List", "ArrayList", "Set", "HashSet", "Instant", "Date", "ZonedDateTime",
 ]);
 
-const OPERATORS = [">>>=", "<<=", ">>=", "===", "!==", "...", "?.", "->", "++", "--", "&&", "||", "==", "!=", "<=", ">=", "<<", ">>>", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "?", ":", "+", "-", "*", "/", "%", "!", "~", "<", ">", "=", "&", "|", "^", ".", ",", ";", "(", ")", "[", "]", "{", "}"];
+const OPERATORS = [">>>=", "<<=", ">>=", "===", "!==", "...", "?.", "::", "->", "++", "--", "&&", "||", "==", "!=", "<=", ">=", "<<", ">>>", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "?", ":", "+", "-", "*", "/", "%", "!", "~", "<", ">", "=", "&", "|", "^", ".", ",", ";", "(", ")", "[", "]", "{", "}"];
 
 function scriptError(message: string): ApiError {
   return new ApiError(400, "script_exception", message);
@@ -270,6 +274,11 @@ class Parser {
       const token = this.#peek();
       if (token.kind !== "operator" && token.kind !== "identifier") break;
       const operator = token.value;
+      if (operator === "->") {
+        if (left.kind !== "name") throw scriptError(`expected a lambda parameter before [->] at offset [${token.position}]`);
+        this.#advance();
+        return this.#lambdaBody([left.name]);
+      }
       if (operator === "?" && minimum <= 2) {
         this.#advance();
         const whenTrue = this.#expression();
@@ -300,6 +309,7 @@ class Parser {
       return { kind: "unary", operator: token.value, operand: this.#expression(13), prefix: true };
     }
     if (this.#match("new")) return this.#newExpression();
+    if (this.#is("(") && this.#parenthesizedLambdaAhead()) return this.#parenthesizedLambda();
     if (this.#match("(")) {
       if (this.#peek().kind === "identifier" && TYPE_NAMES.has(this.#peek().value) && this.#tokens[this.#cursor + 1]?.value === ")") {
         const type = this.#advance().value;
@@ -356,6 +366,38 @@ class Parser {
     throw scriptError(`expected an expression at offset [${token.position}]`);
   }
 
+  #parenthesizedLambdaAhead(): boolean {
+    let depth = 0;
+    for (let cursor = this.#cursor; cursor < this.#tokens.length; cursor += 1) {
+      const value = this.#tokens[cursor]?.value;
+      if (value === "(") depth += 1;
+      else if (value === ")") {
+        depth -= 1;
+        if (depth === 0) return this.#tokens[cursor + 1]?.value === "->";
+      }
+    }
+    return false;
+  }
+
+  #parenthesizedLambda(): Expression {
+    this.#expect("(");
+    const parameters: string[] = [];
+    while (!this.#is(")") && !this.#is("<eof>")) {
+      const first = this.#expectIdentifier().value;
+      const name = this.#peek().kind === "identifier" ? this.#expectIdentifier().value : first;
+      parameters.push(name);
+      if (!this.#match(",")) break;
+    }
+    this.#expect(")");
+    this.#expect("->");
+    return this.#lambdaBody(parameters);
+  }
+
+  #lambdaBody(parameters: string[]): Expression {
+    if (this.#is("{")) return { kind: "lambda", parameters, body: this.#statement() };
+    return { kind: "lambda", parameters, expression: this.#expression() };
+  }
+
   #newExpression(): Expression {
     const name = this.#expectIdentifier().value;
     let className = name;
@@ -386,7 +428,9 @@ class Parser {
   #postfix(initial: Expression): Expression {
     let expression = initial;
     while (true) {
-      if (this.#match(".")) {
+      if (this.#match("::")) {
+        expression = { kind: "method_reference", target: expression, method: this.#expectIdentifier().value };
+      } else if (this.#match(".")) {
         expression = { kind: "member", target: expression, property: this.#expectIdentifier().value };
       } else if (this.#match("[")) {
         const index = this.#expression();
@@ -556,7 +600,9 @@ class Interpreter {
       this.#updateMetadata = Object.fromEntries(Object.entries(updateContext).filter(([key]) => key !== "_source" && key !== "op"));
       Object.assign(this.#variables, { ctx: updateContext });
     } else if (this.#context === "ingest") Object.assign(this.#variables, { ctx: options.document ?? source });
-    else if (this.#context !== "painless_test") Object.assign(this.#variables, { doc, _source: options.document ?? source });
+    else if (this.#context !== "painless_test" && this.#context !== "bucket_script" && this.#context !== "bucket_selector") {
+      Object.assign(this.#variables, { doc, _source: options.document ?? source });
+    }
     if (this.#context === "filter" || this.#context === "score") {
       Object.assign(this.#variables, { _score: options.score ?? 1, score: options.score ?? 1 });
     }
@@ -576,6 +622,15 @@ class Interpreter {
   #finish(value: unknown): unknown {
     if (this.#context === "painless_test") return javaString(value);
     if (this.#context === "terms_set" || this.#context === "ingest") return value;
+    if (this.#context === "bucket_script") {
+      if (value === undefined || value === null) return null;
+      if (typeof value !== "number") throw scriptError(`bucket_script context scripts must return a number, found [${typeof value}]`);
+      return value;
+    }
+    if (this.#context === "bucket_selector") {
+      if (typeof value !== "boolean") throw scriptError(`bucket_selector context scripts must return a boolean, found [${typeof value}]`);
+      return value;
+    }
     if (this.#context === "update") {
       const updateContext = this.#updateContext;
       if (!updateContext || !this.#updateMetadata) throw scriptError("update context is not available");
@@ -728,6 +783,17 @@ class Interpreter {
       case "name": return this.#resolveName(expression.name);
       case "member": return this.#getProperty(this.#evaluate(expression.target), expression.property);
       case "index": return this.#getIndex(this.#evaluate(expression.target), this.#evaluate(expression.index));
+      case "lambda": return {
+        __painlessLambda: true,
+        parameters: expression.parameters,
+        ...(expression.expression ? { expression: expression.expression } : {}),
+        ...(expression.body ? { body: expression.body } : {}),
+      };
+      case "method_reference": return {
+        __painlessMethodReference: true,
+        receiver: this.#evaluate(expression.target),
+        method: expression.method,
+      };
       case "call": {
         const args = expression.args.map((argument) => this.#evaluate(argument));
         return this.#call(expression.target, args);
@@ -771,6 +837,9 @@ class Interpreter {
     if (name === "Locale") return { __painlessLocaleClass: true };
     if (name === "TextStyle") return { __painlessTextStyleClass: true };
     if (name === "Double" || name === "Integer" || name === "Long" || name === "String") return { __painlessWrapper: name };
+    if (["ArrayList", "LinkedList", "List", "Vector", "HashMap", "LinkedHashMap", "TreeMap", "Map", "HashSet", "TreeSet", "LinkedHashSet", "Set"].includes(name)) {
+      return { __painlessClass: name };
+    }
     throw scriptError(`variable [${name}] is not defined`);
   }
 
@@ -835,16 +904,32 @@ class Interpreter {
   #call(targetExpression: Expression, args: unknown[]): unknown {
     if (targetExpression.kind === "name") {
       const name = targetExpression.name;
+      if (Object.hasOwn(this.#variables, name)) {
+        const callable = this.#variables[name];
+        if (isRecord(callable) && (callable.__painlessLambda === true || callable.__painlessMethodReference === true)) {
+          return this.#invokeCallback(callable, args);
+        }
+      }
       if (name === "__array") return args;
       if (name === "emit") return this.#emit(args);
       if (["String", "Integer", "Long", "Double", "Boolean"].includes(name)) return this.#convertType(name, args[0]);
       throw scriptError(`function [${name}] is not available in this context`);
     }
+    if (targetExpression.kind === "method_reference") {
+      return this.#invokeMethodReference(this.#evaluate(targetExpression.target), targetExpression.method, args);
+    }
     if (targetExpression.kind !== "member") throw scriptError("only allowlisted Painless methods can be called");
     const receiver = this.#evaluate(targetExpression.target);
-    const method = targetExpression.property;
+    return this.#callMember(receiver, targetExpression.property, args);
+  }
+
+  #callMember(receiver: unknown, method: string, args: unknown[]): unknown {
     if (isRecord(receiver) && receiver.__painlessMath === true) return this.#math(method, args);
     if (isRecord(receiver) && receiver.__painlessWrapper) return this.#wrapper(receiver.__painlessWrapper, method, args);
+    if (isRecord(receiver) && receiver.__painlessClass) {
+      if (method === "new") return this.#construct(String(receiver.__painlessClass), args);
+      throw scriptError(`class method [${method}] is not available on [${String(receiver.__painlessClass)}]`);
+    }
     if (isRecord(receiver) && receiver.__painlessMathMethod) return this.#math(String(receiver.__painlessMathMethod), args);
     if (isPainlessDate(receiver)) return this.#dateMethod(receiver, method, args);
     if (isRecord(receiver) && receiver.__painlessDayOfWeek === true) return this.#dayOfWeekMethod(receiver, method, args);
@@ -860,6 +945,47 @@ class Interpreter {
     if (isRecord(receiver)) return this.#objectMethod(receiver, method, args);
     if (receiver instanceof Date) return this.#dateMethod({ __painlessDate: true, value: receiver }, method, args);
     throw scriptError(`method [${method}] is not available on [${typeof receiver}]`);
+  }
+
+  #invokeCallback(callback: Record<string, unknown>, args: unknown[]): unknown {
+    if (callback.__painlessMethodReference === true) {
+      return this.#invokeMethodReference(callback.receiver, String(callback.method), args);
+    }
+    if (callback.__painlessLambda !== true || !Array.isArray(callback.parameters)) {
+      throw scriptError("collection callback must be a lambda or method reference");
+    }
+    const previousVariables = { ...this.#variables };
+    try {
+      for (const [index, name] of callback.parameters.entries()) this.#variables[name] = args[index];
+      if (callback.expression && typeof callback.expression === "object") return this.#evaluate(callback.expression as Expression);
+      if (callback.body && typeof callback.body === "object") {
+        try { return this.#execute(callback.body as Statement); }
+        catch (error) { if (error instanceof ReturnFlow) return error.value; throw error; }
+      }
+      return undefined;
+    } finally {
+      for (const key of Object.keys(this.#variables)) delete this.#variables[key];
+      Object.assign(this.#variables, previousVariables);
+    }
+  }
+
+  #invokeMethodReference(receiver: unknown, method: string, args: unknown[]): unknown {
+    if (isRecord(receiver) && receiver.__painlessMath === true) return this.#math(method, args);
+    if (isRecord(receiver) && receiver.__painlessWrapper) {
+      const wrapper = String(receiver.__painlessWrapper);
+      if (method === "compare" && args.length === 2) return compare(args[0], args[1]);
+      if (method === "new") return this.#convertType(wrapper, args[0]);
+      if (["compare", "max", "min", "sum", "isNaN", "isFinite", "parseInt", "parseLong", "parseDouble", "valueOf"].includes(method)) {
+        return this.#wrapper(wrapper, method, args);
+      }
+      if (args.length === 0) throw scriptError(`method reference [${wrapper}::${method}] requires a receiver argument`);
+      return this.#callMember(args[0], method, args.slice(1));
+    }
+    if (isRecord(receiver) && receiver.__painlessClass) {
+      if (method === "new") return this.#construct(String(receiver.__painlessClass), args);
+      throw scriptError(`class method reference [${String(receiver.__painlessClass)}::${method}] is not available`);
+    }
+    return this.#callMember(receiver, method, args);
   }
 
   #emit(args: unknown[]): undefined {
@@ -909,6 +1035,7 @@ class Interpreter {
       case "subSequence": return args.length > 1 ? receiver.substring(Number(args[0]), Number(args[1])) : receiver.substring(Number(args[0]));
       case "toLowerCase": return receiver.toLowerCase();
       case "toUpperCase": return receiver.toUpperCase();
+      case "compareTo": return receiver < String(args[0]) ? -1 : receiver > String(args[0]) ? 1 : 0;
       case "trim": return receiver.trim();
       case "strip": return receiver.trim();
       case "replace": return receiver.replaceAll(String(args[0]), String(args[1]));
@@ -937,7 +1064,34 @@ class Interpreter {
       case "remove": { const index = typeof args[0] === "number" ? args[0] : receiver.findIndex((value) => equals(value, args[0])); if (index < 0 || index >= receiver.length) return false; receiver.splice(index, 1); return true; }
       case "clear": receiver.length = 0; return undefined;
       case "indexOf": return receiver.findIndex((value) => equals(value, args[0]));
-      case "sort": receiver.sort((left, right) => compare(left, right)); return receiver;
+      case "sort": receiver.sort((left, right) => args[0] === undefined || args[0] === null
+        ? compare(left, right)
+        : Number(this.#invokeCallback(args[0] as Record<string, unknown>, [left, right]))); return receiver;
+      case "removeIf": {
+        if (args.length !== 1) throw scriptError("removeIf requires a predicate");
+        const length = receiver.length;
+        let nextIndex = 0;
+        let removed = false;
+        for (let index = 0; index < length; index += 1) {
+          const value = receiver[index];
+          if (truthy(this.#invokeCallback(args[0] as Record<string, unknown>, [value]))) removed = true;
+          else receiver[nextIndex++] = value;
+        }
+        receiver.length = nextIndex;
+        return removed;
+      }
+      case "replaceAll": {
+        if (args.length !== 1) throw scriptError("replaceAll requires an operator");
+        for (let index = 0; index < receiver.length; index += 1) {
+          receiver[index] = this.#invokeCallback(args[0] as Record<string, unknown>, [receiver[index]]);
+        }
+        return undefined;
+      }
+      case "forEach": {
+        if (args.length !== 1) throw scriptError("forEach requires a consumer");
+        for (const value of [...receiver]) this.#invokeCallback(args[0] as Record<string, unknown>, [value]);
+        return undefined;
+      }
       case "toArray": return [...receiver];
       case "iterator": return receiver[Symbol.iterator]();
       default: throw scriptError(`list method [${method}] is not available`);
@@ -957,6 +1111,16 @@ class Interpreter {
       case "clear": receiver.clear(); return undefined;
       case "isEmpty": return receiver.size === 0;
       case "size": return receiver.size;
+      case "forEach": {
+        if (args.length !== 1) throw scriptError("forEach requires a consumer");
+        for (const [key, value] of [...receiver]) this.#invokeCallback(args[0] as Record<string, unknown>, [key, value]);
+        return undefined;
+      }
+      case "replaceAll": {
+        if (args.length !== 1) throw scriptError("replaceAll requires a function");
+        for (const [key, value] of [...receiver]) receiver.set(key, this.#invokeCallback(args[0] as Record<string, unknown>, [key, value]));
+        return undefined;
+      }
       default: throw scriptError(`map method [${method}] is not available`);
     }
   }
@@ -966,6 +1130,22 @@ class Interpreter {
       case "add": receiver.add(args[0]); return receiver;
       case "contains": return receiver.has(args[0]);
       case "remove": return receiver.delete(args[0]);
+      case "removeIf": {
+        if (args.length !== 1) throw scriptError("removeIf requires a predicate");
+        let removed = false;
+        for (const value of [...receiver]) {
+          if (truthy(this.#invokeCallback(args[0] as Record<string, unknown>, [value]))) {
+            receiver.delete(value);
+            removed = true;
+          }
+        }
+        return removed;
+      }
+      case "forEach": {
+        if (args.length !== 1) throw scriptError("forEach requires a consumer");
+        for (const value of [...receiver]) this.#invokeCallback(args[0] as Record<string, unknown>, [value]);
+        return undefined;
+      }
       case "clear": receiver.clear(); return undefined;
       case "size": return receiver.size;
       case "isEmpty": return receiver.size === 0;
@@ -989,6 +1169,18 @@ class Interpreter {
       case "keySet": return Object.keys(receiver);
       case "values": return Object.values(receiver);
       case "entrySet": return Object.entries(receiver).map(([key, value]) => ({ __painlessMapEntry: true, key, value }));
+      case "forEach": {
+        if (args.length !== 1) throw scriptError("forEach requires a consumer");
+        for (const [key, value] of Object.entries(receiver)) this.#invokeCallback(args[0] as Record<string, unknown>, [key, value]);
+        return undefined;
+      }
+      case "replaceAll": {
+        if (args.length !== 1) throw scriptError("replaceAll requires a function");
+        for (const [key, value] of Object.entries(receiver)) {
+          setPainlessProperty(receiver, key, this.#invokeCallback(args[0] as Record<string, unknown>, [key, value]));
+        }
+        return undefined;
+      }
       case "remove": {
         const key = String(args[0]);
         const old = Object.hasOwn(receiver, key) ? receiver[key] : undefined;
@@ -1053,6 +1245,10 @@ class Interpreter {
 
   #wrapper(wrapper: unknown, method: string, args: unknown[]): unknown {
     const value = args[0];
+    if (method === "compare") return compare(value, args[1]);
+    if (method === "max") return Math.max(Number(value), Number(args[1]));
+    if (method === "min") return Math.min(Number(value), Number(args[1]));
+    if (method === "sum") return Number(value) + Number(args[1]);
     if (method === "parseInt") return Number.parseInt(String(value), args[1] === undefined ? 10 : Number(args[1]));
     if (method === "parseLong" || method === "parseDouble" || method === "valueOf") return wrapper === "String" ? String(value) : Number(value);
     if (method === "isNaN") return Number.isNaN(Number(value));

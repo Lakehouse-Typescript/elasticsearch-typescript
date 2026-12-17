@@ -34,10 +34,14 @@ export interface SynonymAnalysisContext {
   indexAnalysisContextsByName?: ReadonlyMap<string, SearchIndexAnalysisContext>;
   settings?: Record<string, unknown>;
   mappings?: Record<string, unknown>;
+  allowExpensiveQueries?: boolean;
+  geoShapeIndexEnabled?: boolean;
   synonymSets?: ReadonlyMap<string, SynonymRuleDefinition[]>;
   indexName?: string;
   storedScripts?: ReadonlyMap<string, StoredScriptDefinition>;
   resolveGeoShape?: (reference: { index: string; id: string; path: string; routing?: string }) => GeoShapeGeometry;
+  resolveTermsLookup?: (reference: { index: string; id: string; path: string; routing?: string }) => unknown[];
+  resolvePercolateDocument?: (reference: { index: string; id: string; routing?: string; version?: number; preference?: string }) => { index: string; source: Record<string, unknown>; version: number };
 }
 
 interface AnalysisFilter {

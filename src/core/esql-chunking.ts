@@ -336,6 +336,11 @@ function chunkText(text: string, settings: ChunkingSettings): string[] {
   return offsets.map((offset) => trimLikeJava(text.slice(offset.start, offset.end)));
 }
 
+export function chunkEsqlSentenceText(text: string, maxWords: number): string[] {
+  return sentenceChunkPositions(text, maxWords, false)
+    .map((offset) => trimLikeJava(text.slice(offset.start, offset.end)));
+}
+
 function textValues(value: unknown): unknown[] {
   if (Array.isArray(value)) return value.flatMap(textValues);
   return [value];

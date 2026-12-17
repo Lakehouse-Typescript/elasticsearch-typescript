@@ -1,9 +1,20 @@
 import type { DocumentSource, IndexedFieldDocument, InvertedField, InvertedIndex } from "./types.js";
 import { analyzedTokens } from "./analysis.js";
 import { indexDenseVectorFields, removeVectorDocument } from "./vector-index.js";
+import { parseGeoPoints } from "./geo.js";
+import { geoShapeFromPoints, parseGeoShape, removeGeoShapeFieldDocument, setGeoShapeFieldDocument } from "./geo-shape.js";
 
 export function createInvertedIndex(): InvertedIndex {
-  return { fields: new Map(), vectorFields: new Map() };
+  return {
+    fields: new Map(),
+    geoShapeFields: new Map(),
+    vectorFields: new Map(),
+    diskBbqFields: new Map(),
+    scalarQuantizedFlatFields: new Map(),
+    vectorSegments: [],
+    vectorDocumentSequenceNumbers: new Map(),
+    vectorSegmentOwners: new Map(),
+  };
 }
 
 export function tokenize(value: unknown): string[] {
@@ -111,7 +122,10 @@ function collectFields(
   settings?: Record<string, unknown>,
 ): void {
   if (path && (isDenseVectorField(mappings, path) || isGeoPointField(mappings, path)
-    || isGeoShapeField(mappings, path) || isCompletionField(mappings, path))) return;
+    || isGeoShapeField(mappings, path) || isCompletionField(mappings, path)
+    || mappedField(mappings, path)?.type === "semantic_text"
+    || mappedField(mappings, path)?.type === "semantic"
+    || mappedField(mappings, path)?.type === "sparse_vector")) return;
   if (Array.isArray(value)) {
     for (const entry of value) collectFields(entry, path, fields, mappings, settings);
     return;
@@ -148,12 +162,77 @@ function removeFromPosting(index: Map<string, Set<string>>, key: string, id: str
   if (posting.size === 0) index.delete(key);
 }
 
+function sourceFieldValue(source: DocumentSource, path: string): unknown {
+  const segments = path.split(".");
+  const read = (current: unknown, position: number): unknown => {
+    if (position === segments.length) return current;
+    if (Array.isArray(current)) {
+      return current.flatMap((entry) => {
+        const value = read(entry, position);
+        return value === undefined ? [] : [value];
+      });
+    }
+    if (current === null || typeof current !== "object") return undefined;
+    const object = current as Record<string, unknown>;
+    return Object.hasOwn(object, segments[position]!) ? read(object[segments[position]!], position + 1) : undefined;
+  };
+  return read(source, 0);
+}
+
+function indexGeoShapeFields(
+  index: InvertedIndex,
+  id: string,
+  source: DocumentSource,
+  mappings: Record<string, unknown> | undefined,
+): void {
+  if (!mappings) return;
+  const visit = (mapping: Record<string, unknown>, prefix = ""): void => {
+    const properties = mapping.properties !== null && typeof mapping.properties === "object" && !Array.isArray(mapping.properties)
+      ? mapping.properties as Record<string, unknown>
+      : {};
+    for (const [name, rawField] of Object.entries(properties)) {
+      if (rawField === null || typeof rawField !== "object" || Array.isArray(rawField)) continue;
+      const field = rawField as Record<string, unknown>;
+      const path = prefix ? prefix + "." + name : name;
+      if (field.type === "geo_shape" || field.type === "geo_point") {
+        const sourceValue = sourceFieldValue(source, path);
+        const value = (sourceValue === null || sourceValue === undefined) && field.null_value !== undefined
+          ? field.null_value
+          : sourceValue;
+        if (value === undefined || value === null) continue;
+        try {
+          const shape = field.type === "geo_point"
+            ? geoShapeFromPoints(parseGeoPoints(value, {
+              coerce: field.ignore_malformed === true,
+              ignoreMalformed: field.ignore_malformed === true,
+              ignoreZ: field.ignore_z_value !== false,
+            }))
+            : parseGeoShape(value, {
+              coerce: field.coerce === true,
+              ignoreZ: field.ignore_z_value !== false,
+              orientation: field.orientation,
+            });
+          setGeoShapeFieldDocument(index.geoShapeFields, path, id, shape, source);
+        } catch {
+          continue;
+        }
+        continue;
+      }
+      if (field.properties !== null && typeof field.properties === "object" && !Array.isArray(field.properties)) {
+        visit(field, path);
+      }
+    }
+  };
+  visit(mappings);
+}
+
 export function indexDocument(
   index: InvertedIndex,
   id: string,
   source: DocumentSource,
   mappings?: Record<string, unknown>,
   settings?: Record<string, unknown>,
+  sequenceNumber = -1,
 ): void {
   removeDocument(index, id);
   const collected = new Map<string, IndexedFieldDocument>();
@@ -171,11 +250,13 @@ export function indexDocument(
     for (const value of document.exactValues) addToPosting(field.exactPostings, value, id);
     index.fields.set(path, field);
   }
-  indexDenseVectorFields(index, id, source, mappings);
+  indexGeoShapeFields(index, id, source, mappings);
+  indexDenseVectorFields(index, id, source, mappings, sequenceNumber);
 }
 
 export function removeDocument(index: InvertedIndex, id: string): void {
   removeVectorDocument(index, id);
+  removeGeoShapeFieldDocument(index.geoShapeFields, id);
   for (const [path, field] of index.fields) {
     const document = field.documents.get(id);
     if (!document) continue;

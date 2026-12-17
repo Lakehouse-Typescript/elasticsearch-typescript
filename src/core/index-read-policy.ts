@@ -122,7 +122,7 @@ export function applyIndexReadPolicy(state: IndexState, policy: IndexReadPolicy 
         const projected = applyDocumentReadPolicy(document, state.metadata, policy);
         if (!projected) continue;
         documents.set(document.id, projected);
-        indexDocument(invertedIndex, projected.id, projected.source, state.metadata.mappings, state.metadata.settings);
+        indexDocument(invertedIndex, projected.id, projected.source, state.metadata.mappings, state.metadata.settings, projected.seqNo);
       }
       return { ...shard, documents, invertedIndex };
     }),

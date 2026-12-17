@@ -6,9 +6,11 @@ import type { StoredDocument } from "./types.js";
 interface IntervalTerm {
   field: string;
   term: string;
+  boost?: number;
 }
 
 interface TextInterval {
+  field: string;
   start: number;
   end: number;
   positions: number[];
@@ -92,6 +94,7 @@ function sourceFieldPath(mappings: Record<string, unknown> | undefined, path: st
 function makeInterval(parts: TextInterval[]): TextInterval {
   const positions = [...new Set(parts.flatMap((part) => part.positions))].sort((left, right) => left - right);
   return {
+    field: parts[0]?.field ?? "",
     start: Math.min(...parts.map((part) => part.start)),
     end: Math.max(...parts.map((part) => part.end)),
     positions,
@@ -155,6 +158,7 @@ function documentTokens(
 function tokenInterval(token: IntervalToken, field: string): TextInterval {
   const positions = Array.from({ length: Math.max(1, token.positionLength) }, (_, index) => token.position + index);
   return {
+    field,
     start: token.position,
     end: token.position + Math.max(1, token.positionLength) - 1,
     positions,
@@ -449,4 +453,352 @@ export function intervalsQueryScore(
   if (intervals.length === 0) return undefined;
   const bestScore = Math.max(...intervals.map((interval) => interval.terms.reduce((sum, term) => sum + scoreTerm(term.field, term.term), 0)));
   return (bestScore || 1) * boost;
+}
+
+interface SpanQueryResult {
+  intervals: TextInterval[];
+  fields: Set<string>;
+  boost: number;
+}
+
+type SpanTermScorer = (field: string, term: string) => number;
+
+const spanQueryTypes = new Set([
+  "span_containing", "span_field_masking", "span_first", "span_multi", "span_near", "span_not", "span_or", "span_term", "span_within",
+]);
+
+function spanQueryBoost(value: unknown, name: string, allowBoost: boolean): number {
+  if (value === undefined) return 1;
+  if (!allowBoost) throw badRequest("only the outer span query can include a boost");
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw badRequest(`[${name}] boost must be a non-negative finite number`);
+  }
+  return value;
+}
+
+function spanQueryOptions(value: unknown, name: string): Record<string, unknown> {
+  const options = asObject(value);
+  if (!options) throw badRequest(`[${name}] query must be an object`);
+  if (options._name !== undefined && typeof options._name !== "string") throw badRequest(`[${name}] [_name] must be a string`);
+  return options;
+}
+
+function checkSpanFields(fields: Set<string>, name: string): void {
+  if (fields.size > 1) throw badRequest(`[${name}] clauses must use the same field; use [span_field_masking] to combine fields`);
+}
+
+function spanFieldTokens(
+  field: string,
+  document: StoredDocument,
+  mappings: Record<string, unknown> | undefined,
+  context: SynonymAnalysisContext,
+): IntervalToken[] {
+  const mapping = fieldMapping(mappings, field);
+  if (mappings && !mapping) return [];
+  if (mapping && !["text", "match_only_text"].includes(String(mapping.type))) {
+    throw badRequest(`Can only use span queries on text fields, field [${field}] is [${String(mapping.type)}]`);
+  }
+  if (mapping && mapping.index_options !== undefined && String(mapping.index_options) !== "positions"
+    && mapping.type !== "match_only_text") {
+    throw badRequest(`span queries require positions on field [${field}]`);
+  }
+  if (mapping?.index === false) return [];
+  return documentTokens(document, field, undefined, mappings, context);
+}
+
+function spanTermIntervals(
+  field: string,
+  term: string,
+  document: StoredDocument,
+  mappings: Record<string, unknown> | undefined,
+  context: SynonymAnalysisContext,
+  termBoost = 1,
+): TextInterval[] {
+  const tokens = spanFieldTokens(field, document, mappings, context);
+  return matchingTokenIntervals(tokens, (token) => token === term, field).map((interval) => ({
+    ...interval,
+    ...(termBoost === 1 ? {} : { terms: interval.terms.map((entry) => ({ ...entry, boost: termBoost })) }),
+  }));
+}
+
+function fieldValueOptions(value: unknown): Record<string, unknown> | undefined {
+  return asObject(value);
+}
+
+function scalarQueryValue(value: unknown, name: string): string {
+  if (value === undefined || value === null || typeof value === "object") throw badRequest(`[${name}] requires a scalar term value`);
+  return String(value);
+}
+
+function spanRegexpFlags(value: unknown): ReadonlySet<string> {
+  const supported = new Set(["ANYSTRING", "COMPLEMENT", "EMPTY", "INTERSECTION", "INTERVAL"]);
+  if (value === undefined || value === null || value === "") return supported;
+  if (typeof value !== "string") throw badRequest("span_multi regexp [flags] must be a string");
+  const flags = new Set<string>();
+  for (const name of value.split("|")) {
+    if (name.length === 0) continue;
+    const flag = name.toUpperCase();
+    if (flag === "ALL") return supported;
+    if (flag === "NONE") continue;
+    if (!supported.has(flag)) throw badRequest(`Unknown regexp flag [${name}]`);
+    flags.add(flag);
+  }
+  return flags;
+}
+
+function spanMultiIntervals(
+  rawMatch: unknown,
+  document: StoredDocument,
+  mappings: Record<string, unknown> | undefined,
+  context: SynonymAnalysisContext,
+): { intervals: TextInterval[]; field: string } {
+  const match = asObject(rawMatch);
+  if (!match || Object.keys(match).length !== 1) throw badRequest("span_multi [match] must contain exactly one multi-term query");
+  const [type, rawQuery] = Object.entries(match)[0]!;
+  if (!["term", "range", "prefix", "wildcard", "regexp", "fuzzy"].includes(type)) {
+    throw badRequest(`span_multi does not support query [${type}]`);
+  }
+  const query = asObject(rawQuery);
+  if (!query) throw badRequest(`span_multi [${type}] query must be an object`);
+  const fieldEntries = Object.entries(query).filter(([name]) => name !== "boost" && name !== "_name");
+  if (fieldEntries.length !== 1) throw badRequest(`span_multi [${type}] query requires exactly one field`);
+  const [field, rawFieldOptions] = fieldEntries[0]!;
+  const fieldOptions = fieldValueOptions(rawFieldOptions) ?? {};
+  const allowedOptions: Record<string, string[]> = {
+    term: ["value", "term", "boost", "case_insensitive"],
+    range: ["gt", "gte", "lt", "lte", "from", "to", "include_lower", "include_upper", "boost", "format", "relation", "time_zone"],
+    prefix: ["value", "boost", "rewrite", "case_insensitive"],
+    wildcard: ["value", "boost", "rewrite", "case_insensitive"],
+    regexp: ["value", "boost", "rewrite", "case_insensitive", "flags", "max_determinized_states"],
+    fuzzy: ["value", "fuzziness", "prefix_length", "max_expansions", "transpositions", "boost", "rewrite"],
+  };
+  onlyKeys(fieldOptions, allowedOptions[type]!, `span_multi [${type}]`);
+  const queryBoost = spanQueryBoost(fieldOptions.boost ?? query.boost, `span_multi ${type}`, true);
+  const tokens = spanFieldTokens(field, document, mappings, context);
+  const caseInsensitive = fieldOptions.case_insensitive === true;
+  if (fieldOptions.case_insensitive !== undefined && typeof fieldOptions.case_insensitive !== "boolean") {
+    throw badRequest(`span_multi [${type}] [case_insensitive] must be a boolean`);
+  }
+  let predicate: (token: string) => boolean;
+  if (type === "term") {
+    const value = scalarQueryValue(fieldOptions.value ?? fieldOptions.term ?? rawFieldOptions, "span_multi term");
+    const expected = caseInsensitive ? value.toLocaleLowerCase() : value;
+    predicate = (token) => (caseInsensitive ? token.toLocaleLowerCase() : token) === expected;
+  } else if (type === "prefix") {
+    const prefix = scalarQueryValue(fieldOptions.value ?? rawFieldOptions, "span_multi prefix");
+    const expected = caseInsensitive ? prefix.toLocaleLowerCase() : prefix;
+    predicate = (token) => (caseInsensitive ? token.toLocaleLowerCase() : token).startsWith(expected);
+  } else if (type === "wildcard") {
+    const pattern = scalarQueryValue(fieldOptions.value ?? rawFieldOptions, "span_multi wildcard");
+    const expression = intervalGlob(caseInsensitive ? pattern.toLocaleLowerCase() : pattern);
+    predicate = (token) => expression.test(caseInsensitive ? token.toLocaleLowerCase() : token);
+  } else if (type === "regexp") {
+    const pattern = scalarQueryValue(fieldOptions.value ?? rawFieldOptions, "span_multi regexp");
+    const maximumStates = Number(fieldOptions.max_determinized_states ?? context.settings?.["index.max_determinized_states"] ?? 10_000);
+    if (!Number.isSafeInteger(maximumStates) || maximumStates < 1) throw badRequest("span_multi regexp [max_determinized_states] must be a positive integer");
+    let expression: { test(value: string): boolean };
+    try {
+      expression = compileLuceneRegex(caseInsensitive ? pattern.toLocaleLowerCase() : pattern, spanRegexpFlags(fieldOptions.flags), maximumStates);
+    } catch (error) {
+      throw badRequest(error instanceof Error ? error.message : "span_multi regexp pattern is invalid");
+    }
+    predicate = (token) => expression.test(caseInsensitive ? token.toLocaleLowerCase() : token);
+  } else if (type === "fuzzy") {
+    const term = scalarQueryValue(fieldOptions.value ?? rawFieldOptions, "span_multi fuzzy");
+    const prefixLength = Number(fieldOptions.prefix_length ?? 0);
+    if (!Number.isSafeInteger(prefixLength) || prefixLength < 0) throw badRequest("span_multi fuzzy [prefix_length] must be a non-negative integer");
+    if (fieldOptions.transpositions !== undefined && typeof fieldOptions.transpositions !== "boolean") {
+      throw badRequest("span_multi fuzzy [transpositions] must be a boolean");
+    }
+    const limit = fuzzyLimit(fieldOptions.fuzziness, term);
+    predicate = (token) => token.slice(0, prefixLength) === term.slice(0, prefixLength)
+      && editDistance(token, term, fieldOptions.transpositions !== false, limit) <= limit;
+  } else {
+    const lowerValue = fieldOptions.gt ?? fieldOptions.gte ?? fieldOptions.from;
+    const upperValue = fieldOptions.lt ?? fieldOptions.lte ?? fieldOptions.to;
+    if (lowerValue === undefined && upperValue === undefined) throw badRequest("span_multi range requires a lower or upper bound");
+    const lower = lowerValue === undefined ? undefined : scalarQueryValue(lowerValue, "span_multi range");
+    const upper = upperValue === undefined ? undefined : scalarQueryValue(upperValue, "span_multi range");
+    if (fieldOptions.include_lower !== undefined && typeof fieldOptions.include_lower !== "boolean") {
+      throw badRequest("span_multi range [include_lower] must be a boolean");
+    }
+    if (fieldOptions.include_upper !== undefined && typeof fieldOptions.include_upper !== "boolean") {
+      throw badRequest("span_multi range [include_upper] must be a boolean");
+    }
+    const lowerInclusive = fieldOptions.gt === undefined && fieldOptions.include_lower !== false;
+    const upperInclusive = fieldOptions.lt === undefined && fieldOptions.include_upper !== false;
+    predicate = (token) => {
+      const aboveLower = lower === undefined || (lowerInclusive ? token >= lower : token > lower);
+      const belowUpper = upper === undefined || (upperInclusive ? token <= upper : token < upper);
+      return aboveLower && belowUpper;
+    };
+  }
+  const intervals = matchingTokenIntervals(tokens, predicate, field).map((interval) => ({
+    ...interval,
+    ...(queryBoost === 1 ? {} : { terms: interval.terms.map((entry) => ({ ...entry, boost: queryBoost })) }),
+  }));
+  return { intervals, field };
+}
+
+function buildSpanQuery(
+  rawQuery: unknown,
+  document: StoredDocument,
+  mappings: Record<string, unknown> | undefined,
+  context: SynonymAnalysisContext,
+  depth: number,
+  allowBoost: boolean,
+): SpanQueryResult {
+  if (depth > 24) throw badRequest("span query nesting exceeds the supported depth");
+  const query = asObject(rawQuery);
+  if (!query || Object.keys(query).length !== 1) throw badRequest("each span query must contain exactly one query type");
+  const [name, rawBody] = Object.entries(query)[0]!;
+  if (!spanQueryTypes.has(name)) throw badRequest(`[${name}] is not a span query`);
+  const options = spanQueryOptions(rawBody, name);
+
+  if (name === "span_term") {
+    const fields = Object.entries(options).filter(([key]) => key !== "boost" && key !== "_name");
+    if (fields.length !== 1) throw badRequest("span_term query requires exactly one field");
+    const [field, rawTerm] = fields[0]!;
+    const termOptions = fieldValueOptions(rawTerm);
+    if (termOptions) onlyKeys(termOptions, ["value", "term", "boost", "_name"], "span_term field");
+    const term = scalarQueryValue(termOptions?.value ?? termOptions?.term ?? rawTerm, "span_term");
+    const bodyBoost = spanQueryBoost(options.boost, name, allowBoost);
+    const valueBoost = spanQueryBoost(termOptions?.boost, name, allowBoost);
+    return {
+      intervals: spanTermIntervals(field, term, document, mappings, context),
+      fields: new Set([field]),
+      boost: bodyBoost * valueBoost,
+    };
+  }
+
+  const boost = spanQueryBoost(options.boost, name, allowBoost);
+  if (name === "span_multi") {
+    onlyKeys(options, ["match", "boost", "_name"], name);
+    if (options.match === undefined) throw badRequest("span_multi query requires [match]");
+    const result = spanMultiIntervals(options.match, document, mappings, context);
+    return { intervals: result.intervals, fields: new Set([result.field]), boost };
+  }
+  if (name === "span_field_masking") {
+    onlyKeys(options, ["query", "field", "boost", "_name"], name);
+    if (options.query === undefined || typeof options.field !== "string" || options.field.length === 0) {
+      throw badRequest("span_field_masking query requires [query] and a non-empty [field]");
+    }
+    const child = buildSpanQuery(options.query, document, mappings, context, depth + 1, false);
+    spanFieldTokens(options.field, document, mappings, context);
+    return {
+      intervals: child.intervals.map((interval) => ({ ...interval, field: options.field as string })),
+      fields: new Set([options.field]),
+      boost,
+    };
+  }
+  if (name === "span_near" || name === "span_or") {
+    onlyKeys(options, name === "span_near" ? ["clauses", "slop", "in_order", "boost", "_name"] : ["clauses", "boost", "_name"], name);
+    if (!Array.isArray(options.clauses) || options.clauses.length === 0) throw badRequest(`[${name}] query requires a non-empty [clauses] array`);
+    const children = options.clauses.map((clause) => buildSpanQuery(clause, document, mappings, context, depth + 1, false));
+    const fields = new Set(children.flatMap((child) => [...child.fields]));
+    checkSpanFields(fields, name);
+    if (name === "span_or") {
+      return { intervals: children.flatMap((child) => child.intervals), fields, boost };
+    }
+    const slop = options.slop ?? 0;
+    if (typeof slop !== "number" || !Number.isSafeInteger(slop) || slop < 0) throw badRequest("span_near [slop] must be a non-negative integer");
+    if (options.in_order !== undefined && typeof options.in_order !== "boolean") throw badRequest("span_near [in_order] must be a boolean");
+    const ordered = options.in_order === true;
+    const intervals: TextInterval[] = [];
+    const selected: TextInterval[] = [];
+    let expansions = 0;
+    const visit = (index: number): void => {
+      if (intervals.length >= maximumRuleIntervals || expansions >= maximumRuleIntervals) {
+        throw badRequest("span_near query produced too many matching spans");
+      }
+      if (index === children.length) {
+        const orderedSpans = ordered ? selected : [...selected].sort((left, right) => left.start - right.start || left.end - right.end);
+        let gaps = 0;
+        for (let position = 1; position < orderedSpans.length; position += 1) {
+          const previous = orderedSpans[position - 1]!;
+          const current = orderedSpans[position]!;
+          if (current.start <= previous.end) return;
+          gaps += current.start - previous.end - 1;
+        }
+        if (gaps <= slop) intervals.push(makeInterval([...selected]));
+        return;
+      }
+      for (const interval of children[index]!.intervals) {
+        expansions += 1;
+        if (expansions > maximumRuleIntervals) throw badRequest("span_near query produced too many matching spans");
+        if (ordered && selected.length > 0 && interval.start <= selected.at(-1)!.end) continue;
+        if (selected.some((current) => interval.start <= current.end && current.start <= interval.end)) continue;
+        selected.push(interval);
+        visit(index + 1);
+        selected.pop();
+      }
+    };
+    visit(0);
+    return { intervals, fields, boost };
+  }
+  if (name === "span_first") {
+    onlyKeys(options, ["match", "end", "boost", "_name"], name);
+    if (options.match === undefined) throw badRequest("span_first query requires [match]");
+    const end = options.end;
+    if (typeof end !== "number" || !Number.isSafeInteger(end) || end < 0) {
+      throw badRequest("span_first [end] must be a non-negative integer");
+    }
+    const child = buildSpanQuery(options.match, document, mappings, context, depth + 1, false);
+    return { ...child, intervals: child.intervals.filter((interval) => interval.end < end), boost };
+  }
+  if (name === "span_not") {
+    onlyKeys(options, ["include", "exclude", "pre", "post", "dist", "boost", "_name"], name);
+    if (options.include === undefined || options.exclude === undefined) throw badRequest("span_not query requires [include] and [exclude]");
+    const include = buildSpanQuery(options.include, document, mappings, context, depth + 1, false);
+    const exclude = buildSpanQuery(options.exclude, document, mappings, context, depth + 1, false);
+    const fields = new Set([...include.fields, ...exclude.fields]);
+    checkSpanFields(fields, name);
+    const distance = (value: unknown, name: string): number => {
+      if (value === undefined) return 0;
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw badRequest(`span_not [${name}] must be a non-negative integer`);
+      return value;
+    };
+    const pre = options.dist === undefined ? distance(options.pre, "pre") : distance(options.dist, "dist");
+    const post = options.dist === undefined ? distance(options.post, "post") : distance(options.dist, "dist");
+    const intervals = include.intervals.filter((interval) => !exclude.intervals.some((excluded) =>
+      excluded.start <= interval.end + post && excluded.end >= interval.start - pre));
+    return { intervals, fields: include.fields, boost };
+  }
+  if (name === "span_containing" || name === "span_within") {
+    onlyKeys(options, ["big", "little", "boost", "_name"], name);
+    if (options.big === undefined || options.little === undefined) throw badRequest(`[${name}] query requires [big] and [little]`);
+    const big = buildSpanQuery(options.big, document, mappings, context, depth + 1, false);
+    const little = buildSpanQuery(options.little, document, mappings, context, depth + 1, false);
+    const fields = new Set([...big.fields, ...little.fields]);
+    checkSpanFields(fields, name);
+    if (name === "span_containing") {
+      return {
+        intervals: big.intervals.filter((outer) => little.intervals.some((inner) => outer.start <= inner.start && outer.end >= inner.end)),
+        fields: big.fields,
+        boost,
+      };
+    }
+    return {
+      intervals: little.intervals.filter((inner) => big.intervals.some((outer) => outer.start <= inner.start && outer.end >= inner.end)),
+      fields: little.fields,
+      boost,
+    };
+  }
+  throw badRequest(`unsupported span query [${name}]`);
+}
+
+export function spanQueryScore(
+  query: unknown,
+  document: StoredDocument,
+  mappings: Record<string, unknown> | undefined,
+  context: SynonymAnalysisContext,
+  scoreTerm: SpanTermScorer,
+): number | undefined {
+  const result = buildSpanQuery(query, document, mappings, context, 0, true);
+  if (result.intervals.length === 0) return undefined;
+  const bestScore = Math.max(...result.intervals.map((interval) => interval.terms.reduce(
+    (sum, term) => sum + scoreTerm(term.field, term.term) * (term.boost ?? 1),
+    0,
+  )));
+  return (bestScore || 1) * result.boost;
 }

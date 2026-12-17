@@ -26,7 +26,7 @@ async function request(baseUrl, path, method, body, authorization) {
   return { status: response.status, body: await response.json() };
 }
 
-test("SQL queries, cursors, and async searches enforce Elasticsearch owner privileges", async () => {
+test("SQL and EQL searches enforce Elasticsearch owner and cancellation privileges", async () => {
   const dataPath = await mkdtemp(join(tmpdir(), "elasticsearch-ts-sql-security-"));
   const server = await listenElasticsearchServer({
     dataPath,
@@ -66,11 +66,19 @@ test("SQL queries, cursors, and async searches enforce Elasticsearch owner privi
     }
 
     const createdIndex = await request(baseUrl, `/${index}`, "PUT", {
-      mappings: { properties: { position: { type: "integer" } } },
+      mappings: { properties: {
+        position: { type: "integer" },
+        "@timestamp": { type: "date" },
+        event: { properties: { category: { type: "keyword" } } },
+      } },
     }, elastic);
     assert.equal(createdIndex.status, 200, JSON.stringify(createdIndex.body));
     for (const position of [1, 2]) {
-      const indexed = await request(baseUrl, `/${index}/_doc/${position}?refresh=true`, "PUT", { position }, elastic);
+      const indexed = await request(baseUrl, `/${index}/_doc/${position}?refresh=true`, "PUT", {
+        position,
+        "@timestamp": `2026-01-02T00:00:0${position}Z`,
+        event: { category: "test" },
+      }, elastic);
       assert.equal(indexed.status, 201, JSON.stringify(indexed.body));
     }
 
@@ -117,6 +125,29 @@ test("SQL queries, cursors, and async searches enforce Elasticsearch owner privi
     assert.equal(typeof aliceResults.body.cursor, "string");
     const cancelOtherSearch = await request(baseUrl, `/_sql/async/delete/${asyncSearch.body.id}`, "DELETE", undefined, canceller);
     assert.deepEqual(cancelOtherSearch.body, { acknowledged: true });
+
+    const asyncEql = await request(baseUrl, `/${index}/_eql/search`, "POST", {
+      query: "any where position >= 1",
+      wait_for_completion_timeout: 0,
+      keep_on_completion: true,
+    }, alice);
+    assert.equal(asyncEql.status, 200, JSON.stringify(asyncEql.body));
+    assert.equal(typeof asyncEql.body.id, "string");
+    const eqlStatusPath = `/_eql/search/status/${asyncEql.body.id}`;
+    const eqlResultsPath = `/_eql/search/${asyncEql.body.id}`;
+    const aliceEqlStatus = await request(baseUrl, eqlStatusPath, "GET", undefined, alice);
+    assert.equal(aliceEqlStatus.status, 200, JSON.stringify(aliceEqlStatus.body));
+    const aliceEqlResults = await request(baseUrl, eqlResultsPath, "GET", undefined, alice);
+    assert.equal(aliceEqlResults.status, 200, JSON.stringify(aliceEqlResults.body));
+    assert.equal(aliceEqlResults.body.hits.total.value, 2);
+    const bobEqlResults = await request(baseUrl, eqlResultsPath, "GET", undefined, bob);
+    assert.equal(bobEqlResults.status, 404, JSON.stringify(bobEqlResults.body));
+    const bobEqlDelete = await request(baseUrl, eqlResultsPath, "DELETE", undefined, bob);
+    assert.equal(bobEqlDelete.status, 404, JSON.stringify(bobEqlDelete.body));
+    const cancelOtherEql = await request(baseUrl, eqlResultsPath, "DELETE", undefined, canceller);
+    assert.deepEqual(cancelOtherEql.body, { acknowledged: true });
+    const deletedEqlStatus = await request(baseUrl, eqlStatusPath, "GET", undefined, alice);
+    assert.equal(deletedEqlStatus.status, 404, JSON.stringify(deletedEqlStatus.body));
   } finally {
     await close(server);
     await rm(dataPath, { recursive: true, force: true });

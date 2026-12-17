@@ -143,14 +143,14 @@ test("SQL evaluates scalar, arithmetic, distinct, and aggregate expressions", as
     assert.equal(sortedAliasNextPage.body.cursor, undefined);
 
     const scalar = await request(baseUrl, "/_sql", "POST", {
-      query: "SELECT LOWER(TRIM(name)) AS lowered, SUBSTRING(TRIM(name), 0, 2) AS prefix, LENGTH(name) AS name_length, COALESCE(optional, 'missing') AS fallback, CONCAT(name, '!', NULL) AS joined FROM sql_expressions ORDER BY score",
+      query: "SELECT LOWER(TRIM(name)) AS lowered, SUBSTRING(TRIM(name), 0, 2) AS prefix, LENGTH(name) AS name_length, COALESCE(optional, 'missing') AS fallback, CONCAT(name, '!') AS joined, CONCAT(name, NULL) AS null_joined FROM sql_expressions ORDER BY score",
     });
     assert.equal(scalar.status, 200, JSON.stringify(scalar.body));
     assert.deepEqual(scalar.body.rows, [
-      ["beta", "BE", 4, "missing", "BETA!"],
-      ["alpha", "AL", 5, "x", "ALPHA!"],
-      ["beta", "Be", 4, "missing", "Beta!"],
-      ["alpha", "Al", 5, "missing", "Alpha  !"],
+      ["beta", "BE", 4, "missing", "BETA!", "BETA"],
+      ["alpha", "AL", 5, "x", "ALPHA!", "ALPHA"],
+      ["beta", "Be", 4, "missing", "Beta!", "Beta"],
+      ["alpha", "Al", 5, "missing", "Alpha  !", "Alpha  "],
     ]);
 
     const distinct = await request(baseUrl, "/_sql", "POST", {

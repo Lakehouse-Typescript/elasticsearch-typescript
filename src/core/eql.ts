@@ -1,7 +1,8 @@
 import { performance } from "node:perf_hooks";
 import { badRequest, ApiError } from "./errors.js";
-import { evaluateEqlWhere, eqlFieldReferences } from "./esql.js";
+import { epochNanoseconds, evaluateEqlWhere, eqlFieldReferences } from "./esql.js";
 import type { ElasticsearchEngine } from "./engine.js";
+import type { ResolveIndexOptions } from "./resolve-index.js";
 import { setSafePathValue } from "./safe-path.js";
 import type { SearchHit, SearchRequest } from "./types.js";
 
@@ -19,6 +20,7 @@ export interface EqlSearchOptions {
   result_position?: "head" | "tail";
   max_samples_per_key?: number;
   allow_no_indices?: boolean;
+  index_options?: ResolveIndexOptions;
   allow_partial_search_results?: boolean;
   allow_partial_sequence_results?: boolean;
 }
@@ -93,13 +95,13 @@ interface EqlDocument {
   source: Record<string, unknown>;
   querySource: Record<string, unknown>;
   fields?: Record<string, unknown[]>;
-  timestamp: number;
+  timestamp: bigint;
   tiebreaker?: unknown;
 }
 
 interface PendingSequence {
   events: Array<{ clauseIndex: number; document: EqlDocument; index: number }>;
-  startTimestamp: number;
+  startTimestamp: bigint;
   joinKeys: unknown[];
 }
 
@@ -140,6 +142,137 @@ interface EqlMappingContext {
   queryFields: string[];
 }
 
+function collectEqlMappedFields(mappings: Record<string, unknown>, names = new Set<string>()): Set<string> {
+  const visit = (container: Record<string, unknown>, prefix: string): void => {
+    const properties = asObject(container.properties) ?? {};
+    for (const [name, rawMapping] of Object.entries(properties)) {
+      const mapping = asObject(rawMapping);
+      if (!mapping) continue;
+      const path = prefix ? `${prefix}.${name}` : name;
+      if (mapping.type !== "object" && mapping.type !== "nested" || Object.keys(asObject(mapping.properties) ?? {}).length === 0) {
+        names.add(path);
+      }
+      visit(mapping, path);
+      const fields = asObject(mapping.fields) ?? {};
+      for (const [fieldName, rawField] of Object.entries(fields)) {
+        const field = asObject(rawField);
+        if (!field) continue;
+        const fieldPath = `${path}.${fieldName}`;
+        names.add(fieldPath);
+        visit(field, fieldPath);
+      }
+    }
+  };
+  visit(mappings, "");
+  for (const name of Object.keys(asObject(mappings.runtime) ?? {})) names.add(name);
+  return names;
+}
+
+function eqlIdentifierAt(value: string, start: number): { name: string; end: number } | undefined {
+  const segments: string[] = [];
+  let position = start;
+  while (position < value.length) {
+    if (value[position] === String.fromCharCode(96)) {
+      position += 1;
+      let segment = "";
+      let closed = false;
+      while (position < value.length) {
+        if (value[position] === String.fromCharCode(96) && value[position + 1] === String.fromCharCode(96)) {
+          segment += String.fromCharCode(96);
+          position += 2;
+        } else if (value[position] === String.fromCharCode(96)) {
+          position += 1;
+          closed = true;
+          break;
+        } else segment += value[position++]!;
+      }
+      if (!closed) return undefined;
+      segments.push(segment);
+    } else {
+      const match = /^[A-Za-z0-9_]+/.exec(value.slice(position));
+      if (!match) return undefined;
+      segments.push(match[0]);
+      position += match[0].length;
+    }
+    if (value[position] !== ".") break;
+    position += 1;
+  }
+  return segments.length > 0 ? { name: segments.join("."), end: position } : undefined;
+}
+
+function findEqlIdentifierPosition(value: string, field: string): number | undefined {
+  let quote = "";
+  for (let position = 0; position < value.length; position += 1) {
+    const character = value[position]!;
+    if (quote) {
+      if (quote === '"""' && value.startsWith('"""', position)) {
+        quote = "";
+        position += 2;
+      } else if (character === "\\") position += 1;
+      else if (quote.length === 1 && character === quote) quote = "";
+      continue;
+    }
+    if (value.startsWith('"""', position)) {
+      quote = '"""';
+      position += 2;
+      continue;
+    }
+    if (character === '"' || character === "'") {
+      quote = character;
+      continue;
+    }
+    const start = character === "?" ? position + 1 : position;
+    const identifier = eqlIdentifierAt(value, start);
+    if (!identifier) continue;
+    if (identifier.name === field) return start;
+    position = identifier.end - 1;
+  }
+  return undefined;
+}
+
+function eqlEditDistance(left: string, right: string): number {
+  const previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+  for (let leftIndex = 0; leftIndex < left.length; leftIndex += 1) {
+    let diagonal = previous[0]!;
+    previous[0] = leftIndex + 1;
+    for (let rightIndex = 0; rightIndex < right.length; rightIndex += 1) {
+      const above = previous[rightIndex + 1]!;
+      previous[rightIndex + 1] = Math.min(
+        above + 1,
+        previous[rightIndex]! + 1,
+        diagonal + (left[leftIndex] === right[rightIndex] ? 0 : 1),
+      );
+      diagonal = above;
+    }
+  }
+  return previous[right.length]!;
+}
+
+function unknownEqlFieldError(
+  source: string,
+  field: string,
+  mappings: Record<string, unknown>[],
+  position?: number,
+): ApiError {
+  const fieldPosition = position ?? findEqlIdentifierPosition(source, field) ?? 0;
+  const before = source.slice(0, fieldPosition);
+  const line = before.split("\n").length;
+  const column = fieldPosition - before.lastIndexOf("\n");
+  const candidates = new Set<string>();
+  for (const root of mappings) collectEqlMappedFields(root, candidates);
+  const limit = Math.max(1, Math.floor(field.length / 3));
+  const ranked = [...candidates]
+    .filter((candidate) => candidate !== field)
+    .map((candidate) => ({ candidate, distance: eqlEditDistance(field, candidate) }))
+    .filter((entry) => entry.distance <= limit)
+    .sort((left, right) => left.distance - right.distance || left.candidate.localeCompare(right.candidate));
+  const suggestion = ranked.length > 0 && (ranked.length === 1 || ranked[0]!.distance < ranked[1]!.distance)
+    ? `, did you mean [${ranked[0]!.candidate}]?`
+    : "";
+  return new ApiError(400, "verification_exception",
+    `Found 1 problem\nline ${line}:${column}: Unknown column [${field}]${suggestion}`);
+}
+
 function validateEqlMappings(
   engine: ElasticsearchEngine,
   indices: string,
@@ -148,9 +281,9 @@ function validateEqlMappings(
 ): EqlMappingContext | undefined {
   let indexMappings: Record<string, unknown>;
   try {
-    indexMappings = engine.getMappings(indices);
+    indexMappings = engine.getMappings(indices, eqlIndexOptions(options));
   } catch (error) {
-    if (options.allow_no_indices !== false && error instanceof ApiError
+    if (eqlIndexOptions(options).ignoreUnavailable === true && options.allow_no_indices !== false && error instanceof ApiError
       && error.statusCode === 404 && error.type === "index_not_found_exception") return undefined;
     throw error;
   }
@@ -167,9 +300,15 @@ function validateEqlMappings(
 
   const conditions = [query.event, ...query.clauses, query.until].flatMap((clause) => clause ? [clause.condition] : []);
   const references = new Map<string, boolean>();
+  const fieldPositions = new Map<string, number>();
   for (const condition of conditions) {
     for (const reference of eqlFieldReferences(condition)) {
       references.set(reference.name, (references.get(reference.name) ?? true) && reference.optional);
+      if (!fieldPositions.has(reference.name)) {
+        const conditionPosition = options.query.indexOf(condition);
+        const fieldPosition = findEqlIdentifierPosition(condition, reference.name);
+        if (conditionPosition >= 0 && fieldPosition !== undefined) fieldPositions.set(reference.name, conditionPosition + fieldPosition);
+      }
     }
   }
   const fieldGroups = [query.by, ...query.clauses.map((clause) => clause.by), ...(query.until ? [query.until.by] : [])];
@@ -177,6 +316,10 @@ function validateEqlMappings(
     const optional = rawField.startsWith("?");
     const field = optional ? rawField.slice(1) : rawField;
     references.set(field, (references.get(field) ?? true) && optional);
+    if (!fieldPositions.has(field)) {
+      const fieldPosition = findEqlIdentifierPosition(options.query, field);
+      if (fieldPosition !== undefined) fieldPositions.set(field, fieldPosition);
+    }
   }
 
   const resolve = (field: string): Array<{ mapping: Record<string, unknown>; nested: boolean }> =>
@@ -186,7 +329,9 @@ function validateEqlMappings(
     });
   const validateField = (field: string, optional: boolean): Array<{ mapping: Record<string, unknown>; nested: boolean }> => {
     const resolved = resolve(field);
-    if (resolved.length === 0 && !optional) throw badRequest(`EQL field [${field}] is not mapped`);
+    if (resolved.length === 0 && !optional) {
+      throw unknownEqlFieldError(options.query, field, mappingRoots, fieldPositions.get(field));
+    }
     if (resolved.some((entry) => entry.nested)) throw badRequest(`EQL does not support nested field [${field}]`);
     if (resolved.some((entry) => entry.mapping.type === "text")) throw badRequest(`EQL does not support text field [${field}]`);
     return resolved;
@@ -195,10 +340,7 @@ function validateEqlMappings(
 
   if (query.kind !== "sample") {
     const field = options.timestamp_field ?? "@timestamp";
-    const resolved = validateField(field, false);
-    if (resolved.some((entry) => !["date", "date_nanos"].includes(String(entry.mapping.type)))) {
-      throw badRequest(`EQL timestamp field [${field}] must be mapped as [date] or [date_nanos]`);
-    }
+    if (resolve(field).length === 0) throw unknownEqlFieldError(options.query, field, mappingRoots);
   }
   const eventCategoryRequired = [query.event, ...query.clauses, query.until]
     .some((clause) => clause !== undefined && clause.category.toLowerCase() !== "any");
@@ -503,15 +645,52 @@ function matchesClause(
   return evaluateEqlWhere(clause.condition, document.querySource, options.case_sensitive ?? false);
 }
 
-function documentTimestamp(source: Record<string, unknown>, timestampField: string): number {
+function eqlValueForError(value: unknown): string {
+  if (value === undefined || value === null) return "null";
+  if (Array.isArray(value)) return `[${value.map(eqlValueForError).join(", ")}]`;
+  if (typeof value === "object") return JSON.stringify(value);
+  return String(value);
+}
+
+function invalidEqlTimestamp(timestampField: string, value: unknown): ApiError {
+  return new ApiError(400, "invalid_argument_exception",
+    `Expected timestamp field [${timestampField}] to be mapped as [date] or [date_nanos] and to hold a single value but got [${eqlValueForError(value)}]`);
+}
+
+function epochMillisecondsAsNanoseconds(value: number): bigint | undefined {
+  if (!Number.isFinite(value)) return undefined;
+  const match = /^([+-]?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/iu.exec(String(value));
+  if (!match) return undefined;
+  const sign = match[1] === "-" ? -1n : 1n;
+  const digits = BigInt(`${match[2]}${match[3] ?? ""}`) * sign;
+  const decimalPlaces = (match[3]?.length ?? 0) - Number(match[4] ?? 0);
+  const nanosecondShift = 6 - decimalPlaces;
+  return nanosecondShift >= 0
+    ? digits * (10n ** BigInt(nanosecondShift))
+    : digits / (10n ** BigInt(-nanosecondShift));
+}
+
+function documentTimestamp(source: Record<string, unknown>, timestampField: string, mappings?: Record<string, unknown>): bigint {
   const rawValue = readPath(source, timestampField);
-  const value = Array.isArray(rawValue) ? rawValue[0] : rawValue;
-  if (typeof value === "number" && Number.isFinite(value)) return value;
+  const mapping = mappings ? eqlMappingAtPath(mappings, timestampField)?.mapping : undefined;
+  if (mapping && !["date", "date_nanos"].includes(String(mapping.type))) {
+    throw invalidEqlTimestamp(timestampField, rawValue);
+  }
+  if (Array.isArray(rawValue)) throw invalidEqlTimestamp(timestampField, rawValue);
+  const value = rawValue;
+  if (mapping?.type === "date_nanos") {
+    const timestamp = typeof value === "number"
+      ? epochMillisecondsAsNanoseconds(value)
+      : epochNanoseconds(value, "UTC") ?? undefined;
+    if (timestamp !== undefined) return timestamp;
+    throw invalidEqlTimestamp(timestampField, rawValue);
+  }
+  if (typeof value === "number" && Number.isFinite(value)) return BigInt(Math.trunc(value)) * 1_000_000n;
   if (typeof value === "string") {
     const timestamp = Date.parse(value);
-    if (Number.isFinite(timestamp)) return timestamp;
+    if (Number.isFinite(timestamp)) return BigInt(timestamp) * 1_000_000n;
   }
-  return Number.NaN;
+  throw invalidEqlTimestamp(timestampField, rawValue);
 }
 
 function fieldPatterns(value: unknown): string[] {
@@ -546,15 +725,18 @@ function eventHit(document: EqlDocument, options: EqlSearchOptions): EqlEventHit
   return hit;
 }
 
-function compareDocuments(left: EqlDocument, right: EqlDocument, caseSensitive: boolean): number {
-  if (left.timestamp !== right.timestamp) return left.timestamp - right.timestamp;
-  if (left.tiebreaker !== undefined && right.tiebreaker !== undefined) {
+function compareDocuments(left: EqlDocument, right: EqlDocument): number {
+  if (left.timestamp !== right.timestamp) return left.timestamp < right.timestamp ? -1 : 1;
+  const leftHasTiebreaker = left.tiebreaker !== undefined && left.tiebreaker !== null;
+  const rightHasTiebreaker = right.tiebreaker !== undefined && right.tiebreaker !== null;
+  if (leftHasTiebreaker !== rightHasTiebreaker) return leftHasTiebreaker ? -1 : 1;
+  if (leftHasTiebreaker && rightHasTiebreaker) {
     if (typeof left.tiebreaker === "number" && typeof right.tiebreaker === "number" && left.tiebreaker !== right.tiebreaker) {
       return left.tiebreaker - right.tiebreaker;
     }
     const leftValue = String(left.tiebreaker);
     const rightValue = String(right.tiebreaker);
-    const compared = caseSensitive ? leftValue.localeCompare(rightValue) : leftValue.toLocaleLowerCase().localeCompare(rightValue.toLocaleLowerCase());
+    const compared = Buffer.compare(Buffer.from(leftValue), Buffer.from(rightValue));
     if (compared !== 0) return compared;
   }
   return left.index.localeCompare(right.index) || left.id.localeCompare(right.id);
@@ -583,20 +765,23 @@ function normalizeDocuments(
       const value = readPath(querySource, sourcePath);
       if (value !== undefined) setSafePathValue(querySource, field, value);
     }
-    const timestamp = documentTimestamp(querySource, timestampField);
-    if (!Number.isFinite(timestamp) && !allowMissingTimestamps) return [];
+    const timestamp = allowMissingTimestamps ? 0n : documentTimestamp(querySource, timestampField, mappings);
     const tiebreaker = options.tiebreaker_field ? readPath(querySource, options.tiebreaker_field) : undefined;
+    if (Array.isArray(tiebreaker) || (tiebreaker !== null && typeof tiebreaker === "object")) {
+      throw new ApiError(400, "invalid_argument_exception",
+        `Expected tiebreaker field [${options.tiebreaker_field}] to hold a single comparable value but got [${eqlValueForError(tiebreaker)}]`);
+    }
     return [{
       index: hit._index,
       id: hit._id,
       source,
       querySource,
       ...(hit.fields === undefined ? {} : { fields: hit.fields }),
-      timestamp: Number.isFinite(timestamp) ? timestamp : 0,
+      timestamp,
       ...(tiebreaker === undefined ? {} : { tiebreaker }),
     }];
   });
-  return allowMissingTimestamps ? documents : documents.sort((left, right) => compareDocuments(left, right, options.case_sensitive ?? false));
+  return allowMissingTimestamps ? documents : documents.sort(compareDocuments);
 }
 
 function eqlFetchRequest(options: EqlSearchOptions): SearchRequest {
@@ -617,6 +802,18 @@ function eqlFetchRequest(options: EqlSearchOptions): SearchRequest {
     ...(fieldSelectors.length > 0 ? { fields: fieldSelectors } : {}),
   };
   return request;
+}
+
+export function eqlIndexOptions(options: EqlSearchOptions): ResolveIndexOptions {
+  const configured = options.index_options ?? {};
+  return {
+    allowNoIndices: options.allow_no_indices ?? configured.allowNoIndices ?? true,
+    ignoreUnavailable: configured.ignoreUnavailable ?? true,
+    expandOpen: configured.expandOpen ?? true,
+    expandClosed: configured.expandClosed ?? false,
+    expandHidden: configured.expandHidden ?? false,
+    ...(configured.forbidClosed === undefined ? {} : { forbidClosed: configured.forbidClosed }),
+  };
 }
 
 export function prepareEqlSearchRequest(
@@ -646,9 +843,10 @@ function fetchDocuments(
   } else {
     let result;
     try {
-      result = engine.search(indices, request);
+      result = engine.search(indices, request, eqlIndexOptions(options));
     } catch (error) {
-      if (options.allow_no_indices !== false && error instanceof ApiError && error.statusCode === 404 && error.type === "index_not_found_exception") return [];
+      if (eqlIndexOptions(options).ignoreUnavailable === true && options.allow_no_indices !== false
+        && error instanceof ApiError && error.statusCode === 404 && error.type === "index_not_found_exception") return [];
       throw error;
     }
     hits = [...result.hits.hits];
@@ -715,6 +913,7 @@ function executeSequenceQuery(
   options: EqlSearchOptions,
   started: number,
 ): EqlSearchResult {
+  const maxspanNanos = query.maxspan === undefined ? undefined : BigInt(Math.round(query.maxspan * 1_000_000));
   const matches = docs.map((document) => query.clauses.map((clause) => matchesClause(document, clause, options)));
   const positive = query.clauses.flatMap((clause, clauseIndex) =>
     clause.missing ? [] : [{ clause, clauseIndex }]);
@@ -768,7 +967,7 @@ function executeSequenceQuery(
       for (const [stateKey, sequence] of states) {
         const previous = sequence.events[sequence.events.length - 1]!;
         if (docIndex <= previous.index) continue;
-        if (query.maxspan !== undefined && document.timestamp - sequence.startTimestamp > query.maxspan) continue;
+        if (maxspanNanos !== undefined && document.timestamp - sequence.startTimestamp > maxspanNanos) continue;
         if (fields.length === 0) {
           states.delete(stateKey);
           continue;
@@ -783,33 +982,7 @@ function executeSequenceQuery(
     const document = docs[docIndex]!;
     for (const states of pending.values()) {
       for (const [stateKey, sequence] of states) {
-        if (query.maxspan !== undefined && document.timestamp - sequence.startTimestamp > query.maxspan) states.delete(stateKey);
-      }
-    }
-
-    invalidateUntil(document, docIndex);
-
-    for (let clauseIndex = 0; clauseIndex < query.clauses.length; clauseIndex += 1) {
-      const missingClause = query.clauses[clauseIndex]!;
-      if (!missingClause.missing || !matches[docIndex]![clauseIndex]) continue;
-      const nextPositivePosition = positive.findIndex((entry) => entry.clauseIndex > clauseIndex);
-      if (nextPositivePosition < 0) {
-        for (const [stateKey, sequence] of terminal) {
-          const previous = sequence.events[sequence.events.length - 1]!;
-          const deadline = sequence.startTimestamp + (query.maxspan ?? 0);
-          if (docIndex > previous.index && document.timestamp <= deadline && sameMissingKey(document, clauseIndex, sequence)) {
-            terminal.delete(stateKey);
-          }
-        }
-        continue;
-      }
-      if (nextPositivePosition === 0) continue;
-      const previousClauseIndex = positive[nextPositivePosition - 1]!.clauseIndex;
-      const states = pending.get(previousClauseIndex);
-      if (!states) continue;
-      for (const [stateKey, sequence] of states) {
-        const previous = sequence.events[sequence.events.length - 1]!;
-        if (docIndex > previous.index && sameMissingKey(document, clauseIndex, sequence)) states.delete(stateKey);
+        if (maxspanNanos !== undefined && document.timestamp - sequence.startTimestamp > maxspanNanos) states.delete(stateKey);
       }
     }
 
@@ -820,7 +993,7 @@ function executeSequenceQuery(
       if (!key) continue;
       if (positivePosition === 0) {
         if (firstMissing.length > 0) {
-          const earliest = document.timestamp - (query.maxspan ?? 0);
+          const earliest = document.timestamp - (maxspanNanos ?? 0n);
           const hasEarlierMissing = firstMissing.some((missingIndex) =>
             docs.slice(0, docIndex).some((prior, priorIndex) =>
               prior.timestamp >= earliest && matches[priorIndex]![missingIndex]
@@ -844,7 +1017,7 @@ function executeSequenceQuery(
       const previousClauseIndex = positive[positivePosition - 1]!.clauseIndex;
       const previous = pending.get(previousClauseIndex)?.get(key.key);
       if (!previous) continue;
-      if (query.maxspan !== undefined && document.timestamp - previous.startTimestamp > query.maxspan) {
+      if (maxspanNanos !== undefined && document.timestamp - previous.startTimestamp > maxspanNanos) {
         pending.get(previousClauseIndex)!.delete(key.key);
         continue;
       }
@@ -860,6 +1033,32 @@ function executeSequenceQuery(
         pending.get(clauseIndex)!.set(key.key, sequence);
       }
     }
+
+    for (let clauseIndex = 0; clauseIndex < query.clauses.length; clauseIndex += 1) {
+      const missingClause = query.clauses[clauseIndex]!;
+      if (!missingClause.missing || !matches[docIndex]![clauseIndex]) continue;
+      const nextPositivePosition = positive.findIndex((entry) => entry.clauseIndex > clauseIndex);
+      if (nextPositivePosition < 0) {
+        for (const [stateKey, sequence] of terminal) {
+          const previous = sequence.events[sequence.events.length - 1]!;
+          const deadline = sequence.startTimestamp + (maxspanNanos ?? 0n);
+          if (docIndex > previous.index && document.timestamp <= deadline && sameMissingKey(document, clauseIndex, sequence)) {
+            terminal.delete(stateKey);
+          }
+        }
+        continue;
+      }
+      if (nextPositivePosition === 0) continue;
+      const previousClauseIndex = positive[nextPositivePosition - 1]!.clauseIndex;
+      const states = pending.get(previousClauseIndex);
+      if (!states) continue;
+      for (const [stateKey, sequence] of states) {
+        const previous = sequence.events[sequence.events.length - 1]!;
+        if (docIndex > previous.index && sameMissingKey(document, clauseIndex, sequence)) states.delete(stateKey);
+      }
+    }
+
+    invalidateUntil(document, docIndex);
   }
 
   for (const sequence of terminal.values()) sequences.push(renderSequence(sequence));

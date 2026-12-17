@@ -10,14 +10,38 @@ interface Token {
 
 type SqlLiteral = string | number | boolean | null;
 export type SqlAggregateOperation = "COUNT" | "SUM" | "AVG" | "MIN" | "MAX";
+type SqlComparisonOperator = "=" | "!=" | "<>" | ">" | ">=" | "<" | "<=";
+
+export interface SqlIntervalValue {
+  type: string;
+  months: number;
+  nanoseconds: bigint;
+}
+
+export type SqlCaseCondition =
+  | { kind: "logical"; operator: "AND" | "OR"; left: SqlCaseCondition; right: SqlCaseCondition }
+  | { kind: "not"; condition: SqlCaseCondition }
+  | { kind: "truthy"; expression: SqlExpression }
+  | { kind: "comparison"; left: SqlExpression; operator: SqlComparisonOperator; right: SqlExpression }
+  | { kind: "null"; expression: SqlExpression; not: boolean }
+  | { kind: "in"; expression: SqlExpression; values: SqlExpression[]; not: boolean }
+  | { kind: "like"; expression: SqlExpression; pattern: SqlExpression; not: boolean }
+  | { kind: "between"; expression: SqlExpression; lower: SqlExpression; upper: SqlExpression; not: boolean };
+
+type SqlCaseWhen =
+  | { kind: "condition"; condition: SqlCaseCondition }
+  | { kind: "expression"; expression: SqlExpression };
 
 export type SqlExpression =
   | { kind: "literal"; value: SqlLiteral }
+  | { kind: "interval"; value: SqlIntervalValue; source: string }
   | { kind: "field"; field: string }
   | { kind: "unary"; operator: "+" | "-"; expression: SqlExpression }
   | { kind: "binary"; operator: "+" | "-" | "*" | "/" | "%" | "||"; left: SqlExpression; right: SqlExpression }
   | { kind: "function"; name: string; args: SqlExpression[] }
-  | { kind: "aggregate"; operation: SqlAggregateOperation; field: string; distinct: boolean };
+  | { kind: "iif"; condition: SqlCaseCondition; whenTrue: SqlExpression; whenFalse?: SqlExpression }
+  | { kind: "aggregate"; operation: SqlAggregateOperation; field: string; distinct: boolean }
+  | { kind: "case"; input?: SqlExpression; arms: Array<{ when: SqlCaseWhen; then: SqlExpression }>; otherwise?: SqlExpression };
 
 export type SqlPredicate =
   | { kind: "logical"; operator: "AND" | "OR"; left: SqlPredicate; right: SqlPredicate }
@@ -58,7 +82,35 @@ export function sqlExpressionAggregates(expression: SqlExpression): SqlProjectio
   if (expression.kind === "unary") return sqlExpressionAggregates(expression.expression);
   if (expression.kind === "binary") return [...sqlExpressionAggregates(expression.left), ...sqlExpressionAggregates(expression.right)];
   if (expression.kind === "function") return expression.args.flatMap(sqlExpressionAggregates);
+  if (expression.kind === "iif") return [
+    ...sqlCaseConditionAggregates(expression.condition),
+    ...sqlExpressionAggregates(expression.whenTrue),
+    ...(expression.whenFalse ? sqlExpressionAggregates(expression.whenFalse) : []),
+  ];
+  if (expression.kind === "case") return [
+    ...(expression.input ? sqlExpressionAggregates(expression.input) : []),
+    ...expression.arms.flatMap((arm) => [
+      ...(arm.when.kind === "condition" ? sqlCaseConditionAggregates(arm.when.condition) : sqlExpressionAggregates(arm.when.expression)),
+      ...sqlExpressionAggregates(arm.then),
+    ]),
+    ...(expression.otherwise ? sqlExpressionAggregates(expression.otherwise) : []),
+  ];
   return [];
+}
+
+function sqlCaseConditionAggregates(condition: SqlCaseCondition): SqlProjection[] {
+  if (condition.kind === "logical") return [...sqlCaseConditionAggregates(condition.left), ...sqlCaseConditionAggregates(condition.right)];
+  if (condition.kind === "not") return sqlCaseConditionAggregates(condition.condition);
+  if (condition.kind === "truthy") return sqlExpressionAggregates(condition.expression);
+  if (condition.kind === "comparison") return [...sqlExpressionAggregates(condition.left), ...sqlExpressionAggregates(condition.right)];
+  if (condition.kind === "null") return sqlExpressionAggregates(condition.expression);
+  if (condition.kind === "in") return [...sqlExpressionAggregates(condition.expression), ...condition.values.flatMap(sqlExpressionAggregates)];
+  if (condition.kind === "like") return [...sqlExpressionAggregates(condition.expression), ...sqlExpressionAggregates(condition.pattern)];
+  return [
+    ...sqlExpressionAggregates(condition.expression),
+    ...sqlExpressionAggregates(condition.lower),
+    ...sqlExpressionAggregates(condition.upper),
+  ];
 }
 
 export function sqlProjectionAggregates(projection: SqlProjection): SqlProjection[] {
@@ -75,7 +127,49 @@ export function sqlExpressionFields(expression: SqlExpression, includeAggregateF
     ...sqlExpressionFields(expression.right, includeAggregateFields),
   ];
   if (expression.kind === "function") return expression.args.flatMap((argument) => sqlExpressionFields(argument, includeAggregateFields));
+  if (expression.kind === "iif") return [
+    ...sqlCaseConditionFields(expression.condition, includeAggregateFields),
+    ...sqlExpressionFields(expression.whenTrue, includeAggregateFields),
+    ...(expression.whenFalse ? sqlExpressionFields(expression.whenFalse, includeAggregateFields) : []),
+  ];
+  if (expression.kind === "case") return [
+    ...(expression.input ? sqlExpressionFields(expression.input, includeAggregateFields) : []),
+    ...expression.arms.flatMap((arm) => [
+      ...(arm.when.kind === "condition"
+        ? sqlCaseConditionFields(arm.when.condition, includeAggregateFields)
+        : sqlExpressionFields(arm.when.expression, includeAggregateFields)),
+      ...sqlExpressionFields(arm.then, includeAggregateFields),
+    ]),
+    ...(expression.otherwise ? sqlExpressionFields(expression.otherwise, includeAggregateFields) : []),
+  ];
   return [];
+}
+
+function sqlCaseConditionFields(condition: SqlCaseCondition, includeAggregateFields: boolean): string[] {
+  if (condition.kind === "logical") return [
+    ...sqlCaseConditionFields(condition.left, includeAggregateFields),
+    ...sqlCaseConditionFields(condition.right, includeAggregateFields),
+  ];
+  if (condition.kind === "not") return sqlCaseConditionFields(condition.condition, includeAggregateFields);
+  if (condition.kind === "truthy") return sqlExpressionFields(condition.expression, includeAggregateFields);
+  if (condition.kind === "comparison") return [
+    ...sqlExpressionFields(condition.left, includeAggregateFields),
+    ...sqlExpressionFields(condition.right, includeAggregateFields),
+  ];
+  if (condition.kind === "null") return sqlExpressionFields(condition.expression, includeAggregateFields);
+  if (condition.kind === "in") return [
+    ...sqlExpressionFields(condition.expression, includeAggregateFields),
+    ...condition.values.flatMap((value) => sqlExpressionFields(value, includeAggregateFields)),
+  ];
+  if (condition.kind === "like") return [
+    ...sqlExpressionFields(condition.expression, includeAggregateFields),
+    ...sqlExpressionFields(condition.pattern, includeAggregateFields),
+  ];
+  return [
+    ...sqlExpressionFields(condition.expression, includeAggregateFields),
+    ...sqlExpressionFields(condition.lower, includeAggregateFields),
+    ...sqlExpressionFields(condition.upper, includeAggregateFields),
+  ];
 }
 
 export function sqlProjectionFields(projection: SqlProjection, includeAggregateFields = true): string[] {
@@ -200,21 +294,205 @@ function tokenize(sql: string): Token[] {
   return tokens;
 }
 
+const SQL_INTERVAL_DAY_NANOS = 86_400_000_000_000n;
+const SQL_INTERVAL_HOUR_NANOS = 3_600_000_000_000n;
+const SQL_INTERVAL_MINUTE_NANOS = 60_000_000_000n;
+const SQL_INTERVAL_SECOND_NANOS = 1_000_000_000n;
+
+function sqlIntervalUnit(value: string): string {
+  const unit = value.toLowerCase().replace(/s$/u, "");
+  if (!["year", "month", "day", "hour", "minute", "second"].includes(unit)) {
+    throw badRequest(`SQL INTERVAL has an unsupported unit [${value}]`);
+  }
+  return unit;
+}
+
+function sqlIntervalType(start: string, end?: string): string {
+  return `interval_${start}${end ? `_to_${end}` : ""}`;
+}
+
+function sqlIntervalDecimal(value: string, scale: bigint): bigint {
+  const match = /^([+-]?)(\d+)(?:\.(\d+))?$/u.exec(value);
+  if (!match) throw badRequest(`SQL INTERVAL value [${value}] is invalid`);
+  const fraction = match[3] ?? "";
+  if (fraction.length > 9 && /[1-9]/u.test(fraction.slice(9))) {
+    throw badRequest("SQL INTERVAL supports up to nanosecond precision");
+  }
+  const whole = BigInt(match[2]!);
+  let amount = whole * scale;
+  if (fraction.length > 0) {
+    if (scale % SQL_INTERVAL_SECOND_NANOS !== 0n) {
+      throw badRequest("fractional SQL INTERVAL values are only valid for seconds");
+    }
+    const fractionNanos = BigInt(fraction.slice(0, 9).padEnd(9, "0"));
+    amount += fractionNanos * (scale / SQL_INTERVAL_SECOND_NANOS);
+  }
+  return match[1] === "-" ? -amount : amount;
+}
+
+function sqlIntervalInteger(value: string): bigint {
+  const match = /^([+-]?)(\d+)$/u.exec(value);
+  if (!match) throw badRequest(`SQL INTERVAL value [${value}] must be an integer`);
+  const result = BigInt(match[2]!);
+  return match[1] === "-" ? -result : result;
+}
+
+function sqlIntervalValue(value: SqlLiteral, startToken: string, endToken?: string): SqlIntervalValue {
+  if (value === null || typeof value === "boolean") throw badRequest("SQL INTERVAL requires a numeric or string value");
+  const start = sqlIntervalUnit(startToken);
+  const end = endToken === undefined ? undefined : sqlIntervalUnit(endToken);
+  const yearMonth = start === "year" || start === "month";
+  if (end !== undefined) {
+    const validPair = yearMonth
+      ? start === "year" && end === "month"
+      : start === "day" && ["hour", "minute", "second"].includes(end)
+        || start === "hour" && ["minute", "second"].includes(end)
+        || start === "minute" && end === "second";
+    if (!validPair) throw badRequest(`SQL INTERVAL range [${startToken} TO ${endToken}] is invalid`);
+  }
+  const type = sqlIntervalType(start, end);
+  if (yearMonth) {
+    let months: bigint;
+    if (end === "month") {
+      const match = /^([+-]?)(\d+)-(\d+)$/u.exec(String(value));
+      if (!match) throw badRequest(`SQL INTERVAL value [${String(value)}] must use [years-months] format`);
+      const years = BigInt(match[2]!);
+      const remainingMonths = BigInt(match[3]!);
+      if (remainingMonths > 11n) throw badRequest("SQL INTERVAL month component must be between 0 and 11");
+      months = (years * 12n + remainingMonths) * (match[1] === "-" ? -1n : 1n);
+    } else {
+      const count = sqlIntervalInteger(String(value));
+      months = start === "year" ? count * 12n : count;
+    }
+    const numericMonths = Number(months);
+    if (!Number.isSafeInteger(numericMonths)) throw badRequest("SQL INTERVAL value is outside the supported range");
+    return { type, months: numericMonths, nanoseconds: 0n };
+  }
+
+  if (end === undefined) {
+    const scales: Record<string, bigint> = {
+      day: SQL_INTERVAL_DAY_NANOS,
+      hour: SQL_INTERVAL_HOUR_NANOS,
+      minute: SQL_INTERVAL_MINUTE_NANOS,
+      second: SQL_INTERVAL_SECOND_NANOS,
+    };
+    if (start !== "second" && String(value).includes(".")) {
+      throw badRequest(`SQL INTERVAL unit [${start}] requires an integer value`);
+    }
+    const nanoseconds = sqlIntervalDecimal(String(value), scales[start]!);
+    return { type, months: 0, nanoseconds };
+  }
+
+  const text = String(value);
+  const sign = (valueText: string): { sign: bigint; unsigned: string } => {
+    const match = /^([+-]?)(.*)$/u.exec(valueText);
+    if (!match || !match[2]) throw badRequest(`SQL INTERVAL value [${valueText}] is invalid`);
+    return { sign: match[1] === "-" ? -1n : 1n, unsigned: match[2] };
+  };
+  const { sign: intervalSign, unsigned } = sign(text);
+  let dayCount = 0n;
+  let hourCount = 0n;
+  let minuteCount = 0n;
+  let secondValue = "0";
+  if (start === "day") {
+    if (end === "hour") {
+      const match = /^(\d+)\s+(\d+)$/u.exec(unsigned);
+      if (!match) throw badRequest(`SQL INTERVAL value [${text}] must use [days hours] format`);
+      dayCount = BigInt(match[1]!);
+      hourCount = BigInt(match[2]!);
+    } else if (end === "minute") {
+      const match = /^(\d+)\s+(\d+):(\d+)$/u.exec(unsigned);
+      if (!match) throw badRequest(`SQL INTERVAL value [${text}] must use [days hours:minutes] format`);
+      dayCount = BigInt(match[1]!);
+      hourCount = BigInt(match[2]!);
+      minuteCount = BigInt(match[3]!);
+    } else {
+      const match = /^(\d+)\s+(\d+):(\d+):(\d+(?:\.\d+)?)$/u.exec(unsigned);
+      if (!match) throw badRequest(`SQL INTERVAL value [${text}] must use [days hours:minutes:seconds] format`);
+      dayCount = BigInt(match[1]!);
+      hourCount = BigInt(match[2]!);
+      minuteCount = BigInt(match[3]!);
+      secondValue = match[4]!;
+    }
+    if (hourCount > 23n) throw badRequest("SQL INTERVAL hour component must be between 0 and 23");
+  } else if (start === "hour") {
+    if (end === "minute") {
+      const match = /^(\d+):(\d+)$/u.exec(unsigned);
+      if (!match) throw badRequest(`SQL INTERVAL value [${text}] must use [hours:minutes] format`);
+      hourCount = BigInt(match[1]!);
+      minuteCount = BigInt(match[2]!);
+    } else {
+      const match = /^(\d+):(\d+):(\d+(?:\.\d+)?)$/u.exec(unsigned);
+      if (!match) throw badRequest(`SQL INTERVAL value [${text}] must use [hours:minutes:seconds] format`);
+      hourCount = BigInt(match[1]!);
+      minuteCount = BigInt(match[2]!);
+      secondValue = match[3]!;
+    }
+  } else {
+    const match = /^(\d+):(\d+(?:\.\d+)?)$/u.exec(unsigned);
+    if (!match) throw badRequest(`SQL INTERVAL value [${text}] must use [minutes:seconds] format`);
+    minuteCount = BigInt(match[1]!);
+    secondValue = match[2]!;
+  }
+  if (minuteCount > 59n) throw badRequest("SQL INTERVAL minute component must be between 0 and 59");
+  const seconds = sqlIntervalDecimal(secondValue, SQL_INTERVAL_SECOND_NANOS);
+  const absoluteSeconds = seconds < 0n ? -seconds : seconds;
+  if (absoluteSeconds >= 60n * SQL_INTERVAL_SECOND_NANOS) throw badRequest("SQL INTERVAL second component must be less than 60");
+  const nanoseconds = intervalSign * (
+    dayCount * SQL_INTERVAL_DAY_NANOS
+    + hourCount * SQL_INTERVAL_HOUR_NANOS
+    + minuteCount * SQL_INTERVAL_MINUTE_NANOS
+    + seconds
+  );
+  return { type, months: 0, nanoseconds };
+}
+
 const SQL_AGGREGATES = new Set<SqlAggregateOperation>(["COUNT", "SUM", "AVG", "MIN", "MAX"]);
 const SQL_SCALAR_FUNCTIONS = new Set([
-  "ABS", "CEIL", "CEILING", "FLOOR", "ROUND", "LOWER", "LCASE", "UPPER", "UCASE", "LENGTH", "CHAR_LENGTH",
-  "CONCAT", "COALESCE", "IFNULL", "NULLIF", "SUBSTRING", "SUBSTR", "TRIM", "SQRT", "POWER", "MOD",
+  "ABS", "ACOS", "ASIN", "ATAN", "ATAN2", "CBRT", "CEIL", "CEILING", "COS", "COSH", "COT", "DEGREES",
+  "E", "EXP", "EXPM1", "FLOOR", "LOG", "LOG10", "PI", "POWER", "RADIANS", "RAND", "RANDOM", "ROUND",
+  "SIGN", "SIGNUM", "SIN", "SINH", "SQRT", "TAN", "TRUNC", "TRUNCATE", "LOWER", "LCASE", "UPPER", "UCASE", "LENGTH", "CHAR_LENGTH",
+  "ASCII", "BIT_LENGTH", "CHAR", "CONCAT", "COALESCE", "GREATEST", "IFNULL", "IIF", "INSERT", "ISNULL", "LEAST",
+  "LEFT", "LOCATE", "LTRIM", "NULLIF", "NVL", "OCTET_LENGTH", "POSITION", "REPEAT", "REPLACE", "RIGHT", "RTRIM",
+  "SPACE", "STARTS_WITH", "SUBSTRING", "SUBSTR", "TRIM", "MOD", "EXTRACT", "DATE_ADD", "DATEADD", "DATE_DIFF", "DATEDIFF",
+  "TIMESTAMP_ADD", "TIMESTAMPADD", "TIMESTAMP_DIFF", "TIMESTAMPDIFF", "DATE_PART", "DATEPART", "DATE_TRUNC", "DATETRUNC",
+  "DATETIME_FORMAT", "DATETIME_PARSE", "TIME_PARSE", "DATE_FORMAT", "DATE_PARSE", "YEAR", "MONTH", "DAY", "DAY_OF_MONTH",
+  "DOM", "DAY_OF_WEEK", "DAYOFWEEK", "DOW", "DAY_OF_YEAR", "DOY", "HOUR", "HOUR_OF_DAY", "MINUTE", "MINUTE_OF_DAY",
+  "MINUTE_OF_HOUR", "SECOND", "SECOND_OF_MINUTE", "QUARTER", "WEEK", "WEEK_OF_YEAR", "WEEKDAY", "ISO_DAY_OF_WEEK",
+  "MONTH_OF_YEAR", "ISODAYOFWEEK", "ISODOW", "IDOW", "ISO_WEEK_OF_YEAR", "ISOWEEKOFYEAR", "ISOWEEK", "IWOY", "IW", "TODAY", "NOW",
+  "CURRENT_DATE", "CURDATE", "CURRENT_TIME", "CURTIME", "CURRENT_TIMESTAMP", "DAY_NAME", "DAYNAME", "MONTH_NAME", "MONTHNAME",
 ]);
 
 function sqlExpressionName(expression: SqlExpression): string {
   if (expression.kind === "literal") return expression.value === null ? "NULL" : String(expression.value);
+  if (expression.kind === "interval") return expression.source;
   if (expression.kind === "field") return expression.field;
   if (expression.kind === "aggregate") {
     return `${expression.operation}(${expression.distinct ? "DISTINCT " : ""}${expression.field})`;
   }
   if (expression.kind === "unary") return `${expression.operator}${sqlExpressionName(expression.expression)}`;
   if (expression.kind === "binary") return `${sqlExpressionName(expression.left)} ${expression.operator} ${sqlExpressionName(expression.right)}`;
+  if (expression.kind === "iif") return `IIF(${sqlCaseConditionName(expression.condition)}, ${sqlExpressionName(expression.whenTrue)}${expression.whenFalse ? `, ${sqlExpressionName(expression.whenFalse)}` : ""})`;
+  if (expression.kind === "case") {
+    const input = expression.input ? ` ${sqlExpressionName(expression.input)}` : "";
+    const arms = expression.arms.map((arm) => {
+      const when = arm.when.kind === "condition" ? sqlCaseConditionName(arm.when.condition) : sqlExpressionName(arm.when.expression);
+      return ` WHEN ${when} THEN ${sqlExpressionName(arm.then)}`;
+    }).join("");
+    return `CASE${input}${arms}${expression.otherwise ? ` ELSE ${sqlExpressionName(expression.otherwise)}` : ""} END`;
+  }
   return `${expression.name}(${expression.args.map(sqlExpressionName).join(", ")})`;
+}
+
+function sqlCaseConditionName(condition: SqlCaseCondition): string {
+  if (condition.kind === "logical") return `(${sqlCaseConditionName(condition.left)} ${condition.operator} ${sqlCaseConditionName(condition.right)})`;
+  if (condition.kind === "not") return `NOT (${sqlCaseConditionName(condition.condition)})`;
+  if (condition.kind === "truthy") return sqlExpressionName(condition.expression);
+  if (condition.kind === "comparison") return `${sqlExpressionName(condition.left)} ${condition.operator} ${sqlExpressionName(condition.right)}`;
+  if (condition.kind === "null") return `${sqlExpressionName(condition.expression)} IS ${condition.not ? "NOT " : ""}NULL`;
+  if (condition.kind === "in") return `${sqlExpressionName(condition.expression)} ${condition.not ? "NOT " : ""}IN (${condition.values.map(sqlExpressionName).join(", ")})`;
+  if (condition.kind === "like") return `${sqlExpressionName(condition.expression)} ${condition.not ? "NOT " : ""}LIKE ${sqlExpressionName(condition.pattern)}`;
+  return `${sqlExpressionName(condition.expression)} ${condition.not ? "NOT " : ""}BETWEEN ${sqlExpressionName(condition.lower)} AND ${sqlExpressionName(condition.upper)}`;
 }
 
 function sqlExpressionTopAggregate(expression: SqlExpression): SqlProjection | undefined {
@@ -243,10 +521,61 @@ function sqlExpressionWithoutTableAlias(expression: SqlExpression, alias: string
     right: sqlExpressionWithoutTableAlias(expression.right, alias),
   };
   if (expression.kind === "function") return { ...expression, args: expression.args.map((argument) => sqlExpressionWithoutTableAlias(argument, alias)) };
+  if (expression.kind === "iif") return {
+    ...expression,
+    condition: sqlCaseConditionWithoutTableAlias(expression.condition, alias),
+    whenTrue: sqlExpressionWithoutTableAlias(expression.whenTrue, alias),
+    ...(expression.whenFalse ? { whenFalse: sqlExpressionWithoutTableAlias(expression.whenFalse, alias) } : {}),
+  };
+  if (expression.kind === "case") return {
+    ...expression,
+    ...(expression.input ? { input: sqlExpressionWithoutTableAlias(expression.input, alias) } : {}),
+    arms: expression.arms.map((arm) => ({
+      when: arm.when.kind === "condition"
+        ? { kind: "condition", condition: sqlCaseConditionWithoutTableAlias(arm.when.condition, alias) }
+        : { kind: "expression", expression: sqlExpressionWithoutTableAlias(arm.when.expression, alias) },
+      then: sqlExpressionWithoutTableAlias(arm.then, alias),
+    })),
+    ...(expression.otherwise ? { otherwise: sqlExpressionWithoutTableAlias(expression.otherwise, alias) } : {}),
+  };
   if (expression.kind === "aggregate" && expression.field.startsWith(`${alias}.`)) {
     return { ...expression, field: expression.field.slice(alias.length + 1) };
   }
   return expression;
+}
+
+function sqlCaseConditionWithoutTableAlias(condition: SqlCaseCondition, alias: string): SqlCaseCondition {
+  if (condition.kind === "logical") return {
+    ...condition,
+    left: sqlCaseConditionWithoutTableAlias(condition.left, alias),
+    right: sqlCaseConditionWithoutTableAlias(condition.right, alias),
+  };
+  if (condition.kind === "not") return { ...condition, condition: sqlCaseConditionWithoutTableAlias(condition.condition, alias) };
+  if (condition.kind === "truthy" || condition.kind === "null") return {
+    ...condition,
+    expression: sqlExpressionWithoutTableAlias(condition.expression, alias),
+  };
+  if (condition.kind === "comparison") return {
+    ...condition,
+    left: sqlExpressionWithoutTableAlias(condition.left, alias),
+    right: sqlExpressionWithoutTableAlias(condition.right, alias),
+  };
+  if (condition.kind === "in") return {
+    ...condition,
+    expression: sqlExpressionWithoutTableAlias(condition.expression, alias),
+    values: condition.values.map((value) => sqlExpressionWithoutTableAlias(value, alias)),
+  };
+  if (condition.kind === "like") return {
+    ...condition,
+    expression: sqlExpressionWithoutTableAlias(condition.expression, alias),
+    pattern: sqlExpressionWithoutTableAlias(condition.pattern, alias),
+  };
+  return {
+    ...condition,
+    expression: sqlExpressionWithoutTableAlias(condition.expression, alias),
+    lower: sqlExpressionWithoutTableAlias(condition.lower, alias),
+    upper: sqlExpressionWithoutTableAlias(condition.upper, alias),
+  };
 }
 
 class Parser {
@@ -419,6 +748,24 @@ class Parser {
       throw badRequest(`SQL expected an expression but found [${token.value}]`);
     }
     const keyword = token.value.toUpperCase();
+    if (token.kind === "word" && keyword === "CASE") return this.#caseExpression();
+    if (token.kind === "word" && keyword === "INTERVAL") {
+      const value = this.#value();
+      const startUnit = this.#take();
+      if (startUnit.kind !== "word") throw badRequest("SQL INTERVAL requires a leading date/time unit");
+      const endUnit = this.#consumeWord("TO") ? this.#take() : undefined;
+      if (endUnit && endUnit.kind !== "word") throw badRequest("SQL INTERVAL requires a trailing date/time unit after [TO]");
+      const intervalValue = sqlIntervalValue(value, startUnit.value, endUnit?.value);
+      const sourceValue = typeof value === "string" ? `'${value.replaceAll("'", "''")}'` : String(value);
+      return {
+        kind: "interval",
+        value: intervalValue,
+        source: `INTERVAL ${sourceValue} ${startUnit.value}${endUnit ? ` TO ${endUnit.value}` : ""}`,
+      };
+    }
+    if (token.kind === "word" && ["CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP"].includes(keyword) && !this.#symbol("(")) {
+      return { kind: "function", name: keyword, args: [] };
+    }
     if (token.kind === "word" && ["NULL", "TRUE", "FALSE"].includes(keyword)) {
       return { kind: "literal", value: keyword === "NULL" ? null : keyword === "TRUE" };
     }
@@ -441,6 +788,22 @@ class Parser {
       return { kind: "aggregate", operation: keyword as SqlAggregateOperation, field, distinct };
     }
     if (!SQL_SCALAR_FUNCTIONS.has(keyword)) throw badRequest(`SQL function [${token.value}] is not supported`);
+    if (keyword === "EXTRACT") {
+      const unit = this.#take();
+      if (unit.kind !== "word" && unit.kind !== "identifier") throw badRequest("SQL EXTRACT requires a date/time field");
+      this.#expectWord("FROM");
+      const expression = this.#expression();
+      this.#expectSymbol(")");
+      return { kind: "function", name: "DATE_PART", args: [{ kind: "literal", value: unit.value.toLowerCase() }, expression] };
+    }
+    if (keyword === "IIF") {
+      const condition = this.#caseCondition();
+      this.#expectSymbol(",");
+      const whenTrue = this.#expression();
+      const whenFalse = this.#consumeSymbol(",") ? this.#expression() : undefined;
+      this.#expectSymbol(")");
+      return { kind: "iif", condition, whenTrue, ...(whenFalse === undefined ? {} : { whenFalse }) };
+    }
     const args: SqlExpression[] = [];
     if (!this.#consumeSymbol(")")) {
       do args.push(this.#expression()); while (this.#consumeSymbol(","));
@@ -450,12 +813,131 @@ class Parser {
     return { kind: "function", name: keyword, args };
   }
 
+  #caseExpression(): SqlExpression {
+    let input: SqlExpression | undefined;
+    const searched = this.#consumeWord("WHEN");
+    if (!searched) {
+      input = this.#expression();
+      this.#expectWord("WHEN");
+    }
+    const arms: Array<{ when: SqlCaseWhen; then: SqlExpression }> = [];
+    do {
+      const when: SqlCaseWhen = input === undefined
+        ? { kind: "condition", condition: this.#caseCondition() }
+        : { kind: "expression", expression: this.#expression() };
+      this.#expectWord("THEN");
+      arms.push({ when, then: this.#expression() });
+    } while (this.#consumeWord("WHEN"));
+    const otherwise = this.#consumeWord("ELSE") ? this.#expression() : undefined;
+    this.#expectWord("END");
+    if (arms.length === 0) throw badRequest("SQL CASE requires at least one WHEN clause");
+    return { kind: "case", ...(input === undefined ? {} : { input }), arms, ...(otherwise === undefined ? {} : { otherwise }) };
+  }
+
+  #caseCondition(): SqlCaseCondition {
+    return this.#caseOrCondition();
+  }
+
+  #caseOrCondition(): SqlCaseCondition {
+    let condition = this.#caseAndCondition();
+    while (this.#consumeWord("OR")) condition = { kind: "logical", operator: "OR", left: condition, right: this.#caseAndCondition() };
+    return condition;
+  }
+
+  #caseAndCondition(): SqlCaseCondition {
+    let condition = this.#caseNotCondition();
+    while (this.#consumeWord("AND")) condition = { kind: "logical", operator: "AND", left: condition, right: this.#caseNotCondition() };
+    return condition;
+  }
+
+  #caseNotCondition(): SqlCaseCondition {
+    if (this.#consumeWord("NOT")) return { kind: "not", condition: this.#caseNotCondition() };
+    if (this.#symbol("(") && !this.#parenthesizedCaseConditionHasTrailingOperator()) {
+      this.#consumeSymbol("(");
+      const condition = this.#caseCondition();
+      this.#expectSymbol(")");
+      return condition;
+    }
+    return this.#caseComparisonCondition();
+  }
+
+  #parenthesizedCaseConditionHasTrailingOperator(): boolean {
+    if (!this.#symbol("(")) return false;
+    let depth = 0;
+    let closingPosition = -1;
+    for (let position = this.#position; position < this.#tokens.length; position += 1) {
+      const token = this.#tokens[position]!;
+      if (token.kind !== "symbol") continue;
+      if (token.value === "(") depth += 1;
+      else if (token.value === ")" && --depth === 0) {
+        closingPosition = position + 1;
+        break;
+      }
+    }
+    const next = closingPosition < 0 ? undefined : this.#tokens[closingPosition];
+    return next?.kind === "symbol" && ["=", "!=", "<>", ">", ">=", "<", "<=", "||", "+", "-", "*", "/", "%"].includes(next.value)
+      || next?.kind === "word" && ["IS", "IN", "LIKE", "BETWEEN"].includes(next.value.toUpperCase());
+  }
+
+  #caseComparisonCondition(): SqlCaseCondition {
+    const expression = this.#expression();
+    let not = false;
+    if (this.#consumeWord("NOT")) not = true;
+    if (this.#consumeWord("IS")) {
+      const isNot = this.#consumeWord("NOT");
+      this.#expectWord("NULL");
+      if (not) throw badRequest("SQL CASE condition does not allow NOT before IS NULL");
+      return { kind: "null", expression, not: isNot };
+    }
+    if (this.#consumeWord("IN")) {
+      this.#expectSymbol("(");
+      const values: SqlExpression[] = [];
+      do values.push(this.#expression()); while (this.#consumeSymbol(","));
+      this.#expectSymbol(")");
+      return { kind: "in", expression, values, not };
+    }
+    if (this.#consumeWord("LIKE")) {
+      const pattern = this.#expression();
+      return { kind: "like", expression, pattern, not };
+    }
+    if (this.#consumeWord("BETWEEN")) {
+      const lower = this.#expression();
+      this.#expectWord("AND");
+      const upper = this.#expression();
+      return { kind: "between", expression, lower, upper, not };
+    }
+    if (not) throw badRequest("SQL CASE NOT must be followed by IN, LIKE, or BETWEEN");
+    const token = this.#current();
+    if (token?.kind === "symbol" && ["=", "!=", "<>", ">", ">=", "<", "<="].includes(token.value)) {
+      this.#position += 1;
+      return {
+        kind: "comparison",
+        left: expression,
+        operator: token.value as SqlComparisonOperator,
+        right: this.#expression(),
+      };
+    }
+    return { kind: "truthy", expression };
+  }
+
   #validateFunctionArity(name: string, count: number): void {
-    const valid = name === "CONCAT" ? count >= 1
+    const valid = name === "E" || name === "PI" ? count === 0
+      : ["CURRENT_DATE", "CURDATE", "TODAY", "NOW"].includes(name) ? count === 0
+      : ["CURRENT_TIME", "CURTIME", "CURRENT_TIMESTAMP"].includes(name) ? count === 0 || count === 1
+      : name === "CONCAT" ? count === 2
+      : name === "INSERT" ? count === 4
+      : name === "LOCATE" ? count === 2 || count === 3
+      : name === "REPLACE" ? count === 3
+      : ["LEFT", "POSITION", "REPEAT", "RIGHT", "STARTS_WITH"].includes(name) ? count === 2
       : name === "COALESCE" ? count >= 1
-        : name === "ROUND" || name === "SUBSTRING" || name === "SUBSTR" ? count === 2 || count === 3
-          : name === "IFNULL" || name === "NULLIF" || name === "POWER" || name === "MOD" ? count === 2
-            : count === 1;
+      : name === "GREATEST" || name === "LEAST" ? count >= 2
+      : name === "IIF" ? count === 2 || count === 3
+      : ["ROUND", "TRUNC", "TRUNCATE"].includes(name) ? count === 1 || count === 2
+      : ["SUBSTRING", "SUBSTR"].includes(name) ? count === 2 || count === 3
+      : ["ATAN2", "IFNULL", "ISNULL", "NULLIF", "NVL", "POWER", "MOD"].includes(name) ? count === 2
+      : ["DATE_ADD", "DATEADD", "TIMESTAMP_ADD", "TIMESTAMPADD", "DATE_DIFF", "DATEDIFF", "TIMESTAMP_DIFF", "TIMESTAMPDIFF"].includes(name) ? count === 3
+      : ["DATE_PART", "DATEPART", "DATE_TRUNC", "DATETRUNC", "DATETIME_FORMAT", "DATETIME_PARSE", "TIME_PARSE", "DATE_FORMAT", "DATE_PARSE"].includes(name) ? count === 2
+      : count === 1;
     if (!valid) throw badRequest(`SQL function [${name}] received an invalid number of arguments`);
   }
 
@@ -722,13 +1204,13 @@ function sqlFieldValue(fields: Record<string, unknown>, name: string): unknown {
   return matchingName === undefined ? undefined : fields[matchingName];
 }
 
-function compareSqlValues(left: unknown, right: unknown): number {
+export function compareSqlValues(left: unknown, right: unknown): number {
   if (typeof left === "number" && typeof right === "number") return left < right ? -1 : left > right ? 1 : 0;
   if (typeof left === "boolean" && typeof right === "boolean") return Number(left) - Number(right);
   return Buffer.compare(Buffer.from(String(left), "utf8"), Buffer.from(String(right), "utf8"));
 }
 
-function sqlLikeExpression(pattern: string): RegExp {
+export function sqlLikeExpression(pattern: string): RegExp {
   let source = "^";
   for (const character of pattern) {
     if (character === "%") source += ".*";
