@@ -22,6 +22,9 @@ export interface RemoteClusterConnectionConfig {
   mode: "sniff" | "proxy";
   addresses: string[];
   connectionCount: number;
+  skipUnavailable: boolean;
+  transportCompression: boolean | "indexing_data";
+  compressionScheme: "deflate" | "lz4";
   serverName?: string;
   nodeAttribute?: string;
 }
@@ -166,6 +169,11 @@ export function configuredRemoteClusters(settings: ClusterSettings): RemoteClust
       mode,
       addresses,
       connectionCount,
+      skipUnavailable: values.skip_unavailable !== false,
+      transportCompression: values["transport.compress"] === undefined
+        ? "indexing_data"
+        : values["transport.compress"] as boolean | "indexing_data",
+      compressionScheme: values["transport.compression_scheme"] === "deflate" ? "deflate" : "lz4",
       ...(typeof values.server_name === "string" ? { serverName: values.server_name } : {}),
       ...(mode === "sniff" && nodeAttribute ? { nodeAttribute } : {}),
     } satisfies RemoteClusterConnectionConfig];

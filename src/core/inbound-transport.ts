@@ -16,9 +16,15 @@ import {
 } from "./transport-wire.js";
 import {
   encodeRemoteTransportNode,
+  decompressTransportPacket,
   REMOTE_CLUSTER_STATE_ACTION,
   type RemoteTransportNode,
 } from "./transport-cluster-state.js";
+import {
+  compressTransportPacket,
+  transportCompressionScheme,
+  type TransportCompressionScheme,
+} from "./transport-compression.js";
 
 const TRANSPORT_VERSION_9_6_0 = 9_610_006;
 const RELEASE_VERSION_ID_9_6_0 = 9_060_000;
@@ -45,6 +51,13 @@ export interface InboundTransportIndexMetadata {
   metadata: IndexMetadata;
   primaryTerms: number[];
 }
+
+export type InboundTransportActionHandler = (
+  action: string,
+  payload: Buffer,
+  transportVersion: number,
+  localNode: RemoteTransportNode,
+) => Buffer | undefined | Promise<Buffer | undefined>;
 
 const ROLE_ABBREVIATIONS: Record<string, string> = {
   master: "m",
@@ -82,9 +95,7 @@ function decodeActionRequest(packet: ElasticsearchTransportPacket): { action: st
   const actionLength = decodeTransportVInt(packet.message, 2);
   const actionStart = 2 + actionLength.bytesRead;
   const actionEnd = actionStart + actionLength.value;
-  if (actionEnd !== packet.variableHeaderLength) {
-    throw new Error("Elasticsearch transport request contains unsupported thread context headers");
-  }
+  if (actionEnd > packet.variableHeaderLength) throw new Error("Elasticsearch transport action name exceeds its variable header");
   const action = packet.message.toString("utf8", actionStart, actionEnd);
   let payloadOffset = packet.variableHeaderLength;
   const hasParentTask = packet.message[payloadOffset++];
@@ -467,17 +478,32 @@ function selectClusterStateIndices(
   selectors: string[],
 ): InboundTransportIndexMetadata[] {
   if (selectors.length === 0) return [...indices].sort((left, right) => left.metadata.name.localeCompare(right.metadata.name));
-  const selected = new Map<string, InboundTransportIndexMetadata>();
-  for (const selector of selectors) {
-    const wildcard = selector.includes("*") || selector.includes("?") || selector === "_all";
-    for (const index of indices) {
-      if (wildcard && index.metadata.state !== "open") continue;
-      const matchesName = matchesIndexSelector(selector, index.metadata.name);
-      const matchesAlias = Object.keys(index.metadata.aliases).some((alias) => matchesIndexSelector(selector, alias));
-      if (matchesName || matchesAlias) selected.set(index.metadata.name, index);
+  const resources = new Map<string, InboundTransportIndexMetadata[]>();
+  for (const index of indices) {
+    resources.set(index.metadata.name, [index]);
+    for (const alias of Object.keys(index.metadata.aliases)) {
+      const targets = resources.get(alias) ?? [];
+      targets.push(index);
+      resources.set(alias, targets);
     }
   }
-  return [...selected.values()].sort((left, right) => left.metadata.name.localeCompare(right.metadata.name));
+  const selected = new Set<string>();
+  for (const expression of selectors) {
+    const excluded = expression.startsWith("-");
+    const selector = excluded ? expression.slice(1) : expression;
+    const wildcard = selector.includes("*") || selector.includes("?") || selector === "_all";
+    for (const [resource, targets] of resources) {
+      if (wildcard && !targets.some((index) => index.metadata.state === "open")) continue;
+      if (!matchesIndexSelector(selector, resource)) continue;
+      if (excluded) selected.delete(resource);
+      else selected.add(resource);
+    }
+  }
+  const selectedIndices = new Map<string, InboundTransportIndexMetadata>();
+  for (const resource of selected) {
+    for (const index of resources.get(resource) ?? []) selectedIndices.set(index.metadata.name, index);
+  }
+  return [...selectedIndices.values()].sort((left, right) => left.metadata.name.localeCompare(right.metadata.name));
 }
 
 function encodeClusterStateResponse(
@@ -492,6 +518,7 @@ function encodeClusterStateResponse(
     includeNodes: boolean;
     node: RemoteTransportNode;
   },
+  compressionScheme?: TransportCompressionScheme,
 ): Buffer {
   const nodes = options.includeNodes ? [encodeRemoteTransportNode(options.node)] : [];
   const payload = Buffer.concat([
@@ -515,13 +542,30 @@ function encodeClusterStateResponse(
     encodeTransportVInt(0),
     Buffer.from([0]),
   ]);
-  return encodeTransportPacket({
+  const response: ElasticsearchTransportPacket = {
     requestId: request.requestId,
     status: TRANSPORT_RESPONSE_STATUS,
     transportVersion: request.transportVersion,
     variableHeaderLength: EMPTY_TRANSPORT_HEADERS.length,
     message: Buffer.concat([EMPTY_TRANSPORT_HEADERS, payload]),
-  });
+  };
+  return encodeTransportPacket(compressionScheme ? compressTransportPacket(response, compressionScheme) : response);
+}
+
+function encodeActionResponse(
+  request: ElasticsearchTransportPacket,
+  payload: Buffer | undefined,
+  compressionScheme?: TransportCompressionScheme,
+): Buffer {
+  const hasPayload = payload !== undefined;
+  const response: ElasticsearchTransportPacket = {
+    requestId: request.requestId,
+    status: hasPayload ? TRANSPORT_RESPONSE_STATUS : TRANSPORT_RESPONSE_STATUS | 0x02,
+    transportVersion: request.transportVersion,
+    variableHeaderLength: EMPTY_TRANSPORT_HEADERS.length,
+    message: Buffer.concat([EMPTY_TRANSPORT_HEADERS, payload ?? Buffer.alloc(0)]),
+  };
+  return encodeTransportPacket(compressionScheme ? compressTransportPacket(response, compressionScheme) : response);
 }
 
 function ipv6AddressBytes(value: string): Buffer {
@@ -611,6 +655,7 @@ export function handleElasticsearchTransportConnection(
     localNode: InboundTransportNodeInfo;
     ephemeralId: string;
     metadataProvider?: () => InboundTransportIndexMetadata[];
+    actionHandler?: InboundTransportActionHandler;
   },
 ): void {
   socket.setTimeout(0);
@@ -623,20 +668,25 @@ export function handleElasticsearchTransportConnection(
     closed = true;
     socket.destroy();
   };
+  const localTransportNode = toRemoteTransportNode(options.localNode, options.ephemeralId);
   const handleFrame = (frame: ElasticsearchTransportPacket | { type: "ping" }): void => {
     if ("type" in frame) {
       socket.write(encodeTransportPing());
       return;
     }
+    let packet: ElasticsearchTransportPacket;
+    let compressionScheme: TransportCompressionScheme | undefined;
     let request: { action: string; payload: Buffer };
     try {
-      request = decodeActionRequest(frame);
+      compressionScheme = transportCompressionScheme(frame);
+      packet = (frame.status & 0x04) === 0 ? frame : decompressTransportPacket(frame);
+      request = decodeActionRequest(packet);
     } catch {
       close();
       return;
     }
-    if (frame.status === TRANSPORT_HANDSHAKE_REQUEST_STATUS
-      && frame.transportVersion === V9_HANDSHAKE_PROTOCOL_VERSION
+    if (packet.status === TRANSPORT_HANDSHAKE_REQUEST_STATUS
+      && packet.transportVersion === V9_HANDSHAKE_PROTOCOL_VERSION
       && request.action === HANDSHAKE_ACTION_NAME
       && negotiatedTransportVersion === undefined) {
       try {
@@ -646,27 +696,27 @@ export function handleElasticsearchTransportConnection(
           return;
         }
         negotiatedTransportVersion = Math.min(TRANSPORT_VERSION_9_6_0, remote.transportVersion);
-        socket.write(encodeTcpHandshakeResponse(frame));
+        socket.write(encodeTcpHandshakeResponse(packet));
       } catch {
         close();
       }
       return;
     }
-    if (frame.status === TRANSPORT_REQUEST_STATUS
+    if (packet.status === TRANSPORT_REQUEST_STATUS
       && negotiatedTransportVersion !== undefined
-      && frame.transportVersion === negotiatedTransportVersion
+      && packet.transportVersion === negotiatedTransportVersion
       && request.action === TRANSPORT_HANDSHAKE_ACTION_NAME
       && request.payload.length === 0) {
-      void toRemoteTransportNode(options.localNode, options.ephemeralId)
+      void localTransportNode
         .then((node) => {
-          if (!closed && !socket.destroyed) socket.write(encodeTransportHandshakeResponse(frame, options.clusterName, node));
+          if (!closed && !socket.destroyed) socket.write(encodeTransportHandshakeResponse(packet, options.clusterName, node));
         })
         .catch(close);
       return;
     }
-    if (frame.status === TRANSPORT_REQUEST_STATUS
+    if (packet.status === TRANSPORT_REQUEST_STATUS
       && negotiatedTransportVersion !== undefined
-      && frame.transportVersion === negotiatedTransportVersion
+      && packet.transportVersion === negotiatedTransportVersion
       && request.action === REMOTE_CLUSTER_STATE_ACTION) {
       try {
         const stateRequest = decodeClusterStateRequest(request.payload, negotiatedTransportVersion);
@@ -677,10 +727,10 @@ export function handleElasticsearchTransportConnection(
         const indices = stateRequest.includeMetadata
           ? selectClusterStateIndices(options.metadataProvider?.() ?? [], stateRequest.indices)
           : [];
-        void toRemoteTransportNode(options.localNode, options.ephemeralId)
+        void localTransportNode
           .then((node) => {
             if (!closed && !socket.destroyed) {
-              socket.write(encodeClusterStateResponse(frame, {
+              socket.write(encodeClusterStateResponse(packet, {
                 clusterName: options.clusterName,
                 clusterUuid: options.clusterUuid ?? "",
                 coordinationTerm: options.coordinationTerm ?? 0,
@@ -689,13 +739,28 @@ export function handleElasticsearchTransportConnection(
                 indices,
                 includeNodes: stateRequest.includeNodes,
                 node,
-              }));
+              }, compressionScheme));
             }
           })
           .catch(close);
       } catch {
         close();
       }
+      return;
+    }
+    if ((packet.status & (TRANSPORT_RESPONSE_STATUS | 0x02 | TRANSPORT_HANDSHAKE_REQUEST_STATUS)) === 0
+      && negotiatedTransportVersion !== undefined
+      && packet.transportVersion === negotiatedTransportVersion) {
+      void localTransportNode
+        .then((node) => options.actionHandler?.(request.action, request.payload, packet.transportVersion, node))
+        .then((payload) => {
+          if (closed || socket.destroyed) return;
+          socket.write(encodeActionResponse(packet, payload, compressionScheme));
+        })
+        .catch(() => {
+          if (closed || socket.destroyed) return;
+          socket.write(encodeActionResponse(packet, undefined, compressionScheme));
+        });
       return;
     }
     close();

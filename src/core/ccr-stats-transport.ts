@@ -31,6 +31,150 @@ function encodeString(value: string): Buffer {
   return Buffer.concat([encodeTransportVInt(bytes.length), bytes]);
 }
 
+function encodeVLong(value: number): Buffer {
+  if (!Number.isSafeInteger(value) || value < 0) throw new RangeError("leader shard stats VLong must be a non-negative safe integer");
+  return encodeBigVLong(BigInt(value));
+}
+
+function encodeZLong(value: number): Buffer {
+  if (!Number.isSafeInteger(value)) throw new RangeError("leader shard stats ZLong must be a safe integer");
+  const integer = BigInt(value);
+  const encoded = (integer << 1n) ^ (integer >> 63n);
+  if (encoded < 0n || encoded > 0x7fff_ffff_ffff_ffffn) {
+    throw new RangeError("leader shard stats ZLong exceeds the supported range");
+  }
+  return encodeBigVLong(encoded);
+}
+
+function encodeBigVLong(value: bigint): Buffer {
+  let remaining = value;
+  const bytes: number[] = [];
+  while (remaining >= 0x80n) {
+    bytes.push(Number(remaining & 0x7fn) | 0x80);
+    remaining >>= 7n;
+  }
+  bytes.push(Number(remaining));
+  return Buffer.from(bytes);
+}
+
+function encodeLong(value: number): Buffer {
+  if (!Number.isSafeInteger(value)) throw new RangeError("leader shard stats long must be a safe integer");
+  const bytes = Buffer.allocUnsafe(8);
+  bytes.writeBigInt64BE(BigInt(value));
+  return bytes;
+}
+
+function encodeOptionalString(value: string | undefined): Buffer {
+  return value === undefined ? Buffer.from([0]) : Buffer.concat([Buffer.from([1]), encodeString(value)]);
+}
+
+export function decodeIndicesStatsIndexRequestPayload(payload: Buffer, transportVersion: number): string {
+  if (transportVersion < TRANSPORT_VERSION_9_6_0) {
+    throw new Error(`leader shard stats require Elasticsearch transport version [${TRANSPORT_VERSION_9_6_0}] or later`);
+  }
+  const reader = new StatsReader(payload, 0);
+  if (reader.readBoolean()) {
+    reader.readString();
+    reader.readLong();
+  }
+  const indexCount = reader.readVInt();
+  if (indexCount !== 1) throw new Error("leader shard stats require exactly one index expression");
+  const indexName = reader.readString();
+  if (indexName.length === 0) throw new Error("leader shard stats require a non-empty index name");
+  return indexName;
+}
+
+export interface LeaderShardStatsSnapshot {
+  shardId: number;
+  historyUuid: string;
+  maxSeqNo: number;
+  localCheckpoint: number;
+  globalCheckpoint: number;
+  primaryTerm: number;
+  retentionLeaseVersion: number;
+  retentionLeases: RemoteRetentionLease[];
+}
+
+export function encodeLeaderShardStatsResponsePayload(options: {
+  indexName: string;
+  indexUuid: string;
+  nodeId: string;
+  shards: LeaderShardStatsSnapshot[];
+}): Buffer {
+  if (options.indexName.length === 0 || options.indexUuid.length === 0 || options.nodeId.length === 0) {
+    throw new TypeError("leader shard stats require index and node identities");
+  }
+  if (options.shards.length === 0) throw new RangeError("leader shard stats require at least one shard");
+  const shardPayloads = options.shards.map((shard) => {
+    if (!Number.isSafeInteger(shard.shardId) || shard.shardId < 0 || shard.historyUuid.length === 0) {
+      throw new RangeError("leader shard stats contain an invalid shard identity");
+    }
+    const routing = Buffer.concat([
+      encodeString(options.indexName),
+      encodeString(options.indexUuid),
+      encodeTransportVInt(shard.shardId),
+      encodeOptionalString(options.nodeId),
+      encodeOptionalString(undefined),
+      Buffer.from([1, 3, 0]),
+      encodeTransportVInt(0),
+      Buffer.from([0]),
+      encodeLong(0),
+      Buffer.from([0]),
+    ]);
+    const commonStats = Buffer.alloc(21);
+    const commitStats = Buffer.concat([
+      Buffer.from([1]),
+      encodeTransportVInt(1),
+      encodeString("history_uuid"),
+      encodeString(shard.historyUuid),
+      encodeLong(1),
+      Buffer.from([0]),
+      Buffer.alloc(4),
+      encodeTransportVInt(0),
+    ]);
+    const sequenceStats = Buffer.concat([
+      Buffer.from([1]),
+      encodeZLong(shard.maxSeqNo),
+      encodeZLong(shard.localCheckpoint),
+      encodeZLong(shard.globalCheckpoint),
+    ]);
+    const retentionLeases = Buffer.concat([
+      Buffer.from([1]),
+      encodeVLong(shard.primaryTerm),
+      encodeVLong(shard.retentionLeaseVersion),
+      encodeTransportVInt(shard.retentionLeases.length),
+      ...shard.retentionLeases.flatMap((lease) => [
+        encodeString(lease.id),
+        encodeZLong(lease.retainingSequenceNumber),
+        encodeVLong(lease.timestamp),
+        encodeString(lease.source),
+      ]),
+    ]);
+    return Buffer.concat([
+      routing,
+      commonStats,
+      commitStats,
+      encodeString(""),
+      encodeOptionalString(undefined),
+      Buffer.from([0]),
+      sequenceStats,
+      retentionLeases,
+      Buffer.from([0]),
+      encodeVLong(0),
+    ]);
+  });
+  return Buffer.concat([
+    encodeTransportVInt(options.shards.length),
+    encodeTransportVInt(options.shards.length),
+    encodeTransportVInt(0),
+    encodeTransportVInt(0),
+    encodeTransportVInt(shardPayloads.length),
+    ...shardPayloads,
+    encodeTransportVInt(0),
+    encodeTransportVInt(0),
+  ]);
+}
+
 function encodeIndexOptions(): Buffer {
   return Buffer.concat([
     encodeTransportVInt(3), // allow empty wildcard, forbid closed, allow selectors

@@ -413,8 +413,9 @@ export class CcrFollowerService {
       await this.#engine.putCcrFollowerRecord(follower);
     }
 
-    for (const stat of shardStats) {
+    for (const initialStat of shardStats) {
       if (this.#closed || !this.#isMaster()) return;
+      let stat = initialStat;
       follower = this.#engine.getCcrFollowerRecord(initial.followerIndex);
       let shard = follower.shards[stat.shardId];
       if (!shard) throw new Error(`leader index [${follower.leaderIndex}] returned unknown shard [${stat.shardId}]`);
@@ -433,6 +434,18 @@ export class CcrFollowerService {
         shard.initialized ? (checkpointsBeforeRestore[stat.shardId] ?? -1) + 1 : CCR_RETAIN_ALL_SEQUENCE_NUMBER,
       );
       if (!shard.initialized) {
+        const latestStats = await this.#remoteClusters.readLeaderShardStats(
+          follower.remoteCluster,
+          follower.leaderIndex,
+          follower.leaderIndexUuid,
+          follower.shards.length,
+        );
+        const latestStat = latestStats.find((candidate) => candidate.shardId === stat.shardId);
+        if (!latestStat) throw new Error(`leader index [${follower.leaderIndex}] returned no statistics for shard [${stat.shardId}]`);
+        if (latestStat.historyUuid !== stat.historyUuid) {
+          throw conflict("ccr_leader_history_uuid_mismatch_exception", `leader shard [${follower.leaderIndex}][${stat.shardId}] history UUID changed`);
+        }
+        stat = latestStat;
         const existingCommit = await this.#engine.getCcrRestoredShardCommit(follower.followerIndex, stat.shardId);
         if (!existingCommit || existingCommit.leaderShard.indexUuid !== follower.leaderIndexUuid) {
           const leaderShard = {

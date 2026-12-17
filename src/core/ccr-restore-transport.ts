@@ -1,6 +1,7 @@
 import type { RemoteTransportNode } from "./transport-cluster-state.js";
 import {
   decodeTransportActionResponsePacket,
+  encodeRemoteTransportNode,
 } from "./transport-cluster-state.js";
 import { encodeTransportVInt, type ElasticsearchTransportPacket } from "./transport-wire.js";
 
@@ -39,6 +40,16 @@ export interface CcrRestoreSessionMetadata {
 export interface CcrRestoreFileChunk {
   offset: number;
   bytes: Buffer;
+}
+
+export interface CcrRestoreSessionRequest {
+  sessionUuid: string;
+  shard: CcrShardId;
+}
+
+export interface CcrRestoreFileChunkRequest extends CcrRestoreSessionRequest {
+  fileName: string;
+  size: number;
 }
 
 function assertText(value: string, label: string): void {
@@ -104,6 +115,63 @@ export function encodeCcrClearRestoreSessionRequest(sessionUuid: string, shard: 
     encodeString(sessionUuid),
     encodeShardId(shard),
   ]);
+}
+
+function skipParentTask(reader: RestoreReader): void {
+  if (reader.readString().length > 0) {
+    reader.readString();
+    reader.readLong();
+  }
+}
+
+function readShardId(reader: RestoreReader): CcrShardId {
+  const shard = {
+    indexName: reader.readString(),
+    indexUuid: reader.readString(),
+    shardId: reader.readVInt(),
+  };
+  assertShardId(shard);
+  return shard;
+}
+
+export function decodeCcrRestoreSessionRequest(payload: Buffer): CcrRestoreSessionRequest {
+  const reader = new RestoreReader(payload, 0);
+  skipParentTask(reader);
+  if (reader.readBoolean()) throw new Error("CCR restore session request must not contain an internal shard ID");
+  if (!reader.readBoolean()) throw new Error("CCR restore session request is missing its index");
+  const requestedIndex = reader.readString();
+  const sessionUuid = reader.readString();
+  const shard = readShardId(reader);
+  if (requestedIndex !== shard.indexName) throw new Error("CCR restore session request index names do not match");
+  assertText(sessionUuid, "session UUID");
+  reader.expectEnd("CCR restore session request");
+  return { sessionUuid, shard };
+}
+
+export function decodeCcrRestoreFileChunkRequest(payload: Buffer): CcrRestoreFileChunkRequest {
+  const reader = new RestoreReader(payload, 0);
+  skipParentTask(reader);
+  const sessionUuid = reader.readString();
+  const fileName = reader.readString();
+  const size = reader.readVInt();
+  const shard = readShardId(reader);
+  assertText(sessionUuid, "session UUID");
+  assertText(fileName, "file name");
+  if (size < 1 || size > MAX_CHUNK_BYTES) {
+    throw new RangeError(`CCR restore [chunk size] must be between [1] and [${MAX_CHUNK_BYTES}] bytes`);
+  }
+  reader.expectEnd("CCR restore file chunk request");
+  return { sessionUuid, fileName, size, shard };
+}
+
+export function decodeCcrClearRestoreSessionRequest(payload: Buffer): CcrRestoreSessionRequest {
+  const reader = new RestoreReader(payload, 0);
+  skipParentTask(reader);
+  const sessionUuid = reader.readString();
+  const shard = readShardId(reader);
+  assertText(sessionUuid, "session UUID");
+  reader.expectEnd("CCR restore session clear request");
+  return { sessionUuid, shard };
 }
 
 class RestoreReader {
@@ -260,6 +328,85 @@ function safeNumber(value: bigint, label: string): number {
   const number = Number(value);
   if (!Number.isSafeInteger(number)) throw new RangeError(`CCR restore ${label} exceeds JavaScript's safe integer range`);
   return number;
+}
+
+function encodeVLong(value: number): Buffer {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError("CCR restore VLong must be a non-negative safe integer");
+  }
+  let remaining = BigInt(value);
+  const bytes: number[] = [];
+  while (remaining >= 0x80n) {
+    bytes.push(Number(remaining & 0x7fn) | 0x80);
+    remaining >>= 7n;
+  }
+  bytes.push(Number(remaining));
+  return Buffer.from(bytes);
+}
+
+function encodeLong(value: number): Buffer {
+  if (!Number.isSafeInteger(value)) throw new RangeError("CCR restore long must be a safe integer");
+  const bytes = Buffer.allocUnsafe(8);
+  bytes.writeBigInt64BE(BigInt(value));
+  return bytes;
+}
+
+function encodeBytesRef(value: Buffer): Buffer {
+  return Buffer.concat([encodeTransportVInt(value.length), value]);
+}
+
+function encodeStringMap(values: Record<string, string>): Buffer {
+  const entries = Object.entries(values).sort(([left], [right]) => left.localeCompare(right));
+  return Buffer.concat([
+    encodeTransportVInt(entries.length),
+    ...entries.flatMap(([key, value]) => [encodeString(key), encodeString(value)]),
+  ]);
+}
+
+export function encodeCcrRestoreSessionResponsePayload(session: CcrRestoreSessionMetadata): Buffer {
+  if (!session.node) throw new TypeError("CCR restore response requires a source node");
+  if (!Number.isSafeInteger(session.numDocs) || session.numDocs < 0) {
+    throw new RangeError("CCR restore response document count must be a non-negative safe integer");
+  }
+  if (!Number.isSafeInteger(session.mappingVersion) || session.mappingVersion < 0) {
+    throw new RangeError("CCR restore response mapping version must be a non-negative safe integer");
+  }
+  const files = [...session.files].sort((left, right) => left.name.localeCompare(right.name));
+  const fileNames = new Set<string>();
+  const encodedFiles = files.map((file) => {
+    assertText(file.name, "file name");
+    if (fileNames.has(file.name)) throw new Error(`CCR restore response contains duplicate file [${file.name}]`);
+    fileNames.add(file.name);
+    if (!Number.isSafeInteger(file.length) || file.length < 0) {
+      throw new RangeError(`CCR restore file [${file.name}] length must be a non-negative safe integer`);
+    }
+    return Buffer.concat([
+      encodeString(file.name),
+      encodeVLong(file.length),
+      encodeString(file.checksum),
+      encodeString(file.writtenBy),
+      encodeBytesRef(file.hash),
+      encodeBytesRef(file.writerUuid),
+    ]);
+  });
+  return Buffer.concat([
+    encodeRemoteTransportNode(session.node),
+    encodeTransportVInt(files.length),
+    ...encodedFiles,
+    encodeStringMap(session.commitUserData),
+    encodeLong(session.numDocs),
+    encodeVLong(session.mappingVersion),
+  ]);
+}
+
+export function encodeCcrRestoreFileChunkResponsePayload(chunk: CcrRestoreFileChunk): Buffer {
+  if (!Number.isSafeInteger(chunk.offset) || chunk.offset < 0) {
+    throw new RangeError("CCR restore file chunk offset must be a non-negative safe integer");
+  }
+  if (!Buffer.isBuffer(chunk.bytes) || chunk.bytes.length > MAX_CHUNK_BYTES) {
+    throw new RangeError(`CCR restore file chunk must not exceed [${MAX_CHUNK_BYTES}] bytes`);
+  }
+  return Buffer.concat([encodeVLong(chunk.offset), encodeBytesRef(chunk.bytes)]);
 }
 
 function readSessionFileMetadata(reader: RestoreReader): CcrRestoreFileMetadata {

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, open, readFile, readdir, rename, rm, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { primaryShardCount } from "./routing.js";
-import type { IndexMetadata, StoredDocument, StoreEvent } from "./types.js";
+import type { IndexMetadata, LuceneSegmentState, StoredDocument, StoreEvent } from "./types.js";
 import { appendDurableLine, readCompleteLogLines } from "./durable-log.js";
 
 export interface ShardSnapshot {
@@ -13,6 +13,11 @@ export interface ShardSnapshot {
   nextSequenceNumber: number;
   primaryTerm: number;
   documents: StoredDocument[];
+  diskBbqVectors?: string;
+  vectorSegments?: Array<Array<[string, number]>>;
+  luceneSegments?: LuceneSegmentState[];
+  nextLuceneSegmentGeneration?: number;
+  activeLuceneSegmentGeneration?: number;
 }
 
 export interface RecoveredShardData {
@@ -29,9 +34,14 @@ export interface ShardDocumentView {
 interface ShardLogState {
   snapshotPath: string;
   translogPath: string;
+  historyPath: string;
   loaded: boolean;
+  historyLoaded: boolean;
   snapshotSequenceNumber: number;
   lastSequenceNumber: number;
+  historyFloor: number;
+  historyEvents: StoreEvent[];
+  historyRetentionStart?: number;
   snapshot?: ShardSnapshot;
   snapshotPending: boolean;
   pendingEvents: StoreEvent[];
@@ -83,6 +93,32 @@ function snapshotChecksum(snapshot: ShardSnapshot): string {
   return createHash("sha256").update(JSON.stringify(snapshot)).digest("hex");
 }
 
+function isVectorSegmentMetadata(value: unknown): value is Array<Array<[string, number]>> {
+  return Array.isArray(value) && value.every((segment) => Array.isArray(segment)
+    && segment.every((entry) => Array.isArray(entry) && entry.length === 2
+      && typeof entry[0] === "string"
+      && Number.isSafeInteger(entry[1]) && entry[1]! >= -1));
+}
+
+function isLuceneSegmentMetadata(value: unknown, shardId: number, nextSequenceNumber: number): value is LuceneSegmentState[] {
+  if (!Array.isArray(value)) return false;
+  const generations = new Set<number>();
+  for (const candidate of value) {
+    if (candidate === null || typeof candidate !== "object" || Array.isArray(candidate)) return false;
+    const segment = candidate as Partial<LuceneSegmentState>;
+    if (!Number.isSafeInteger(segment.generation) || (segment.generation ?? -1) < 0
+      || generations.has(segment.generation!)
+      || typeof segment.committed !== "boolean"
+      || typeof segment.search !== "boolean"
+      || !Array.isArray(segment.documents)
+      || !segment.documents.every((document) => isStoredDocument(document, shardId) && document.seqNo < nextSequenceNumber)) {
+      return false;
+    }
+    generations.add(segment.generation!);
+  }
+  return true;
+}
+
 function isStoredDocument(value: unknown, shardId: number): value is StoredDocument {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const document = value as Partial<StoredDocument>;
@@ -120,6 +156,17 @@ function parseSnapshot(value: unknown, metadata: IndexMetadata, shardId: number)
     || (snapshot.primaryTerm ?? 0) < 1
     || !Array.isArray(snapshot.documents)
     || !snapshot.documents.every((document) => isStoredDocument(document, shardId))
+    || (snapshot.diskBbqVectors !== undefined && typeof snapshot.diskBbqVectors !== "string")
+    || (snapshot.vectorSegments !== undefined && !isVectorSegmentMetadata(snapshot.vectorSegments))
+    || (snapshot.luceneSegments !== undefined
+      && !isLuceneSegmentMetadata(snapshot.luceneSegments, shardId, snapshot.nextSequenceNumber as number))
+    || (snapshot.nextLuceneSegmentGeneration !== undefined
+      && (!Number.isSafeInteger(snapshot.nextLuceneSegmentGeneration) || snapshot.nextLuceneSegmentGeneration < 0))
+    || (snapshot.activeLuceneSegmentGeneration !== undefined
+      && (!Number.isSafeInteger(snapshot.activeLuceneSegmentGeneration)
+        || !snapshot.luceneSegments?.some((segment) => segment.generation === snapshot.activeLuceneSegmentGeneration)))
+    || (snapshot.luceneSegments !== undefined && snapshot.nextLuceneSegmentGeneration !== undefined
+      && snapshot.luceneSegments.some((segment) => segment.generation >= snapshot.nextLuceneSegmentGeneration!))
     || typeof wrapper.checksum !== "string"
     || wrapper.checksum !== snapshotChecksum(snapshot as ShardSnapshot)) {
     throw new Error(`Invalid shard snapshot contents for index [${metadata.name}] shard [${shardId}]`);
@@ -200,9 +247,35 @@ export class ShardDataStore {
     }
     await mkdir(dirname(state.translogPath), { recursive: true });
     await appendDurableLine(state.translogPath, JSON.stringify(event));
+    await appendDurableLine(state.historyPath, JSON.stringify(event));
+    state.historyEvents.push(structuredClone(event));
     state.lastSequenceNumber = sequenceNumber;
     applyDocumentEvent(state.documents, event);
     return true;
+  }
+
+  async setCcrHistoryRetention(metadata: IndexMetadata, shardId: number, retainFromSequenceNumber: number | undefined): Promise<void> {
+    const state = await this.#loadShard(metadata, shardId);
+    if (retainFromSequenceNumber !== undefined
+      && (!Number.isSafeInteger(retainFromSequenceNumber) || retainFromSequenceNumber < 0)) {
+      throw new RangeError("CCR history retention sequence number must be a non-negative safe integer");
+    }
+    if (retainFromSequenceNumber === undefined) delete state.historyRetentionStart;
+    else state.historyRetentionStart = retainFromSequenceNumber;
+    await this.#pruneHistory(
+      state,
+      metadata,
+      shardId,
+      retainFromSequenceNumber ?? state.lastSequenceNumber + 1,
+    );
+  }
+
+  readCcrHistory(metadata: IndexMetadata, shardId: number): { floor: number; events: StoreEvent[] } {
+    const state = this.#shards.get(`${indexStorageKey(metadata)}:${shardId}`);
+    if (!state?.loaded || !state.historyLoaded) {
+      throw new Error(`shard history for [${metadata.name}][${shardId}] has not been loaded`);
+    }
+    return { floor: state.historyFloor, events: state.historyEvents.map((event) => structuredClone(event)) };
   }
 
   async flushShard(
@@ -213,6 +286,11 @@ export class ShardDataStore {
     documents: StoredDocument[],
     force = true,
     rebuild = false,
+    diskBbqVectors?: string,
+    vectorSegments?: Array<Array<[string, number]>>,
+    luceneSegments?: LuceneSegmentState[],
+    nextLuceneSegmentGeneration?: number,
+    activeLuceneSegmentGeneration?: number,
   ): Promise<boolean> {
     const state = await this.#loadShard(metadata, shardId);
     if (!force && state.lastSequenceNumber < state.snapshotSequenceNumber) return false;
@@ -232,9 +310,28 @@ export class ShardDataStore {
       documents: [...documents]
         .map((document) => structuredClone(document))
         .sort((left, right) => left.id.localeCompare(right.id)),
+      ...(diskBbqVectors === undefined ? {} : { diskBbqVectors }),
+      ...(vectorSegments === undefined ? {} : { vectorSegments }),
+      ...(luceneSegments === undefined ? {} : { luceneSegments }),
+      ...(nextLuceneSegmentGeneration === undefined ? {} : { nextLuceneSegmentGeneration }),
+      ...(activeLuceneSegmentGeneration === undefined ? {} : { activeLuceneSegmentGeneration }),
     };
     if (!snapshot.documents.every((document) => isStoredDocument(document, shardId))) {
       throw new Error(`shard [${metadata.name}][${shardId}] contains an invalid document snapshot`);
+    }
+    if (snapshot.luceneSegments !== undefined
+      && !isLuceneSegmentMetadata(snapshot.luceneSegments, shardId, nextSequenceNumber)) {
+      throw new Error(`shard [${metadata.name}][${shardId}] contains invalid Lucene segment metadata`);
+    }
+    if (snapshot.nextLuceneSegmentGeneration !== undefined
+      && (!Number.isSafeInteger(snapshot.nextLuceneSegmentGeneration) || snapshot.nextLuceneSegmentGeneration < 0
+        || snapshot.luceneSegments?.some((segment) => segment.generation >= snapshot.nextLuceneSegmentGeneration!))) {
+      throw new Error(`shard [${metadata.name}][${shardId}] contains an invalid Lucene segment generation`);
+    }
+    if (snapshot.activeLuceneSegmentGeneration !== undefined
+      && (!Number.isSafeInteger(snapshot.activeLuceneSegmentGeneration)
+        || !snapshot.luceneSegments?.some((segment) => segment.generation === snapshot.activeLuceneSegmentGeneration))) {
+      throw new Error(`shard [${metadata.name}][${shardId}] contains an invalid active Lucene segment`);
     }
     await replaceFileAtomically(state.snapshotPath, JSON.stringify({ snapshot, checksum: snapshotChecksum(snapshot) }) + "\n");
     state.snapshotSequenceNumber = nextSequenceNumber;
@@ -250,6 +347,12 @@ export class ShardDataStore {
       await translog.close();
     }
     await syncDirectory(dirname(state.translogPath));
+    await this.#pruneHistory(
+      state,
+      metadata,
+      shardId,
+      state.historyRetentionStart ?? state.lastSequenceNumber + 1,
+    );
     return true;
   }
 
@@ -281,7 +384,7 @@ export class ShardDataStore {
       for (const shardDirectory of shardDirectories) {
         if (!shardDirectory.isDirectory() || !/^\d+$/.test(shardDirectory.name)) continue;
         const files = await readdir(join(this.root, entry.name, shardDirectory.name), { withFileTypes: true });
-        if (files.some((file) => file.isFile() && ["snapshot.json", "translog.jsonl"].includes(file.name))) {
+        if (files.some((file) => file.isFile() && ["snapshot.json", "translog.jsonl", "history.jsonl"].includes(file.name))) {
           containsShardData = true;
           break;
         }
@@ -325,9 +428,13 @@ export class ShardDataStore {
     const state: ShardLogState = existing ?? {
       snapshotPath: join(this.root, storageKey, String(shardId), "snapshot.json"),
       translogPath: join(this.root, storageKey, String(shardId), "translog.jsonl"),
+      historyPath: join(this.root, storageKey, String(shardId), "history.jsonl"),
       loaded: false,
+      historyLoaded: false,
       snapshotSequenceNumber: 0,
       lastSequenceNumber: -1,
+      historyFloor: 0,
+      historyEvents: [],
       snapshotPending: false,
       pendingEvents: [],
       documents: new Map(),
@@ -362,7 +469,104 @@ export class ShardDataStore {
       applyDocumentEvent(state.documents, event);
       state.pendingEvents.push(event);
     });
+    await this.#loadHistory(state, metadata, shardId);
     state.loaded = true;
     return state;
+  }
+
+  async #loadHistory(state: ShardLogState, metadata: IndexMetadata, shardId: number): Promise<void> {
+    if (state.historyLoaded) return;
+    let firstLine = true;
+    let foundFile = false;
+    let expectedSequenceNumber = 0;
+    foundFile = await readCompleteLogLines(state.historyPath, (line, lineNumber) => {
+      if (!line) return;
+      let value: unknown;
+      try {
+        value = JSON.parse(line) as unknown;
+      } catch (error) {
+        throw new Error(`Invalid CCR history entry [${state.historyPath}:${lineNumber}]`, { cause: error });
+      }
+      if (firstLine) {
+        firstLine = false;
+        if (value === null || typeof value !== "object" || Array.isArray(value)) {
+          throw new Error(`Invalid CCR history header [${state.historyPath}:${lineNumber}]`);
+        }
+        const header = value as Record<string, unknown>;
+        if (header.schemaVersion !== 1
+          || header.indexUuid !== (metadata.uuid ?? metadata.name)
+          || header.indexName !== metadata.name
+          || header.shardId !== shardId
+          || !Number.isSafeInteger(header.fromSequenceNumber)
+          || (header.fromSequenceNumber as number) < 0) {
+          throw new Error(`Invalid CCR history identity [${state.historyPath}:${lineNumber}]`);
+        }
+        state.historyFloor = header.fromSequenceNumber as number;
+        expectedSequenceNumber = state.historyFloor;
+        return;
+      }
+      const event = value as StoreEvent;
+      assertShardEvent(event, metadata, shardId);
+      const sequenceNumber = eventSequenceNumber(event);
+      if (sequenceNumber !== expectedSequenceNumber) {
+        throw new Error(`Invalid CCR history sequence [${sequenceNumber}] in [${state.historyPath}]`);
+      }
+      expectedSequenceNumber += 1;
+      state.historyEvents.push(event);
+    });
+    if (foundFile) {
+      if (firstLine || expectedSequenceNumber > state.lastSequenceNumber + 1) {
+        throw new Error(`CCR history for [${metadata.name}][${shardId}] does not reach the latest shard sequence number`);
+      }
+      if (expectedSequenceNumber < state.lastSequenceNumber + 1) {
+        for (const event of state.pendingEvents) {
+          const sequenceNumber = eventSequenceNumber(event);
+          if (sequenceNumber < expectedSequenceNumber) continue;
+          if (sequenceNumber !== expectedSequenceNumber) {
+            throw new Error(`CCR history for [${metadata.name}][${shardId}] has a gap before sequence [${sequenceNumber}]`);
+          }
+          state.historyEvents.push(structuredClone(event));
+          await appendDurableLine(state.historyPath, JSON.stringify(event));
+          expectedSequenceNumber += 1;
+        }
+      }
+      if (expectedSequenceNumber !== state.lastSequenceNumber + 1) {
+        throw new Error(`CCR history for [${metadata.name}][${shardId}] does not reach the latest shard sequence number`);
+      }
+    } else {
+      state.historyFloor = state.snapshotSequenceNumber;
+      state.historyEvents = state.pendingEvents.map((event) => structuredClone(event));
+      await this.#writeHistory(state, metadata, shardId);
+    }
+    state.historyLoaded = true;
+  }
+
+  async #pruneHistory(
+    state: ShardLogState,
+    metadata: IndexMetadata,
+    shardId: number,
+    requestedFloor: number,
+  ): Promise<void> {
+    if (!Number.isSafeInteger(requestedFloor) || requestedFloor < 0) {
+      throw new RangeError("CCR history floor must be a non-negative safe integer");
+    }
+    const nextFloor = Math.max(state.historyFloor, requestedFloor);
+    if (nextFloor === state.historyFloor && state.historyEvents.every((event) => eventSequenceNumber(event) >= nextFloor)) return;
+    state.historyFloor = nextFloor;
+    state.historyEvents = state.historyEvents.filter((event) => eventSequenceNumber(event) >= nextFloor);
+    await this.#writeHistory(state, metadata, shardId);
+  }
+
+  async #writeHistory(state: ShardLogState, metadata: IndexMetadata, shardId: number): Promise<void> {
+    const lines = [JSON.stringify({
+      schemaVersion: 1,
+      indexUuid: metadata.uuid ?? metadata.name,
+      indexName: metadata.name,
+      shardId,
+      fromSequenceNumber: state.historyFloor,
+    })];
+    lines.push(...state.historyEvents.map((event) => JSON.stringify(event)));
+    await replaceFileAtomically(state.historyPath, `${lines.join("\n")}\n`);
+    state.historyLoaded = true;
   }
 }

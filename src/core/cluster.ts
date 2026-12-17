@@ -9,12 +9,19 @@ import { getHeapStatistics } from "node:v8";
 import { StringDecoder } from "node:string_decoder";
 import { ApiError } from "./errors.js";
 import { AsyncMutex } from "./mutex.js";
-import { handleElasticsearchTransportConnection, type InboundTransportIndexMetadata } from "./inbound-transport.js";
+import {
+  clusterFaultDetectionFailureWindow,
+  DEFAULT_CLUSTER_FAULT_DETECTION_SETTINGS,
+  type ClusterFaultDetectionSettings,
+} from "./cluster-fault-detection.js";
+import {
+  handleElasticsearchTransportConnection,
+  type InboundTransportActionHandler,
+  type InboundTransportIndexMetadata,
+} from "./inbound-transport.js";
 import { EventLogCheckpointDecoder, EMPTY_EVENT_LOG_HASH, type EventLogCheckpoint, type EventLogEntry } from "./storage.js";
 import type { ShardAllocationAssignment, ShardPrimaryTermUpdate, StoreEvent } from "./types.js";
 
-const HEARTBEAT_INTERVAL_MS = 1_000;
-const PEER_TIMEOUT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 1_500;
 const MAX_MESSAGE_BYTES = 128 * 1024 * 1024;
 const SOCKET_TIMEOUT_MS = 30_000;
@@ -37,6 +44,7 @@ export interface ClusterNodeInfo {
   lastLogHash: string;
   inferenceEncryptionKeyId?: string;
   roles: string[];
+  attributes?: Record<string, string>;
   metrics?: ClusterNodeMetrics;
 }
 
@@ -114,7 +122,10 @@ export interface ClusterMembershipOptions {
   httpTls?: boolean;
   httpCa?: string;
   discoverySeedHosts?: string[];
+  faultDetectionSettings?: ClusterFaultDetectionSettings;
+  nodeAttributes?: Record<string, string>;
   nativeTransportMetadataProvider?: () => InboundTransportIndexMetadata[];
+  nativeTransportActionHandler?: InboundTransportActionHandler;
 }
 
 export interface ClusterTransportTlsMaterial {
@@ -142,6 +153,52 @@ interface ElectionState {
 interface HostAddress {
   host: string;
   port: number;
+}
+
+interface LongTimeoutHandle {
+  clear(): void;
+}
+
+const IMMEDIATE_TRANSPORT_DISCONNECT_CODES = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENOTFOUND",
+  "EPIPE",
+]);
+
+function isImmediateTransportDisconnect(error: unknown): boolean {
+  if (error === null || typeof error !== "object" || !("code" in error)) return false;
+  return typeof error.code === "string" && IMMEDIATE_TRANSPORT_DISCONNECT_CODES.has(error.code);
+}
+
+function scheduleLongTimeout(callback: () => void, delayMs: number): LongTimeoutHandle {
+  const maximumTimerDelayMs = 2_147_483_647;
+  const delayNs = BigInt(Math.max(0, Math.floor(delayMs))) * 1_000_000n;
+  const deadline = process.hrtime.bigint() + delayNs;
+  let timer: NodeJS.Timeout | undefined;
+  let cleared = false;
+  const scheduleNext = (): void => {
+    if (cleared) return;
+    const remainingNs = deadline - process.hrtime.bigint();
+    if (remainingNs <= 0n) {
+      cleared = true;
+      callback();
+      return;
+    }
+    const remainingMs = Number((remainingNs + 999_999n) / 1_000_000n);
+    timer = setTimeout(scheduleNext, Math.min(remainingMs, maximumTimerDelayMs));
+    timer.unref();
+  };
+  timer = setTimeout(scheduleNext, Math.min(Math.max(0, delayMs), maximumTimerDelayMs));
+  timer.unref();
+  return {
+    clear: () => {
+      cleared = true;
+      if (timer) clearTimeout(timer);
+    },
+  };
 }
 
 interface MembershipRequest {
@@ -308,6 +365,12 @@ function isNodeInfo(value: unknown): value is ClusterNodeInfo {
     && (node.lastLogPosition !== node.logPosition || node.lastLogHash === node.logHash)
     && Array.isArray(node.roles)
     && node.roles.every((role) => typeof role === "string")
+    && (node.attributes === undefined || (
+      node.attributes !== null
+      && typeof node.attributes === "object"
+      && !Array.isArray(node.attributes)
+      && Object.entries(node.attributes).every(([name, value]) => name.length > 0 && typeof value === "string")
+    ))
     && (node.metrics === undefined || (
       node.metrics !== null
       && typeof node.metrics === "object"
@@ -730,21 +793,20 @@ function sendJsonLine(
     let buffer = "";
     const decoder = new StringDecoder("utf8");
     let settled = false;
-    let timer: NodeJS.Timeout | undefined;
+    let timer: LongTimeoutHandle | undefined;
     const finish = (error?: Error, response?: MembershipResponse): void => {
       if (settled) return;
       settled = true;
-      if (timer) clearTimeout(timer);
+      if (timer) timer.clear();
       if (error) reject(error);
       else if (response) resolve(response);
       else reject(new Error("empty membership response"));
     };
     if (timeoutMs >= 0) {
-      timer = setTimeout(() => {
+      timer = scheduleLongTimeout(() => {
         socket.destroy();
         finish(new Error(`membership request to [${address.host}:${address.port}] timed out`));
       }, timeoutMs);
-      timer.unref();
     }
     const sendRequest = (): void => {
       socket.write(`${JSON.stringify(request)}\n`);
@@ -823,7 +885,9 @@ export class ClusterMembership {
   readonly #httpTls: boolean;
   readonly #httpCa: string | undefined;
   readonly #roles: string[];
+  readonly #attributes: Record<string, string>;
   readonly #seedAddresses: HostAddress[];
+  readonly #faultDetectionSettings: ClusterFaultDetectionSettings;
   readonly #stateMutex = new AsyncMutex();
   readonly #votingConfigurationMutex = new AsyncMutex();
   readonly #candidates = new Map<string, CandidateNode>();
@@ -845,13 +909,16 @@ export class ClusterMembership {
   #inferenceEncryptionKeyProvider: InferenceEncryptionKeyProvider | undefined;
   #dataReplicationRequirementProvider: ((event: StoreEvent) => DataReplicationRequirement | undefined) | undefined;
   #nativeTransportMetadataProvider: (() => InboundTransportIndexMetadata[]) | undefined;
-  #heartbeatTimer: NodeJS.Timeout | undefined;
+  #nativeTransportActionHandler: InboundTransportActionHandler | undefined;
+  #heartbeatTimer: LongTimeoutHandle | undefined;
   #heartbeatRunning = false;
   #electionRunning = false;
   #lastQuorumAt = Date.now();
   #closed = false;
   #lastLeaderContactAt: number;
   #nextElectionAt: number;
+  #leaderCheckFailures = 0;
+  readonly #followerCheckFailures = new Map<string, number>();
   #lastCpuUsage: NodeJS.CpuUsage;
   #lastCpuSampleAt: bigint;
 
@@ -877,7 +944,10 @@ export class ClusterMembership {
     this.#requestedHttpPort = options.httpPort ?? 9200;
     this.#httpTls = options.httpTls ?? false;
     this.#httpCa = options.httpCa;
+    this.#faultDetectionSettings = options.faultDetectionSettings ?? { ...DEFAULT_CLUSTER_FAULT_DETECTION_SETTINGS };
+    this.#attributes = { ...(options.nodeAttributes ?? {}) };
     this.#nativeTransportMetadataProvider = options.nativeTransportMetadataProvider;
+    this.#nativeTransportActionHandler = options.nativeTransportActionHandler;
     this.#roles = [...new Set(options.nodeRoles ?? ["master", "data", "ingest"])];
     this.#seedAddresses = (options.discoverySeedHosts ?? []).map(parseHostAddress);
     this.#httpPort = this.#requestedHttpPort;
@@ -1117,6 +1187,7 @@ export class ClusterMembership {
         inferenceEncryptionKeyId: createHash("sha256").update(this.#inferenceEncryptionKeyProvider.getState().key).digest("hex"),
       } : {}),
       roles: [...this.#roles],
+      attributes: { ...this.#attributes },
       metrics: this.#collectMetrics(),
     };
   }
@@ -1343,9 +1414,9 @@ export class ClusterMembership {
           || !response.ok
           || response.position < entry.sequence + 1
           || response.entry_hash !== entry.hash) {
-          this.#activeNodes.delete(node.id);
           return;
         }
+        this.#followerCheckFailures.delete(node.id);
         const active = this.#activeNodes.get(node.id);
         if (active) this.#activeNodes.set(node.id, {
           ...active,
@@ -1357,7 +1428,7 @@ export class ClusterMembership {
           preparedVoters.add(node.id);
         }
       } catch {
-        this.#activeNodes.delete(node.id);
+        // Fault detection removes unresponsive nodes after the configured retry count.
       }
     }));
     if (!votingConfigurationHasQuorum(preparedVoters, this.#voters)
@@ -1394,6 +1465,7 @@ export class ClusterMembership {
       try {
         const response = await sendJsonLine({ host: node.host, port: node.port }, request, SOCKET_TIMEOUT_MS, this.#transportTls);
         if (!isReplicationResponse(response) || !response.ok || response.committed_position < position) return;
+        this.#followerCheckFailures.delete(node.id);
         const active = this.#activeNodes.get(node.id);
         if (active) this.#activeNodes.set(node.id, {
           ...active,
@@ -1487,14 +1559,12 @@ export class ClusterMembership {
         throw error;
       }
     }
-    this.#heartbeatTimer = setInterval(() => void this.#heartbeat(), HEARTBEAT_INTERVAL_MS);
-    this.#heartbeatTimer.unref();
     void this.#heartbeat();
   }
 
   async close(): Promise<void> {
     this.#closed = true;
-    if (this.#heartbeatTimer) clearInterval(this.#heartbeatTimer);
+    if (this.#heartbeatTimer) this.#heartbeatTimer.clear();
     const server = this.#server;
     this.#server = undefined;
     for (const socket of this.#transportSockets) socket.destroy();
@@ -1527,6 +1597,41 @@ export class ClusterMembership {
     return 3_000 + Math.floor(Math.random() * 2_000);
   }
 
+  #heartbeatIntervalMs(): number {
+    return this.#leaderId === this.#identity.id
+      ? this.#faultDetectionSettings.followerCheckIntervalMs
+      : this.#faultDetectionSettings.leaderCheckIntervalMs;
+  }
+
+  #peerCheckTimeoutMs(nodeId: string | undefined): number {
+    if (this.#leaderId === this.#identity.id && nodeId !== undefined) {
+      return this.#faultDetectionSettings.followerCheckTimeoutMs;
+    }
+    if (nodeId !== undefined && nodeId === this.#leaderId) {
+      return this.#faultDetectionSettings.leaderCheckTimeoutMs;
+    }
+    return Math.max(
+      this.#faultDetectionSettings.leaderCheckTimeoutMs,
+      this.#faultDetectionSettings.followerCheckTimeoutMs,
+    );
+  }
+
+  #followerCheckFailureWindowMs(): number {
+    return clusterFaultDetectionFailureWindow(
+      this.#faultDetectionSettings.followerCheckIntervalMs,
+      this.#faultDetectionSettings.followerCheckTimeoutMs,
+      this.#faultDetectionSettings.followerCheckRetryCount,
+    );
+  }
+
+  #scheduleHeartbeat(): void {
+    if (this.#closed) return;
+    this.#heartbeatTimer = scheduleLongTimeout(() => {
+      this.#heartbeatTimer = undefined;
+      void this.#heartbeat();
+    }, this.#heartbeatIntervalMs());
+  }
+
   #hasQuorum(): boolean {
     if (!this.#leaderId) return false;
     const nodes = this.nodes();
@@ -1535,7 +1640,6 @@ export class ClusterMembership {
     const activeVoters = new Set(nodes.filter((node) => {
       if (!this.#voters.has(node.id) && !this.#committedVoters.has(node.id)) return false;
       if (!node.roles.includes("master")) return false;
-      if (node.logPosition !== coordinator.logPosition || node.logHash !== coordinator.logHash) return false;
       if (node.id === this.#identity.id) return true;
       const active = this.#activeNodes.get(node.id);
       return active?.term === this.#term && active.leaderId === this.#leaderId;
@@ -1621,6 +1725,8 @@ export class ClusterMembership {
       this.#term = term;
       this.#votedFor = undefined;
       this.#leaderId = undefined;
+      this.#leaderCheckFailures = 0;
+      this.#followerCheckFailures.clear();
       this.#lastLeaderContactAt = Date.now();
       this.#nextElectionAt = this.#lastLeaderContactAt + this.#electionTimeout();
       changed = true;
@@ -1631,6 +1737,7 @@ export class ClusterMembership {
         changed = true;
       }
       if (leaderId && leaderId === senderId) {
+        this.#leaderCheckFailures = 0;
         this.#lastLeaderContactAt = Date.now();
         this.#nextElectionAt = this.#lastLeaderContactAt + this.#electionTimeout();
       }
@@ -1874,6 +1981,52 @@ export class ClusterMembership {
     await this.#startElection();
   }
 
+  async #recordPeerCheck(
+    nodeId: string,
+    succeeded: boolean,
+    leaderIdAtStart: string | undefined,
+    termAtStart: number,
+    immediateFailure: boolean,
+  ): Promise<void> {
+    if (nodeId === this.#identity.id) return;
+    await this.#stateMutex.runExclusive(async () => {
+      if (this.#closed || this.#term !== termAtStart) return;
+      if (leaderIdAtStart === this.#identity.id && this.#leaderId === this.#identity.id) {
+        if (succeeded) {
+          this.#followerCheckFailures.delete(nodeId);
+          return;
+        }
+        const failures = immediateFailure
+          ? this.#faultDetectionSettings.followerCheckRetryCount
+          : (this.#followerCheckFailures.get(nodeId) ?? 0) + 1;
+        if (failures >= this.#faultDetectionSettings.followerCheckRetryCount) {
+          this.#followerCheckFailures.delete(nodeId);
+          this.#activeNodes.delete(nodeId);
+        } else {
+          this.#followerCheckFailures.set(nodeId, failures);
+        }
+        return;
+      }
+      if (leaderIdAtStart !== undefined
+        && leaderIdAtStart !== this.#identity.id
+        && nodeId === leaderIdAtStart
+        && this.#leaderId === leaderIdAtStart) {
+        if (succeeded) {
+          this.#leaderCheckFailures = 0;
+          return;
+        }
+        this.#leaderCheckFailures += 1;
+        if (this.#leaderCheckFailures >= this.#faultDetectionSettings.leaderCheckRetryCount) {
+          this.#leaderCheckFailures = 0;
+          this.#leaderId = undefined;
+          this.#lastLeaderContactAt = Date.now();
+          this.#nextElectionAt = this.#lastLeaderContactAt + this.#electionTimeout();
+          await this.#persistElectionState();
+        }
+      }
+    });
+  }
+
   #collectMetrics(): ClusterNodeMetrics {
     const now = process.hrtime.bigint();
     const elapsedMicroseconds = Math.max(1, Number(now - this.#lastCpuSampleAt) / 1_000);
@@ -1917,7 +2070,7 @@ export class ClusterMembership {
   #pruneInactiveNodes(): void {
     const now = Date.now();
     for (const [id, active] of this.#activeNodes) {
-      if (now - active.lastSeenAt > PEER_TIMEOUT_MS) this.#activeNodes.delete(id);
+      if (now - active.lastSeenAt > this.#followerCheckFailureWindowMs()) this.#activeNodes.delete(id);
     }
     for (const [id, candidate] of this.#candidates) {
       if (now - candidate.discoveredAt > 60_000 && !this.#activeNodes.has(id)) this.#candidates.delete(id);
@@ -1951,6 +2104,7 @@ export class ClusterMembership {
       if (!this.clusterUuid && request.cluster_uuid) await this.#adoptClusterUuid(request.cluster_uuid);
       if (isNodeInfo(request.sender) && request.sender.id !== this.#identity.id) {
         this.#rememberCandidate(request.sender);
+        this.#followerCheckFailures.delete(request.sender.id);
         this.#activeNodes.set(request.sender.id, {
           node: request.sender,
           lastSeenAt: Date.now(),
@@ -2232,6 +2386,7 @@ export class ClusterMembership {
           localNode: this.localNode,
           ephemeralId: this.#ephemeralId,
           ...(this.#nativeTransportMetadataProvider ? { metadataProvider: this.#nativeTransportMetadataProvider } : {}),
+          ...(this.#nativeTransportActionHandler ? { actionHandler: this.#nativeTransportActionHandler } : {}),
         });
         return;
       }
@@ -2343,14 +2498,25 @@ export class ClusterMembership {
     this.#heartbeatRunning = true;
     try {
       this.#pruneInactiveNodes();
-      const targets = new Map<string, HostAddress>();
-      for (const seed of this.#seedAddresses) targets.set(`${seed.host}:${seed.port}`, seed);
+      const targets = new Map<string, { address: HostAddress; nodeId?: string }>();
+      const addTarget = (address: HostAddress, nodeId?: string): void => {
+        const key = `${address.host}:${address.port}`;
+        const existing = targets.get(key);
+        const resolvedNodeId = nodeId ?? existing?.nodeId;
+        targets.set(key, {
+          address,
+          ...(resolvedNodeId === undefined ? {} : { nodeId: resolvedNodeId }),
+        });
+      };
+      for (const seed of this.#seedAddresses) addTarget(seed);
       for (const candidate of this.#candidates.values()) {
-        targets.set(`${candidate.address.host}:${candidate.address.port}`, candidate.address);
+        addTarget(candidate.address, candidate.node.id);
       }
       for (const active of this.#activeNodes.values()) {
-        targets.set(`${active.node.host}:${active.node.port}`, { host: active.node.host, port: active.node.port });
+        addTarget({ host: active.node.host, port: active.node.port }, active.node.id);
       }
+      const leaderIdAtStart = this.#leaderId;
+      const termAtStart = this.#term;
       const request: MembershipRequest = {
         cluster_name: this.clusterName,
         ...(this.clusterUuid ? { cluster_uuid: this.clusterUuid } : {}),
@@ -2362,10 +2528,22 @@ export class ClusterMembership {
         sender: this.localNode,
         known_nodes: this.nodes(),
       };
-      await Promise.all([...targets.values()].map(async (address) => {
+      await Promise.all([...targets.values()].map(async ({ address, nodeId }) => {
         if (address.host === this.#advertiseHost && address.port === this.#port) return;
+        let checkedNodeId = nodeId;
+        let checkSucceeded = false;
+        let immediateFailure = false;
         try {
-          const response = await sendMembershipRequest(address, request, REQUEST_TIMEOUT_MS, this.#transportTls);
+          const response = await sendMembershipRequest(address, request, this.#peerCheckTimeoutMs(nodeId), this.#transportTls);
+          checkedNodeId = nodeId ?? response.sender.id;
+          const clusterMatches = response.cluster_name === this.clusterName
+            && !(response.cluster_uuid && this.clusterUuid && response.cluster_uuid !== this.clusterUuid)
+            && (nodeId === undefined || response.sender.id === nodeId);
+          const leaderCheckMatches = leaderIdAtStart === undefined
+            || leaderIdAtStart === this.#identity.id
+            || checkedNodeId !== leaderIdAtStart
+            || response.term === termAtStart && response.leader_id === leaderIdAtStart;
+          checkSucceeded = !response.error && clusterMatches && leaderCheckMatches;
           if (response.inference_encryption_key !== undefined) {
             const key = Buffer.from(response.inference_encryption_key, "base64url");
             if (key.length !== 32 || !this.#inferenceEncryptionKeyProvider) {
@@ -2397,12 +2575,28 @@ export class ClusterMembership {
               response.voting_config_exclusions,
               response.sender.id,
             );
+            if (response.term === this.#term
+              && response.sender.id === this.#leaderId
+              && response.sender.id === response.leader_id
+              && response.sender.roles.includes("master")) {
+              const authoritativeNodeIds = new Set(response.nodes.filter(isNodeInfo).map((node) => node.id));
+              authoritativeNodeIds.add(response.sender.id);
+              for (const activeNodeId of this.#activeNodes.keys()) {
+                if (activeNodeId === this.#identity.id || authoritativeNodeIds.has(activeNodeId)) continue;
+                this.#activeNodes.delete(activeNodeId);
+                this.#followerCheckFailures.delete(activeNodeId);
+              }
+            }
           });
           if (response.sender.logPosition > (this.#replicationLog?.committedPosition() ?? 0)) {
             await this.#syncFromPeer(address, response.sender.logPosition);
           }
-        } catch {
+        } catch (error) {
+          immediateFailure = isImmediateTransportDisconnect(error);
           // A failed heartbeat leaves the candidate available for a later retry.
+        }
+        if (checkedNodeId) {
+          await this.#recordPeerCheck(checkedNodeId, checkSucceeded, leaderIdAtStart, termAtStart, immediateFailure);
         }
       }));
       if (this.#leaderId === this.#identity.id) {
@@ -2427,6 +2621,7 @@ export class ClusterMembership {
       await this.#maybeStartElection();
     } finally {
       this.#heartbeatRunning = false;
+      this.#scheduleHeartbeat();
     }
   }
 }

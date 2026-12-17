@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { performance } from "node:perf_hooks";
+import { Worker } from "node:worker_threads";
 import { join } from "node:path";
 import { ApiError, conflict, notFound, badRequest } from "./errors.js";
 import { AsyncMutex } from "./mutex.js";
@@ -19,23 +20,87 @@ import {
   type InferenceEncryptionKeyMaterial,
 } from "./inference-secrets.js";
 import { createInvertedIndex, indexDocument, removeDocument } from "./inverted-index.js";
+import { isUnitVector, mergeVectorSegments, numericVector, planVectorSegmentMerge, replaceVectorSegmentList, restoreDiskBbqVectorFields, restoreVectorSegments, sealVectorSegment, serializeDiskBbqVectorFields, storedDenseVector, vectorMergeSourceDocumentsAreCurrent, vectorSegmentDescriptors, vectorSquaredMagnitude, type VectorSegmentDocument, type VectorSegmentMergePolicy } from "./vector-index.js";
 import { applyDocumentReadPolicy, applyIndexReadPolicy, projectMappings, type IndexReadPolicy } from "./index-read-policy.js";
 import { buildTermVectors, type TermVectorOptions } from "./termvectors.js";
-import { aggregateDocuments, matchesStoredQuery, moreLikeThisReferenceIndices, searchIndices, shouldExcludeVectorSource, sourceForHit, vectorSimilarity } from "./query.js";
+import { aggregateDocuments, matchesStoredQuery, moreLikeThisReferenceIndices, searchIndices, shouldExcludeVectorSource, sourceForHit, validatePercolateQueries, validateTermsLookups, vectorSimilarity } from "./query.js";
 import { emptyFieldUsageCounter, incrementFieldUsageCounter, searchFieldUsage, sumFieldUsageCounters, type FieldUsageCounter } from "./field-usage.js";
 import { aggregationUsageResponse, recordAggregationUsage, type AggregationUsage } from "./aggregation-usage.js";
 import { matchesEnrichValue, type EnrichShapeRelation } from "./enrich.js";
 import { geoIpData, GeoIpDatabaseService } from "./geoip.js";
 import { GeoIpDatabaseDownloader, type GeoIpDownloaderStats } from "./geoip-downloader.js";
 import { parseGeoPoints } from "./geo.js";
-import { parseGeoShape, type GeoShapeGeometry } from "./geo-shape.js";
+import { parseGeoShape, parseGeoShapeOrientation, type GeoShapeGeometry } from "./geo-shape.js";
 import { validateCompletionContextDocument, validateCompletionContextMappings } from "./suggest.js";
 import { validateParentJoinDocument, validateParentJoinMappingUpdate, validateParentJoinMappings } from "./parent-join.js";
 import { renderSearchTemplateSource } from "./templates.js";
 import { renderSearchApplicationQuery, validateSearchApplicationDefinition } from "./search-applications.js";
 import { extractGrokFields } from "./grok.js";
+import { dissectIngestFields, ingestDateIndexName, parseIngestCsv, resolveIngestDateMathIndexName } from "./ingest-processors.js";
 import { validateSolrSynonymRule } from "./synonyms.js";
 import { primaryShardCount, shardForDocument, shardsForRouting } from "./routing.js";
+import { validateIndexAllocationFilterSettings } from "./allocation-filters.js";
+import { validateIndexTierPreferenceSettings, withDefaultIndexTierPreference } from "./allocation-tiers.js";
+import { resolveLocalIndexTargets, type ResolveIndexOptions } from "./resolve-index.js";
+import {
+  BALANCE_CLUSTER_SETTING_DEFAULTS,
+  BALANCE_DISK_USAGE_SETTING,
+  BALANCE_INDEX_SETTING,
+  BALANCE_SHARD_SETTING,
+  BALANCE_THRESHOLD_SETTING,
+  BALANCE_WRITE_LOAD_SETTING,
+  allocationBalanceWeights,
+  validateAllocationBalanceFactorValue,
+  validateAllocationBalanceThresholdValue,
+} from "./allocation-balancing.js";
+import {
+  ALLOCATION_CONCURRENCY_DEFAULTS,
+  CLUSTER_CONCURRENT_FROZEN_REBALANCE_SETTING,
+  CLUSTER_CONCURRENT_REBALANCE_SETTING,
+  validateAllocationRebalanceLimit,
+} from "./allocation-concurrency.js";
+import {
+  SAME_SHARD_CLUSTER_SETTING_DEFAULTS,
+  SAME_SHARD_HOST_SETTING,
+  validateSameShardHostValue,
+} from "./allocation-same-shard.js";
+import {
+  ALLOCATION_RECOVERY_DEFAULTS,
+  NODE_CONCURRENT_INCOMING_RECOVERIES_SETTING,
+  NODE_CONCURRENT_OUTGOING_RECOVERIES_SETTING,
+  NODE_CONCURRENT_RECOVERIES_SETTING,
+  NODE_INITIAL_PRIMARIES_RECOVERIES_SETTING,
+  validateAllocationRecoveryLimit,
+} from "./allocation-recovery.js";
+import {
+  CLUSTER_ALLOCATION_ENABLE_SETTING,
+  CLUSTER_ALLOW_REBALANCE_SETTING,
+  CLUSTER_REBALANCE_ENABLE_SETTING,
+  CLUSTER_TOTAL_SHARDS_PER_NODE_SETTING,
+  validateAllowRebalanceValue,
+  validateAllocationEnableValue,
+  validateIndexAllocationControlSettings,
+  validateRebalanceEnableValue,
+  validateTotalShardsPerNodeValue,
+} from "./allocation-controls.js";
+import {
+  DISK_CLUSTER_SETTING_DEFAULTS,
+  DISK_FLOOD_STAGE_HEADROOM_SETTING,
+  DISK_FROZEN_FLOOD_STAGE_HEADROOM_SETTING,
+  DISK_FROZEN_FLOOD_STAGE_WATERMARK_SETTING,
+  DISK_HIGH_HEADROOM_SETTING,
+  DISK_HIGH_WATERMARK_SETTING,
+  DISK_LOW_HEADROOM_SETTING,
+  DISK_LOW_WATERMARK_SETTING,
+  DISK_REROUTE_INTERVAL_SETTING,
+  DISK_THRESHOLD_ENABLED_SETTING,
+  DISK_FLOOD_STAGE_WATERMARK_SETTING,
+  validateDiskMaxHeadroomValue,
+  validateDiskThresholdEnabledValue,
+  validateDiskWatermarkSettingValue,
+  validateDiskWatermarkSettings,
+  validateDiskRerouteIntervalValue,
+} from "./allocation-disk.js";
 import { createApiKeySecret, hashApiKeySecret, hashPassword, normalizeSecurityApplicationPrivilege, normalizeSecurityRole, verifyApiKeySecret, verifyPassword } from "./security.js";
 import { formatIlmDuration, ilmDurationMilliseconds, normalizeIlmPolicy, phaseMinAgeMilliseconds } from "./ilm.js";
 import { normalizeSlmPolicy, nextSlmExecution } from "./slm.js";
@@ -43,9 +108,10 @@ import { normalizeQueryRule, normalizeQueryRules, orderQueryRules, queryRuleMatc
 import { normalizeSecurityRoleMapping, resolveSecurityRoleMappingRoles } from "./security-role-mappings.js";
 import { BUILT_IN_SERVICE_ACCOUNTS, encodeServiceAccountToken, isBuiltInServiceAccount, parseServiceAccountToken, qualifiedServiceTokenName } from "./security-service-accounts.js";
 import { crossClusterRoleDescriptors, normalizeSecurityCrossClusterAccess } from "./cross-cluster-api-keys.js";
-import type { SearchIndexAnalysisContext } from "./analysis.js";
+import type { SearchIndexAnalysisContext, SynonymAnalysisContext } from "./analysis.js";
 import { normalizeRemoteClusterSetting, validateRemoteClusterSettings } from "./remote-clusters.js";
 import { normalizeCcrAutoFollowPattern } from "./ccr.js";
+import { chunkEsqlValue } from "./esql-chunking.js";
 import {
   DEFAULT_DATA_STREAM_LIFECYCLE_ROLLOVER,
   effectiveDataStreamRetention,
@@ -64,8 +130,18 @@ import {
   type CcrRestoreChunkReader,
   type CcrRestoredShardCommit,
 } from "./ccr-restore-store.js";
+import type { CcrRestoreSourceCommit } from "./ccr-restore-source.js";
+import {
+  writeEmptyLuceneCommit,
+  writeLuceneStoredDocumentsCommit,
+  type LuceneStoredDocument,
+} from "./lucene-commit-writer.js";
 import type { CcrRestoreSessionMetadata, CcrShardId } from "./ccr-restore-transport.js";
-import type { CcrShardChangesResponse } from "./ccr-transport.js";
+import type {
+  CcrShardChangesRequest,
+  CcrShardChangesResponse,
+  CcrTranslogOperation,
+} from "./ccr-transport.js";
 import {
   assertLuceneCcrRestoreSupported,
   readLuceneCommittedDocuments,
@@ -111,8 +187,9 @@ import type {
   ClusterSettings,
   IndexDefinition,
   IndexMetadata,
-  IndexShardState,
   IndexState,
+  IndexShardState,
+  LuceneSegmentState,
   IndexTemplateDefinition,
   LegacyIndexTemplateDefinition,
   GeoIpDatabaseConfigurationRecord,
@@ -126,6 +203,8 @@ import type {
   SynonymRuleDefinition,
   SearchIndexState,
   SearchResult,
+  SemanticTextInferenceField,
+  SemanticTextVector,
   QueryRuleDefinition,
   StoreEvent,
   StoredScriptDefinition,
@@ -136,6 +215,7 @@ import type {
   SnapshotRepositoryDefinition,
   ShardAllocationAssignment,
   ShardPrimaryTermUpdate,
+  VectorIndexSegment,
   EsqlResourceDefinition,
   EsqlResourceKind,
   EnrichPolicyDefinition,
@@ -184,11 +264,215 @@ export interface WriteOptions {
   opType?: "index" | "create";
   routing?: string;
   pipeline?: string;
+  semanticTextInferenceFields?: Record<string, SemanticTextInferenceField>;
   ifSeqNo?: number;
   ifPrimaryTerm?: number;
   version?: number;
   versionType?: "internal" | "external" | "external_gte" | "force";
 }
+
+interface IngestPipelineExecution {
+  source: DocumentSource;
+  index?: string;
+  rerouted: boolean;
+}
+
+function prepareVectorShardSnapshot(
+  index: IndexShardState["invertedIndex"],
+  shardDocuments: Iterable<StoredDocument>,
+  mappings: Record<string, unknown>,
+  onSegmentSealed?: () => void,
+): {
+  diskBbqVectors: string | undefined;
+  vectorSegments: Array<Array<[string, number]>>;
+} {
+  const documents = [...shardDocuments];
+  if (sealVectorSegment(index, documents, mappings)) onSegmentSealed?.();
+  const diskBbqVectors = serializeDiskBbqVectorFields(index);
+  return {
+    diskBbqVectors,
+    vectorSegments: vectorSegmentDescriptors(index),
+  };
+}
+
+function appendLuceneSegmentDocument(shard: IndexShardState, document: StoredDocument): void {
+  let segment = shard.luceneSegments.find((candidate) => candidate.generation === shard.activeLuceneSegmentGeneration);
+  if (!segment) {
+    const generation = shard.nextLuceneSegmentGeneration;
+    shard.nextLuceneSegmentGeneration += 1;
+    segment = { generation, documents: [], committed: false, search: true };
+    shard.luceneSegments.push(segment);
+    shard.activeLuceneSegmentGeneration = generation;
+  }
+  segment.documents.push(clone(document));
+}
+
+function sealActiveLuceneSegment(shard: IndexShardState): void {
+  const active = shard.luceneSegments.find((segment) => segment.generation === shard.activeLuceneSegmentGeneration);
+  if (active) active.search = true;
+  shard.activeLuceneSegmentGeneration = undefined;
+}
+
+function luceneSegmentsForSnapshot(shard: IndexShardState): LuceneSegmentState[] {
+  return shard.luceneSegments.map((segment) => ({
+    ...segment,
+    documents: segment.documents.map((document) => clone(document)),
+    committed: true,
+  }));
+}
+
+function markLuceneSegmentsCommitted(shard: IndexShardState): void {
+  for (const segment of shard.luceneSegments) segment.committed = true;
+  sealActiveLuceneSegment(shard);
+}
+
+function createLuceneSegmentsFromDocuments(
+  startingGeneration: number,
+  documents: Iterable<StoredDocument>,
+  committed: boolean,
+): { segments: LuceneSegmentState[]; nextGeneration: number } {
+  const storedDocuments = [...documents].map((document) => clone(document));
+  if (storedDocuments.length === 0) return { segments: [], nextGeneration: startingGeneration };
+  return {
+    segments: [{
+      generation: startingGeneration,
+      documents: storedDocuments,
+      committed,
+      search: true,
+    }],
+    nextGeneration: startingGeneration + 1,
+  };
+}
+
+function restoreLuceneSegments(shard: IndexShardState, segments: LuceneSegmentState[] | undefined, nextGeneration?: number): void {
+  if (segments === undefined) {
+    const restored = createLuceneSegmentsFromDocuments(0, shard.documents.values(), true);
+    shard.luceneSegments = restored.segments;
+    shard.nextLuceneSegmentGeneration = restored.nextGeneration;
+  } else {
+    shard.luceneSegments = segments.map((segment) => ({
+      ...segment,
+      documents: segment.documents.map((document) => clone(document)),
+    }));
+    const maximumGeneration = shard.luceneSegments.reduce((maximum, segment) => Math.max(maximum, segment.generation), -1);
+    shard.nextLuceneSegmentGeneration = Math.max(nextGeneration ?? 0, maximumGeneration + 1);
+  }
+  shard.activeLuceneSegmentGeneration = undefined;
+}
+
+function replaceLuceneSegmentsWithDocuments(shard: IndexShardState, documents: Iterable<StoredDocument>, committed = false): void {
+  const replacement = createLuceneSegmentsFromDocuments(shard.nextLuceneSegmentGeneration, documents, committed);
+  shard.luceneSegments = replacement.segments;
+  shard.nextLuceneSegmentGeneration = replacement.nextGeneration;
+  shard.activeLuceneSegmentGeneration = undefined;
+}
+
+function mergeLuceneSegments(shard: IndexShardState, maxNumSegments: number, onlyExpungeDeletes: boolean): void {
+  sealActiveLuceneSegment(shard);
+  const isLiveDocument = (document: StoredDocument): boolean => shard.documents.get(document.id)?.seqNo === document.seqNo;
+  if (onlyExpungeDeletes) {
+    const hasDeletedDocuments = shard.luceneSegments.some((segment) => segment.documents.some((document) => !isLiveDocument(document)));
+    if (!hasDeletedDocuments) return;
+    const merged = shard.luceneSegments
+      .map((segment) => segment.documents.filter(isLiveDocument))
+      .filter((documents) => documents.length > 0);
+    const replacement: LuceneSegmentState[] = [];
+    for (const documents of merged) {
+      const next = createLuceneSegmentsFromDocuments(shard.nextLuceneSegmentGeneration, documents, false);
+      replacement.push(...next.segments);
+      shard.nextLuceneSegmentGeneration = next.nextGeneration;
+    }
+    shard.luceneSegments = replacement;
+    shard.activeLuceneSegmentGeneration = undefined;
+    return;
+  }
+
+  const targetSegmentCount = maxNumSegments === -1 ? 1 : maxNumSegments;
+  const liveDocuments = [...shard.documents.values()].sort((left, right) => left.id.localeCompare(right.id));
+  if (shard.luceneSegments.length <= targetSegmentCount
+    && shard.luceneSegments.every((segment) => segment.documents.every(isLiveDocument))) return;
+  const count = Math.min(targetSegmentCount, liveDocuments.length);
+  const replacement: LuceneSegmentState[] = [];
+  for (let segmentIndex = 0; segmentIndex < count; segmentIndex += 1) {
+    const start = Math.floor(segmentIndex * liveDocuments.length / count);
+    const end = Math.floor((segmentIndex + 1) * liveDocuments.length / count);
+    const next = createLuceneSegmentsFromDocuments(shard.nextLuceneSegmentGeneration, liveDocuments.slice(start, end), false);
+    replacement.push(...next.segments);
+    shard.nextLuceneSegmentGeneration = next.nextGeneration;
+  }
+  shard.luceneSegments = replacement;
+  shard.activeLuceneSegmentGeneration = undefined;
+}
+
+function luceneVectorFormatName(indexType: string): string | undefined {
+  switch (indexType) {
+    case "hnsw": return "ES93HnswVectorsFormat";
+    case "int8_hnsw":
+    case "int4_hnsw": return "ES94HnswScalarQuantizedVectorsFormat";
+    case "bbq_hnsw": return "ES93HnswBinaryQuantizedVectorsFormat";
+    case "flat": return "ES93FlatVectorFormat";
+    case "int8_flat":
+    case "int4_flat": return "ES94ScalarQuantizedVectorsFormat";
+    case "bbq_flat": return "ES93BinaryQuantizedVectorsFormat";
+    case "bbq_disk": return "ES950DiskBBQVectorsFormat";
+    default: return undefined;
+  }
+}
+
+function vectorFormatAttributesForSegment(
+  documents: StoredDocument[],
+  mappings: Record<string, unknown>,
+): Record<string, string> {
+  const fieldsByFormat = new Map<string, Set<string>>();
+  const visit = (properties: Record<string, unknown>, prefix = ""): void => {
+    for (const [field, rawMapping] of Object.entries(properties)) {
+      const mapping = objectRecord(rawMapping);
+      if (!mapping) continue;
+      const path = prefix ? `${prefix}.${field}` : field;
+      if (mapping.type === "dense_vector") {
+        if (mapping.index === false) continue;
+        const elementType = String(mapping.element_type ?? "float");
+        const dimensions = Number(mapping.dims);
+        const hasVector = documents.some((document) => storedDenseVector(
+          getFieldValue(document.source, path),
+          elementType,
+          Number.isSafeInteger(dimensions) && dimensions > 0 ? dimensions : undefined,
+        ) !== undefined);
+        if (!hasVector) continue;
+        const indexOptions = objectRecord(mapping.index_options);
+        const formatName = luceneVectorFormatName(String(indexOptions?.type ?? "hnsw"));
+        if (!formatName) continue;
+        const fields = fieldsByFormat.get(formatName) ?? new Set<string>();
+        fields.add(path);
+        fieldsByFormat.set(formatName, fields);
+      } else {
+        const nestedProperties = objectRecord(mapping.properties);
+        if (nestedProperties) visit(nestedProperties, path);
+      }
+    }
+  };
+  const rootProperties = objectRecord(mappings.properties);
+  if (rootProperties) visit(rootProperties);
+  return Object.fromEntries([...fieldsByFormat]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([format, fields]) => [format, `[${[...fields].sort().join(", ")}]`]));
+}
+
+export const DEFAULT_SEMANTIC_TEXT_INFERENCE_ID = ".elser-2-elasticsearch";
+
+type SemanticTextEmbeddingExecutor = (
+  inferenceId: string,
+  inputs: string[],
+  inputType: "ingest" | "search",
+  timeoutMs: number,
+) => Promise<SemanticTextVector[]>;
+
+type SemanticFieldEmbeddingExecutor = (
+  inferenceId: string,
+  inputs: unknown[],
+  inputType: "ingest" | "search",
+  timeoutMs: number,
+) => Promise<number[][]>;
 
 export type IndexTransform = "clone" | "shrink" | "split";
 
@@ -266,6 +550,7 @@ export interface QueryDocumentSnapshot {
   _index: string;
   _id: string;
   _source: DocumentSource;
+  semanticTextInferenceFields?: Record<string, SemanticTextInferenceField>;
   _seq_no: number;
   _primary_term: number;
   _routing?: string;
@@ -416,6 +701,9 @@ function createIndexState(metadata: IndexMetadata): IndexState {
       id,
       documents: new Map(),
       invertedIndex: createInvertedIndex(),
+      luceneSegments: [],
+      nextLuceneSegmentGeneration: 0,
+      activeLuceneSegmentGeneration: undefined,
       nextSeqNo: 0,
       primaryTerm: 1,
       retentionLeases: new Map(),
@@ -657,6 +945,68 @@ function flattenSettings(value: Record<string, unknown>, prefix = ""): Record<st
   return flattened;
 }
 
+function normalizeIndexSettingsUpdate(update: Record<string, unknown>): Record<string, unknown> {
+  const wrapper = objectRecord(update.settings);
+  if (update.settings !== undefined && !wrapper) throw badRequest("index settings [settings] must be an object");
+  const source = wrapper ?? update;
+  const normalized: Record<string, unknown> = {};
+  const addSetting = (name: string, value: unknown): void => {
+    const path = name.startsWith("index.") ? name : `index.${name}`;
+    safePathSegments(path);
+    normalized[path] = clone(value);
+    setSafePathValue(normalized, path, value, { cloneValue: clone });
+    if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+      for (const [nestedName, nestedValue] of Object.entries(flattenSettings(value as Record<string, unknown>))) {
+        const nestedPath = `${path}.${nestedName}`;
+        normalized[nestedPath] = clone(nestedValue);
+        setSafePathValue(normalized, nestedPath, nestedValue, { cloneValue: clone });
+      }
+    }
+  };
+
+  for (const [name, value] of Object.entries(source)) {
+    if (name === "index" && value !== null && typeof value === "object" && !Array.isArray(value)) {
+      normalized.index = clone(value);
+      for (const [nestedName, nestedValue] of Object.entries(flattenSettings(value as Record<string, unknown>))) {
+        const path = `index.${nestedName}`;
+        normalized[path] = clone(nestedValue);
+        setSafePathValue(normalized, path, nestedValue, { cloneValue: clone });
+      }
+      continue;
+    }
+    addSetting(name, value);
+  }
+  return normalized;
+}
+
+function mergeIndexSettingsUpdate(
+  current: Record<string, unknown>,
+  update: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged = mergeRecords(current, update);
+  let resetToDefaults = false;
+  for (const [name, value] of Object.entries(flattenSettings(update))) {
+    if (value !== null) continue;
+    resetToDefaults = true;
+    deleteNestedSetting(merged, name);
+    if (name.startsWith("index.")) deleteNestedSetting(merged, name.slice("index.".length));
+  }
+  return resetToDefaults ? indexSettingsWithDefaults(merged) : merged;
+}
+
+function indexSettingsMissingFromCurrent(
+  current: Record<string, unknown>,
+  update: Record<string, unknown>,
+): Record<string, unknown> {
+  const missing: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(flattenSettings(update))) {
+    if (getSetting(current, name) !== undefined) continue;
+    missing[name] = clone(value);
+    setSafePathValue(missing, name, value, { cloneValue: clone });
+  }
+  return missing;
+}
+
 function mergeClusterSettingsScope(
   current: Record<string, unknown>,
   update: Record<string, unknown>,
@@ -675,8 +1025,21 @@ const CLUSTER_SETTING_VALIDATORS: Record<string, (value: unknown) => boolean> = 
   "streams.logs.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
   "streams.logs.otel.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
   "streams.logs.ecs.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
+  "xpack.metrics.exemplars.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
+  "xpack.otel_data.histogram_field_type": (value) => value === "histogram" || value === "exponential_histogram",
+  "search.allow_expensive_queries": (value) => typeof value === "boolean" || value === "true" || value === "false",
   "search.knn_eval.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
+  "esql.command.rerank.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
+  "esql.command.rerank.limit": (value) => Number.isSafeInteger(value) && Number(value) >= 1,
+  "esql.command.completion.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
+  "esql.command.completion.limit": (value) => Number.isSafeInteger(value) && Number(value) >= 1,
   "esql.query.max_fillnull_fields": (value) => Number.isSafeInteger(value) && Number(value) >= 1 && Number(value) <= 10_000,
+  "esql.query.max_branch_count_per_merge": (value) => Number.isSafeInteger(value) && Number(value) >= 1,
+  "xpack.prometheus.query.timeout": (value) => value === -1 || value === "-1"
+    || typeof value === "string" && (durationMilliseconds(value) ?? 0) > 0
+    || typeof value === "number" && Number.isFinite(value) && value > 0,
+  "esql.query.metrics_info_max_time_range": (value) => value === -1 || value === "-1"
+    || typeof value === "string" && (durationMilliseconds(value) ?? 0) > 0,
   "ingest.geoip.downloader.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
   "ingest.geoip.downloader.eager.download": (value) => typeof value === "boolean" || value === "true" || value === "false",
   "ingest.geoip.downloader.poll.interval": (value) => {
@@ -714,13 +1077,32 @@ const CLUSTER_SETTING_VALIDATORS: Record<string, (value: unknown) => boolean> = 
 };
 
 const CLUSTER_SETTING_DEFAULTS: Record<string, unknown> = {
+  ...BALANCE_CLUSTER_SETTING_DEFAULTS,
+  ...ALLOCATION_CONCURRENCY_DEFAULTS,
+  ...SAME_SHARD_CLUSTER_SETTING_DEFAULTS,
+  ...ALLOCATION_RECOVERY_DEFAULTS,
+  ...DISK_CLUSTER_SETTING_DEFAULTS,
+  [CLUSTER_ALLOCATION_ENABLE_SETTING]: "all",
+  [CLUSTER_REBALANCE_ENABLE_SETTING]: "all",
+  [CLUSTER_ALLOW_REBALANCE_SETTING]: "indices_all_active",
+  [CLUSTER_TOTAL_SHARDS_PER_NODE_SETTING]: -1,
   "cluster.blocks.read_only": false,
   "cluster.blocks.read_only_allow_delete": false,
   "streams.logs.enabled": false,
   "streams.logs.otel.enabled": false,
   "streams.logs.ecs.enabled": false,
+  "xpack.metrics.exemplars.enabled": true,
+  "xpack.otel_data.histogram_field_type": "exponential_histogram",
+  "search.allow_expensive_queries": true,
   "search.knn_eval.enabled": true,
+  "esql.command.rerank.enabled": true,
+  "esql.command.rerank.limit": 1_000,
+  "esql.command.completion.enabled": true,
+  "esql.command.completion.limit": 100,
   "esql.query.max_fillnull_fields": 1_000,
+  "esql.query.max_branch_count_per_merge": 8,
+  "xpack.prometheus.query.timeout": "2m",
+  "esql.query.metrics_info_max_time_range": "1d",
   "ingest.geoip.downloader.enabled": true,
   "ingest.geoip.downloader.eager.download": false,
   "ingest.geoip.downloader.poll.interval": "3d",
@@ -736,6 +1118,50 @@ const CLUSTER_SETTING_DEFAULTS: Record<string, unknown> = {
 function normalizeClusterSettingValue(name: string, value: unknown): unknown {
   const remoteValue = normalizeRemoteClusterSetting(name, value);
   if (remoteValue !== undefined) return remoteValue;
+  if (name === CLUSTER_ALLOCATION_ENABLE_SETTING) {
+    validateAllocationEnableValue(value, name);
+    return String(value).toLowerCase();
+  }
+  if (name === CLUSTER_REBALANCE_ENABLE_SETTING) return validateRebalanceEnableValue(value, name);
+  if (name === CLUSTER_ALLOW_REBALANCE_SETTING) return validateAllowRebalanceValue(value, name);
+  if (name === CLUSTER_CONCURRENT_REBALANCE_SETTING || name === CLUSTER_CONCURRENT_FROZEN_REBALANCE_SETTING) {
+    return validateAllocationRebalanceLimit(value, name);
+  }
+  if (name === SAME_SHARD_HOST_SETTING) return validateSameShardHostValue(value, name);
+  if ([NODE_CONCURRENT_RECOVERIES_SETTING, NODE_CONCURRENT_INCOMING_RECOVERIES_SETTING,
+    NODE_CONCURRENT_OUTGOING_RECOVERIES_SETTING, NODE_INITIAL_PRIMARIES_RECOVERIES_SETTING].includes(name)) {
+    return validateAllocationRecoveryLimit(value, name);
+  }
+  if ([BALANCE_SHARD_SETTING, BALANCE_INDEX_SETTING, BALANCE_WRITE_LOAD_SETTING, BALANCE_DISK_USAGE_SETTING].includes(name)) {
+    return validateAllocationBalanceFactorValue(value, name);
+  }
+  if (name === BALANCE_THRESHOLD_SETTING) return validateAllocationBalanceThresholdValue(value, name);
+  if (name === DISK_THRESHOLD_ENABLED_SETTING) return validateDiskThresholdEnabledValue(value, name);
+  if (name === DISK_REROUTE_INTERVAL_SETTING) return validateDiskRerouteIntervalValue(value, name);
+  if ([DISK_LOW_WATERMARK_SETTING, DISK_HIGH_WATERMARK_SETTING, DISK_FLOOD_STAGE_WATERMARK_SETTING,
+    DISK_FROZEN_FLOOD_STAGE_WATERMARK_SETTING].includes(name as typeof DISK_LOW_WATERMARK_SETTING)) {
+    return validateDiskWatermarkSettingValue(value, name);
+  }
+  if ([DISK_LOW_HEADROOM_SETTING, DISK_HIGH_HEADROOM_SETTING, DISK_FLOOD_STAGE_HEADROOM_SETTING,
+    DISK_FROZEN_FLOOD_STAGE_HEADROOM_SETTING].includes(name as typeof DISK_LOW_HEADROOM_SETTING)) {
+    return validateDiskMaxHeadroomValue(value, name);
+  }
+  if (name === CLUSTER_TOTAL_SHARDS_PER_NODE_SETTING) {
+    return validateTotalShardsPerNodeValue(value, name);
+  }
+  if (/^cluster\.routing\.allocation\.(?:require|include|exclude)\..+$/.test(name)) {
+    if (name.endsWith("._tier_preference")) throw badRequest(`[${name}] is only valid as an index allocation setting`);
+    if (typeof value !== "string") throw badRequest(`[${name}] must be a string`);
+    return value;
+  }
+  if (name === "cluster.routing.allocation.awareness.attributes") {
+    if (typeof value !== "string") throw badRequest(`[${name}] must be a string`);
+    return value;
+  }
+  if (/^cluster\.routing\.allocation\.awareness\.force\..+\.values$/.test(name)) {
+    if (typeof value !== "string") throw badRequest(`[${name}] must be a string`);
+    return value;
+  }
   const validate = CLUSTER_SETTING_VALIDATORS[name];
   if (!validate) throw badRequest(`unknown cluster setting [${name}]`);
   if (!validate(value)) throw badRequest(`invalid value for cluster setting [${name}]`);
@@ -814,6 +1240,302 @@ function getSetting(settings: Record<string, unknown>, name: string): unknown {
     value = (value as Record<string, unknown>)[segment];
   }
   return value;
+}
+
+function semanticTextMappings(mappings: Record<string, unknown>): Array<{ path: string; mapping: Record<string, unknown>; nested: boolean }> {
+  const found: Array<{ path: string; mapping: Record<string, unknown>; nested: boolean }> = [];
+  const visit = (current: Record<string, unknown>, prefix = "", nested = false): void => {
+    const properties = objectRecord(current.properties) ?? {};
+    for (const [name, rawMapping] of Object.entries(properties)) {
+      const mapping = objectRecord(rawMapping);
+      if (!mapping) continue;
+      const path = prefix ? `${prefix}.${name}` : name;
+      if (mapping.type === "semantic_text") found.push({ path, mapping, nested });
+      if (objectRecord(mapping.properties)) visit(mapping, path, nested || mapping.type === "nested");
+    }
+  };
+  visit(mappings);
+  return found;
+}
+
+function semanticFieldMappings(mappings: Record<string, unknown>): Array<{
+  path: string;
+  mapping: Record<string, unknown>;
+  nested: boolean;
+  subobjectsDisabled: boolean;
+}> {
+  const found: Array<{ path: string; mapping: Record<string, unknown>; nested: boolean; subobjectsDisabled: boolean }> = [];
+  const visit = (
+    current: Record<string, unknown>,
+    prefix = "",
+    nested = false,
+    parentSubobjectsDisabled = false,
+  ): void => {
+    const subobjectsDisabled = parentSubobjectsDisabled || current.subobjects === false;
+    const properties = objectRecord(current.properties) ?? {};
+    for (const [name, rawMapping] of Object.entries(properties)) {
+      const mapping = objectRecord(rawMapping);
+      if (!mapping) continue;
+      const path = prefix ? `${prefix}.${name}` : name;
+      if (mapping.type === "semantic") found.push({ path, mapping, nested, subobjectsDisabled });
+      if (objectRecord(mapping.properties)) {
+        visit(mapping, path, nested || mapping.type === "nested", subobjectsDisabled);
+      }
+    }
+  };
+  visit(mappings);
+  return found;
+}
+
+function validateSemanticTextMappings(mappings: Record<string, unknown>): void {
+  for (const { path, mapping, nested } of semanticTextMappings(mappings)) {
+    if (nested) throw badRequest(`semantic_text field [${path}] must not be inside a nested object`);
+    for (const key of ["inference_id", "search_inference_id"] as const) {
+      const value = mapping[key];
+      if (value !== undefined && (typeof value !== "string" || value.trim().length === 0)) {
+        throw badRequest(`semantic_text field [${path}] [${key}] must be a non-empty string`);
+      }
+    }
+    if (mapping.chunking_settings !== undefined && !objectRecord(mapping.chunking_settings)) {
+      throw badRequest(`semantic_text field [${path}] [chunking_settings] must be an object`);
+    }
+    if (mapping.index_options !== undefined && !objectRecord(mapping.index_options)) {
+      throw badRequest(`semantic_text field [${path}] [index_options] must be an object`);
+    }
+  }
+  validateSemanticMappings(mappings);
+}
+
+function validateSemanticMappings(mappings: Record<string, unknown>): void {
+  for (const { path, mapping, nested, subobjectsDisabled } of semanticFieldMappings(mappings)) {
+    if (nested) throw badRequest(`semantic field [${path}] must not be inside a nested object`);
+    if (subobjectsDisabled) throw badRequest(`semantic field [${path}] must not be inside an object with [subobjects: false]`);
+    for (const key of ["inference_id", "search_inference_id"] as const) {
+      const value = mapping[key];
+      if (key === "inference_id" && (typeof value !== "string" || value.trim().length === 0)) {
+        throw badRequest(`semantic field [${path}] requires a non-empty [inference_id]`);
+      }
+      if (key === "search_inference_id" && value !== undefined && (typeof value !== "string" || value.trim().length === 0)) {
+        throw badRequest(`semantic field [${path}] [search_inference_id] must be a non-empty string`);
+      }
+    }
+    if (mapping.chunking_settings !== undefined && !objectRecord(mapping.chunking_settings)) {
+      throw badRequest(`semantic field [${path}] [chunking_settings] must be an object`);
+    }
+    if (mapping.index_options !== undefined && !objectRecord(mapping.index_options)) {
+      throw badRequest(`semantic field [${path}] [index_options] must be an object`);
+    }
+    const indexOptions = objectRecord(mapping.index_options) ?? {};
+    const unsupported = Object.keys(indexOptions).find((key) => key !== "dense_vector");
+    if (unsupported) throw badRequest(`semantic field [${path}] [index_options] does not support [${unsupported}]`);
+    if (indexOptions.dense_vector !== undefined && !objectRecord(indexOptions.dense_vector)) {
+      throw badRequest(`semantic field [${path}] [index_options.dense_vector] must be an object`);
+    }
+  }
+  const dynamicTemplates = mappings.dynamic_templates;
+  const containsSemanticMapping = (value: unknown): boolean => {
+    if (Array.isArray(value)) return value.some(containsSemanticMapping);
+    const object = objectRecord(value);
+    if (!object) return false;
+    if (object.type === "semantic") return true;
+    return Object.values(object).some(containsSemanticMapping);
+  };
+  if (containsSemanticMapping(dynamicTemplates)) {
+    throw badRequest("semantic fields cannot be created by a dynamic template");
+  }
+}
+
+function diskBbqVectorFields(mappings: Record<string, unknown>): Array<{ path: string; mapping: Record<string, unknown> }> {
+  const fields: Array<{ path: string; mapping: Record<string, unknown> }> = [];
+  const visit = (current: Record<string, unknown>, prefix = ""): void => {
+    for (const [name, rawMapping] of Object.entries(objectRecord(current.properties) ?? {})) {
+      const mapping = objectRecord(rawMapping);
+      if (!mapping) continue;
+      const path = prefix ? `${prefix}.${name}` : name;
+      const indexOptions = objectRecord(mapping.index_options);
+      if (mapping.type === "dense_vector" && mapping.index !== false && indexOptions?.type === "bbq_disk") {
+        fields.push({ path, mapping });
+      }
+      if (objectRecord(mapping.properties)) visit(mapping, path);
+    }
+  };
+  visit(mappings);
+  return fields;
+}
+
+function diskBbqLicenseAvailable(licenseState: LicenseState): boolean {
+  const license = licenseState.license;
+  return license !== null && ["enterprise", "trial"].includes(license.type) && licenseStatus(license) === "active";
+}
+
+function normalizeDenseVectorIndexOptions(
+  mappings: Record<string, unknown>,
+  licenseState: LicenseState,
+): { mappings: Record<string, unknown>; changed: boolean } {
+  const updated = clone(mappings);
+  const canUseDiskBbq = diskBbqLicenseAvailable(licenseState);
+  let changed = false;
+  const visit = (current: Record<string, unknown>): void => {
+    for (const [name, rawMapping] of Object.entries(objectRecord(current.properties) ?? {})) {
+      const mapping = objectRecord(rawMapping);
+      if (!mapping) continue;
+      if (mapping.type === "dense_vector" && mapping.index !== false) {
+        const indexOptions = objectRecord(mapping.index_options);
+        if (mapping.index_options === undefined || indexOptions && indexOptions.type === undefined) {
+          const dimensions = Number(mapping.dims);
+          if (Number.isSafeInteger(dimensions) && dimensions > 0) {
+            const elementType = String(mapping.element_type ?? "float");
+            const type = elementType === "byte" || elementType === "bit"
+              ? "hnsw"
+              : canUseDiskBbq
+                ? "bbq_disk"
+                : dimensions >= 384 ? "bbq_hnsw" : "int8_hnsw";
+            const properties = objectRecord(current.properties)!;
+            properties[name] = {
+              ...mapping,
+              index_options: { ...indexOptions, type },
+            };
+            changed = true;
+          }
+        }
+      }
+      if (objectRecord(mapping.properties)) visit(mapping);
+    }
+  };
+  visit(updated);
+  return { mappings: updated, changed };
+}
+
+function validateDenseVectorMappings(mappings: Record<string, unknown>): void {
+  const visit = (current: Record<string, unknown>, prefix = ""): void => {
+    for (const [name, rawMapping] of Object.entries(objectRecord(current.properties) ?? {})) {
+      const mapping = objectRecord(rawMapping);
+      if (!mapping) continue;
+      const path = prefix ? `${prefix}.${name}` : name;
+      if (mapping.type === "dense_vector") {
+        const elementType = String(mapping.element_type ?? "float");
+        if (!["float", "bfloat16", "byte", "bit"].includes(elementType)) {
+          throw badRequest(`dense_vector field [${path}] has unsupported element_type [${elementType}]`);
+        }
+        if (mapping.index_options !== undefined && !objectRecord(mapping.index_options)) {
+          throw badRequest(`dense_vector field [${path}] [index_options] must be an object`);
+        }
+        const indexOptions = objectRecord(mapping.index_options) ?? {};
+        const indexType = indexOptions.type;
+        const supportedIndexTypes = new Set(["hnsw", "int8_hnsw", "int4_hnsw", "bbq_hnsw", "flat", "int8_flat", "int4_flat", "bbq_flat", "bbq_disk"]);
+        if (indexType !== undefined && (typeof indexType !== "string" || !supportedIndexTypes.has(indexType))) {
+          throw badRequest(`dense_vector field [${path}] has unsupported index_options type [${String(indexType)}]`);
+        }
+        if ((indexType === "int8_flat" || indexType === "int4_flat")
+          && elementType !== "float" && elementType !== "bfloat16") {
+          throw badRequest(`dense_vector field [${path}] [${indexType}] supports [float] and [bfloat16] vectors`);
+        }
+        if (indexOptions.type === "bbq_disk") {
+          if (elementType !== "float" && elementType !== "bfloat16") {
+            throw badRequest(`dense_vector field [${path}] [bbq_disk] supports [float] and [bfloat16] vectors`);
+          }
+          const supportedOptions = new Set(["type", "bits", "cluster_size", "default_visit_percentage", "rescore_vector"]);
+          const unsupported = Object.keys(indexOptions).find((option) => !supportedOptions.has(option));
+          if (unsupported) throw badRequest(`dense_vector field [${path}] [bbq_disk] does not support [${unsupported}]`);
+          const bits = indexOptions.bits ?? 1;
+          if (!Number.isSafeInteger(bits) || ![1, 2, 4, 7].includes(Number(bits))) {
+            throw badRequest(`dense_vector field [${path}] [bbq_disk] [bits] must be one of [1, 2, 4, 7]`);
+          }
+          const clusterSize = indexOptions.cluster_size ?? 384;
+          if (!Number.isSafeInteger(clusterSize) || Number(clusterSize) < 64 || Number(clusterSize) > 65_536) {
+            throw badRequest(`dense_vector field [${path}] [bbq_disk] [cluster_size] must be between [64] and [65536]`);
+          }
+          const visitPercentage = indexOptions.default_visit_percentage ?? 0;
+          if (typeof visitPercentage !== "number" || !Number.isFinite(visitPercentage)
+            || visitPercentage < 0 || visitPercentage > 100) {
+            throw badRequest(`dense_vector field [${path}] [bbq_disk] [default_visit_percentage] must be between [0] and [100]`);
+          }
+          if (indexOptions.rescore_vector !== undefined) {
+            const rescore = objectRecord(indexOptions.rescore_vector);
+            const oversample = rescore?.oversample;
+            if (!rescore || Object.keys(rescore).some((option) => option !== "oversample")
+              || typeof oversample !== "number" || !Number.isFinite(oversample)
+              || oversample < 1 && oversample !== 0 || oversample > 10) {
+              throw badRequest(`dense_vector field [${path}] [bbq_disk] [rescore_vector] requires an [oversample] value from [1] to [10] or exactly [0]`);
+            }
+          }
+        }
+      }
+      if (objectRecord(mapping.properties)) visit(mapping, path);
+    }
+  };
+  visit(mappings);
+}
+
+function knnFieldsInRequest(value: unknown): string[] {
+  const fields = new Set<string>();
+  const visit = (current: unknown): void => {
+    if (Array.isArray(current)) {
+      for (const entry of current) visit(entry);
+      return;
+    }
+    const object = objectRecord(current);
+    if (!object) return;
+    for (const [key, child] of Object.entries(object)) {
+      if (key === "knn") {
+        const knnOptions = Array.isArray(child) ? child : [child];
+        for (const option of knnOptions) {
+          const field = objectRecord(option)?.field;
+          if (typeof field === "string" && field.length > 0) fields.add(field);
+        }
+      }
+      visit(child);
+    }
+  };
+  visit(value);
+  return [...fields];
+}
+
+function semanticTextChunkingSettings(fieldSettings: unknown, endpointSettings: unknown): Record<string, unknown> {
+  const input = objectRecord(fieldSettings) ?? objectRecord(endpointSettings) ?? {};
+  const settings = { ...input };
+  const strategyValue = settings.strategy ?? settings.type ?? "sentence";
+  delete settings.type;
+  if (typeof strategyValue !== "string") throw badRequest("semantic_text [chunking_settings.strategy] must be a string");
+  settings.strategy = strategyValue;
+  if (strategyValue === "none") return { strategy: "none" };
+  if (strategyValue === "sentence") {
+    settings.max_chunk_size ??= 250;
+    settings.sentence_overlap ??= 1;
+  } else if (strategyValue === "word") {
+    settings.max_chunk_size ??= 250;
+    settings.overlap ??= 1;
+  }
+  return settings;
+}
+
+function semanticTextValues(value: unknown): string[] {
+  if (Array.isArray(value)) return value.flatMap(semanticTextValues);
+  if (value === null || value === undefined) return [];
+  if (typeof value !== "string") throw badRequest("semantic_text fields accept only string values");
+  return [value];
+}
+
+function semanticFieldValues(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value.flatMap(semanticFieldValues);
+  if (value === null || value === undefined) return [];
+  if (typeof value === "string") return [value];
+  const object = objectRecord(value);
+  if (!object || typeof object.type !== "string" || typeof object.value !== "string") {
+    throw badRequest("semantic fields accept strings or objects with string [type] and [value] fields");
+  }
+  if (!new Set(["text", "image", "audio", "video", "pdf"]).has(object.type.toLowerCase())) {
+    throw badRequest(`semantic field input type [${object.type}] is unsupported`);
+  }
+  return [clone(object)];
+}
+
+function semanticFieldInferenceInput(value: unknown): Record<string, unknown> {
+  return {
+    content: typeof value === "string"
+      ? { type: "text", format: "text", value }
+      : clone(value),
+  };
 }
 
 function timestampSettingMilliseconds(value: unknown): number | undefined {
@@ -918,16 +1640,144 @@ function byteSizeValue(value: unknown, settingName: string): number {
   return bytes;
 }
 
-function indexSettingsWithDefaults(settings: Record<string, unknown> = {}): Record<string, unknown> {
-  return {
-    ...clone(settings),
-    "index.number_of_shards": getSetting(settings, "index.number_of_shards") ?? settings.number_of_shards ?? 1,
-    "index.number_of_replicas": getSetting(settings, "index.number_of_replicas") ?? settings.number_of_replicas ?? 1,
-    "index.translog.flush_threshold_size": getSetting(settings, "index.translog.flush_threshold_size") ?? "10gb",
-    ...(getSetting(settings, "index.number_of_routing_shards") === undefined && settings.number_of_routing_shards === undefined
+function indexSettingsWithDefaults(
+  settings: Record<string, unknown> = {},
+  defaultTierPreference?: string,
+): Record<string, unknown> {
+  const settingsWithTier = withDefaultIndexTierPreference(settings, defaultTierPreference);
+  const resolved = {
+    ...clone(settingsWithTier),
+    "index.number_of_shards": getSetting(settingsWithTier, "index.number_of_shards") ?? settingsWithTier.number_of_shards ?? 1,
+    "index.number_of_replicas": getSetting(settingsWithTier, "index.number_of_replicas") ?? settingsWithTier.number_of_replicas ?? 1,
+    "index.translog.flush_threshold_size": getSetting(settingsWithTier, "index.translog.flush_threshold_size") ?? "10gb",
+    ...(getSetting(settingsWithTier, "index.number_of_routing_shards") === undefined && settingsWithTier.number_of_routing_shards === undefined
       ? {}
-      : { "index.number_of_routing_shards": getSetting(settings, "index.number_of_routing_shards") ?? settings.number_of_routing_shards }),
+      : { "index.number_of_routing_shards": getSetting(settingsWithTier, "index.number_of_routing_shards") ?? settingsWithTier.number_of_routing_shards }),
   };
+  validateIndexAllocationControlSettings(resolved);
+  validateIndexTierPreferenceSettings(resolved);
+  validateVectorSegmentMergePolicySettings(resolved);
+  return resolved;
+}
+
+function validateVectorSegmentMergePolicySettings(settings: Record<string, unknown>): void {
+  try {
+    vectorSegmentMergePolicy(settings);
+  } catch (error) {
+    if (error instanceof RangeError) throw badRequest(error.message);
+    throw error;
+  }
+}
+
+function mergePolicyByteSize(value: unknown, settingName: string, allowZero = false): number {
+  let bytes: number;
+  if (typeof value === "number" && Number.isFinite(value)) {
+    bytes = value;
+  } else if (typeof value === "string") {
+    const match = /^\s*(\d+(?:\.\d+)?)\s*(b|kb|mb|gb|tb|pb)?\s*$/i.exec(value);
+    if (!match) throw new RangeError(`index setting [${settingName}] must be a valid byte size`);
+    const unit = (match[2] ?? "b").toLowerCase();
+    const multiplier = unit === "pb" ? 1_125_899_906_842_624
+      : unit === "tb" ? 1_099_511_627_776
+        : unit === "gb" ? 1_073_741_824
+          : unit === "mb" ? 1_048_576
+            : unit === "kb" ? 1_024 : 1;
+    bytes = Number(match[1]) * multiplier;
+  } else {
+    throw new RangeError(`index setting [${settingName}] must be a valid byte size`);
+  }
+  if (!Number.isSafeInteger(bytes) || bytes < (allowZero ? 0 : 1)) {
+    throw new RangeError(`index setting [${settingName}] must be ${allowZero ? "a non-negative" : "a positive"} byte size`);
+  }
+  return bytes;
+}
+
+function mergePolicyNumber(
+  settings: Record<string, unknown>,
+  settingName: string,
+  defaultValue: number,
+  minimum: number,
+  maximum = Number.POSITIVE_INFINITY,
+  integer = false,
+): number {
+  const value = getSetting(settings, settingName) ?? defaultValue;
+  const parsed = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : Number.NaN;
+  if (!Number.isFinite(parsed) || parsed < minimum || parsed > maximum || (integer && !Number.isSafeInteger(parsed))) {
+    const bounds = Number.isFinite(maximum) ? `[${minimum}, ${maximum}]` : `at least [${minimum}]`;
+    throw new RangeError(`index setting [${settingName}] must be ${integer ? "an integer " : ""}${bounds}`);
+  }
+  return parsed;
+}
+
+function vectorSegmentMergePolicy(settings: Record<string, unknown>): VectorSegmentMergePolicy {
+  const rawType = getSetting(settings, "index.merge.policy.type");
+  const typeName = typeof rawType === "string" ? rawType.toLowerCase() : "unset";
+  if (!["unset", "tiered", "time_based"].includes(typeName)) {
+    throw new RangeError("index setting [index.merge.policy.type] must be one of [unset, tiered, time_based]");
+  }
+  const type: VectorSegmentMergePolicy["type"] = typeName === "unset"
+    ? getSetting(settings, "index.mode") === "time_series" ? "time_based" : "tiered"
+    : typeName as VectorSegmentMergePolicy["type"];
+  const maximumSetting = getSetting(settings, "index.merge.policy.max_merged_segment");
+  const configuredMaximum = maximumSetting === undefined ? 0 : mergePolicyByteSize(maximumSetting, "index.merge.policy.max_merged_segment", true);
+  return {
+    type,
+    mergesEnabled: getSetting(settings, "index.merge.enabled") !== false && getSetting(settings, "index.merge.enabled") !== "false",
+    segmentsPerTier: mergePolicyNumber(settings, "index.merge.policy.segments_per_tier", 8, 2),
+    maxMergeAtOnce: mergePolicyNumber(settings, "index.merge.policy.max_merge_at_once", 16, 2, Number.POSITIVE_INFINITY, true),
+    floorSegmentBytes: mergePolicyByteSize(getSetting(settings, "index.merge.policy.floor_segment") ?? "16mb", "index.merge.policy.floor_segment"),
+    maxMergedSegmentBytes: configuredMaximum || (type === "time_based" ? 100 * 1_073_741_824 : 5 * 1_073_741_824),
+    mergeFactor: mergePolicyNumber(settings, "index.merge.policy.merge_factor", 32, 2, Number.POSITIVE_INFINITY, true),
+    deletesPctAllowed: mergePolicyNumber(settings, "index.merge.policy.deletes_pct_allowed", 20, 5, 50),
+    maxMergeAtOnceExplicit: mergePolicyNumber(settings, "index.merge.policy.max_merge_at_once_explicit", 30, 2, Number.POSITIVE_INFINITY, true),
+    expungeDeletesAllowedPct: mergePolicyNumber(settings, "index.merge.policy.expunge_deletes_allowed", 10, 0, 100),
+  };
+}
+
+interface BackgroundVectorMergeJob {
+  id: number;
+  key: string;
+  indexName: string;
+  indexUuid: string;
+  shardId: number;
+  vectorSegmentCount: number;
+  selectedDocumentSequenceNumbers: Array<[string, number]>;
+  mappingVersion: number | undefined;
+  settingsVersion: number | undefined;
+  vectorSegments: VectorIndexSegment[];
+  vectorSegmentOrder: Array<number | null>;
+}
+
+interface BackgroundVectorMergeResult {
+  id: number;
+  merged?: boolean;
+  mergedSegment?: VectorIndexSegment;
+  error?: string;
+}
+
+function vectorSegmentsFromMergeResult(
+  job: BackgroundVectorMergeJob,
+  result: BackgroundVectorMergeResult,
+): VectorIndexSegment[] | undefined {
+  if (!job.vectorSegmentOrder) return undefined;
+  const positions = new Set<number>();
+  const segments: VectorIndexSegment[] = [];
+  let insertedMergedSegment = false;
+  for (const position of job.vectorSegmentOrder) {
+    if (position === null) {
+      if (!result.mergedSegment || insertedMergedSegment) return undefined;
+      segments.push(result.mergedSegment);
+      insertedMergedSegment = true;
+      continue;
+    }
+    if (!Number.isSafeInteger(position) || position < 0 || position >= job.vectorSegments.length || positions.has(position)) {
+      return undefined;
+    }
+    positions.add(position);
+    segments.push(job.vectorSegments[position]!);
+  }
+  if ((result.mergedSegment !== undefined) !== insertedMergedSegment) return undefined;
+  return segments;
 }
 
 function settingsReferenceSynonymSet(value: unknown, id: string): boolean {
@@ -1197,17 +2047,8 @@ function inferMappings(mappings: Record<string, unknown>, source: DocumentSource
     : { mappings, changed: false };
 }
 
-function denseVectorValues(value: unknown, elementType: string): number[] | undefined {
-  if (Array.isArray(value)) {
-    return value.length > 0 && value.every((entry) => typeof entry === "number" && Number.isFinite(entry)) ? value as number[] : undefined;
-  }
-  if (typeof value !== "string") return undefined;
-  const encoded = value.startsWith("0x") ? Buffer.from(value.slice(2), "hex") : Buffer.from(value, "base64");
-  if (encoded.length === 0) return undefined;
-  if (elementType === "byte" || elementType === "bit") return [...encoded].map((entry) => entry > 127 ? entry - 256 : entry);
-  if (encoded.length % 4 !== 0) return undefined;
-  const vector = Array.from({ length: encoded.length / 4 }, (_, index) => encoded.readFloatBE(index * 4));
-  return vector.every(Number.isFinite) ? vector : undefined;
+function denseVectorValues(value: unknown, elementType: string, dimensions?: number): number[] | undefined {
+  return numericVector(value, elementType, dimensions);
 }
 
 interface KnnEvalSettings {
@@ -1310,8 +2151,12 @@ function normalizeDenseVectorMappings(mappings: Record<string, unknown>, source:
         const value = getFieldValue(source, path);
         if (value === undefined) continue;
         const elementType = String(fieldMapping.element_type ?? "float");
-        if (!["float", "byte", "bit"].includes(elementType)) throw badRequest(`field [${path}] has unsupported dense_vector element_type [${elementType}]`);
-        const vector = denseVectorValues(value, elementType);
+        if (!["float", "bfloat16", "byte", "bit"].includes(elementType)) throw badRequest(`field [${path}] has unsupported dense_vector element_type [${elementType}]`);
+        const configuredDimensions = Number(fieldMapping.dims);
+        const knownDimensions = Number.isSafeInteger(configuredDimensions) && configuredDimensions > 0
+          ? configuredDimensions
+          : undefined;
+        const vector = denseVectorValues(value, elementType, knownDimensions);
         if (!vector) throw badRequest(`field [${path}] must contain a single vector of finite numbers or an encoded vector string`);
         const inferredDimensions = elementType === "bit" ? vector.length * 8 : vector.length;
         const dimensions = Number(fieldMapping.dims ?? inferredDimensions);
@@ -1330,14 +2175,14 @@ function normalizeDenseVectorMappings(mappings: Record<string, unknown>, source:
         if (elementType === "bit" && !vector.every((entry) => Number.isInteger(entry) && entry >= -128 && entry <= 127)) {
           throw badRequest(`field [${path}] bit vectors must contain integers between [-128] and [127]`);
         }
-        const magnitude = Math.sqrt(vector.reduce((sum, entry) => sum + entry * entry, 0));
+        const magnitudeSquared = vectorSquaredMagnitude(vector);
         const similarity = String(fieldMapping.similarity ?? (elementType === "bit" ? "l2_norm" : "cosine"));
         if (!["cosine", "dot_product", "l2_norm", "max_inner_product"].includes(similarity)) {
           throw badRequest(`field [${path}] has unsupported dense_vector similarity [${similarity}]`);
         }
         if (elementType === "bit" && similarity !== "l2_norm") throw badRequest(`field [${path}] bit vectors only support [l2_norm] similarity`);
-        if (similarity === "cosine" && magnitude === 0) throw badRequest(`field [${path}] cannot contain a zero vector with [cosine] similarity`);
-        if (similarity === "dot_product" && elementType !== "byte" && Math.abs(magnitude - 1) > 0.001) {
+        if (similarity === "cosine" && magnitudeSquared === 0) throw badRequest(`field [${path}] cannot contain a zero vector with [cosine] similarity`);
+        if (similarity === "dot_product" && elementType !== "byte" && !isUnitVector(vector, elementType)) {
           throw badRequest(`field [${path}] vectors must have unit length for [dot_product] similarity`);
         }
         continue;
@@ -1393,12 +2238,18 @@ function validateGeoShapeMappings(mappings: Record<string, unknown>, source: Doc
       const fieldMapping = rawFieldMapping as Record<string, unknown>;
       const path = prefix ? `${prefix}.${field}` : field;
       if (fieldMapping.type === "geo_shape") {
+        try {
+          parseGeoShapeOrientation(fieldMapping.orientation);
+        } catch (error) {
+          throw badRequest(`field [${path}] has an invalid geo_shape orientation: ${error instanceof Error ? error.message : String(error)}`);
+        }
         const value = getFieldValue(source, path);
         if (value === undefined || value === null) continue;
         try {
           parseGeoShape(value, {
             coerce: fieldMapping.coerce === true,
             ignoreZ: fieldMapping.ignore_z_value !== false,
+            orientation: fieldMapping.orientation,
           });
         } catch (error) {
           throw badRequest(`field [${path}] contains an invalid geo_shape: ${error instanceof Error ? error.message : String(error)}`);
@@ -1500,6 +2351,171 @@ function validateRankFeatureMappings(mappings: Record<string, unknown>, source: 
     }
   };
   visit(mappings);
+}
+
+function validateSparseVectorMappings(mappings: Record<string, unknown>, source?: DocumentSource): void {
+  const validatePruningConfig = (value: unknown, path: string, fieldType = "sparse_vector", optionsPath = ""): void => {
+    const configPath = optionsPath ? `[index_options.${optionsPath}.pruning_config]` : "[pruning_config]";
+    const config = objectRecord(value);
+    if (!config) throw badRequest(`${fieldType} field [${path}] ${configPath} must be an object`);
+    const unsupported = Object.keys(config).find((name) => !["tokens_freq_ratio_threshold", "tokens_weight_threshold"].includes(name));
+    if (unsupported) throw badRequest(`${fieldType} field [${path}] ${configPath} does not support [${unsupported}]`);
+    const frequencyRatio = config.tokens_freq_ratio_threshold ?? 5;
+    if (!Number.isSafeInteger(frequencyRatio) || Number(frequencyRatio) < 1 || Number(frequencyRatio) > 100) {
+      throw badRequest(`${fieldType} field [${path}] ${configPath.replace("pruning_config]", "pruning_config.tokens_freq_ratio_threshold]")} must be an integer between [1] and [100]`);
+    }
+    const weightThreshold = config.tokens_weight_threshold ?? 0.4;
+    if (typeof weightThreshold !== "number" || !Number.isFinite(weightThreshold) || weightThreshold < 0 || weightThreshold > 1) {
+      throw badRequest(`${fieldType} field [${path}] ${configPath.replace("pruning_config]", "pruning_config.tokens_weight_threshold]")} must be between [0] and [1]`);
+    }
+  };
+  const visit = (current: Record<string, unknown>, prefix = ""): void => {
+    for (const [name, rawMapping] of Object.entries(objectRecord(current.properties) ?? {})) {
+      const mapping = objectRecord(rawMapping);
+      if (!mapping) continue;
+      const path = prefix ? prefix + "." + name : name;
+      if (mapping.type === "semantic_text") {
+        const sparseOptions = objectRecord(objectRecord(mapping.index_options)?.sparse_vector);
+        if (objectRecord(mapping.index_options)?.sparse_vector !== undefined && !sparseOptions) {
+          throw badRequest(`semantic_text field [${path}] [index_options.sparse_vector] must be an object`);
+        }
+        if (sparseOptions) {
+          const unsupported = Object.keys(sparseOptions).find((option) => !["prune", "pruning_config"].includes(option));
+          if (unsupported) throw badRequest(`semantic_text field [${path}] [index_options.sparse_vector] does not support [${unsupported}]`);
+          if (sparseOptions.prune !== undefined && typeof sparseOptions.prune !== "boolean") {
+            throw badRequest(`semantic_text field [${path}] [index_options.sparse_vector.prune] must be a boolean`);
+          }
+          if (sparseOptions.prune === false && sparseOptions.pruning_config !== undefined) {
+            throw badRequest(`semantic_text field [${path}] [index_options.sparse_vector.pruning_config] requires [prune] to be true`);
+          }
+          if (sparseOptions.pruning_config !== undefined) {
+            validatePruningConfig(sparseOptions.pruning_config, path, "semantic_text", "sparse_vector");
+          }
+        }
+      }
+      if (mapping.type === "sparse_vector") {
+        if (mapping.index_options !== undefined && !objectRecord(mapping.index_options)) {
+          throw badRequest("sparse_vector field [" + path + "] [index_options] must be an object");
+        }
+        const indexOptions = objectRecord(mapping.index_options) ?? {};
+        const unsupported = Object.keys(indexOptions).find((option) => !["prune", "pruning_config"].includes(option));
+        if (unsupported) throw badRequest("sparse_vector field [" + path + "] [index_options] does not support [" + unsupported + "]");
+        if (indexOptions.prune !== undefined && typeof indexOptions.prune !== "boolean") {
+          throw badRequest("sparse_vector field [" + path + "] [index_options.prune] must be a boolean");
+        }
+        if (indexOptions.pruning_config !== undefined && indexOptions.prune === false) {
+          throw badRequest("sparse_vector field [" + path + "] [index_options.pruning_config] requires [prune] to be true");
+        }
+        if (indexOptions.pruning_config !== undefined) validatePruningConfig(indexOptions.pruning_config, path);
+        if (source !== undefined) {
+          const value = getFieldValue(source, path);
+          if (value !== undefined && value !== null) {
+            const vectors = flattenValues(value).filter((entry) => entry !== undefined && entry !== null);
+            if (vectors.length === 0 || vectors.some((entry) => {
+              const vector = objectRecord(entry);
+              return !vector || Object.keys(vector).length === 0;
+            })) {
+              throw badRequest("sparse_vector field [" + path + "] must contain a non-empty object of positive token weights");
+            }
+            for (const entry of vectors) {
+              const vector = objectRecord(entry)!;
+              for (const [token, weight] of Object.entries(vector)) {
+                if (token.length === 0 || typeof weight !== "number" || !Number.isFinite(weight) || weight <= 0) {
+                  throw badRequest("sparse_vector field [" + path + "] values must be positive finite numbers");
+                }
+              }
+            }
+          }
+        }
+      }
+      if (objectRecord(mapping.properties)) visit(mapping, path);
+    }
+  };
+  visit(mappings);
+}
+
+function validatePercolatorStoredQueries(
+  mappings: Record<string, unknown>,
+  source: DocumentSource,
+  settings: Record<string, unknown>,
+): void {
+  const unmappedFieldsAsText = getSetting(settings, "index.percolator.map_unmapped_fields_as_text") === true
+    || getSetting(settings, "index.percolator.map_unmapped_fields_as_text") === "true";
+  const queryFieldNames = new Set([
+    "term", "terms", "terms_set", "range", "match", "match_phrase", "match_phrase_prefix", "match_bool_prefix",
+    "prefix", "wildcard", "regexp", "fuzzy", "span_term", "rank_feature", "rank_features", "knn", "sparse_vector",
+    "text_expansion", "weighted_tokens",
+  ]);
+  const validateField = (field: unknown, allowWildcard = false): void => {
+    if (typeof field !== "string" || field.length === 0) return;
+    if (mappingAtPath(mappings, field).mapping || unmappedFieldsAsText || allowWildcard && /[*?]/u.test(field)) return;
+    throw badRequest(`field [${field}] in percolator query is not mapped`);
+  };
+  const visitQuery = (query: unknown): void => {
+    if (Array.isArray(query)) {
+      query.forEach(visitQuery);
+      return;
+    }
+    const object = objectRecord(query);
+    if (!object) return;
+    for (const [name, body] of Object.entries(object)) {
+      const options = objectRecord(body);
+      if (queryFieldNames.has(name)) {
+        if (name === "text_expansion" || name === "weighted_tokens") {
+          for (const field of Object.keys(options ?? {})) validateField(field);
+        } else if (["knn", "sparse_vector", "rank_feature", "rank_features"].includes(name)) validateField(options?.field);
+        else for (const field of Object.keys(options ?? {}).filter((field) => field !== "boost")) validateField(field);
+        continue;
+      }
+      if (name === "exists" || name === "distance_feature") {
+        validateField(options?.field);
+        continue;
+      }
+      if (name === "multi_match" || name === "combined_fields") {
+        const fields = Array.isArray(options?.fields) ? options.fields : [];
+        for (const field of fields) validateField(String(field).replace(/\^(?:\d+(?:\.\d+)?)$/u, ""), true);
+        continue;
+      }
+      if (name === "geo_distance") {
+        for (const field of Object.keys(options ?? {}).filter((field) => ![
+          "distance", "distance_type", "validation_method", "ignore_unmapped", "boost", "_name",
+        ].includes(field))) validateField(field);
+        continue;
+      }
+      if (name === "geo_shape") {
+        for (const field of Object.keys(options ?? {}).filter((field) => !["ignore_unmapped", "boost", "_name", "relation"].includes(field))) validateField(field);
+        continue;
+      }
+      if (name === "geo_bounding_box" || name === "geo_polygon") {
+        for (const field of Object.keys(options ?? {}).filter((field) => ![
+          "ignore_unmapped", "ignore_malformed", "validation_method", "boost", "_name", "type", "coerce",
+        ].includes(field))) validateField(field);
+        continue;
+      }
+      if (name === "nested") validateField(options?.path);
+      visitQuery(body);
+    }
+  };
+  const percolatorFields: string[] = [];
+  const visitMappings = (mapping: Record<string, unknown>, prefix = ""): void => {
+    for (const [field, rawMapping] of Object.entries(objectRecord(mapping.properties) ?? {})) {
+      const current = objectRecord(rawMapping);
+      if (!current) continue;
+      const path = prefix ? `${prefix}.${field}` : field;
+      if (current.type === "percolator") percolatorFields.push(path);
+      if (objectRecord(current.properties)) visitMappings(current, path);
+    }
+  };
+  visitMappings(mappings);
+  for (const path of percolatorFields) {
+    const values = getFieldValue(source, path);
+    if (values === undefined || values === null) continue;
+    for (const storedQuery of flattenValues(values)) {
+      if (storedQuery === undefined || storedQuery === null) continue;
+      if (!objectRecord(storedQuery)) throw badRequest(`field [${path}] must contain a Query DSL object`);
+      visitQuery(storedQuery);
+    }
+  }
 }
 
 function replicaCount(metadata: IndexMetadata): number {
@@ -1740,13 +2756,19 @@ export class ElasticsearchEngine {
     });
   }
 
-  hasRestrictedIndexReads(selector?: string): boolean {
-    const indices = this.listIndices(selector);
+  hasRestrictedIndexReads(selector?: string, options?: ResolveIndexOptions): boolean {
+    const indices = this.listIndices(selector ?? "*", options);
     return this.#authorizeIndexRead(selector, indices).size > 0;
   }
 
-  listReadableIndices(selector?: string, privilege: IndexReadPrivilege = "read"): IndexMetadata[] {
-    const indices = this.listIndices(selector);
+  listReadableIndices(
+    selector?: string,
+    privilege: IndexReadPrivilege = "read",
+    options?: ResolveIndexOptions,
+  ): IndexMetadata[] {
+    const indices = options === undefined
+      ? this.listIndices(selector)
+      : this.listIndices(selector ?? "*", options);
     const policies = this.#authorizeIndexRead(selector, indices, privilege);
     return indices.map((index) => ({ ...index, mappings: projectMappings(index.mappings, policies.get(index.name)) }));
   }
@@ -1765,14 +2787,192 @@ export class ElasticsearchEngine {
     if (this.#sharedInvertedIndices.has(shard.invertedIndex)) shard.invertedIndex = clone(shard.invertedIndex);
   }
 
-  resolveAuthorizedIndices(selector?: string): IndexMetadata[] {
-    const indices = this.listIndices(selector);
+  #replaceVectorSegments(shard: IndexShardState, vectorSegments: VectorIndexSegment[]): void {
+    const index = shard.invertedIndex;
+    if (this.#sharedInvertedIndices.has(index)) {
+      const replacement = { ...index, vectorSegmentOwners: new Map(index.vectorSegmentOwners) };
+      replaceVectorSegmentList(replacement, vectorSegments);
+      this.#sharedInvertedIndices.add(replacement);
+      shard.invertedIndex = replacement;
+    } else {
+      replaceVectorSegmentList(index, vectorSegments);
+    }
+  }
+
+  #queueVectorSegmentMerge(indexName: string, shardId: number): void {
+    if (this.#closed) return;
+    const key = JSON.stringify([indexName, shardId]);
+    this.#pendingVectorSegmentMerges.set(key, { indexName, shardId });
+    this.#startNextVectorSegmentMerge();
+  }
+
+  #ensureVectorMergeWorker(): Worker {
+    if (this.#vectorMergeWorker) return this.#vectorMergeWorker;
+    const worker = new Worker(new URL("./vector-merge-worker.js", import.meta.url));
+    worker.unref();
+    worker.on("message", (result: BackgroundVectorMergeResult) => this.#completeVectorSegmentMerge(result));
+    worker.on("error", (error: Error) => this.#failVectorMergeWorker(worker, error));
+    worker.on("exit", (code: number) => {
+      if (this.#vectorMergeWorker !== worker) return;
+      this.#vectorMergeWorker = undefined;
+      if (this.#activeVectorMergeJob) {
+        const job = this.#activeVectorMergeJob;
+        this.#activeVectorMergeJob = undefined;
+        if (!this.#closed) {
+          process.emitWarning(`Vector merge worker exited with code [${code}] while merging [${job.indexName}][${job.shardId}]`);
+        }
+      }
+      this.#startNextVectorSegmentMerge();
+    });
+    this.#vectorMergeWorker = worker;
+    return worker;
+  }
+
+  #startNextVectorSegmentMerge(): void {
+    if (this.#closed || this.#activeVectorMergeJob || this.#backgroundVectorMergeImmediate
+      || this.#pendingVectorSegmentMerges.size === 0) return;
+    this.#backgroundVectorMergeImmediate = setImmediate(() => {
+      this.#backgroundVectorMergeImmediate = undefined;
+      const next = this.#pendingVectorSegmentMerges.entries().next().value as [string, { indexName: string; shardId: number }] | undefined;
+      if (!next) return;
+      const [nextKey, target] = next;
+      this.#pendingVectorSegmentMerges.delete(nextKey);
+      void this.#mutex.runExclusive(async () => {
+        if (this.#closed) return false;
+        const state = this.#indices.get(target.indexName);
+        const shard = state?.shards[target.shardId];
+        if (!state || !shard || state.metadata.state !== "open"
+          || (this.#localShardCopies !== undefined && !this.#localShardCopies.has(shardCopyKey(state.metadata, shard.id)))) {
+          return false;
+        }
+        if (shard.invertedIndex.vectorSegments.length === 0) return false;
+        const policy = vectorSegmentMergePolicy(state.metadata.settings);
+        const segmentCount = shard.invertedIndex.vectorSegments.length;
+        const thresholdReached = policy.type === "tiered"
+          ? segmentCount > policy.segmentsPerTier
+          : segmentCount >= policy.mergeFactor;
+        if (!policy.mergesEnabled || !thresholdReached) return false;
+        const vectorSegments = shard.invertedIndex.vectorSegments;
+        const plan = planVectorSegmentMerge(vectorSegments, policy);
+        if (!plan.changed) return false;
+        if (plan.mergePositions.length === 0) {
+          const retainedPositions = plan.vectorSegmentOrder.filter((position): position is number => position !== null);
+          if (retainedPositions.length !== plan.vectorSegmentOrder.length) {
+            throw new Error("vector merge plan requires a merged segment but selected no input segments");
+          }
+          const retainedSegments = retainedPositions.map((position) => vectorSegments[position]!);
+          if (retainedSegments.length !== vectorSegments.length) {
+            this.#replaceVectorSegments(shard, retainedSegments);
+          }
+          return false;
+        }
+        const selectedDocuments = new Map<string, VectorSegmentDocument>();
+        for (const position of plan.mergePositions) {
+          const segment = vectorSegments[position]!;
+          for (const [documentId, sequenceNumber] of segment.documentSequenceNumbers) {
+            const document = shard.documents.get(documentId);
+            if (document && document.seqNo === sequenceNumber) {
+              selectedDocuments.set(documentId, { id: document.id, source: document.source, seqNo: document.seqNo });
+            }
+          }
+        }
+        if (selectedDocuments.size === 0) return false;
+        const id = ++this.#nextVectorMergeJobId;
+        const job: BackgroundVectorMergeJob = {
+          id,
+          key: nextKey,
+          indexName: state.metadata.name,
+          indexUuid: state.metadata.uuid ?? state.metadata.name,
+          shardId: shard.id,
+          vectorSegmentCount: vectorSegments.length,
+          selectedDocumentSequenceNumbers: [...selectedDocuments.values()].map((document) => [document.id, document.seqNo ?? -1]),
+          mappingVersion: state.metadata.mappingVersion,
+          settingsVersion: state.metadata.settingsVersion,
+          vectorSegments,
+          vectorSegmentOrder: plan.vectorSegmentOrder,
+        };
+        this.#activeVectorMergeJob = job;
+        this.#ensureVectorMergeWorker().postMessage({
+          id,
+          documents: [...selectedDocuments.values()],
+          mappings: state.metadata.mappings,
+        });
+        return true;
+      }).then((started) => {
+        if (!started) this.#startNextVectorSegmentMerge();
+      }).catch((error: unknown) => {
+        this.#activeVectorMergeJob = undefined;
+        const worker = this.#vectorMergeWorker;
+        this.#vectorMergeWorker = undefined;
+        if (worker) void worker.terminate();
+        process.emitWarning(`Automatic vector segment merge failed for [${target.indexName}][${target.shardId}]: ${String(error)}`);
+        this.#startNextVectorSegmentMerge();
+      });
+    });
+    this.#backgroundVectorMergeImmediate.unref();
+  }
+
+  #completeVectorSegmentMerge(result: BackgroundVectorMergeResult): void {
+    const job = this.#activeVectorMergeJob;
+    if (!job || result.id !== job.id) return;
+    this.#activeVectorMergeJob = undefined;
+    if (result.error) {
+      process.emitWarning(`Automatic vector segment merge failed for [${job.indexName}][${job.shardId}]: ${result.error}`);
+      this.#startNextVectorSegmentMerge();
+      return;
+    }
+    if (result.merged !== true) {
+      this.#startNextVectorSegmentMerge();
+      return;
+    }
+    const vectorSegments = vectorSegmentsFromMergeResult(job, result);
+    if (!vectorSegments) {
+      process.emitWarning(`Automatic vector segment merge returned an invalid result for [${job.indexName}][${job.shardId}]`);
+      this.#startNextVectorSegmentMerge();
+      return;
+    }
+    void this.#mutex.runExclusive(async () => {
+      if (this.#closed) return false;
+      const state = this.#indices.get(job.indexName);
+      const shard = state?.shards[job.shardId];
+      if (!state || !shard || (state.metadata.uuid ?? state.metadata.name) !== job.indexUuid
+        || shard.invertedIndex.vectorSegments !== job.vectorSegments) return false;
+      const sourceDocumentsAreCurrent = vectorMergeSourceDocumentsAreCurrent(job.selectedDocumentSequenceNumbers, shard.documents);
+      const segmentCountIsCurrent = shard.invertedIndex.vectorSegments.length === job.vectorSegmentCount;
+      const mappingIsCurrent = state.metadata.mappingVersion === job.mappingVersion;
+      const settingsAreCurrent = state.metadata.settingsVersion === job.settingsVersion;
+      if (!sourceDocumentsAreCurrent || !segmentCountIsCurrent
+        || !mappingIsCurrent || !settingsAreCurrent) return true;
+      this.#replaceVectorSegments(shard, vectorSegments);
+      return true;
+    }).then((applied) => {
+      if (applied && !this.#closed) this.#pendingVectorSegmentMerges.set(job.key, { indexName: job.indexName, shardId: job.shardId });
+    }).catch((error: unknown) => {
+      process.emitWarning(`Automatic vector segment merge failed for [${job.indexName}][${job.shardId}]: ${String(error)}`);
+    }).finally(() => this.#startNextVectorSegmentMerge());
+  }
+
+  #failVectorMergeWorker(worker: Worker, error: Error): void {
+    if (this.#vectorMergeWorker !== worker) return;
+    this.#vectorMergeWorker = undefined;
+    const job = this.#activeVectorMergeJob;
+    this.#activeVectorMergeJob = undefined;
+    if (job && !this.#closed) {
+      process.emitWarning(`Automatic vector segment merge failed for [${job.indexName}][${job.shardId}]: ${error.message}`);
+    }
+    void worker.terminate();
+    this.#startNextVectorSegmentMerge();
+  }
+
+  resolveAuthorizedIndices(selector?: string, options?: ResolveIndexOptions): IndexMetadata[] {
+    const indices = this.listIndices(selector ?? "*", options);
     this.#authorizeIndexRead(selector, indices);
     return indices;
   }
   readonly dataPath: string;
   readonly clusterName: string;
   readonly #eventLog: EventLog;
+  #eventLogLoaded = false;
   readonly #shardDataStore: ShardDataStore;
   readonly #ccrRestoreFileStore: CcrRestoreFileStore;
   readonly #mutex = new AsyncMutex();
@@ -1805,6 +3005,8 @@ export class ElasticsearchEngine {
   readonly #connectors = new Map<string, ConnectorRecord>();
   readonly #connectorSyncJobs = new Map<string, ConnectorSyncJobRecord>();
   readonly #inferenceEndpoints = new Map<string, InferenceEndpointRecord>();
+  #semanticTextEmbeddingExecutor: SemanticTextEmbeddingExecutor | undefined;
+  #semanticFieldEmbeddingExecutor: SemanticFieldEmbeddingExecutor | undefined;
   #inferenceRegionPolicy: InferenceRegionPolicyRecord | undefined;
   readonly #inferenceEncryptionBaseKey: Buffer;
   #inferenceEncryptionKey: Buffer;
@@ -1875,8 +3077,14 @@ export class ElasticsearchEngine {
   readonly #outgoingShardRecoveries = new Map<string, ShardRecoverySession<Buffer>>();
   readonly #incomingShardRecoveries = new Map<string, ShardRecoverySession<IncomingShardRecoveryData>>();
   readonly #reservedLocalShardCopies = new Map<string, number>();
+  readonly #pendingVectorSegmentMerges = new Map<string, { indexName: string; shardId: number }>();
   #localShardCopies: Set<string> | undefined;
   #compactionTimer: NodeJS.Timeout | undefined;
+  #backgroundVectorMergeImmediate: NodeJS.Immediate | undefined;
+  #vectorMergeWorker: Worker | undefined;
+  #activeVectorMergeJob: BackgroundVectorMergeJob | undefined;
+  #nextVectorMergeJobId = 0;
+  #closed = false;
 
   private constructor(
     dataPath: string,
@@ -1925,6 +3133,10 @@ export class ElasticsearchEngine {
         engine.#restoreLogCheckpoint(checkpoint.state);
         await engine.#flushLogCheckpointShards();
       });
+      engine.#eventLogLoaded = true;
+      for (const state of engine.#indices.values()) {
+        for (const shard of state.shards) await engine.#syncCcrHistoryRetention(state, shard);
+      }
     } catch (error) {
       await geoIpDownloader.close();
       await geoIpDatabases.close();
@@ -2002,8 +3214,10 @@ export class ElasticsearchEngine {
       for (const document of entry.documents) {
         if (shard.documents.has(document.id)) throw new Error(`Duplicate checkpoint document [${document.id}]`);
         shard.documents.set(document.id, clone(document));
-        indexDocument(shard.invertedIndex, document.id, document.source, state.metadata.mappings, state.metadata.settings);
+        indexDocument(shard.invertedIndex, document.id, document.source, state.metadata.mappings, state.metadata.settings, document.seqNo);
       }
+      restoreLuceneSegments(shard, undefined);
+      markLuceneSegmentsCommitted(shard);
       shard.nextSeqNo = entry.nextSeqNo;
       shard.primaryTerm = entry.primaryTerm;
       shard.retentionLeases = new Map(entry.retentionLeases.map((lease) => [lease.id, clone(lease)]));
@@ -2017,8 +3231,16 @@ export class ElasticsearchEngine {
     for (const state of this.#indices.values()) {
       for (const shard of state.shards) {
         if (this.#localShardCopies !== undefined && !this.#localShardCopies.has(shardCopyKey(state.metadata, shard.id))) continue;
-        await this.#shardDataStore.flushShard(state.metadata, shard.id, shard.nextSeqNo, shard.primaryTerm,
-          [...shard.documents.values()], true, true);
+        await this.#syncCcrHistoryRetention(state, shard);
+        const vectorSnapshot = prepareVectorShardSnapshot(shard.invertedIndex, shard.documents.values(), state.metadata.mappings,
+          () => this.#queueVectorSegmentMerge(state.metadata.name, shard.id));
+        const flushed = await this.#shardDataStore.flushShard(state.metadata, shard.id, shard.nextSeqNo, shard.primaryTerm,
+          [...shard.documents.values()], true, true,
+          vectorSnapshot.diskBbqVectors,
+          vectorSnapshot.vectorSegments,
+          luceneSegmentsForSnapshot(shard),
+          shard.nextLuceneSegmentGeneration);
+        if (flushed) markLuceneSegmentsCommitted(shard);
       }
     }
   }
@@ -2444,6 +3666,17 @@ export class ElasticsearchEngine {
         throw conflict("shard_recovery_exception", `shard [${descriptor.index}][${descriptor.shardId}] changed while recovery was in progress`);
       }
       const recoveredDocuments = [...documents.values()].sort((left, right) => left.id.localeCompare(right.id));
+      const recoveredIndex = createInvertedIndex();
+      for (const document of recoveredDocuments) {
+        indexDocument(recoveredIndex, document.id, document.source, state.metadata.mappings, state.metadata.settings, document.seqNo);
+      }
+      const vectorSnapshot = prepareVectorShardSnapshot(recoveredIndex, recoveredDocuments, state.metadata.mappings,
+        () => this.#queueVectorSegmentMerge(state.metadata.name, shard.id));
+      const recoveredLuceneSegments = createLuceneSegmentsFromDocuments(
+        shard.nextLuceneSegmentGeneration,
+        recoveredDocuments,
+        true,
+      );
       await this.#shardDataStore.flushShard(
         state.metadata,
         descriptor.shardId,
@@ -2452,13 +3685,19 @@ export class ElasticsearchEngine {
         recoveredDocuments,
         true,
         true,
+        vectorSnapshot.diskBbqVectors,
+        vectorSnapshot.vectorSegments,
+        recoveredLuceneSegments.segments,
+        recoveredLuceneSegments.nextGeneration,
       );
       shard.documents.clear();
-      shard.invertedIndex = createInvertedIndex();
+      shard.invertedIndex = recoveredIndex;
       for (const document of recoveredDocuments) {
         shard.documents.set(document.id, clone(document));
-        indexDocument(shard.invertedIndex, document.id, document.source, state.metadata.mappings, state.metadata.settings);
       }
+      shard.luceneSegments = recoveredLuceneSegments.segments;
+      shard.nextLuceneSegmentGeneration = recoveredLuceneSegments.nextGeneration;
+      shard.activeLuceneSegmentGeneration = undefined;
       shard.nextSeqNo = nextSequenceNumber;
       shard.primaryTerm = primaryTerm;
       const localShardCopies = this.#localShardCopies ?? new Set<string>();
@@ -2537,7 +3776,9 @@ export class ElasticsearchEngine {
           const key = shardCopyKey(state.metadata, shard.id);
           if (desired.has(key)) {
             if (!current.has(key)) {
-              await this.#shardDataStore.flushShard(
+              const vectorSnapshot = prepareVectorShardSnapshot(shard.invertedIndex, shard.documents.values(), state.metadata.mappings,
+                () => this.#queueVectorSegmentMerge(state.metadata.name, shard.id));
+              const flushed = await this.#shardDataStore.flushShard(
                 state.metadata,
                 shard.id,
                 shard.nextSeqNo,
@@ -2545,7 +3786,12 @@ export class ElasticsearchEngine {
                 [...shard.documents.values()],
                 true,
                 true,
+                vectorSnapshot.diskBbqVectors,
+                vectorSnapshot.vectorSegments,
+                luceneSegmentsForSnapshot(shard),
+                shard.nextLuceneSegmentGeneration,
               );
+              if (flushed) markLuceneSegmentsCommitted(shard);
             }
           } else if (initialReconciliation || current.has(key)) {
             await this.#shardDataStore.deleteShard(state.metadata, shard.id);
@@ -2562,7 +3808,9 @@ export class ElasticsearchEngine {
       const shard = state?.shards[shardId];
       if (!state || !shard) throw notFound("index_not_found_exception", `shard [${index}][${shardId}] not found`);
       const documents = [...shard.documents.values()].map((document) => clone(document));
-      await this.#shardDataStore.flushShard(
+      const vectorSnapshot = prepareVectorShardSnapshot(shard.invertedIndex, shard.documents.values(), state.metadata.mappings,
+        () => this.#queueVectorSegmentMerge(state.metadata.name, shardId));
+      const flushed = await this.#shardDataStore.flushShard(
         state.metadata,
         shardId,
         shard.nextSeqNo,
@@ -2570,7 +3818,12 @@ export class ElasticsearchEngine {
         documents,
         true,
         true,
+        vectorSnapshot.diskBbqVectors,
+        vectorSnapshot.vectorSegments,
+        luceneSegmentsForSnapshot(shard),
+        shard.nextLuceneSegmentGeneration,
       );
+      if (flushed) markLuceneSegmentsCommitted(shard);
       const localShardCopies = this.#localShardCopies ?? new Set<string>();
       const key = shardCopyKey(state.metadata, shardId);
       localShardCopies.add(key);
@@ -2886,13 +4139,24 @@ export class ElasticsearchEngine {
   }
 
   getEffectiveClusterSetting(name: string): unknown {
-    return this.#clusterSettings.transient[name]
-      ?? this.#clusterSettings.persistent[name]
-      ?? CLUSTER_SETTING_DEFAULTS[name];
+    const explicit = this.#clusterSettings.transient[name] ?? this.#clusterSettings.persistent[name];
+    if (explicit !== undefined) return explicit;
+    if (name === CLUSTER_CONCURRENT_FROZEN_REBALANCE_SETTING) {
+      return this.getEffectiveClusterSetting(CLUSTER_CONCURRENT_REBALANCE_SETTING);
+    }
+    if (name === NODE_CONCURRENT_INCOMING_RECOVERIES_SETTING || name === NODE_CONCURRENT_OUTGOING_RECOVERIES_SETTING) {
+      return this.getEffectiveClusterSetting(NODE_CONCURRENT_RECOVERIES_SETTING);
+    }
+    return CLUSTER_SETTING_DEFAULTS[name];
   }
 
   getDefaultClusterSettings(): Record<string, unknown> {
-    return clone(CLUSTER_SETTING_DEFAULTS);
+    return {
+      ...clone(CLUSTER_SETTING_DEFAULTS),
+      [CLUSTER_CONCURRENT_FROZEN_REBALANCE_SETTING]: this.getEffectiveClusterSetting(CLUSTER_CONCURRENT_REBALANCE_SETTING),
+      [NODE_CONCURRENT_INCOMING_RECOVERIES_SETTING]: this.getEffectiveClusterSetting(NODE_CONCURRENT_RECOVERIES_SETTING),
+      [NODE_CONCURRENT_OUTGOING_RECOVERIES_SETTING]: this.getEffectiveClusterSetting(NODE_CONCURRENT_RECOVERIES_SETTING),
+    };
   }
 
   async updateClusterSettings(update: { persistent?: Record<string, unknown>; transient?: Record<string, unknown> }): Promise<ClusterSettings> {
@@ -2915,6 +4179,8 @@ export class ElasticsearchEngine {
       if (defaultRetention !== undefined && maxRetention !== undefined && defaultRetention > maxRetention) {
         throw badRequest("[data_streams.lifecycle.retention.default] must be less than or equal to [data_streams.lifecycle.retention.max]");
       }
+      validateDiskWatermarkSettings({ ...settings.persistent, ...settings.transient });
+      allocationBalanceWeights({ ...settings.persistent, ...settings.transient });
       validateRemoteClusterSettings(settings);
       const event: StoreEvent = { type: "update-cluster-settings", settings };
       await this.#eventLog.append(event);
@@ -3208,8 +4474,9 @@ export class ElasticsearchEngine {
           for (const shard of state.shards) {
             shard.invertedIndex = createInvertedIndex();
             for (const document of shard.documents.values()) {
-              indexDocument(shard.invertedIndex, document.id, document.source, state.metadata.mappings, state.metadata.settings);
+              indexDocument(shard.invertedIndex, document.id, document.source, state.metadata.mappings, state.metadata.settings, document.seqNo);
             }
+            replaceLuceneSegmentsWithDocuments(shard, shard.documents.values());
           }
         }
         break;
@@ -3936,7 +5203,8 @@ export class ElasticsearchEngine {
         }
         this.#detachInvertedIndex(shard);
         shard.documents.set(document.id, document);
-        indexDocument(shard.invertedIndex, document.id, document.source, state.metadata.mappings, state.metadata.settings);
+        appendLuceneSegmentDocument(shard, document);
+        indexDocument(shard.invertedIndex, document.id, document.source, state.metadata.mappings, state.metadata.settings, document.seqNo);
         shard.nextSeqNo = Math.max(shard.nextSeqNo, document.seqNo + 1);
         shard.primaryTerm = Math.max(shard.primaryTerm, document.primaryTerm);
         break;
@@ -3990,13 +5258,42 @@ export class ElasticsearchEngine {
         shard.invertedIndex = createInvertedIndex();
         for (const document of recovered.snapshot.documents) {
           shard.documents.set(document.id, clone(document));
-          indexDocument(shard.invertedIndex, document.id, document.source, metadata.mappings, metadata.settings);
+          indexDocument(shard.invertedIndex, document.id, document.source, metadata.mappings, metadata.settings, document.seqNo);
         }
+        if (recovered.snapshot.vectorSegments !== undefined) {
+          restoreVectorSegments(
+            shard.invertedIndex,
+            recovered.snapshot.vectorSegments,
+            shard.documents.values(),
+            metadata.mappings,
+          );
+          restoreDiskBbqVectorFields(shard.invertedIndex, recovered.snapshot.diskBbqVectors);
+        } else {
+          restoreDiskBbqVectorFields(shard.invertedIndex, recovered.snapshot.diskBbqVectors);
+        }
+        restoreLuceneSegments(
+          shard,
+          recovered.snapshot.luceneSegments,
+          recovered.snapshot.nextLuceneSegmentGeneration,
+        );
         shard.nextSeqNo = recovered.snapshot.nextSequenceNumber;
         shard.primaryTerm = recovered.snapshot.primaryTerm;
       }
       for (const event of recovered.events) this.#applyEvent(event);
+      if (this.#eventLogLoaded) await this.#syncCcrHistoryRetention(state, shard);
     }
+  }
+
+  async #syncCcrHistoryRetention(state: IndexState, shard: IndexShardState): Promise<void> {
+    const retainFromSequenceNumber = [...shard.retentionLeases.values()]
+      .reduce<number | undefined>((minimum, lease) => minimum === undefined
+        ? lease.retainingSequenceNumber
+        : Math.min(minimum, lease.retainingSequenceNumber), undefined);
+    await this.#shardDataStore.setCcrHistoryRetention(
+      state.metadata,
+      shard.id,
+      retainFromSequenceNumber,
+    );
   }
 
   async #persistShardEvent(event: Extract<StoreEvent, { type: "put-document" | "delete-document" | "advance-shard-sequence" }>): Promise<void> {
@@ -4017,13 +5314,22 @@ export class ElasticsearchEngine {
     );
     if (await this.#shardDataStore.translogBytes(state.metadata, shardId) >= flushThreshold) {
       const shard = state.shards[shardId]!;
-      await this.#shardDataStore.flushShard(
+      const vectorSnapshot = prepareVectorShardSnapshot(shard.invertedIndex, shard.documents.values(), state.metadata.mappings,
+        () => this.#queueVectorSegmentMerge(state.metadata.name, shardId));
+      const flushed = await this.#shardDataStore.flushShard(
         state.metadata,
         shardId,
         shard.nextSeqNo,
         shard.primaryTerm,
         [...shard.documents.values()],
+        true,
+        false,
+        vectorSnapshot.diskBbqVectors,
+        vectorSnapshot.vectorSegments,
+        luceneSegmentsForSnapshot(shard),
+        shard.nextLuceneSegmentGeneration,
       );
+      if (flushed) markLuceneSegmentsCommitted(shard);
     }
   }
 
@@ -4090,11 +5396,13 @@ export class ElasticsearchEngine {
         uuid: randomUUID(),
         createdAt: new Date().toISOString(),
         state: "open",
-        settings: indexSettingsWithDefaults(resolved.settings),
+        settings: indexSettingsWithDefaults(resolved.settings, "data_content"),
         mappings: clone(resolved.mappings ?? { dynamic: true, properties: {} }),
         aliases,
       };
       validateCompletionContextMappings(metadata.mappings);
+      validateSemanticTextMappings(metadata.mappings);
+      validateSparseVectorMappings(metadata.mappings);
       validateParentJoinMappings(metadata.mappings, metadata.settings);
       primaryShardCount(metadata);
       const event: StoreEvent = { type: "create-index", metadata };
@@ -4198,7 +5506,7 @@ export class ElasticsearchEngine {
         uuid: randomUUID(),
         createdAt: new Date().toISOString(),
         state: "open",
-        settings: indexSettingsWithDefaults(settings),
+        settings: indexSettingsWithDefaults(settings, dataStream ? "data_hot" : "data_content"),
         mappings: clone(resolved.mappings ?? { dynamic: true, properties: {} }),
         aliases,
       };
@@ -4260,6 +5568,26 @@ export class ElasticsearchEngine {
     });
   }
 
+  #assertDiskBbqLicense(mappings: Record<string, unknown>): void {
+    if (diskBbqVectorFields(mappings).length === 0) return;
+    if (!diskBbqLicenseAvailable(this.#licenseState)) {
+      throw new ApiError(403, "security_exception", "current license is non-compliant for [bbq_disk]");
+    }
+  }
+
+  #assertDiskBbqSearchLicense(states: IndexState[], request: SearchRequest): void {
+    const fields = knnFieldsInRequest(request);
+    if (fields.length === 0) return;
+    for (const state of states) {
+      if (fields.some((field) => {
+        const mapping = mappingAtPath(state.metadata.mappings, field);
+        const fieldMapping = mapping.mapping;
+        const indexOptions = objectRecord(fieldMapping?.index_options);
+        return fieldMapping?.type === "dense_vector" && fieldMapping.index !== false && indexOptions?.type === "bbq_disk";
+      })) this.#assertDiskBbqLicense(state.metadata.mappings);
+    }
+  }
+
   #assertIndexOpen(state: IndexState): void {
     if (state.metadata.state === "closed") throw new ApiError(400, "index_closed_exception", `index [${state.metadata.name}] is closed`);
   }
@@ -4273,7 +5601,7 @@ export class ElasticsearchEngine {
     if (settingEnabled(state.metadata.settings, "index.blocks.read")) this.#throwIndexBlock(state.metadata, 7, "read");
   }
 
-  #assertIndexWritable(state: IndexState): void {
+  #assertIndexWritable(state: IndexState, allowDelete = false): void {
     this.#assertIndexOpen(state);
     if (this.#ccrFollowers.has(state.metadata.name)) {
       throw new ApiError(403, "index_not_following_exception", `cannot write to follower index [${state.metadata.name}]`);
@@ -4281,6 +5609,9 @@ export class ElasticsearchEngine {
     if (settingEnabled(state.metadata.settings, "index.blocks.write")
       || settingEnabled(state.metadata.settings, "index.blocks.read_only")) {
       this.#throwIndexBlock(state.metadata, 8, "write");
+    }
+    if (!allowDelete && settingEnabled(state.metadata.settings, "index.blocks.read_only_allow_delete")) {
+      throw new ApiError(429, "cluster_block_exception", `index [${state.metadata.name}] blocked by: [12/index read-only / allow delete (api)]`);
     }
   }
 
@@ -4563,6 +5894,96 @@ export class ElasticsearchEngine {
     }));
   }
 
+  getCcrShardChanges(request: CcrShardChangesRequest): CcrShardChangesResponse {
+    const state = this.#indices.get(request.indexName);
+    if (!state) throw notFound("index_not_found_exception", `no such index [${request.indexName}]`);
+    const indexUuid = state.metadata.uuid ?? state.metadata.name;
+    if (indexUuid !== request.indexUuid) {
+      throw conflict("ccr_leader_history_uuid_mismatch_exception", `leader index [${request.indexName}] was recreated with a different UUID`);
+    }
+    const shard = state.shards[request.shardId];
+    if (!shard) throw badRequest(`index [${request.indexName}] has no primary shard [${request.shardId}]`);
+    if (request.historyUuid !== `${indexUuid}-${request.shardId}`) {
+      throw conflict("ccr_leader_history_uuid_mismatch_exception", `leader shard [${request.indexName}][${request.shardId}] has a different history UUID`);
+    }
+    if (!Number.isSafeInteger(request.fromSeqNo) || request.fromSeqNo < 0
+      || !Number.isSafeInteger(request.maxOperationCount) || request.maxOperationCount < 0
+      || request.maxOperationCount > 100_000
+      || request.maxBatchSizeBytes !== undefined
+        && (!Number.isSafeInteger(request.maxBatchSizeBytes) || request.maxBatchSizeBytes < 1)) {
+      throw badRequest("CCR shard changes request contains invalid sequence or batch limits");
+    }
+    const maxBatchSizeBytes = request.maxBatchSizeBytes ?? 32 * 1024 * 1024;
+    const globalCheckpoint = shard.nextSeqNo - 1;
+    const history = this.#shardDataStore.readCcrHistory(state.metadata, request.shardId);
+    if (request.fromSeqNo < history.floor) {
+      throw notFound(
+        "resource_not_found_exception",
+        `operations from sequence number [${request.fromSeqNo}] are no longer available for shard [${request.indexName}][${request.shardId}]`,
+      );
+    }
+    const maxSeqNo = globalCheckpoint;
+    const toSeqNo = request.maxOperationCount === 0
+      ? request.fromSeqNo - 1
+      : Math.min(globalCheckpoint, request.fromSeqNo + request.maxOperationCount - 1);
+    const operations: CcrTranslogOperation[] = [];
+    let operationBytes = 0;
+    if (request.maxOperationCount > 0 && toSeqNo >= request.fromSeqNo) {
+      for (const event of history.events) {
+        let operation: CcrTranslogOperation | undefined;
+        let sequenceNumber = -1;
+        if (event.type === "put-document" && event.index === request.indexName
+          && (event.document.shardId ?? shardForDocument(state.metadata, event.document.id, event.document.routing)) === request.shardId) {
+          sequenceNumber = event.document.seqNo;
+          operation = {
+            type: "index",
+            id: event.document.id,
+            source: clone(event.document.source),
+            seqNo: event.document.seqNo,
+            primaryTerm: event.document.primaryTerm,
+            version: event.document.version,
+            autoGeneratedIdTimestamp: -1,
+            ...(event.document.routing === undefined ? {} : { routing: event.document.routing }),
+          };
+        } else if (event.type === "delete-document" && event.index === request.indexName
+          && (event.shardId ?? shardFor(state, event.id).id) === request.shardId) {
+          sequenceNumber = event.seqNo;
+          operation = {
+            type: "delete",
+            id: event.id,
+            seqNo: event.seqNo,
+            primaryTerm: event.primaryTerm ?? shard.primaryTerm,
+            version: 1,
+          };
+        } else if (event.type === "advance-shard-sequence" && event.index === request.indexName
+          && event.shardId === request.shardId) {
+          sequenceNumber = event.seqNo;
+          operation = {
+            type: "noop",
+            seqNo: event.seqNo,
+            primaryTerm: event.primaryTerm,
+            reason: "sequence advanced",
+          };
+        }
+        if (!operation || sequenceNumber < request.fromSeqNo || sequenceNumber > toSeqNo) continue;
+        const nextBytes = Buffer.byteLength(JSON.stringify(operation), "utf8");
+        operations.push(operation);
+        operationBytes += nextBytes;
+        if (operationBytes > maxBatchSizeBytes) break;
+      }
+    }
+    return {
+      mappingVersion: state.metadata.mappingVersion ?? 1,
+      settingsVersion: state.metadata.settingsVersion ?? 1,
+      aliasesVersion: state.metadata.aliasesVersion ?? 1,
+      globalCheckpoint,
+      maxSeqNo,
+      maxSeqNoOfUpdatesOrDeletes: maxSeqNo,
+      operations,
+      tookInMillis: 0,
+    };
+  }
+
   async addCcrRetentionLease(
     indexName: string,
     shardId: number,
@@ -4593,6 +6014,7 @@ export class ElasticsearchEngine {
       const event: StoreEvent = { type: "delete-ccr-retention-lease", index: indexName, shardId, id };
       await this.#eventLog.append(event);
       this.#applyEvent(event);
+      await this.#syncCcrHistoryRetention(state, shard);
       return true;
     });
   }
@@ -4623,6 +6045,7 @@ export class ElasticsearchEngine {
         const event: StoreEvent = { type: "delete-ccr-retention-lease", index: indexName, shardId: shard.id, id };
         await this.#eventLog.append(event);
         this.#applyEvent(event);
+        await this.#syncCcrHistoryRetention(state, shard);
         successful += 1;
       }
       return { total: state.shards.length, successful, failed: failures.length, failures };
@@ -4677,6 +6100,7 @@ export class ElasticsearchEngine {
       const event: StoreEvent = { type: "put-ccr-retention-lease", index: indexName, shardId, lease };
       await this.#eventLog.append(event);
       this.#applyEvent(event);
+      await this.#syncCcrHistoryRetention(state, shard);
     });
   }
 
@@ -4713,8 +6137,8 @@ export class ElasticsearchEngine {
     });
   }
 
-  getMappings(patterns?: string): Record<string, unknown> {
-    return Object.fromEntries(this.listReadableIndices(patterns, "view_index_metadata").map((metadata) => {
+  getMappings(patterns?: string, options?: ResolveIndexOptions): Record<string, unknown> {
+    return Object.fromEntries(this.listReadableIndices(patterns, "view_index_metadata", options).map((metadata) => {
       this.#assertIndexMetadataReadable(metadata);
       return [metadata.name, { mappings: clone(metadata.mappings) }];
     }));
@@ -4743,8 +6167,14 @@ export class ElasticsearchEngine {
       if (requested.length === 0) throw notFound("index_not_found_exception", `no such index [${patterns}]`);
       for (const metadata of requested) {
         this.#assertIndexMetadataMutable(metadata);
-        const updated: IndexMetadata = { ...metadata, mappings: mergeRecords(metadata.mappings, mapping) };
+        const mergedMappings = mergeRecords(metadata.mappings, mapping);
+        const defaultedVectors = normalizeDenseVectorIndexOptions(mergedMappings, this.#licenseState);
+        const updated: IndexMetadata = { ...metadata, mappings: defaultedVectors.mappings };
         validateCompletionContextMappings(updated.mappings);
+        validateSemanticTextMappings(updated.mappings);
+        validateSparseVectorMappings(updated.mappings);
+        validateDenseVectorMappings(updated.mappings);
+        this.#assertDiskBbqLicense(updated.mappings);
         validateParentJoinMappingUpdate(metadata.mappings, updated.mappings, updated.settings);
         const event: StoreEvent = { type: "update-index-metadata", metadata: updated };
         await this.#eventLog.append(event);
@@ -4760,8 +6190,8 @@ export class ElasticsearchEngine {
     }));
   }
 
-  shardCount(patterns?: string): number {
-    return this.listIndices(patterns).reduce((sum, metadata) => sum + primaryShardCount(metadata), 0);
+  shardCount(patterns?: string, options: ResolveIndexOptions = {}): number {
+    return this.listIndices(patterns ?? "*", options).reduce((sum, metadata) => sum + primaryShardCount(metadata), 0);
   }
 
   async flush(patterns?: string, force = true, allowNoIndices = true): Promise<{ total: number; successful: number; failed: number }> {
@@ -4784,18 +6214,122 @@ export class ElasticsearchEngine {
         for (const shard of state.shards) {
           if (this.#localShardCopies !== undefined && !this.#localShardCopies.has(shardCopyKey(metadata, shard.id))) continue;
           total += 1;
-          await this.#shardDataStore.flushShard(
+          const vectorSnapshot = prepareVectorShardSnapshot(shard.invertedIndex, shard.documents.values(), metadata.mappings,
+            () => this.#queueVectorSegmentMerge(metadata.name, shard.id));
+          const flushed = await this.#shardDataStore.flushShard(
             metadata,
             shard.id,
             shard.nextSeqNo,
             shard.primaryTerm,
             [...shard.documents.values()],
             force,
+            false,
+            vectorSnapshot.diskBbqVectors,
+            vectorSnapshot.vectorSegments,
+            luceneSegmentsForSnapshot(shard),
+            shard.nextLuceneSegmentGeneration,
           );
+          if (flushed) markLuceneSegmentsCommitted(shard);
           successful += 1;
         }
       }
       return { total, successful, failed: total - successful };
+    });
+  }
+
+  async refresh(patterns?: string, allowNoIndices = true): Promise<{ total: number; successful: number; failed: number }> {
+    return this.#mutex.runExclusive(async () => {
+      let indices: IndexMetadata[];
+      try {
+        indices = this.listIndices(patterns);
+      } catch (error) {
+        if (allowNoIndices && error instanceof ApiError && error.statusCode === 404) {
+          return { total: 0, successful: 0, failed: 0 };
+        }
+        throw error;
+      }
+      let total = 0;
+      for (const metadata of indices) {
+        const state = this.#indices.get(metadata.name);
+        if (!state) continue;
+        this.#assertIndexOpen(state);
+        for (const shard of state.shards) {
+          if (this.#localShardCopies !== undefined && !this.#localShardCopies.has(shardCopyKey(metadata, shard.id))) continue;
+          total += 1;
+          if (sealVectorSegment(shard.invertedIndex, shard.documents.values(), state.metadata.mappings)) {
+            this.#queueVectorSegmentMerge(metadata.name, shard.id);
+          }
+          sealActiveLuceneSegment(shard);
+        }
+      }
+      return { total, successful: total, failed: 0 };
+    });
+  }
+
+  async forceMerge(
+    patterns?: string,
+    maxNumSegments = -1,
+    flush = true,
+    allowNoIndices = true,
+    onlyExpungeDeletes = false,
+  ): Promise<{ total: number; successful: number; failed: number }> {
+    if (!Number.isSafeInteger(maxNumSegments) || maxNumSegments < -1 || maxNumSegments === 0) {
+      throw badRequest("[max_num_segments] must be [-1] or a positive integer");
+    }
+    if (onlyExpungeDeletes && maxNumSegments !== -1) {
+      throw badRequest("cannot set [only_expunge_deletes] and [max_num_segments] at the same time");
+    }
+    return this.#mutex.runExclusive(async () => {
+      let indices: IndexMetadata[];
+      try {
+        indices = this.listIndices(patterns);
+      } catch (error) {
+        if (allowNoIndices && error instanceof ApiError && error.statusCode === 404) {
+          return { total: 0, successful: 0, failed: 0 };
+        }
+        throw error;
+      }
+      let total = 0;
+      for (const metadata of indices) {
+        const state = this.#indices.get(metadata.name);
+        if (!state) continue;
+        this.#assertIndexOpen(state);
+        const mergePolicy = vectorSegmentMergePolicy(metadata.settings);
+        for (const shard of state.shards) {
+          if (this.#localShardCopies !== undefined && !this.#localShardCopies.has(shardCopyKey(metadata, shard.id))) continue;
+          total += 1;
+          this.#detachInvertedIndex(shard);
+          mergeVectorSegments(
+            shard.invertedIndex,
+            shard.documents.values(),
+            metadata.mappings,
+            maxNumSegments,
+            onlyExpungeDeletes,
+            mergePolicy.maxMergeAtOnceExplicit,
+            mergePolicy.expungeDeletesAllowedPct,
+          );
+          mergeLuceneSegments(shard, maxNumSegments, onlyExpungeDeletes);
+          if (flush) {
+            const vectorSnapshot = prepareVectorShardSnapshot(shard.invertedIndex, shard.documents.values(), metadata.mappings,
+              () => this.#queueVectorSegmentMerge(metadata.name, shard.id));
+            const flushed = await this.#shardDataStore.flushShard(
+              metadata,
+              shard.id,
+              shard.nextSeqNo,
+              shard.primaryTerm,
+              [...shard.documents.values()],
+              true,
+              false,
+              vectorSnapshot.diskBbqVectors,
+              vectorSnapshot.vectorSegments,
+              luceneSegmentsForSnapshot(shard),
+              shard.nextLuceneSegmentGeneration,
+            );
+            if (flushed) markLuceneSegmentsCommitted(shard);
+          }
+        }
+      }
+      return { total, successful: total, failed: 0 };
     });
   }
 
@@ -4831,19 +6365,33 @@ export class ElasticsearchEngine {
     return { total: activeCopies, successful: activeCopies, failed: 0 };
   }
 
-  async putSettings(patterns: string, settings: Record<string, unknown>): Promise<void> {
+  async putSettings(
+    patterns: string,
+    settings: Record<string, unknown>,
+    options: { preserveExisting?: boolean } = {},
+  ): Promise<void> {
     await this.#mutex.runExclusive(async () => {
+      const normalizedSettings = normalizeIndexSettingsUpdate(settings);
+      validateIndexAllocationFilterSettings(normalizedSettings);
+      validateIndexAllocationControlSettings(normalizedSettings);
       const requested = this.listIndices(patterns);
       if (requested.length === 0) throw notFound("index_not_found_exception", `no such index [${patterns}]`);
       for (const metadata of requested) {
         this.#assertIndexMetadataMutable(metadata);
-        const updated: IndexMetadata = { ...metadata, settings: mergeRecords(metadata.settings, settings) };
+        const indexSettings = options.preserveExisting
+          ? indexSettingsMissingFromCurrent(metadata.settings, normalizedSettings)
+          : normalizedSettings;
+        if (Object.keys(indexSettings).length === 0) continue;
+        const updated: IndexMetadata = { ...metadata, settings: mergeIndexSettingsUpdate(metadata.settings, indexSettings) };
+        validateIndexAllocationControlSettings(updated.settings);
+        validateIndexTierPreferenceSettings(updated.settings);
+        validateVectorSegmentMergePolicySettings(updated.settings);
         validateParentJoinMappings(updated.mappings, updated.settings);
-        const requestedShardCount = getSetting(settings, "index.number_of_shards") ?? settings.number_of_shards;
+        const requestedShardCount = getSetting(indexSettings, "index.number_of_shards");
         if (requestedShardCount !== undefined && Number(requestedShardCount) !== primaryShardCount(metadata)) {
           throw badRequest(`primary shard count for index [${metadata.name}] cannot be changed after creation`);
         }
-        const requestedFlushThreshold = getSetting(settings, "index.translog.flush_threshold_size");
+        const requestedFlushThreshold = getSetting(indexSettings, "index.translog.flush_threshold_size");
         if (requestedFlushThreshold !== undefined) byteSizeValue(requestedFlushThreshold, "index.translog.flush_threshold_size");
         const event: StoreEvent = { type: "update-index-metadata", metadata: updated };
         await this.#eventLog.append(event);
@@ -5950,9 +7498,16 @@ export class ElasticsearchEngine {
             if (routedShard !== shardId) {
               throw new Error(`CCR restored document [${document.id}] routes to shard [${routedShard}], expected [${shardId}]`);
             }
-            indexDocument(importedIndex, document.id, document.source, currentState.metadata.mappings, currentState.metadata.settings);
+            indexDocument(importedIndex, document.id, document.source, currentState.metadata.mappings, currentState.metadata.settings, document.seqNo);
           }
           const primaryTerm = Math.max(shard.primaryTerm, imported.primaryTerm);
+          const vectorSnapshot = prepareVectorShardSnapshot(importedIndex, imported.documents, currentState.metadata.mappings,
+            () => this.#queueVectorSegmentMerge(indexName, shardId));
+          const importedLuceneSegments = createLuceneSegmentsFromDocuments(
+            shard.nextLuceneSegmentGeneration,
+            imported.documents,
+            true,
+          );
 
           await publish();
           await this.#shardDataStore.flushShard(
@@ -5963,10 +7518,17 @@ export class ElasticsearchEngine {
             imported.documents,
             true,
             true,
+            vectorSnapshot.diskBbqVectors,
+            vectorSnapshot.vectorSegments,
+            importedLuceneSegments.segments,
+            importedLuceneSegments.nextGeneration,
           );
           shard.documents.clear();
           for (const document of imported.documents) shard.documents.set(document.id, clone(document));
           shard.invertedIndex = importedIndex;
+          shard.luceneSegments = importedLuceneSegments.segments;
+          shard.nextLuceneSegmentGeneration = importedLuceneSegments.nextGeneration;
+          shard.activeLuceneSegmentGeneration = undefined;
           shard.nextSeqNo = imported.nextSequenceNumber;
           shard.primaryTerm = primaryTerm;
         });
@@ -5982,6 +7544,131 @@ export class ElasticsearchEngine {
       return state.metadata.uuid ?? state.metadata.name;
     });
     return this.#ccrRestoreFileStore.getCurrent(indexUuid, shardId);
+  }
+
+  async getCcrLocalShardCommit(indexName: string, shardId: number): Promise<CcrRestoreSourceCommit> {
+    return this.#mutex.runExclusive(async () => {
+      const state = this.#indices.get(indexName);
+      if (!state) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
+      this.#assertIndexOpen(state);
+      const shard = state.shards[shardId];
+      if (!shard) throw badRequest(`index [${indexName}] has no primary shard [${shardId}]`);
+
+      const indexUuid = state.metadata.uuid ?? state.metadata.name;
+      const checkpoint = shard.nextSeqNo - 1;
+      const commitUserData = {
+        history_uuid: `${indexUuid}-${shardId}`,
+        local_checkpoint: String(checkpoint),
+        max_seq_no: String(checkpoint),
+        max_unsafe_auto_id_timestamp: "-1",
+      };
+      const documents: LuceneStoredDocument[] = [...shard.documents.values()].map((document) => ({
+        id: document.id,
+        source: document.source,
+        version: document.version,
+        seqNo: document.seqNo,
+        primaryTerm: document.primaryTerm,
+        ...(document.routing === undefined ? {} : { routing: document.routing }),
+      }));
+      const files = documents.length === 0
+        ? [writeEmptyLuceneCommit(commitUserData).file]
+        : writeLuceneStoredDocumentsCommit(documents, commitUserData, state.metadata.mappings, state.metadata.settings).files;
+      return {
+        indexUuid,
+        shardId,
+        files,
+        commitUserData,
+        numDocs: documents.length,
+        mappingVersion: state.metadata.mappingVersion ?? 1,
+      };
+    });
+  }
+
+  getIndexSegments(indexName: string, shardId: number, includeVectorFormats = false): {
+    committedCount: number;
+    searchCount: number;
+    segments: Record<string, {
+      generation: number;
+      num_docs: number;
+      deleted_docs: number;
+      size_in_bytes: number;
+      committed: boolean;
+      search: boolean;
+      version: string;
+      compound: boolean;
+      attributes: Record<string, string>;
+    }>;
+  } {
+    const state = this.#indices.get(indexName);
+    if (!state) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
+    this.#assertIndexOpen(state);
+    const shard = state.shards[shardId];
+    if (!shard) throw badRequest(`index [${indexName}] has no primary shard [${shardId}]`);
+
+    const segments: Record<string, {
+      generation: number;
+      num_docs: number;
+      deleted_docs: number;
+      size_in_bytes: number;
+      committed: boolean;
+      search: boolean;
+      version: string;
+      compound: boolean;
+      attributes: Record<string, string>;
+    }> = {};
+    for (const segment of shard.luceneSegments) {
+      if (segment.documents.length === 0) continue;
+      const liveDocuments = segment.documents.reduce((count, document) =>
+        count + (shard.documents.get(document.id)?.seqNo === document.seqNo ? 1 : 0), 0);
+      const writerDocuments: LuceneStoredDocument[] = segment.documents.map((document, ordinal) => ({
+        id: `${document.id}#${document.seqNo}#${ordinal}`,
+        source: document.source,
+        version: document.version,
+        seqNo: document.seqNo,
+        primaryTerm: document.primaryTerm,
+        ...(document.routing === undefined ? {} : { routing: document.routing }),
+      }));
+      const files = writeLuceneStoredDocumentsCommit(
+        writerDocuments,
+        {},
+        state.metadata.mappings,
+        state.metadata.settings,
+      ).files;
+      const segmentFiles = files.filter((file) => file.name.startsWith("_0."));
+      const version = segmentFiles[0]?.writtenBy ?? "unknown";
+      const attributes = includeVectorFormats
+        ? vectorFormatAttributesForSegment(segment.documents, state.metadata.mappings)
+        : {};
+      segments[`_${segment.generation.toString(36)}`] = {
+        generation: segment.generation,
+        num_docs: liveDocuments,
+        deleted_docs: segment.documents.length - liveDocuments,
+        size_in_bytes: segmentFiles.reduce((total, file) => total + file.length, 0),
+        committed: segment.committed,
+        search: segment.search,
+        version,
+        compound: false,
+        attributes,
+      };
+    }
+    return {
+      committedCount: Object.values(segments).filter((segment) => segment.committed).length,
+      searchCount: Object.values(segments).filter((segment) => segment.search).length,
+      segments,
+    };
+  }
+
+  async getCcrShardSourceCommit(indexName: string, shardId: number): Promise<CcrRestoreSourceCommit> {
+    const [restored, local] = await Promise.all([
+      this.getCcrRestoredShardCommit(indexName, shardId),
+      this.getCcrLocalShardCommit(indexName, shardId),
+    ]);
+    if (!restored) return local;
+    if (restored.numDocs === local.numDocs
+      && restored.commitUserData.max_seq_no === local.commitUserData.max_seq_no) {
+      return restored;
+    }
+    return local;
   }
 
   async applyCcrShardChanges(
@@ -6030,12 +7717,16 @@ export class ElasticsearchEngine {
           const source = clone(operation.source);
           const inferred = inferMappings(state.metadata.mappings, source);
           const normalizedVectors = normalizeDenseVectorMappings(inferred.mappings, source);
-          validateGeoPointMappings(normalizedVectors.mappings, source);
-          validateGeoShapeMappings(normalizedVectors.mappings, source);
-          validateCompletionMappings(normalizedVectors.mappings, source);
-          validateRankFeatureMappings(normalizedVectors.mappings, source);
-          if (inferred.changed || normalizedVectors.changed) {
-            const metadata: IndexMetadata = { ...state.metadata, mappings: normalizedVectors.mappings };
+          const defaultedVectors = normalizeDenseVectorIndexOptions(normalizedVectors.mappings, this.#licenseState);
+          validateGeoPointMappings(defaultedVectors.mappings, source);
+          validateGeoShapeMappings(defaultedVectors.mappings, source);
+          validateCompletionMappings(defaultedVectors.mappings, source);
+          validateRankFeatureMappings(defaultedVectors.mappings, source);
+          validateSparseVectorMappings(defaultedVectors.mappings, source);
+          validateDenseVectorMappings(defaultedVectors.mappings);
+          this.#assertDiskBbqLicense(defaultedVectors.mappings);
+          if (inferred.changed || normalizedVectors.changed || defaultedVectors.changed) {
+            const metadata: IndexMetadata = { ...state.metadata, mappings: defaultedVectors.mappings };
             const mappingEvent: StoreEvent = { type: "update-index-metadata", metadata, documentShardId: shardId };
             await this.#eventLog.append(mappingEvent);
             this.#applyEvent(mappingEvent);
@@ -8010,6 +9701,258 @@ export class ElasticsearchEngine {
     });
   }
 
+  setSemanticTextEmbeddingExecutor(executor: SemanticTextEmbeddingExecutor | undefined): void {
+    this.#semanticTextEmbeddingExecutor = executor;
+  }
+
+  setSemanticFieldEmbeddingExecutor(executor: SemanticFieldEmbeddingExecutor | undefined): void {
+    this.#semanticFieldEmbeddingExecutor = executor;
+  }
+
+  async #inferSemanticTextFields(
+    mappings: Record<string, unknown>,
+    source: DocumentSource,
+    settings: Record<string, unknown>,
+    reusableFields?: Record<string, SemanticTextInferenceField>,
+  ): Promise<Record<string, SemanticTextInferenceField> | undefined> {
+    const mappedFields = semanticTextMappings(mappings);
+    if (mappedFields.length === 0) return undefined;
+    const defaultInferenceId = getSetting(settings, "index.semantic_text.default_inference_id")
+      ?? DEFAULT_SEMANTIC_TEXT_INFERENCE_ID;
+    const fields: Record<string, SemanticTextInferenceField> = {};
+    const batches = new Map<string, Array<{
+      field: string;
+      valueIndex: number;
+      startOffset: number;
+      endOffset: number;
+      input: string;
+    }>>();
+    for (const { path, mapping, nested } of mappedFields) {
+      if (nested) throw badRequest(`semantic_text field [${path}] must not be inside a nested object`);
+      const values = semanticTextValues(getFieldValue(source, path));
+      if (values.length === 0) continue;
+      const inferenceId = mapping.inference_id ?? defaultInferenceId;
+      if (typeof inferenceId !== "string" || inferenceId.length === 0) {
+        throw badRequest(`semantic_text field [${path}] requires [inference_id] or [index.semantic_text.default_inference_id]`);
+      }
+      const reusable = reusableFields?.[path];
+      if (reusable && reusable.inferenceId !== inferenceId) {
+        throw badRequest(
+          `semantic_text field [${path}] cannot reuse embeddings from inference endpoint [${reusable.inferenceId}] with target inference endpoint [${inferenceId}]`,
+        );
+      }
+      const endpoint = this.getInferenceEndpoint(inferenceId);
+      if (endpoint.task_type !== "text_embedding" && endpoint.task_type !== "sparse_embedding" && endpoint.task_type !== "embedding") {
+        throw badRequest(`semantic_text field [${path}] requires an [embedding], [text_embedding], or [sparse_embedding] inference endpoint`);
+      }
+      if (reusable) {
+        if (reusable.taskType !== endpoint.task_type) {
+          throw badRequest(
+            `semantic_text field [${path}] cannot reuse embeddings from inference endpoint [${reusable.inferenceId}] with target inference endpoint [${inferenceId}]`,
+          );
+        }
+        fields[path] = clone(reusable);
+        continue;
+      }
+      const chunkingSettings = semanticTextChunkingSettings(mapping.chunking_settings, endpoint.chunking_settings);
+      const field: SemanticTextInferenceField = {
+        inferenceId,
+        service: endpoint.service,
+        taskType: endpoint.task_type,
+        chunks: [],
+      };
+      if (endpoint.task_type === "embedding") {
+        const executionEndpoint = this.getInferenceEndpointForExecution(inferenceId, "embedding");
+        const embeddingType = String(executionEndpoint.service_settings.embedding_type ?? "float").toLowerCase();
+        const configuredType = objectRecord(objectRecord(mapping.index_options)?.dense_vector)?.element_type;
+        field.elementType = String(configuredType
+          ?? (embeddingType === "float" ? "bfloat16" : embeddingType === "binary" ? "bit" : embeddingType));
+        field.similarity = String(executionEndpoint.service_settings.similarity ?? "cosine");
+      }
+      fields[path] = field;
+      const batch = batches.get(inferenceId) ?? [];
+      for (const [valueIndex, value] of values.entries()) {
+        const chunked = chunkEsqlValue(value, true, chunkingSettings);
+        const chunks = typeof chunked === "string" ? [chunked]
+          : Array.isArray(chunked) ? chunked.filter((chunk): chunk is string => typeof chunk === "string")
+            : [];
+        let cursor = 0;
+        for (const chunk of chunks) {
+          const foundOffset = value.indexOf(chunk, cursor);
+          const startOffset = foundOffset < 0 ? cursor : foundOffset;
+          const endOffset = startOffset + chunk.length;
+          batch.push({ field: path, valueIndex, startOffset, endOffset, input: chunk });
+          cursor = endOffset;
+        }
+      }
+      batches.set(inferenceId, batch);
+    }
+    if (batches.size === 0) return Object.keys(fields).length === 0 ? undefined : fields;
+    const executor = this.#semanticTextEmbeddingExecutor;
+    if (!executor) {
+      throw new ApiError(503, "inference_exception", "semantic_text indexing requires a configured text embedding inference executor");
+    }
+    await Promise.all([...batches].map(async ([inferenceId, pending]) => {
+      const inputs = pending.map(({ input }) => input);
+      const embeddings = await executor(inferenceId, inputs, "ingest", 30_000);
+      if (embeddings.length !== pending.length) {
+        throw new ApiError(502, "inference_exception", "text_embedding inference service returned an unexpected number of vectors");
+      }
+      const fieldDimensions = new Map<string, number>();
+      pending.forEach((entry, position) => {
+        const embedding = embeddings[position];
+        const inference = fields[entry.field]!;
+        if (inference.taskType === "text_embedding" || inference.taskType === "embedding") {
+          if (!Array.isArray(embedding) || embedding.length === 0
+            || embedding.some((value) => typeof value !== "number" || !Number.isFinite(value))) {
+            throw new ApiError(502, "inference_exception", "text_embedding inference service returned an invalid dense vector");
+          }
+          const dimensions = fieldDimensions.get(entry.field);
+          if (dimensions !== undefined && dimensions !== embedding.length) {
+            throw new ApiError(502, "inference_exception", `text_embedding inference service returned inconsistent vector dimensions for field [${entry.field}]`);
+          }
+          fieldDimensions.set(entry.field, embedding.length);
+        } else if (embedding === null || typeof embedding !== "object" || Array.isArray(embedding)
+          || Object.keys(embedding).length === 0
+          || Object.values(embedding).some((value) => typeof value !== "number" || !Number.isFinite(value))) {
+          throw new ApiError(502, "inference_exception", "sparse_embedding inference service returned an invalid sparse vector");
+        }
+        fields[entry.field]!.chunks.push({
+          valueIndex: entry.valueIndex,
+          startOffset: entry.startOffset,
+          endOffset: entry.endOffset,
+          embeddings: Array.isArray(embedding) ? [...embedding] : { ...embedding },
+        });
+      });
+    }));
+    return fields;
+  }
+
+  async #inferSemanticFields(
+    mappings: Record<string, unknown>,
+    source: DocumentSource,
+    reusableFields?: Record<string, SemanticTextInferenceField>,
+  ): Promise<Record<string, SemanticTextInferenceField> | undefined> {
+    const mappedFields = semanticFieldMappings(mappings);
+    if (mappedFields.length === 0) return undefined;
+    const fields: Record<string, SemanticTextInferenceField> = {};
+    const batches = new Map<string, Array<{
+      field: string;
+      valueIndex: number;
+      startOffset: number;
+      endOffset: number;
+      input: Record<string, unknown>;
+    }>>();
+    for (const { path, mapping, nested, subobjectsDisabled } of mappedFields) {
+      if (nested || subobjectsDisabled) throw badRequest(`semantic field [${path}] cannot be nested or inside an object with [subobjects: false]`);
+      const values = semanticFieldValues(getFieldValue(source, path));
+      if (values.length === 0) continue;
+      const inferenceId = mapping.inference_id;
+      if (typeof inferenceId !== "string" || inferenceId.trim().length === 0) {
+        throw badRequest(`semantic field [${path}] requires a non-empty [inference_id]`);
+      }
+      const reusable = reusableFields?.[path];
+      if (reusable && reusable.inferenceId !== inferenceId) {
+        throw badRequest(
+          `semantic field [${path}] cannot reuse embeddings from inference endpoint [${reusable.inferenceId}] with target inference endpoint [${inferenceId}]`,
+        );
+      }
+      const endpoint = this.getInferenceEndpointForExecution(inferenceId);
+      if (endpoint.task_type !== "embedding") {
+        throw badRequest(`semantic field [${path}] requires an [embedding] inference endpoint`);
+      }
+      if (reusable) {
+        if (reusable.taskType !== "embedding") {
+          throw badRequest(
+            `semantic field [${path}] cannot reuse embeddings from inference endpoint [${reusable.inferenceId}] with target inference endpoint [${inferenceId}]`,
+          );
+        }
+        fields[path] = clone(reusable);
+        continue;
+      }
+      const denseVectorOptions = objectRecord(objectRecord(mapping.index_options)?.dense_vector) ?? {};
+      const endpointElementType = String(endpoint.service_settings.embedding_type ?? "float").toLowerCase();
+      const normalizedEndpointElementType = endpointElementType === "binary" ? "bit" : endpointElementType;
+      const elementType = String(denseVectorOptions.element_type
+        ?? (normalizedEndpointElementType === "float" ? "bfloat16" : normalizedEndpointElementType)).toLowerCase();
+      if (!new Set(["float", "bfloat16", "byte", "bit"]).has(elementType)) {
+        throw badRequest(`semantic field [${path}] has unsupported dense vector element type [${elementType}]`);
+      }
+      if (normalizedEndpointElementType !== "float" && elementType !== normalizedEndpointElementType) {
+        throw badRequest(`semantic field [${path}] [index_options.dense_vector.element_type] must match the inference endpoint embedding type [${normalizedEndpointElementType}]`);
+      }
+      const similarity = String(endpoint.service_settings.similarity ?? (elementType === "bit" ? "l2_norm" : "cosine"));
+      const field: SemanticTextInferenceField = {
+        inferenceId,
+        service: endpoint.service,
+        taskType: endpoint.task_type,
+        elementType,
+        similarity,
+        chunks: [],
+      };
+      fields[path] = field;
+      const batch = batches.get(inferenceId) ?? [];
+      const chunkingSettings = semanticTextChunkingSettings(mapping.chunking_settings, endpoint.chunking_settings);
+      for (const [valueIndex, value] of values.entries()) {
+        if (typeof value !== "string") {
+          batch.push({ field: path, valueIndex, startOffset: 0, endOffset: 0, input: semanticFieldInferenceInput(value) });
+          continue;
+        }
+        const chunked = chunkEsqlValue(value, true, chunkingSettings);
+        const chunks = typeof chunked === "string" ? [chunked]
+          : Array.isArray(chunked) ? chunked.filter((chunk): chunk is string => typeof chunk === "string")
+            : [];
+        let cursor = 0;
+        for (const chunk of chunks) {
+          const foundOffset = value.indexOf(chunk, cursor);
+          const startOffset = foundOffset < 0 ? cursor : foundOffset;
+          const endOffset = startOffset + chunk.length;
+          batch.push({
+            field: path,
+            valueIndex,
+            startOffset,
+            endOffset,
+            input: semanticFieldInferenceInput(chunk),
+          });
+          cursor = endOffset;
+        }
+      }
+      batches.set(inferenceId, batch);
+    }
+    if (batches.size === 0) return Object.keys(fields).length === 0 ? undefined : fields;
+    const executor = this.#semanticFieldEmbeddingExecutor;
+    if (!executor) {
+      throw new ApiError(503, "inference_exception", "semantic field indexing requires a configured embedding inference executor");
+    }
+    await Promise.all([...batches].map(async ([inferenceId, pending]) => {
+      const embeddings = await executor(inferenceId, pending.map(({ input }) => input), "ingest", 30_000);
+      if (embeddings.length !== pending.length) {
+        throw new ApiError(502, "inference_exception", "embedding inference service returned an unexpected number of vectors");
+      }
+      const fieldDimensions = new Map<string, number>();
+      pending.forEach((entry, position) => {
+        const embedding = embeddings[position];
+        const inference = fields[entry.field]!;
+        if (!Array.isArray(embedding) || embedding.length === 0
+          || embedding.some((value) => typeof value !== "number" || !Number.isFinite(value))) {
+          throw new ApiError(502, "inference_exception", "embedding inference service returned an invalid dense vector");
+        }
+        const dimensions = fieldDimensions.get(entry.field);
+        if (dimensions !== undefined && dimensions !== embedding.length) {
+          throw new ApiError(502, "inference_exception", `embedding inference service returned inconsistent vector dimensions for field [${entry.field}]`);
+        }
+        fieldDimensions.set(entry.field, embedding.length);
+        inference.chunks.push({
+          valueIndex: entry.valueIndex,
+          startOffset: entry.startOffset,
+          endOffset: entry.endOffset,
+          embeddings: [...embedding],
+        });
+      });
+    }));
+    return fields;
+  }
+
   getInferenceEndpoints(taskType?: string): InferenceEndpointRecord[] {
     return [...this.#inferenceEndpoints.values()]
       .filter((endpoint) => taskType === undefined || endpoint.task_type === taskType)
@@ -8183,6 +10126,18 @@ export class ElasticsearchEngine {
     return this.#mutex.runExclusive(async () => {
       const endpoint = this.#inferenceEndpoints.get(inferenceId);
       if (!endpoint || taskType !== undefined && endpoint.task_type !== taskType) return false;
+      const semanticReference = [...this.#indices.values()].some((state) => {
+        const defaultInferenceId = getSetting(state.metadata.settings, "index.semantic_text.default_inference_id")
+          ?? DEFAULT_SEMANTIC_TEXT_INFERENCE_ID;
+        return semanticTextMappings(state.metadata.mappings).some(({ mapping }) =>
+          mapping.search_inference_id === inferenceId
+          || (mapping.inference_id ?? defaultInferenceId) === inferenceId)
+          || semanticFieldMappings(state.metadata.mappings).some(({ mapping }) =>
+            mapping.search_inference_id === inferenceId || mapping.inference_id === inferenceId);
+      });
+      if (semanticReference) {
+        throw conflict("resource_in_use_exception", `inference endpoint [${inferenceId}] is referenced by a semantic or semantic_text field`);
+      }
       const event: StoreEvent = { type: "delete-inference-endpoint", inferenceId };
       await this.#eventLog.append(event);
       this.#applyEvent(event);
@@ -9073,6 +11028,8 @@ export class ElasticsearchEngine {
       const metadata = this.listIndices(policy.config.indices.join(","))
         .filter((index) => !index.name.startsWith(".enrich-"));
       const resolveGeoShape = this.#createGeoShapeResolver();
+      const resolveTermsLookup = this.#createTermsLookupResolver();
+      const resolvePercolateDocument = this.#createPercolateDocumentResolver();
       const documents: NonNullable<EnrichPolicyDefinition["execution"]>["documents"] = [];
       const fieldTypes: Record<string, string> = {};
       for (const index of metadata) {
@@ -9084,13 +11041,29 @@ export class ElasticsearchEngine {
         const state = this.#indices.get(index.name);
         if (!state) continue;
         const sourceDocuments = documentsForIndex(state);
+        if (policy.config.query !== undefined) {
+          validateTermsLookups(policy.config.query, {
+            mappings: index.mappings,
+            settings: index.settings,
+            resolveGeoShape,
+            resolveTermsLookup,
+            resolvePercolateDocument,
+          });
+          this.#validatePercolateQueries(policy.config.query, {
+            mappings: index.mappings,
+            settings: index.settings,
+            resolveGeoShape,
+            resolveTermsLookup,
+            resolvePercolateDocument,
+          });
+        }
         for (const document of sourceDocuments) {
           if (policy.config.query !== undefined && !matchesStoredQuery(
             document,
             policy.config.query,
             sourceDocuments,
             index.mappings,
-            { resolveGeoShape },
+            { resolveGeoShape, resolveTermsLookup, resolvePercolateDocument },
           )) continue;
           const matchValue = getFieldValue(document.source, policy.config.match_field);
           if (matchValue === undefined || matchValue === null) continue;
@@ -10961,8 +12934,9 @@ export class ElasticsearchEngine {
         return { doc: { _index: item._index ?? "_index", ...(item._id === undefined ? {} : { _id: item._id }), error: { type: "mapper_parsing_exception", reason: "document source must be an object" } } };
       }
       try {
-        const transformed = this.#runIngestPipeline(pipeline, source as DocumentSource);
-        return { doc: { _index: item._index ?? "_index", ...(item._id === undefined ? {} : { _id: item._id }), _version: "-3", _source: transformed } };
+        const requestedIndex = typeof item._index === "string" ? item._index : undefined;
+        const result = this.#runIngestPipelineWithIndex(pipeline, source as DocumentSource, name, requestedIndex);
+        return { doc: { _index: result.index ?? requestedIndex ?? "_index", ...(item._id === undefined ? {} : { _id: item._id }), _version: "-3", _source: result.source } };
       } catch (error) {
         return {
           doc: {
@@ -10991,6 +12965,29 @@ export class ElasticsearchEngine {
       ...(options.indexTemplateSubstitutions ? { indexTemplates: options.indexTemplateSubstitutions } : {}),
       ...(options.componentTemplateSubstitutions ? { componentTemplates: options.componentTemplateSubstitutions } : {}),
     };
+    const hasTemplateSubstitutions = Object.keys(options.indexTemplateSubstitutions ?? {}).length > 0
+      || Object.keys(options.componentTemplateSubstitutions ?? {}).length > 0;
+    const resolveSimulationTarget = (indexName: string) => {
+      const logicalName = this.#writeDataStreamName(indexName) ?? indexName;
+      const requestedConcreteName = this.#writeIndexName(logicalName) ?? logicalName;
+      const concreteName = resolveIngestDateMathIndexName(requestedConcreteName);
+      const state = this.#indices.get(concreteName);
+      const templateDefinition = hasTemplateSubstitutions || !state
+        ? this.#templateDefinition(concreteName, {}, undefined, templateSubstitutions)
+        : undefined;
+      const settings = state && !hasTemplateSubstitutions
+        ? state.metadata.settings
+        : templateDefinition?.settings ?? state?.metadata.settings ?? {};
+      const baseMappings = state && !hasTemplateSubstitutions
+        ? clone(state.metadata.mappings)
+        : clone(templateDefinition?.mappings ?? state?.metadata.mappings ?? { dynamic: true, properties: {} });
+      return {
+        logicalName,
+        concreteName,
+        settings,
+        mappings: options.mappingAddition ? mergeRecords(baseMappings, options.mappingAddition) : baseMappings,
+      };
+    };
     return docs.map((item) => {
       const sourceValue = item._source;
       const source = sourceValue !== null && typeof sourceValue === "object" && !Array.isArray(sourceValue)
@@ -10999,6 +12996,7 @@ export class ElasticsearchEngine {
       const id = typeof item._id === "string" || typeof item._id === "number" ? item._id : randomUUID();
       const requestedIndex = typeof item._index === "string" ? item._index : options.index;
       let responseIndex = requestedIndex ?? "_index";
+      let pipelineIndex = requestedIndex ?? "_index";
       const executedPipelines: string[] = [];
       let effectiveMappings: Record<string, unknown> | undefined;
       const fail = (error: unknown): Record<string, unknown> => ({
@@ -11022,45 +13020,55 @@ export class ElasticsearchEngine {
       if (!requestedIndex) return fail(badRequest("an index must be provided for each document or in the request path"));
 
       try {
-        const concreteIndex = this.#writeIndexName(requestedIndex) ?? requestedIndex;
-        responseIndex = concreteIndex;
-        const state = this.#indices.get(concreteIndex);
-        const hasTemplateSubstitutions = Object.keys(options.indexTemplateSubstitutions ?? {}).length > 0
-          || Object.keys(options.componentTemplateSubstitutions ?? {}).length > 0;
-        const templateDefinition = hasTemplateSubstitutions || !state
-          ? this.#templateDefinition(concreteIndex, {}, undefined, templateSubstitutions)
-          : undefined;
-        const settings = state && !hasTemplateSubstitutions
-          ? state.metadata.settings
-          : templateDefinition?.settings ?? state?.metadata.settings ?? {};
-        const baseMappings = state && !hasTemplateSubstitutions
-          ? clone(state.metadata.mappings)
-          : clone(templateDefinition?.mappings ?? state?.metadata.mappings ?? { dynamic: true, properties: {} });
-        effectiveMappings = options.mappingAddition
-          ? mergeRecords(baseMappings, options.mappingAddition)
-          : baseMappings;
-
-        const runPipeline = (pipelineName: unknown): void => {
-          if (typeof pipelineName !== "string" || pipelineName === "_none") return;
-          const pipeline = options.pipelineSubstitutions?.[pipelineName] ?? this.#ingestPipelines.get(pipelineName);
-          if (!pipeline) throw notFound("pipeline_missing_exception", `pipeline [${pipelineName}] does not exist`);
-          executedPipelines.push(pipelineName);
-          const transformed = this.#runIngestPipeline(pipeline, source);
+        pipelineIndex = this.#writeDataStreamName(requestedIndex) ?? requestedIndex;
+        let simulationTarget = resolveSimulationTarget(pipelineIndex);
+        responseIndex = simulationTarget.concreteName;
+        effectiveMappings = simulationTarget.mappings;
+        const pipelineName = (value: unknown): string | undefined => typeof value === "string" && value !== "_none" ? value : undefined;
+        const scheduledPipelines: Array<{ name: string; final: boolean }> = [];
+        const initialPipeline = options.pipeline === "_none" ? undefined : pipelineName(options.pipeline ?? getSetting(simulationTarget.settings, "index.default_pipeline"));
+        const initialFinalPipeline = pipelineName(getSetting(simulationTarget.settings, "index.final_pipeline"));
+        if (initialPipeline) scheduledPipelines.push({ name: initialPipeline, final: false });
+        if (initialFinalPipeline) scheduledPipelines.push({ name: initialFinalPipeline, final: true });
+        const reroutedIndices = new Set<string>();
+        for (let position = 0; position < scheduledPipelines.length; position += 1) {
+          const step = scheduledPipelines[position]!;
+          const pipeline = options.pipelineSubstitutions?.[step.name] ?? this.#ingestPipelines.get(step.name);
+          if (!pipeline) throw notFound("pipeline_missing_exception", `pipeline [${step.name}] does not exist`);
+          executedPipelines.push(step.name);
+          const result = this.#runIngestPipelineWithIndex(pipeline, source, step.name, pipelineIndex);
           for (const key of Object.keys(source)) delete source[key];
-          Object.assign(source, transformed);
-        };
-
-        const defaultPipeline = options.pipeline ?? getSetting(settings, "index.default_pipeline");
-        runPipeline(defaultPipeline);
-        runPipeline(getSetting(settings, "index.final_pipeline"));
+          Object.assign(source, result.source);
+          if (result.index === undefined || result.index === pipelineIndex) continue;
+          if (step.final) throw badRequest(`final pipeline [${step.name}] cannot change the target index from [${pipelineIndex}] to [${result.index}]`);
+          const nextPipelineIndex = result.index;
+          if (reroutedIndices.has(nextPipelineIndex)) throw badRequest(`index cycle detected while processing pipeline [${step.name}] for document [${id}]`);
+          reroutedIndices.add(nextPipelineIndex);
+          pipelineIndex = nextPipelineIndex;
+          responseIndex = nextPipelineIndex;
+          simulationTarget = resolveSimulationTarget(pipelineIndex);
+          effectiveMappings = simulationTarget.mappings;
+          const nextPipelines: Array<{ name: string; final: boolean }> = [];
+          if (result.rerouted) {
+            const targetDefaultPipeline = pipelineName(getSetting(simulationTarget.settings, "index.default_pipeline"));
+            if (targetDefaultPipeline) nextPipelines.push({ name: targetDefaultPipeline, final: false });
+          }
+          const targetFinalPipeline = pipelineName(getSetting(simulationTarget.settings, "index.final_pipeline"));
+          if (targetFinalPipeline) nextPipelines.push({ name: targetFinalPipeline, final: true });
+          scheduledPipelines.splice(position + 1, scheduledPipelines.length - position - 1, ...nextPipelines);
+        }
 
         const inferred = inferMappings(effectiveMappings, source);
         const normalizedVectors = normalizeDenseVectorMappings(inferred.mappings, source);
-        validateGeoPointMappings(normalizedVectors.mappings, source);
-        validateGeoShapeMappings(normalizedVectors.mappings, source);
-        validateCompletionMappings(normalizedVectors.mappings, source);
-        validateRankFeatureMappings(normalizedVectors.mappings, source);
-        effectiveMappings = normalizedVectors.mappings;
+        const defaultedVectors = normalizeDenseVectorIndexOptions(normalizedVectors.mappings, this.#licenseState);
+        validateGeoPointMappings(defaultedVectors.mappings, source);
+        validateGeoShapeMappings(defaultedVectors.mappings, source);
+        validateCompletionMappings(defaultedVectors.mappings, source);
+        validateRankFeatureMappings(defaultedVectors.mappings, source);
+        validateSparseVectorMappings(defaultedVectors.mappings, source);
+        validateDenseVectorMappings(defaultedVectors.mappings);
+        this.#assertDiskBbqLicense(defaultedVectors.mappings);
+        effectiveMappings = defaultedVectors.mappings;
         return {
           doc: null,
           _id: id,
@@ -11076,27 +13084,71 @@ export class ElasticsearchEngine {
   }
 
   #runIngestPipeline(pipeline: IngestPipelineDefinition, source: DocumentSource, pipelineName?: string): DocumentSource {
+    return this.#runIngestPipelineWithIndex(pipeline, source, pipelineName).source;
+  }
+
+  #runIngestPipelineWithIndex(
+    pipeline: IngestPipelineDefinition,
+    source: DocumentSource,
+    pipelineName?: string,
+    indexName?: string,
+  ): IngestPipelineExecution {
     const document = clone(source);
+    const hadIngestMetadata = Object.hasOwn(document, "_ingest");
+    const originalIngestMetadata = document._ingest;
+    document._ingest = {
+      timestamp: new Date().toISOString(),
+      ...(pipelineName === undefined ? {} : { pipeline: pipelineName }),
+      ...(indexName === undefined ? {} : { index: indexName }),
+    };
+    try {
+      const transformed = this.#runIngestPipelineOnDocument(pipeline, document, pipelineName, pipelineName === undefined ? [] : [pipelineName]);
+      const metadata = asAliasOptions(document._ingest) ?? {};
+      return {
+        source: transformed,
+        ...(typeof metadata.index === "string" ? { index: metadata.index } : {}),
+        rerouted: metadata.rerouted === true,
+      };
+    } finally {
+      if (hadIngestMetadata) document._ingest = originalIngestMetadata;
+      else delete document._ingest;
+    }
+  }
+
+  #runIngestPipelineOnDocument(
+    pipeline: IngestPipelineDefinition,
+    document: DocumentSource,
+    pipelineName: string | undefined,
+    pipelineStack: string[],
+  ): DocumentSource {
     const runtime = pipelineName ? this.#ingestPipelineStats.get(pipelineName) ?? {
       ...emptyRuntimeOperationStats(),
       processors: new Map<string, RuntimeOperationStats & { type: string }>(),
     } : undefined;
     if (pipelineName && runtime) this.#ingestPipelineStats.set(pipelineName, runtime);
+    const ingestMetadata = asAliasOptions(document._ingest) ?? {};
+    document._ingest = ingestMetadata;
+    const previousPipeline = ingestMetadata.pipeline;
+    if (pipelineName !== undefined) ingestMetadata.pipeline = pipelineName;
     if (runtime) runtime.current += 1;
     const start = performance.now();
     let succeeded = false;
     try {
       try {
-        const result = this.#runIngestProcessors(document, pipeline.processors, runtime);
+        const result = this.#runIngestProcessors(document, pipeline.processors, runtime, "", pipelineStack);
         succeeded = true;
         return result;
       } catch (error) {
         if (!pipeline.on_failure?.length) throw error;
-        const result = this.#runIngestProcessors(document, pipeline.on_failure, runtime, "on_failure.");
+        const result = this.#runIngestProcessors(document, pipeline.on_failure, runtime, "on_failure.", pipelineStack);
         succeeded = true;
         return result;
       }
     } finally {
+      if (pipelineName !== undefined) {
+        if (previousPipeline === undefined) delete ingestMetadata.pipeline;
+        else ingestMetadata.pipeline = previousPipeline;
+      }
       if (runtime) {
         runtime.count += 1;
         if (!succeeded) runtime.failed += 1;
@@ -11111,8 +13163,10 @@ export class ElasticsearchEngine {
     processors: Array<Record<string, unknown>>,
     pipelineStats?: IngestPipelineRuntimeStats,
     pathPrefix = "",
+    pipelineStack: string[] = [],
   ): DocumentSource {
     for (let position = 0; position < processors.length; position += 1) {
+      if (asAliasOptions(source._ingest)?.rerouted === true) break;
       const processor = processors[position]!;
       if (processor.if !== undefined && processor.if !== true && processor.if !== "true") {
         if (processor.if === false || processor.if === "false") continue;
@@ -11135,7 +13189,7 @@ export class ElasticsearchEngine {
       stats.current += 1;
       const start = performance.now();
       try {
-        this.#runIngestProcessor(source, name, config);
+        this.#runIngestProcessor(source, name, config, pipelineStack, pipelineStats, processorPath);
         stats.count += 1;
       } catch (error) {
         stats.failed += 1;
@@ -11145,6 +13199,7 @@ export class ElasticsearchEngine {
             processor.on_failure.map((item) => asAliasOptions(item) ?? {}),
             pipelineStats,
             `${processorPath}.on_failure.`,
+            pipelineStack,
           );
         } else if (processor.ignore_failure !== true) {
           throw error;
@@ -11272,7 +13327,14 @@ export class ElasticsearchEngine {
     if (matched) setFieldValue(source, targetField, dataList);
   }
 
-  #runIngestProcessor(source: DocumentSource, name: string, config: Record<string, unknown>): void {
+  #runIngestProcessor(
+    source: DocumentSource,
+    name: string,
+    config: Record<string, unknown>,
+    pipelineStack: string[] = [],
+    pipelineStats?: IngestPipelineRuntimeStats,
+    processorPath = "",
+  ): void {
     const field = typeof config.field === "string" ? config.field : undefined;
     const value = field ? getFieldValue(source, field) : undefined;
     const requiredField = (): string => {
@@ -11280,7 +13342,215 @@ export class ElasticsearchEngine {
       return field;
     };
     const fail = (reason: string): never => { throw new ApiError(400, "ingest_processor_exception", reason); };
-    if (name === "geoip" || name === "ip_location") {
+    if (name === "date_index_name") {
+      const target = requiredField();
+      if (value === undefined || value === null) return fail(`field [${target}] is null, cannot process it.`);
+      const dateFormats = config.date_formats === undefined
+        ? ["yyyy-MM-dd'T'HH:mm:ss.SSSXX"]
+        : Array.isArray(config.date_formats) && config.date_formats.every((entry) => typeof entry === "string")
+          ? config.date_formats as string[]
+          : undefined;
+      if (!dateFormats?.length) return fail("processor [date_index_name] [date_formats] must be a non-empty array of strings");
+      const timezone = typeof config.timezone === "string" ? config.timezone : "UTC";
+      const renderTemplate = (template: string): string => template.replace(/\{\{([^{}]+)\}\}/gu, (_match, path: string) => String(getFieldValue(source, path.trim()) ?? ""));
+      const dateRounding = typeof config.date_rounding === "string" ? renderTemplate(config.date_rounding) : "";
+      if (!dateRounding) return fail("processor [date_index_name] requires [date_rounding]");
+      const indexNameFormat = renderTemplate(typeof config.index_name_format === "string" ? config.index_name_format : "yyyy-MM-dd");
+      const prefixTemplate = renderTemplate(typeof config.index_name_prefix === "string" ? config.index_name_prefix : "");
+      try {
+        new Intl.DateTimeFormat("en-US", { timeZone: timezone });
+        const targetIndex = ingestDateIndexName(value, dateFormats, dateRounding, indexNameFormat, timezone, prefixTemplate);
+        const metadata = asAliasOptions(source._ingest) ?? {};
+        metadata.index = targetIndex;
+        source._ingest = metadata;
+      } catch (error) {
+        return fail(error instanceof Error ? error.message : String(error));
+      }
+    } else if (name === "reroute") {
+      const destination = config.destination;
+      if (destination !== undefined) {
+        if (typeof destination !== "string") return fail("processor [reroute] [destination] must be a string");
+        if (config.type !== undefined || config.dataset !== undefined || config.namespace !== undefined) {
+          return fail("processor [reroute] [destination] cannot be combined with [type], [dataset], or [namespace]");
+        }
+        const metadata = asAliasOptions(source._ingest) ?? {};
+        metadata.index = destination;
+        metadata.rerouted = true;
+        source._ingest = metadata;
+        return;
+      }
+      const metadata = asAliasOptions(source._ingest) ?? {};
+      const currentIndex = typeof metadata.index === "string" ? metadata.index : "";
+      const firstDash = currentIndex.indexOf("-");
+      const secondDash = firstDash < 0 ? -1 : currentIndex.indexOf("-", firstDash + 1);
+      if (firstDash < 0 || secondDash < 0) {
+        return fail(`invalid data stream name: [${currentIndex}]; must follow naming scheme <type>-<dataset>-<namespace>`);
+      }
+      const fallback = {
+        type: currentIndex.slice(0, firstDash),
+        dataset: currentIndex.slice(firstDash + 1, secondDash),
+        namespace: currentIndex.slice(secondDash + 1),
+      };
+      const readDataStreamPart = (part: "type" | "dataset" | "namespace"): string => {
+        const raw = config[part];
+        const sources = raw === undefined ? [`{{data_stream.${part}}}`] : Array.isArray(raw) ? raw : [raw];
+        for (const sourceValue of sources) {
+          if (typeof sourceValue !== "string") return fail(`processor [reroute] [${part}] values must be strings`);
+          let resolved: string | undefined;
+          let isFieldReference = false;
+          if (sourceValue.startsWith("{{") && sourceValue.endsWith("}}")) {
+            isFieldReference = true;
+            let fieldReference = sourceValue.slice(2, -2).trim();
+            if (fieldReference.startsWith("{") && fieldReference.endsWith("}")) fieldReference = fieldReference.slice(1, -1).trim();
+            const fieldValue = getFieldValue(source, fieldReference) ?? source[fieldReference];
+            if (fieldValue === undefined || fieldValue === null) continue;
+            if (typeof fieldValue !== "string") return fail(`field [${fieldReference}] of type [${typeof fieldValue}] cannot be cast to a string`);
+            resolved = fieldValue;
+          } else {
+            if (sourceValue.includes("{{") || sourceValue.includes("}}")) return fail(`invalid field reference [${sourceValue}] for processor [reroute]`);
+            resolved = sourceValue;
+          }
+          const disallowed = part === "namespace" ? /[\\/*?"<>| ,#:]/gu : /[\\/*?"<>| ,#:-]/gu;
+          const sanitized = resolved.toLowerCase().slice(0, 100).replace(disallowed, "_");
+          if (!isFieldReference && sanitized !== resolved) return fail(`processor [reroute] [${part}] value [${resolved}] contains disallowed characters`);
+          return isFieldReference ? sanitized : resolved;
+        }
+        return fallback[part];
+      };
+      try {
+        const parts = {
+          type: readDataStreamPart("type"),
+          dataset: readDataStreamPart("dataset"),
+          namespace: readDataStreamPart("namespace"),
+        };
+        const targetIndex = `${parts.type}-${parts.dataset}-${parts.namespace}`;
+        const setDataStreamField = (path: string, fieldValue: string): void => {
+          if (Object.hasOwn(source, path)) source[path] = fieldValue;
+          else setFieldValue(source, path, fieldValue);
+        };
+        setDataStreamField("data_stream.type", parts.type);
+        setDataStreamField("data_stream.dataset", parts.dataset);
+        setDataStreamField("data_stream.namespace", parts.namespace);
+        if (getFieldValue(source, "event.dataset") !== undefined || Object.hasOwn(source, "event.dataset")) {
+          setDataStreamField("event.dataset", parts.dataset);
+        }
+        metadata.index = targetIndex;
+        metadata.rerouted = true;
+        source._ingest = metadata;
+      } catch (error) {
+        return fail(error instanceof Error ? error.message : String(error));
+      }
+    } else if (name === "dissect") {
+      const target = requiredField();
+      const pattern = config.pattern;
+      if (typeof pattern !== "string") return fail("processor [dissect] requires a string [pattern]");
+      if (config.ignore_missing !== undefined && typeof config.ignore_missing !== "boolean") return fail("processor [dissect] [ignore_missing] must be a boolean");
+      if (config.append_separator !== undefined && typeof config.append_separator !== "string") return fail("processor [dissect] [append_separator] must be a string");
+      if (value === undefined || value === null) {
+        if (config.ignore_missing === true) return;
+        return fail(`field [${target}] is null, cannot process it.`);
+      }
+      if (typeof value !== "string") return fail(`field [${target}] of type [${typeof value}] cannot be cast to a string`);
+      try {
+        const fields = dissectIngestFields(value, pattern, typeof config.append_separator === "string" ? config.append_separator : "");
+        if (!fields) return fail(`Unable to find match for dissect pattern [${pattern}]`);
+        for (const [fieldName, fieldValue] of Object.entries(fields)) setFieldValue(source, fieldName, fieldValue);
+      } catch (error) {
+        return fail(error instanceof Error ? error.message : String(error));
+      }
+    } else if (name === "csv") {
+      const target = requiredField();
+      const targetFields = config.target_fields;
+      if (!Array.isArray(targetFields) || targetFields.length === 0 || !targetFields.every((entry) => typeof entry === "string")) {
+        return fail("processor [csv] requires a non-empty [target_fields] array of strings");
+      }
+      const separator = config.separator ?? ",";
+      const quote = config.quote ?? "\"";
+      if (typeof separator !== "string" || separator.length !== 1) return fail("processor [csv] [separator] must be a single character");
+      if (typeof quote !== "string" || quote.length !== 1) return fail("processor [csv] [quote] must be a single character");
+      if (config.trim !== undefined && typeof config.trim !== "boolean") return fail("processor [csv] [trim] must be a boolean");
+      if (config.ignore_missing !== undefined && typeof config.ignore_missing !== "boolean") return fail("processor [csv] [ignore_missing] must be a boolean");
+      if (value === undefined || value === null) {
+        if (config.ignore_missing === true) return;
+        return fail(`field [${target}] is null, cannot process it.`);
+      }
+      if (typeof value !== "string") return fail(`field [${target}] of type [${typeof value}] cannot be cast to a string`);
+      try {
+        const values = parseIngestCsv(value, separator, quote, config.trim === true);
+        for (let index = 0; index < Math.min(values.length, targetFields.length); index += 1) {
+          const fieldValue = values[index]!;
+          if (fieldValue.length > 0) setFieldValue(source, targetFields[index] as string, fieldValue);
+          else if (config.empty_value !== undefined && config.empty_value !== null) setFieldValue(source, targetFields[index] as string, config.empty_value);
+        }
+      } catch (error) {
+        return fail(error instanceof Error ? error.message : String(error));
+      }
+    } else if (name === "foreach") {
+      const target = requiredField();
+      if (config.ignore_missing !== undefined && typeof config.ignore_missing !== "boolean") {
+        return fail("processor [foreach] [ignore_missing] must be a boolean");
+      }
+      const values = getFieldValue(source, target);
+      if (values === undefined || values === null) {
+        if (config.ignore_missing === true) return;
+        return fail(`field [${target}] is null, cannot loop over its elements.`);
+      }
+      if (!Array.isArray(values) && (typeof values !== "object" || values === null)) {
+        return fail(`field [${target}] of type [${typeof values}] cannot be cast to a list or map`);
+      }
+      const innerProcessor = asAliasOptions(config.processor);
+      if (!innerProcessor || Object.keys(innerProcessor).length !== 1) {
+        return fail("processor [foreach] requires exactly one processor in [processor]");
+      }
+      const ingestMetadata = asAliasOptions(source._ingest) ?? {};
+      source._ingest = ingestMetadata;
+      const previousValue = ingestMetadata._value;
+      const hadPreviousValue = Object.hasOwn(ingestMetadata, "_value");
+      const previousKey = ingestMetadata._key;
+      const hadPreviousKey = Object.hasOwn(ingestMetadata, "_key");
+      const executeForValue = (value: unknown, key?: string): unknown => {
+        ingestMetadata._value = clone(value);
+        if (key === undefined) delete ingestMetadata._key;
+        else ingestMetadata._key = key;
+        this.#runIngestProcessors(source, [innerProcessor], pipelineStats, `${processorPath}.foreach.`, pipelineStack);
+        return clone(ingestMetadata._value);
+      };
+      try {
+        if (Array.isArray(values)) {
+          const result = values.map((entry) => executeForValue(entry));
+          setFieldValue(source, target, result);
+        } else {
+          const result: Record<string, unknown> = {};
+          for (const [key, entry] of Object.entries(values)) {
+            const updatedKey = executeForValue(entry, key);
+            const keyAfterProcessing = typeof ingestMetadata._key === "string" ? ingestMetadata._key : "";
+            if (keyAfterProcessing.length > 0) result[keyAfterProcessing] = updatedKey;
+          }
+          setFieldValue(source, target, result);
+        }
+      } finally {
+        if (hadPreviousValue) ingestMetadata._value = previousValue;
+        else delete ingestMetadata._value;
+        if (hadPreviousKey) ingestMetadata._key = previousKey;
+        else delete ingestMetadata._key;
+      }
+    } else if (name === "pipeline") {
+      if (config.ignore_missing_pipeline !== undefined && typeof config.ignore_missing_pipeline !== "boolean") {
+        return fail("processor [pipeline] [ignore_missing_pipeline] must be a boolean");
+      }
+      const rawName = config.name;
+      const nameTemplate = typeof rawName === "string" ? rawName : asAliasOptions(rawName)?.source;
+      if (typeof nameTemplate !== "string" || nameTemplate.length === 0) return fail("processor [pipeline] requires a [name]");
+      const pipelineName = nameTemplate.replace(/\{\{([^{}]+)\}\}/g, (_match, path: string) => String(getFieldValue(source, path.trim()) ?? ""));
+      if (pipelineName.length === 0) return fail("processor [pipeline] name must not be empty");
+      const nestedPipeline = this.#ingestPipelines.get(pipelineName);
+      if (!nestedPipeline) {
+        if (config.ignore_missing_pipeline === true) return;
+        return fail(`Pipeline processor configured for non-existent pipeline [${pipelineName}]`);
+      }
+      if (pipelineStack.length >= 100) return fail("pipeline processor exceeded the maximum nesting depth of [100]");
+      this.#runIngestPipelineOnDocument(nestedPipeline, source, pipelineName, [...pipelineStack, pipelineName]);
+    } else if (name === "geoip" || name === "ip_location") {
       this.#runGeoIpProcessor(source, name, config);
     } else if (name === "script") {
       const script = this.#resolvePainlessScript(config.script ?? config);
@@ -11447,50 +13717,52 @@ export class ElasticsearchEngine {
 
   async createDataStream(name: string): Promise<DataStreamMetadata> {
     assertDataStreamName(name);
-    return this.#mutex.runExclusive(async () => {
-      if (this.#resourceNameExists(name)) {
-        throw conflict("resource_already_exists_exception", `[${name}] already exists`);
-      }
-      const match = this.#matchingIndexTemplate(name);
-      if (!match || !match[1].data_stream) {
-        throw badRequest(`a matching index template with data_stream enabled is required for [${name}]`);
-      }
-      const [templateName, template] = match;
-      const streamConfig = template.data_stream!;
-      const definition = this.#templateDefinition(name, {});
-      if (definition.lifecycle) validateDataStreamLifecycle(definition.lifecycle);
-      const timestamp = streamConfig.timestamp_field;
-      const timestampField = typeof timestamp === "string"
-        ? timestamp
-        : (timestamp && typeof timestamp === "object" && "name" in timestamp ? String((timestamp as { name: unknown }).name) : "@timestamp");
-      const generation = 1;
-      const backingName = this.#dataStreamBackingIndexName(name, generation);
-      if (this.#resourceNameExists(backingName)) {
-        throw conflict("resource_already_exists_exception", `index [${backingName}] already exists`);
-      }
-      const aliases = clone(definition.aliases ?? {});
-      this.#assertDataStreamAliasesAvailable(name, aliases, backingName);
-      const backingIndex = this.#makeDataStreamBackingMetadata(backingName, definition);
-      const dataStream: DataStreamMetadata = {
-        name,
-        aliases,
-        timestampField,
-        generation,
-        indices: [backingName],
-        createdAt: new Date().toISOString(),
-        templateName,
-        hidden: streamConfig.hidden === true,
-        allowCustomRouting: streamConfig.allow_custom_routing === true,
-        settingsOverride: {},
-        mappingsOverride: {},
-        options: {},
-        ...(definition.lifecycle ? { lifecycle: clone(definition.lifecycle) } : {}),
-      };
-      const event: StoreEvent = { type: "put-data-stream", dataStream, backingIndex };
-      await this.#eventLog.append(event);
-      this.#applyEvent(event);
-      return clone(dataStream);
-    });
+    return this.#mutex.runExclusive(async () => this.#createDataStreamUnlocked(name));
+  }
+
+  async #createDataStreamUnlocked(name: string): Promise<DataStreamMetadata> {
+    if (this.#resourceNameExists(name)) {
+      throw conflict("resource_already_exists_exception", `[${name}] already exists`);
+    }
+    const match = this.#matchingIndexTemplate(name);
+    if (!match || !match[1].data_stream) {
+      throw badRequest(`a matching index template with data_stream enabled is required for [${name}]`);
+    }
+    const [templateName, template] = match;
+    const streamConfig = template.data_stream!;
+    const definition = this.#templateDefinition(name, {});
+    if (definition.lifecycle) validateDataStreamLifecycle(definition.lifecycle);
+    const timestamp = streamConfig.timestamp_field;
+    const timestampField = typeof timestamp === "string"
+      ? timestamp
+      : (timestamp && typeof timestamp === "object" && "name" in timestamp ? String((timestamp as { name: unknown }).name) : "@timestamp");
+    const generation = 1;
+    const backingName = this.#dataStreamBackingIndexName(name, generation);
+    if (this.#resourceNameExists(backingName)) {
+      throw conflict("resource_already_exists_exception", `index [${backingName}] already exists`);
+    }
+    const aliases = clone(definition.aliases ?? {});
+    this.#assertDataStreamAliasesAvailable(name, aliases, backingName);
+    const backingIndex = this.#makeDataStreamBackingMetadata(backingName, definition);
+    const dataStream: DataStreamMetadata = {
+      name,
+      aliases,
+      timestampField,
+      generation,
+      indices: [backingName],
+      createdAt: new Date().toISOString(),
+      templateName,
+      hidden: streamConfig.hidden === true,
+      allowCustomRouting: streamConfig.allow_custom_routing === true,
+      settingsOverride: {},
+      mappingsOverride: {},
+      options: {},
+      ...(definition.lifecycle ? { lifecycle: clone(definition.lifecycle) } : {}),
+    };
+    const event: StoreEvent = { type: "put-data-stream", dataStream, backingIndex };
+    await this.#eventLog.append(event);
+    this.#applyEvent(event);
+    return clone(dataStream);
   }
 
   async migrateIndexAliasToDataStream(name: string): Promise<DataStreamMetadata> {
@@ -12097,16 +14369,27 @@ export class ElasticsearchEngine {
     return `.ds-${name}-${day}-${String(generation).padStart(6, "0")}`;
   }
 
-  #makeIndexMetadata(name: string, definition: IndexDefinition): IndexMetadata {
+  #makeIndexMetadata(
+    name: string,
+    definition: IndexDefinition,
+    defaultTierPreference = "data_content",
+  ): IndexMetadata {
     const metadata: IndexMetadata = {
       name,
       uuid: randomUUID(),
       createdAt: new Date().toISOString(),
       state: "open",
-      settings: indexSettingsWithDefaults(definition.settings),
-      mappings: clone(definition.mappings ?? { dynamic: true, properties: {} }),
+      settings: indexSettingsWithDefaults(definition.settings, defaultTierPreference),
+      mappings: normalizeDenseVectorIndexOptions(
+        clone(definition.mappings ?? { dynamic: true, properties: {} }),
+        this.#licenseState,
+      ).mappings,
       aliases: clone(definition.aliases ?? {}),
     };
+    validateSemanticTextMappings(metadata.mappings);
+    validateSparseVectorMappings(metadata.mappings);
+    validateDenseVectorMappings(metadata.mappings);
+    this.#assertDiskBbqLicense(metadata.mappings);
     validateParentJoinMappings(metadata.mappings, metadata.settings);
     primaryShardCount(metadata);
     return metadata;
@@ -12120,6 +14403,9 @@ export class ElasticsearchEngine {
     const mappings = objectRecord(template.template?.mappings);
     if (mappings) {
       validateCompletionContextMappings(mappings);
+      validateSemanticTextMappings(mappings);
+      validateSparseVectorMappings(mappings);
+      validateDenseVectorMappings(mappings);
       validateParentJoinMappings(mappings, objectRecord(template.template?.settings) ?? {});
     }
     await this.#mutex.runExclusive(async () => {
@@ -12145,6 +14431,9 @@ export class ElasticsearchEngine {
     const mappings = objectRecord(template.mappings);
     if (mappings) {
       validateCompletionContextMappings(mappings);
+      validateSemanticTextMappings(mappings);
+      validateSparseVectorMappings(mappings);
+      validateDenseVectorMappings(mappings);
       validateParentJoinMappings(mappings, objectRecord(template.settings) ?? {});
     }
     await this.#mutex.runExclusive(async () => {
@@ -12202,6 +14491,8 @@ export class ElasticsearchEngine {
     const mappings = objectRecord(template.template.mappings);
     if (mappings) {
       validateCompletionContextMappings(mappings);
+      validateSemanticTextMappings(mappings);
+      validateDenseVectorMappings(mappings);
       validateParentJoinMappings(mappings, objectRecord(template.template.settings) ?? {});
     }
     await this.#mutex.runExclusive(async () => {
@@ -12235,26 +14526,15 @@ export class ElasticsearchEngine {
     return this.#templateDefinition(indexName, request, templateName);
   }
 
-  listIndices(patterns?: string): IndexMetadata[] {
+  listIndices(patterns?: string, options: ResolveIndexOptions = {}): IndexMetadata[] {
+    if (patterns === undefined) {
+      return [...this.#indices.values()].map((state) => clone(state.metadata)).sort((left, right) => left.name.localeCompare(right.name));
+    }
     const requested = patterns?.split(",").map((part) => part.trim()).filter(Boolean);
-    const names = [...this.#indices.keys()].filter((name) => {
-      if (!requested?.length || requested.includes("*") || requested.includes("_all")) return true;
-      return requested.some((pattern) => {
-        const expression = new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".")}$`);
-        const state = this.#indices.get(name)!;
-        return expression.test(name) || Object.keys(state.metadata.aliases).some((alias) => expression.test(alias));
-      });
-    });
-    for (const stream of this.#dataStreams.values()) {
-      if (!requested?.length || requested.includes("*") || requested.includes("_all") || requested.some((pattern) =>
-        wildcardMatch(pattern, stream.name) || Object.keys(stream.aliases ?? {}).some((alias) => wildcardMatch(pattern, alias)))) {
-        names.push(...stream.indices);
-      }
+    if (!requested?.length) {
+      return [...this.#indices.values()].map((state) => clone(state.metadata)).sort((left, right) => left.name.localeCompare(right.name));
     }
-    if (requested?.length && names.length === 0 && requested.every((pattern) => !pattern.includes("*") && !pattern.includes("?"))) {
-      throw notFound("index_not_found_exception", `no such index [${requested.join(",")}]`);
-    }
-    return [...new Set(names)].sort().map((name) => clone(this.#indices.get(name)!.metadata));
+    return resolveLocalIndexTargets(this, requested, options);
   }
 
   async indexDocument(
@@ -12285,11 +14565,18 @@ export class ElasticsearchEngine {
       uuid: randomUUID(),
       createdAt: new Date().toISOString(),
       state: "open",
-      settings: indexSettingsWithDefaults(resolved.settings),
-      mappings: clone(resolved.mappings ?? { dynamic: true, properties: {} }),
+      settings: indexSettingsWithDefaults(resolved.settings, "data_content"),
+      mappings: normalizeDenseVectorIndexOptions(
+        clone(resolved.mappings ?? { dynamic: true, properties: {} }),
+        this.#licenseState,
+      ).mappings,
       aliases,
     };
     validateParentJoinMappings(metadata.mappings, metadata.settings);
+    validateSemanticTextMappings(metadata.mappings);
+    validateSparseVectorMappings(metadata.mappings);
+    validateDenseVectorMappings(metadata.mappings);
+    this.#assertDiskBbqLicense(metadata.mappings);
     primaryShardCount(metadata);
     const event: StoreEvent = { type: "create-index", metadata };
     await this.#eventLog.append(event);
@@ -12348,7 +14635,7 @@ export class ElasticsearchEngine {
   #makeDataStreamBackingMetadata(name: string, definition: IndexDefinition): IndexMetadata {
     const backingDefinition = { ...definition };
     delete backingDefinition.aliases;
-    return this.#makeIndexMetadata(name, backingDefinition);
+    return this.#makeIndexMetadata(name, backingDefinition, "data_hot");
   }
 
   #dataStreamAliasTargets(alias: string): DataStreamMetadata[] {
@@ -12399,6 +14686,46 @@ export class ElasticsearchEngine {
     throw badRequest(`alias [${name}] has multiple indices and requires one write index`);
   }
 
+  async #resolveIngestWriteTarget(indexName: string, internalCopy = false): Promise<{
+    indexName: string;
+    logicalName: string;
+    dataStreamName?: string;
+    state: IndexState;
+  }> {
+    try {
+      indexName = resolveIngestDateMathIndexName(indexName);
+    } catch (error) {
+      throw badRequest(error instanceof Error ? error.message : String(error));
+    }
+    let dataStreamName = this.#writeDataStreamName(indexName);
+    let targetIndexName = dataStreamName
+      ? this.#dataStreams.get(dataStreamName)?.indices.at(-1)
+      : this.#writeIndexName(indexName);
+    if (!targetIndexName) {
+      const template = this.#matchingIndexTemplate(indexName);
+      if (template?.[1].data_stream) {
+        assertDataStreamName(indexName);
+        const stream = await this.#createDataStreamUnlocked(indexName);
+        dataStreamName = stream.name;
+        targetIndexName = stream.indices.at(-1);
+      } else {
+        assertIndexName(indexName);
+        await this.#createIndexUnlocked(indexName, {});
+        targetIndexName = indexName;
+      }
+    }
+    const state = targetIndexName ? this.#indices.get(targetIndexName) : undefined;
+    if (!targetIndexName || !state) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
+    if (internalCopy) this.#assertIndexOpen(state);
+    else this.#assertIndexWritable(state);
+    return {
+      indexName: targetIndexName,
+      logicalName: dataStreamName ?? indexName,
+      ...(dataStreamName ? { dataStreamName } : {}),
+      state,
+    };
+  }
+
   async #putDocumentUnlocked(
     indexName: string,
     documentId: string,
@@ -12406,35 +14733,57 @@ export class ElasticsearchEngine {
     options: WriteOptions,
     internalCopy?: { version: number; indexedAt: string },
   ): Promise<WriteResult> {
-    const dataStreamName = this.#writeDataStreamName(indexName);
-    let targetName = dataStreamName
-      ? this.#dataStreams.get(dataStreamName)?.indices.at(-1)
-      : this.#writeIndexName(indexName);
-    if (!targetName) {
-      await this.#createIndexUnlocked(indexName, {});
-      targetName = indexName;
-    }
-    let state = this.#indices.get(targetName)!;
-    if (internalCopy) this.#assertIndexOpen(state);
-    else this.#assertIndexWritable(state);
+    let target = await this.#resolveIngestWriteTarget(indexName, internalCopy !== undefined);
+    let targetName = target.indexName;
+    let logicalTargetName = target.logicalName;
+    let dataStreamName = target.dataStreamName;
+    let state = target.state;
     let documentSource = clone(source as DocumentSource);
-    const requestedPipeline = options.pipeline === "_none"
-      ? undefined
-      : options.pipeline ?? getSetting(state.metadata.settings, "index.default_pipeline");
-    if (!internalCopy && typeof requestedPipeline === "string" && requestedPipeline !== "_none") {
-      const pipeline = this.#ingestPipelines.get(requestedPipeline);
-      if (!pipeline) throw notFound("pipeline_missing_exception", `pipeline [${requestedPipeline}] does not exist`);
-      documentSource = this.#runIngestPipeline(pipeline, documentSource, requestedPipeline);
-    }
-    const finalPipeline = getSetting(state.metadata.settings, "index.final_pipeline");
-    if (!internalCopy && typeof finalPipeline === "string" && finalPipeline !== "_none") {
-      const pipeline = this.#ingestPipelines.get(finalPipeline);
-      if (!pipeline) throw notFound("pipeline_missing_exception", `pipeline [${finalPipeline}] does not exist`);
-      documentSource = this.#runIngestPipeline(pipeline, documentSource, finalPipeline);
+    const pipelineName = (value: unknown): string | undefined => typeof value === "string" && value !== "_none" ? value : undefined;
+    const requestedPipeline = options.pipeline === "_none" ? undefined : options.pipeline ?? getSetting(state.metadata.settings, "index.default_pipeline");
+    const scheduledPipelines: Array<{ name: string; final: boolean }> = [];
+    const initialPipeline = pipelineName(requestedPipeline);
+    const initialFinalPipeline = pipelineName(getSetting(state.metadata.settings, "index.final_pipeline"));
+    if (!internalCopy && initialPipeline) scheduledPipelines.push({ name: initialPipeline, final: false });
+    if (!internalCopy && initialFinalPipeline) scheduledPipelines.push({ name: initialFinalPipeline, final: true });
+    const reroutedIndices = new Set<string>();
+    let pipelineWasExecuted = false;
+    let pipelinePosition = 0;
+    while (pipelinePosition < scheduledPipelines.length) {
+      const step = scheduledPipelines[pipelinePosition]!;
+      const pipeline = this.#ingestPipelines.get(step.name);
+      if (!pipeline) throw notFound("pipeline_missing_exception", `pipeline [${step.name}] does not exist`);
+      const pipelineResult = this.#runIngestPipelineWithIndex(pipeline, documentSource, step.name, logicalTargetName);
+      documentSource = pipelineResult.source;
+      pipelineWasExecuted = true;
+      if (pipelineResult.index !== undefined && pipelineResult.index !== logicalTargetName) {
+        if (step.final) {
+          throw new ApiError(400, "ingest_processor_exception", `final pipeline [${step.name}] cannot change the target index from [${logicalTargetName}] to [${pipelineResult.index}]`);
+        }
+        target = await this.#resolveIngestWriteTarget(pipelineResult.index);
+        if (reroutedIndices.has(target.logicalName)) {
+          throw new ApiError(400, "ingest_processor_exception", `index cycle detected while processing pipeline [${step.name}] for document [${documentId}]`);
+        }
+        reroutedIndices.add(target.logicalName);
+        targetName = target.indexName;
+        logicalTargetName = target.logicalName;
+        dataStreamName = target.dataStreamName;
+        state = target.state;
+        const nextPipelines: Array<{ name: string; final: boolean }> = [];
+        if (pipelineResult.rerouted) {
+          const targetDefaultPipeline = pipelineName(getSetting(state.metadata.settings, "index.default_pipeline"));
+          if (targetDefaultPipeline) nextPipelines.push({ name: targetDefaultPipeline, final: false });
+        }
+        const targetFinalPipeline = pipelineName(getSetting(state.metadata.settings, "index.final_pipeline"));
+        if (targetFinalPipeline) nextPipelines.push({ name: targetFinalPipeline, final: true });
+        scheduledPipelines.splice(pipelinePosition + 1, scheduledPipelines.length - pipelinePosition - 1, ...nextPipelines);
+      }
+      pipelinePosition += 1;
     }
     const dataStream = dataStreamName ? this.#dataStreams.get(dataStreamName) : undefined;
+    const effectiveOptions = dataStream && options.opType === undefined ? { ...options, opType: "create" as const } : options;
     if (dataStream) {
-      if (options.opType !== "create") throw badRequest(`data stream [${dataStream.name}] only supports create operations`);
+      if (effectiveOptions.opType !== "create") throw badRequest(`data stream [${dataStream.name}] only supports create operations`);
       const timestampValue = documentSource[dataStream.timestampField];
       const validTimestamp = typeof timestampValue === "number"
         ? Number.isFinite(timestampValue)
@@ -12442,38 +14791,61 @@ export class ElasticsearchEngine {
       if (!validTimestamp) throw badRequest(`data stream document is missing a valid [${dataStream.timestampField}] timestamp`);
       if (options.routing !== undefined && !dataStream.allowCustomRouting) throw badRequest(`data stream [${dataStream.name}] does not allow custom routing`);
     }
-    validateParentJoinDocument(state.metadata.mappings, documentSource, options.routing);
-    const writeShard = shardFor(state, documentId, options.routing);
+    validateParentJoinDocument(state.metadata.mappings, documentSource, effectiveOptions.routing);
+    const writeShard = shardFor(state, documentId, effectiveOptions.routing);
     const shard = state.shards[writeShard.id]!;
     const previous = shard.documents.get(documentId);
-    assertWriteConditions(previous, options);
-    if (options.opType === "create" && previous) {
+    assertWriteConditions(previous, effectiveOptions);
+    if (effectiveOptions.opType === "create" && previous) {
       throw conflict("version_conflict_engine_exception", `document [${documentId}] already exists`);
     }
     const inferred = inferMappings(state.metadata.mappings, documentSource);
+    validatePercolatorStoredQueries(inferred.mappings, documentSource, state.metadata.settings);
     const normalizedVectors = normalizeDenseVectorMappings(inferred.mappings, documentSource);
-    validateGeoPointMappings(normalizedVectors.mappings, documentSource);
-    validateGeoShapeMappings(normalizedVectors.mappings, documentSource);
-    validateCompletionMappings(normalizedVectors.mappings, documentSource);
-    validateRankFeatureMappings(normalizedVectors.mappings, documentSource);
-    if (inferred.changed || normalizedVectors.changed) {
-      const metadata: IndexMetadata = { ...state.metadata, mappings: normalizedVectors.mappings };
+    const defaultedVectors = normalizeDenseVectorIndexOptions(normalizedVectors.mappings, this.#licenseState);
+    validateGeoPointMappings(defaultedVectors.mappings, documentSource);
+    validateGeoShapeMappings(defaultedVectors.mappings, documentSource);
+    validateCompletionMappings(defaultedVectors.mappings, documentSource);
+    validateRankFeatureMappings(defaultedVectors.mappings, documentSource);
+    validateSparseVectorMappings(defaultedVectors.mappings, documentSource);
+    validateDenseVectorMappings(defaultedVectors.mappings);
+    this.#assertDiskBbqLicense(defaultedVectors.mappings);
+    const reusableInferenceFields = !internalCopy && pipelineWasExecuted
+      ? undefined
+      : effectiveOptions.semanticTextInferenceFields;
+    const semanticTextInferenceFields = await this.#inferSemanticTextFields(
+      defaultedVectors.mappings,
+      documentSource,
+      state.metadata.settings,
+      reusableInferenceFields,
+    );
+    const semanticInferenceFields = await this.#inferSemanticFields(
+      defaultedVectors.mappings,
+      documentSource,
+      reusableInferenceFields,
+    );
+    const inferenceFields = semanticTextInferenceFields === undefined && semanticInferenceFields === undefined
+      ? undefined
+      : { ...semanticTextInferenceFields, ...semanticInferenceFields };
+    if (inferred.changed || normalizedVectors.changed || defaultedVectors.changed) {
+      const metadata: IndexMetadata = { ...state.metadata, mappings: defaultedVectors.mappings };
       const mappingEvent: StoreEvent = { type: "update-index-metadata", metadata, documentShardId: writeShard.id };
       await this.#eventLog.append(mappingEvent);
       this.#applyEvent(mappingEvent);
       state = this.#indices.get(targetName)!;
     }
-    const nextVersion = nextDocumentVersion(previous, options);
+    const nextVersion = nextDocumentVersion(previous, effectiveOptions);
     const document: StoredDocument = {
       id: documentId,
       shardId: shard.id,
       source: documentSource,
+      ...(inferenceFields === undefined ? {} : { inferenceFields }),
       version: internalCopy?.version ?? nextVersion,
       seqNo: shard.nextSeqNo,
       primaryTerm: previous?.primaryTerm ?? shard.primaryTerm,
       indexedAt: internalCopy?.indexedAt ?? new Date().toISOString(),
     };
-    if (options.routing !== undefined) document.routing = options.routing;
+    if (effectiveOptions.routing !== undefined) document.routing = effectiveOptions.routing;
     const event: StoreEvent = { type: "put-document", index: targetName, document };
     await this.#eventLog.append(event);
     this.#applyEvent(event);
@@ -12488,7 +14860,12 @@ export class ElasticsearchEngine {
     };
   }
 
-  getDocument(indexName: string, id: string, routing?: string): DocumentResult {
+  getDocument(
+    indexName: string,
+    id: string,
+    routing?: string,
+    sourceSelector?: SearchRequest["_source"],
+  ): DocumentResult {
     const targets = this.#readIndexNames(indexName);
     const policies = this.#authorizeIndexRead(indexName, targets.flatMap((name) => this.#indices.get(name)?.metadata ?? []));
     let targetName: string | undefined;
@@ -12518,14 +14895,20 @@ export class ElasticsearchEngine {
       _primary_term: document.primaryTerm,
       _source: sourceForHit(
         document.source,
-        undefined,
+        sourceSelector,
         state.metadata.mappings,
         shouldExcludeVectorSource(state.metadata.settings),
+        document.inferenceFields,
       ) ?? {},
     };
   }
 
-  async getShardDocument(indexName: string, shardId: number, id: string): Promise<DocumentResult | undefined> {
+  async getShardDocument(
+    indexName: string,
+    shardId: number,
+    id: string,
+    sourceSelector?: SearchRequest["_source"],
+  ): Promise<DocumentResult | undefined> {
     const state = this.#indices.get(indexName);
     if (!state) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
     this.#assertIndexReadable(state);
@@ -12552,9 +14935,10 @@ export class ElasticsearchEngine {
       _primary_term: document.primaryTerm,
       _source: sourceForHit(
         document.source,
-        undefined,
+        sourceSelector,
         state.metadata.mappings,
         shouldExcludeVectorSource(state.metadata.settings),
+        document.inferenceFields,
       ) ?? {},
     };
   }
@@ -12609,9 +14993,16 @@ export class ElasticsearchEngine {
     };
   }
 
-  documentsMatchingQuery(patterns: string, query: unknown, routing?: string): QueryDocumentSnapshot[] {
+  documentsMatchingQuery(
+    patterns: string,
+    query: unknown,
+    routing?: string,
+    sourceSelector?: SearchRequest["_source"],
+  ): QueryDocumentSnapshot[] {
     const result: QueryDocumentSnapshot[] = [];
     const resolveGeoShape = this.#createGeoShapeResolver();
+    const resolveTermsLookup = this.#createTermsLookupResolver();
+    const resolvePercolateDocument = this.#createPercolateDocumentResolver();
     const metadataList = this.listIndices(patterns);
     const policies = this.#authorizeIndexRead(patterns, metadataList);
     for (const metadata of metadataList) {
@@ -12620,6 +15011,20 @@ export class ElasticsearchEngine {
       const state = applyIndexReadPolicy(original, policies.get(metadata.name));
       this.#assertIndexReadable(state);
       const documents = shardsForIndex(state, routing).flatMap((shard) => [...shard.documents.values()]);
+      validateTermsLookups(query, {
+        mappings: metadata.mappings,
+        settings: metadata.settings,
+        resolveGeoShape,
+        resolveTermsLookup,
+        resolvePercolateDocument,
+      });
+      this.#validatePercolateQueries(query, {
+        mappings: metadata.mappings,
+        settings: metadata.settings,
+        resolveGeoShape,
+        resolveTermsLookup,
+        resolvePercolateDocument,
+      });
       for (const document of documents) {
         if (!matchesStoredQuery(document, query, documents, metadata.mappings, {
           mappings: metadata.mappings,
@@ -12628,11 +15033,23 @@ export class ElasticsearchEngine {
             ? { synonymSets: this.#loadedSynonymSetsByIndex.get(metadata.name)! }
             : {}),
           resolveGeoShape,
+          resolveTermsLookup,
+          resolvePercolateDocument,
         })) continue;
         result.push({
           _index: metadata.name,
           _id: document.id,
-          _source: clone(document.source),
+          _source: sourceForHit(
+            document.source,
+            sourceSelector,
+            metadata.mappings,
+            shouldExcludeVectorSource(metadata.settings),
+          ) ?? {},
+          ...((objectRecord(sourceSelector)?.exclude_vectors === false
+            || objectRecord(sourceSelector)?.exclude_vectors === undefined && !shouldExcludeVectorSource(metadata.settings))
+            && document.inferenceFields !== undefined
+            ? { semanticTextInferenceFields: clone(document.inferenceFields) }
+            : {}),
           _seq_no: document.seqNo,
           _primary_term: document.primaryTerm,
           ...(document.routing === undefined ? {} : { _routing: document.routing }),
@@ -12648,7 +15065,7 @@ export class ElasticsearchEngine {
       const targets = this.#readIndexNames(indexName);
       for (const target of targets) {
         const state = this.#indices.get(target);
-        if (state) this.#assertIndexWritable(state);
+        if (state) this.#assertIndexWritable(state, true);
       }
       const targetName = targets.find((target) => {
         const state = this.#indices.get(target);
@@ -12838,23 +15255,203 @@ export class ElasticsearchEngine {
       if (request.rescore !== undefined) throw badRequest("cannot specify [retriever] and [rescore]");
       if (request.query !== undefined) throw badRequest("search requests cannot specify both [query] and [retriever]");
       const retriever = objectRecord(request.retriever);
-      const ruleRetriever = objectRecord(retriever?.rule);
-      if (!ruleRetriever) throw badRequest("the search request uses an unsupported retriever");
-      const wrappedRetriever = objectRecord(ruleRetriever.retriever);
-      const standardRetriever = objectRecord(wrappedRetriever?.standard);
-      if (!standardRetriever) throw badRequest("rule retriever requires a [standard] organic retriever");
+      if (!retriever || Object.keys(retriever).length !== 1) {
+        throw badRequest("[retriever] must contain exactly one retriever definition");
+      }
+      const [retrieverName] = Object.keys(retriever);
+      const definition = objectRecord(retriever[retrieverName!]);
+      if (!definition) throw badRequest(`[${retrieverName}] retriever definition must be an object`);
+      const queryFilters = (value: unknown, field: string): unknown[] => {
+        if (value === undefined) return [];
+        const filters = Array.isArray(value) ? value : [value];
+        if (!filters.every((filter) => objectRecord(filter) !== undefined)) {
+          throw badRequest(`[${field}] must contain query objects`);
+        }
+        return filters;
+      };
+      const minScore = (value: unknown, field: string): number | undefined => {
+        if (value === undefined) return undefined;
+        if (typeof value !== "number" || !Number.isFinite(value)) {
+          throw badRequest(`[${field}] must be a finite number`);
+        }
+        return value;
+      };
+      const validateFields = (name: string, value: Record<string, unknown>, allowed: ReadonlySet<string>): void => {
+        const unsupported = Object.keys(value).find((field) => !allowed.has(field));
+        if (unsupported) throw badRequest(`[${name}] retriever does not support [${unsupported}]`);
+      };
+      const standardFields = new Set([
+        "query", "filter", "pre_filter", "sort", "search_after", "min_score",
+      ]);
+      const normalizeStandard = (standard: Record<string, unknown>, name = "standard"): {
+        query: unknown;
+        filters: unknown[];
+        sort?: unknown;
+        searchAfter?: unknown[];
+        minScore?: number;
+      } => {
+        validateFields(name, standard, standardFields);
+        const organicQuery = standard.query === undefined ? { match_all: {} } : standard.query;
+        if (!objectRecord(organicQuery)) throw badRequest(`[${name}.query] must be a query object`);
+        if (standard.sort !== undefined && request.sort !== undefined) {
+          throw badRequest("cannot specify both [sort] and [retriever.standard.sort]");
+        }
+        if (standard.search_after !== undefined && request.search_after !== undefined) {
+          throw badRequest("cannot specify both [search_after] and [retriever.standard.search_after]");
+        }
+        if (standard.search_after !== undefined && !Array.isArray(standard.search_after)) {
+          throw badRequest(`[${name}.search_after] must be an array`);
+        }
+        const resolvedMinScore = minScore(standard.min_score, `${name}.min_score`);
+        if (resolvedMinScore !== undefined && request.min_score !== undefined) {
+          throw badRequest(`cannot specify both [min_score] and [${name}.min_score]`);
+        }
+        return {
+          query: organicQuery,
+          filters: [
+            ...queryFilters(standard.filter, `${name}.filter`),
+            ...queryFilters(standard.pre_filter, `${name}.pre_filter`),
+          ],
+          ...(standard.sort === undefined ? {} : { sort: standard.sort }),
+          ...(standard.search_after === undefined ? {} : { searchAfter: standard.search_after as unknown[] }),
+          ...(resolvedMinScore === undefined ? {} : { minScore: resolvedMinScore }),
+        };
+      };
+      const applyFilters = (query: unknown, filters: unknown[]): unknown => filters.length === 0
+        ? query
+        : { bool: { must: query, filter: filters } };
       const prepared = { ...request };
       delete prepared.retriever;
-      request = {
-        ...prepared,
-        query: {
+      if (retrieverName === "rule") {
+        const ruleRetriever = definition;
+        const wrappedRetriever = objectRecord(ruleRetriever.retriever);
+        const standardRetriever = objectRecord(wrappedRetriever?.standard);
+        if (!standardRetriever) throw badRequest("rule retriever requires a [standard] organic retriever");
+        const standard = normalizeStandard(standardRetriever, "rule.retriever.standard");
+        const filters = [...standard.filters, ...queryFilters(ruleRetriever.filter, "rule.filter"), ...queryFilters(ruleRetriever.pre_filter, "rule.pre_filter")];
+        const organic = applyFilters(standard.query, filters);
+        const ruleQuery = {
           rule: {
             ruleset_ids: ruleRetriever.ruleset_ids,
             match_criteria: ruleRetriever.match_criteria,
-            organic: standardRetriever.query ?? { match_all: {} },
+            organic,
           },
-        },
-      };
+        };
+        const outerRuleMinScore = minScore(ruleRetriever.min_score, "rule.min_score");
+        if (outerRuleMinScore !== undefined && standard.minScore !== undefined) {
+          throw badRequest("cannot specify both [rule.min_score] and [rule.retriever.standard.min_score]");
+        }
+        const ruleMinScore = outerRuleMinScore ?? standard.minScore;
+        if (ruleMinScore !== undefined && prepared.min_score !== undefined) {
+          throw badRequest("cannot specify both [min_score] and [rule.min_score]");
+        }
+        request = {
+          ...prepared,
+          query: ruleQuery,
+          ...(standard.sort === undefined ? {} : { sort: standard.sort }),
+          ...(standard.searchAfter === undefined ? {} : { search_after: standard.searchAfter }),
+          ...(ruleMinScore === undefined || prepared.min_score !== undefined ? {} : { min_score: ruleMinScore }),
+        };
+      } else if (retrieverName === "rescorer") {
+        validateFields("rescorer", definition, new Set(["retriever", "rescore", "filter", "pre_filter"]));
+        if (request.scroll !== undefined) throw badRequest("cannot specify [rescorer] and [scroll]");
+        const rescoreDefinitions = definition.rescore === undefined
+          ? []
+          : Array.isArray(definition.rescore) ? definition.rescore : [definition.rescore];
+        if (rescoreDefinitions.length === 0) throw badRequest("rescorer retriever requires a [rescore] definition");
+        const windowSizes = rescoreDefinitions.map((rawRescore) => {
+          const rescore = objectRecord(rawRescore);
+          if (!rescore) throw badRequest("rescorer [rescore] definitions must be objects");
+          const windowSize = rescore.window_size ?? 10;
+          if (typeof windowSize !== "number" || !Number.isSafeInteger(windowSize) || windowSize < 1) {
+            throw badRequest("rescore [window_size] must be a positive integer");
+          }
+          return windowSize;
+        });
+        const rankWindowSize = Math.min(...windowSizes);
+        const requestedSize = request.size ?? 10;
+        if (typeof requestedSize === "number" && Number.isSafeInteger(requestedSize) && requestedSize > rankWindowSize) {
+          throw badRequest(`[rescorer] requires [window_size: ${rankWindowSize}] to be greater than or equal to [size: ${requestedSize}]`);
+        }
+        const rawChildRetriever = objectRecord(definition.retriever);
+        if (!rawChildRetriever || Object.keys(rawChildRetriever).length !== 1) {
+          throw badRequest("rescorer retriever requires exactly one child [retriever]");
+        }
+        let childRetriever: unknown = definition.retriever;
+        const outerFilters = [
+          ...queryFilters(definition.filter, "rescorer.filter"),
+          ...queryFilters(definition.pre_filter, "rescorer.pre_filter"),
+        ];
+        if (outerFilters.length > 0) {
+          const [childName] = Object.keys(rawChildRetriever);
+          const childDefinition = objectRecord(rawChildRetriever[childName!]);
+          if (!childDefinition) throw badRequest(`[${childName}] child retriever definition must be an object`);
+          if (childName === "standard" && childDefinition.search_after !== undefined) {
+            throw badRequest("[search_after] cannot be used in a child of a compound retriever");
+          }
+          if (!new Set(["standard", "knn", "rule", "rescorer"]).has(childName!)) {
+            throw badRequest(`[rescorer] retriever does not support filters on child [${childName}]`);
+          }
+          const childFilters = [
+            ...queryFilters(childDefinition.pre_filter, `${childName}.pre_filter`),
+            ...outerFilters,
+          ];
+          childRetriever = {
+            [childName!]: {
+              ...childDefinition,
+              pre_filter: childFilters,
+            },
+          };
+        }
+        if (request.search_after !== undefined) {
+          throw badRequest("[search_after] cannot be used in a child of a compound retriever");
+        }
+        const childRequest = this.#prepareSearchRequest({ ...prepared, retriever: childRetriever });
+        const nestedRescores = childRequest.rescore === undefined
+          ? []
+          : Array.isArray(childRequest.rescore) ? childRequest.rescore : [childRequest.rescore];
+        request = {
+          ...childRequest,
+          rescore: [...nestedRescores, ...rescoreDefinitions],
+        };
+      } else if (retrieverName === "standard") {
+        const standard = normalizeStandard(definition);
+        if (request.knn !== undefined) throw badRequest("cannot specify [retriever] and [knn]");
+        if (request.sort !== undefined) throw badRequest("cannot specify [retriever] and top-level [sort]");
+        if (request.search_after !== undefined) throw badRequest("cannot specify [retriever] and top-level [search_after]");
+        request = {
+          ...prepared,
+          query: applyFilters(standard.query, standard.filters),
+          ...(standard.sort === undefined ? {} : { sort: standard.sort }),
+          ...(standard.searchAfter === undefined ? {} : { search_after: standard.searchAfter }),
+          ...(standard.minScore === undefined || prepared.min_score !== undefined ? {} : { min_score: standard.minScore }),
+        };
+      } else if (retrieverName === "knn") {
+        if (request.knn !== undefined) throw badRequest("cannot specify both [knn] and [retriever.knn]");
+        if (request.sort !== undefined) throw badRequest("cannot specify [retriever] and top-level [sort]");
+        if (request.search_after !== undefined) throw badRequest("cannot specify [retriever] and top-level [search_after]");
+        const knnFields = new Set([
+          "field", "query_vector", "query_vector_builder", "k", "num_candidates", "visit_percentage", "similarity",
+          "rescore_vector", "filter", "pre_filter", "min_score",
+        ]);
+        validateFields("knn", definition, knnFields);
+        const knnMinScore = minScore(definition.min_score, "knn.min_score");
+        if (knnMinScore !== undefined && prepared.min_score !== undefined) {
+          throw badRequest("cannot specify both [min_score] and [knn.min_score]");
+        }
+        const filters = [...queryFilters(definition.filter, "knn.filter"), ...queryFilters(definition.pre_filter, "knn.pre_filter")];
+        const knn = { ...definition };
+        delete knn.pre_filter;
+        delete knn.min_score;
+        if (filters.length > 0) knn.filter = filters;
+        request = {
+          ...prepared,
+          knn,
+          ...(knnMinScore === undefined ? {} : { min_score: knnMinScore }),
+        };
+      } else {
+        throw badRequest(`the search request uses an unsupported [${retrieverName}] retriever`);
+      }
     }
     if (request.query !== undefined) request = { ...request, query: this.#resolveQueryRuleClause(request.query) };
     return request;
@@ -12968,7 +15565,7 @@ export class ElasticsearchEngine {
     for (const { state, dimensions, elementType } of fieldConfigurations) {
       for (const shard of state.shards) {
         for (const document of shard.documents.values()) {
-          const vector = denseVectorValues(getFieldValue(document.source, field), elementType);
+          const vector = storedDenseVector(getFieldValue(document.source, field), elementType, dimensions);
           if (!vector || vector.length !== (elementType === "bit" ? dimensions / 8 : dimensions)) continue;
           vectorDocuments.push({
             key: `${state.metadata.name}\u0000${shard.id}\u0000${document.id}`,
@@ -13021,7 +15618,7 @@ export class ElasticsearchEngine {
         }
         if (ids.has(item.id)) throw badRequest(`duplicate kNN evaluation query vector id [${item.id}]`);
         ids.add(item.id);
-        const vector = denseVectorValues(item.query_vector, firstConfiguration.elementType);
+        const vector = denseVectorValues(item.query_vector, firstConfiguration.elementType, firstConfiguration.dimensions);
         if (!vector || vector.length !== (firstConfiguration.elementType === "bit" ? firstConfiguration.dimensions / 8 : firstConfiguration.dimensions)) {
           throw badRequest(`query vector [${item.id}] must contain [${firstConfiguration.dimensions}] values`);
         }
@@ -13154,8 +15751,278 @@ export class ElasticsearchEngine {
     };
   }
 
-  search(patterns: string | undefined, request: SearchRequest = {}): SearchResult {
+  #searchDiversify(
+    patterns: string | undefined,
+    request: SearchRequest,
+    definition: Record<string, unknown>,
+    candidateResult?: SearchResult,
+    prepareOnly = false,
+    indexOptions: ResolveIndexOptions = {},
+  ): SearchResult | SearchRequest {
+    const allowedFields = new Set([
+      "retriever", "type", "field", "rank_window_size", "query_vector", "query_vector_builder", "lambda", "size",
+      "filter", "min_score", "_name",
+    ]);
+    const unsupported = Object.keys(definition).find((field) => !allowedFields.has(field));
+    if (unsupported) throw badRequest(`[diversify] retriever does not support [${unsupported}]`);
+    if (request.rescore !== undefined) throw badRequest("cannot specify [retriever] and [rescore]");
+    if (request.query !== undefined) throw badRequest("search requests cannot specify both [query] and [retriever]");
+    if (request.knn !== undefined) throw badRequest("cannot specify [retriever] and [knn]");
+    if (request.sort !== undefined) throw badRequest("cannot specify [sort] and [retriever.diversify]");
+    if (request.search_after !== undefined) throw badRequest("cannot specify [search_after] and [retriever.diversify]");
+    if (request.scroll !== undefined) throw badRequest("cannot specify [diversify] and [scroll]");
+    if (definition.type !== "mmr") throw badRequest(`[diversify] only supports [type: mmr]`);
+    if (typeof definition.field !== "string" || definition.field.trim().length === 0) {
+      throw badRequest("[diversify] requires a non-empty [field]");
+    }
+    if (definition.query_vector !== undefined && definition.query_vector_builder !== undefined) {
+      throw badRequest("[diversify] can have one of [query_vector] or [query_vector_builder], but not both");
+    }
+    if (definition.query_vector_builder !== undefined) {
+      throw badRequest("[diversify] query_vector_builder must be resolved before search");
+    }
+    const field = definition.field;
+    const rankWindowSize = definition.rank_window_size ?? 10;
+    if (typeof rankWindowSize !== "number" || !Number.isSafeInteger(rankWindowSize) || rankWindowSize < 1) {
+      throw badRequest("[diversify.rank_window_size] must be a positive integer");
+    }
+    const requestSize = request.size ?? 10;
+    if (typeof requestSize !== "number" || !Number.isSafeInteger(requestSize) || requestSize < 0) {
+      throw badRequest("[size] must be a non-negative integer");
+    }
+    if (requestSize > rankWindowSize) {
+      throw badRequest(`[diversify] requires [rank_window_size: ${rankWindowSize}] to be greater than or equal to [size: ${requestSize}]`);
+    }
+    const from = request.from ?? 0;
+    if (typeof from !== "number" || !Number.isSafeInteger(from) || from < 0) {
+      throw badRequest("[from] must be a non-negative integer");
+    }
+    const diversifiedSize = definition.size ?? Math.min(10, rankWindowSize);
+    if (typeof diversifiedSize !== "number" || !Number.isSafeInteger(diversifiedSize) || diversifiedSize <= 0) {
+      throw badRequest("[diversify.size] must be a positive integer");
+    }
+    if (diversifiedSize > rankWindowSize) {
+      throw badRequest(`[diversify.size] of ${diversifiedSize} cannot be greater than [rank_window_size] of ${rankWindowSize}`);
+    }
+    const lambda = definition.lambda;
+    if (typeof lambda !== "number" || !Number.isFinite(lambda) || lambda < 0 || lambda > 1) {
+      throw badRequest("[diversify] MMR requires [lambda] between 0 and 1");
+    }
+    const queryVector = definition.query_vector;
+    if (queryVector !== undefined && (!Array.isArray(queryVector)
+      || queryVector.length === 0
+      || queryVector.some((value) => typeof value !== "number" || !Number.isFinite(value)))) {
+      throw badRequest("[diversify.query_vector] must be a non-empty array of finite numbers");
+    }
+    const queryVectorValues = queryVector as number[] | undefined;
+    const filters = definition.filter === undefined
+      ? []
+      : Array.isArray(definition.filter) ? definition.filter : [definition.filter];
+    if (!filters.every((filter) => objectRecord(filter) !== undefined)) {
+      throw badRequest("[diversify.filter] must contain query objects");
+    }
+    const child = objectRecord(definition.retriever);
+    if (!child || Object.keys(child).length !== 1) {
+      throw badRequest("[diversify] requires exactly one child [retriever]");
+    }
+    const [childName] = Object.keys(child);
+    const childDefinition = objectRecord(child[childName!]);
+    if (!childDefinition) throw badRequest(`[${childName}] child retriever definition must be an object`);
+    let childRetriever: unknown = definition.retriever;
+    if (filters.length > 0) {
+      const supportedChildren = new Set(["standard", "knn", "rule", "rescorer", "diversify"]);
+      if (!supportedChildren.has(childName!)) {
+        throw badRequest(`[diversify] retriever does not support filters on child [${childName}]`);
+      }
+      const filterKey = childName === "diversify" ? "filter" : "pre_filter";
+      const existingFilters = childDefinition[filterKey] === undefined
+        ? []
+        : Array.isArray(childDefinition[filterKey]) ? childDefinition[filterKey] as unknown[] : [childDefinition[filterKey]];
+      childRetriever = {
+        [childName!]: {
+          ...childDefinition,
+          [filterKey]: [...existingFilters, ...filters],
+        },
+      };
+    }
+    if (definition.min_score !== undefined && (typeof definition.min_score !== "number" || !Number.isFinite(definition.min_score))) {
+      throw badRequest("[diversify.min_score] must be a finite number");
+    }
+    const effectiveMinScore = definition.min_score ?? request.min_score;
+    if (definition.min_score !== undefined && request.min_score !== undefined) {
+      throw badRequest("cannot specify both [min_score] and [diversify.min_score]");
+    }
+    if (effectiveMinScore !== undefined && (typeof effectiveMinScore !== "number" || !Number.isFinite(effectiveMinScore))) {
+      throw badRequest("[diversify.min_score] must be a finite number");
+    }
+    const childRequest: SearchRequest = {
+      ...request,
+      retriever: childRetriever,
+      from: 0,
+      size: rankWindowSize,
+    };
+    delete childRequest.min_score;
+    if (prepareOnly) return childRequest;
+    const childResult = candidateResult ?? this.search(patterns, childRequest, indexOptions);
+    const snapshot = request.pit === undefined ? undefined : this.#pointInTimes.get(request.pit.id);
+    const vectorStates = snapshot?.indices ?? [...this.#indices.values()];
+    const vectorStateByName = new Map(vectorStates.map((state) => [state.metadata.name, state]));
+    const vectorForHit = (hit: SearchResult["hits"]["hits"][number]): { vector: number[]; elementType: string; dimensions: number } | undefined => {
+      const state = vectorStateByName.get(hit._index);
+      if (!state) return undefined;
+      const { mapping, multiField } = mappingAtPath(state.metadata.mappings, field);
+      if (!mapping || multiField || !["dense_vector", "semantic_text", "semantic"].includes(String(mapping.type))) {
+        throw badRequest(`[diversify.field] [${field}] must be a [dense_vector], [semantic_text], or [semantic] field`);
+      }
+      if (nestedAncestorForField(state.metadata.mappings, field)) {
+        throw badRequest(`[diversify.field] [${field}] cannot be inside a nested object`);
+      }
+      let document: StoredDocument | undefined;
+      for (const shard of state.shards) {
+        const candidate = shard.documents.get(hit._id);
+        if (candidate && (hit._routing === undefined || candidate.routing === hit._routing)) {
+          document = candidate;
+          break;
+        }
+      }
+      if (!document) return undefined;
+      const semanticDenseOptions = mapping.type === "semantic"
+        ? objectRecord(objectRecord(mapping.index_options)?.dense_vector) ?? {}
+        : {};
+      const inference = document.inferenceFields?.[field];
+      const elementType = String(semanticDenseOptions.element_type ?? inference?.elementType ?? mapping.element_type ?? "float");
+      const dimensions = Number(mapping.dims ?? 0);
+      let vectors: number[][];
+      if (mapping.type === "dense_vector") {
+        const vector = storedDenseVector(getFieldValue(document.source, field), elementType, dimensions);
+        vectors = vector ? [vector] : [];
+      } else {
+        vectors = inference?.chunks
+          .map((chunk) => chunk.embeddings)
+          .filter((embedding): embedding is number[] => Array.isArray(embedding)
+            && embedding.every((value) => typeof value === "number" && Number.isFinite(value))) ?? [];
+      }
+      if (vectors.length === 0) return undefined;
+      if (vectors.length > 1 && queryVectorValues === undefined) {
+        throw badRequest(`[query_vector] or [query_vector_builder] must be supplied when diversifying on inference field [${field}]`);
+      }
+      let selectedVector = vectors[0]!;
+      if (vectors.length > 1 && queryVectorValues !== undefined) {
+        let highestScore = Number.NEGATIVE_INFINITY;
+        for (const vector of vectors) {
+          if (vector.length !== queryVectorValues.length) continue;
+          const score = vectorSimilarity(queryVectorValues, vector, "max_inner_product", elementType, dimensions)?.score;
+          if (score !== undefined && score > highestScore) {
+            selectedVector = vector;
+            highestScore = score;
+          }
+        }
+        if (highestScore === Number.NEGATIVE_INFINITY) {
+          throw badRequest(`[diversify.query_vector] dimensions do not match field [${field}]`);
+        }
+      }
+      if (queryVectorValues !== undefined && selectedVector.length !== queryVectorValues.length) {
+        throw badRequest(`[diversify.query_vector] dimensions do not match field [${field}]`);
+      }
+      return { vector: selectedVector, elementType, dimensions: dimensions || selectedVector.length };
+    };
+    const vectors = childResult.hits.hits.map(vectorForHit);
+    const similarity = (left: number[], right: number[], elementType: string, dimensions: number): number => {
+      const score = vectorSimilarity(left, right, "max_inner_product", elementType, dimensions)?.score;
+      if (score === undefined) throw badRequest(`[diversify.field] [${field}] vectors must have matching dimensions`);
+      return score;
+    };
+    const querySimilarities = vectors.map((entry) => entry && queryVectorValues
+      ? similarity(queryVectorValues, entry.vector, entry.elementType, entry.dimensions)
+      : 0);
+    let firstSelected = -1;
+    for (let index = 0; index < vectors.length; index += 1) {
+      if (!vectors[index]) continue;
+      if (firstSelected < 0 || querySimilarities[index]! > querySimilarities[firstSelected]!) firstSelected = index;
+    }
+    const selected = new Set<number>();
+    if (firstSelected >= 0) {
+      selected.add(firstSelected);
+      let previousSelected = firstSelected;
+      const maxSimilarityToSelected = Array.from({ length: vectors.length }, () => Number.NEGATIVE_INFINITY);
+      while (selected.size < diversifiedSize && selected.size < vectors.length) {
+        let bestIndex = -1;
+        let bestScore = Number.NEGATIVE_INFINITY;
+        const previous = vectors[previousSelected]!;
+        for (let index = 0; index < vectors.length; index += 1) {
+          const candidate = vectors[index];
+          if (!candidate || selected.has(index)) continue;
+          const currentSimilarity = similarity(previous.vector, candidate.vector, candidate.elementType, candidate.dimensions);
+          maxSimilarityToSelected[index] = Math.max(maxSimilarityToSelected[index]!, currentSimilarity);
+          const mmrScore = lambda * querySimilarities[index]!
+            - (1 - lambda) * maxSimilarityToSelected[index]!;
+          if (mmrScore > bestScore) {
+            bestIndex = index;
+            bestScore = mmrScore;
+          }
+        }
+        if (bestIndex < 0) break;
+        selected.add(bestIndex);
+        previousSelected = bestIndex;
+      }
+    }
+    const diversifiedHits = childResult.hits.hits.filter((_hit, index) => selected.has(index));
+    const minScoredHits = effectiveMinScore === undefined
+      ? diversifiedHits
+      : diversifiedHits.filter((hit) => hit._score !== null && hit._score >= effectiveMinScore);
+    const page = minScoredHits.slice(from, from + requestSize);
+    const pageScores = page.flatMap((hit) => hit._score === null ? [] : [hit._score]);
+    return {
+      ...childResult,
+      hits: {
+        ...childResult.hits,
+        max_score: pageScores.length > 0 ? Math.max(...pageScores) : null,
+        hits: page,
+      },
+    };
+  }
+
+  #diversifyDefinition(request: SearchRequest): Record<string, unknown> {
+    const retriever = objectRecord(request.retriever);
+    const definition = objectRecord(retriever?.diversify);
+    if (!definition || Object.keys(retriever!).length !== 1) {
+      throw badRequest("[retriever] must contain exactly one [diversify] retriever definition");
+    }
+    return definition;
+  }
+
+  prepareDiversifyChildSearch(request: SearchRequest): SearchRequest {
+    return this.#searchDiversify(undefined, request, this.#diversifyDefinition(request), undefined, true) as SearchRequest;
+  }
+
+  completeDiversifySearch(
+    patterns: string | undefined,
+    request: SearchRequest,
+    candidates: SearchResult,
+    options: ResolveIndexOptions = {},
+  ): SearchResult {
+    return this.#searchDiversify(patterns, request, this.#diversifyDefinition(request), candidates, false, options) as SearchResult;
+  }
+
+  search(
+    patterns: string | undefined,
+    request: SearchRequest = {},
+    indexOptions: ResolveIndexOptions = {},
+  ): SearchResult {
+    if (request.retriever !== undefined) {
+      const retriever = objectRecord(request.retriever);
+      const diversify = objectRecord(retriever?.diversify);
+      if (diversify) {
+        if (Object.keys(retriever!).length !== 1) {
+          throw badRequest("[retriever] must contain exactly one retriever definition");
+        }
+        return this.#searchDiversify(patterns, request, diversify, undefined, false, indexOptions) as SearchResult;
+      }
+    }
     request = this.#prepareSearchRequest(request);
+    const resolveTermsLookup = this.#createTermsLookupResolver();
+    const resolvePercolateDocument = this.#createPercolateDocumentResolver();
+    const allowExpensiveQueries = this.getEffectiveClusterSetting("search.allow_expensive_queries") !== false;
     const referencedMltIndices = moreLikeThisReferenceIndices(request);
     if (request.pit !== undefined && request.scroll !== undefined) throw badRequest("a search request cannot use both point in time and scroll");
     if (request.pit !== undefined) {
@@ -13169,6 +16036,7 @@ export class ElasticsearchEngine {
       if (!pointInTime) throw new ApiError(404, "search_context_missing_exception", `No search context found for id [${id}]`);
       this.#assertSearchContextOwner(pointInTime.owner);
       const readable = this.#readableIndices(pointInTime.selector, pointInTime.indices);
+      this.#assertDiskBbqSearchLicense(readable, request);
       for (const snapshot of pointInTime.indices) {
         this.#assertIndexReadable(this.#indices.get(snapshot.metadata.name) ?? snapshot);
       }
@@ -13187,17 +16055,21 @@ export class ElasticsearchEngine {
         queryContexts.documentsByIndex,
         queryContexts.indexAnalysisContextsByName,
         this.#mlTrainedModels,
+        resolveTermsLookup,
+        resolvePercolateDocument,
+        allowExpensiveQueries,
       );
       this.#recordSearchFieldUsage(searchStates, request);
       this.#recordSearchAggregationUsage(searchStates, request);
       result.pit_id = id;
       return result;
     }
-    const metadata = this.listIndices(patterns);
+    const metadata = this.listIndices(patterns ?? "*", indexOptions);
     const states = metadata.flatMap((item) => {
       const state = this.#indices.get(item.name);
       return state ? [state] : [];
     });
+    this.#assertDiskBbqSearchLicense(states, request);
     for (const state of states) this.#assertIndexReadable(state);
     const readable = this.#readableIndices(patterns, states);
     const references = this.#readableReferences(referencedMltIndices);
@@ -13214,6 +16086,9 @@ export class ElasticsearchEngine {
         queryContexts.documentsByIndex,
         queryContexts.indexAnalysisContextsByName,
         this.#mlTrainedModels,
+        resolveTermsLookup,
+        resolvePercolateDocument,
+        allowExpensiveQueries,
       );
       this.#recordSearchFieldUsage(searchStates, request);
       this.#recordSearchAggregationUsage(searchStates, request);
@@ -13236,6 +16111,9 @@ export class ElasticsearchEngine {
       queryContexts.documentsByIndex,
       queryContexts.indexAnalysisContextsByName,
       this.#mlTrainedModels,
+      resolveTermsLookup,
+      resolvePercolateDocument,
+      allowExpensiveQueries,
     );
     this.#recordSearchFieldUsage(searchStates, request);
     this.#recordSearchAggregationUsage(searchStates, request);
@@ -13263,6 +16141,9 @@ export class ElasticsearchEngine {
 
   async searchShard(indexName: string, shardId: number, request: SearchRequest = {}): Promise<SearchResult> {
     request = this.#prepareSearchRequest(request);
+    const resolveTermsLookup = this.#createTermsLookupResolver();
+    const resolvePercolateDocument = this.#createPercolateDocumentResolver();
+    const allowExpensiveQueries = this.getEffectiveClusterSetting("search.allow_expensive_queries") !== false;
     if (request.scroll !== undefined) {
       this.#ensureSearchContextCapacity();
       request = stableScrollRequest(request);
@@ -13277,6 +16158,7 @@ export class ElasticsearchEngine {
       throw new ApiError(403, "security_exception", "restricted reads require an index search");
     }
     this.#assertIndexReadable(state);
+    this.#assertDiskBbqSearchLicense([state], request);
     if (!Number.isSafeInteger(shardId) || shardId < 0 || shardId >= state.shards.length) {
       throw badRequest(`invalid shard [${shardId}] for index [${indexName}]`);
     }
@@ -13303,6 +16185,9 @@ export class ElasticsearchEngine {
       queryContexts.documentsByIndex,
       queryContexts.indexAnalysisContextsByName,
       this.#mlTrainedModels,
+      resolveTermsLookup,
+      resolvePercolateDocument,
+      allowExpensiveQueries,
     );
     this.#recordSearchFieldUsage(searchStates, request);
     this.#recordSearchAggregationUsage(searchStates, request);
@@ -13352,10 +16237,55 @@ export class ElasticsearchEngine {
       const shape = parseGeoShape(value, {
         coerce: mapping.coerce === true,
         ignoreZ: mapping.ignore_z_value !== false,
+        orientation: mapping.orientation,
       });
       cache.set(cacheKey, shape);
       return shape;
     };
+  }
+
+  #createTermsLookupResolver(): NonNullable<SynonymAnalysisContext["resolveTermsLookup"]> {
+    const cache = new Map<string, unknown[]>();
+    return (reference) => {
+      const cacheKey = JSON.stringify([reference.index, reference.id, reference.path, reference.routing ?? null]);
+      const cached = cache.get(cacheKey);
+      if (cached) return cached;
+      const document = this.getDocument(reference.index, reference.id, reference.routing);
+      const metadata = this.getIndex(document._index);
+      const sourceMapping = objectRecord(metadata.mappings._source);
+      if (sourceMapping?.enabled === false || getSetting(metadata.settings, "index.mapping.source.mode") === "disabled") {
+        throw badRequest(`terms lookup requires [_source] to be enabled on index [${document._index}]`);
+      }
+      const sourceValue = getFieldValue(document._source, reference.path);
+      const values = sourceValue === undefined ? [] : flattenValues(sourceValue);
+      cache.set(cacheKey, values);
+      return values;
+    };
+  }
+
+  #createPercolateDocumentResolver(): NonNullable<SynonymAnalysisContext["resolvePercolateDocument"]> {
+    const cache = new Map<string, { index: string; source: Record<string, unknown>; version: number }>();
+    return (reference) => {
+      const cacheKey = JSON.stringify([reference.index, reference.id, reference.routing ?? null, reference.preference ?? null]);
+      const cached = cache.get(cacheKey);
+      if (cached) return cached;
+      const document = this.getDocument(reference.index, reference.id, reference.routing, { exclude_vectors: false });
+      const metadata = this.getIndex(document._index);
+      const sourceMapping = objectRecord(metadata.mappings._source);
+      if (sourceMapping?.enabled === false || getSetting(metadata.settings, "index.mapping.source.mode") === "disabled") {
+        throw badRequest(`percolate query requires [_source] to be enabled on index [${document._index}]`);
+      }
+      const resolved = { index: document._index, source: document._source, version: document._version };
+      cache.set(cacheKey, resolved);
+      return resolved;
+    };
+  }
+
+  #validatePercolateQueries(query: unknown, context: SynonymAnalysisContext): void {
+    validatePercolateQueries(query, {
+      ...context,
+      allowExpensiveQueries: this.getEffectiveClusterSetting("search.allow_expensive_queries") !== false,
+    });
   }
 
   scroll(id: string, keepAlive: unknown = "1d"): SearchResult {
@@ -13372,7 +16302,11 @@ export class ElasticsearchEngine {
     const request: SearchRequest = context.searchAfter === undefined
       ? { ...context.request, from: context.position, size: context.pageSize }
       : { ...context.request, from: 0, size: context.pageSize, search_after: context.searchAfter };
+    this.#assertDiskBbqSearchLicense(readable, request);
     const referencedMltIndices = moreLikeThisReferenceIndices(request);
+    const resolveTermsLookup = this.#createTermsLookupResolver();
+    const resolvePercolateDocument = this.#createPercolateDocumentResolver();
+    const allowExpensiveQueries = this.getEffectiveClusterSetting("search.allow_expensive_queries") !== false;
     const searchStates = context.searchStates && readable.every((state, index) => state === context.indices[index])
       ? context.searchStates
       : searchStatesForIndices(readable, context.request.routing, this.#loadedSynonymSetsByIndex);
@@ -13386,6 +16320,9 @@ export class ElasticsearchEngine {
       queryContexts.documentsByIndex,
       queryContexts.indexAnalysisContextsByName,
       this.#mlTrainedModels,
+      resolveTermsLookup,
+      resolvePercolateDocument,
+      allowExpensiveQueries,
     );
     this.#recordSearchFieldUsage(searchStates, request);
     this.#recordSearchAggregationUsage(searchStates, request);
@@ -13585,6 +16522,8 @@ export class ElasticsearchEngine {
     const policies = this.#authorizeIndexRead(patterns, metadata);
     const terms = new Set<string>();
     const resolveGeoShape = this.#createGeoShapeResolver();
+    const resolveTermsLookup = this.#createTermsLookupResolver();
+    const resolvePercolateDocument = this.#createPercolateDocumentResolver();
     let successful = 0;
     const totalShards = metadata.reduce((sum, item) => sum + primaryShardCount(item), 0);
     let complete = true;
@@ -13594,6 +16533,22 @@ export class ElasticsearchEngine {
       const state = applyIndexReadPolicy(original, policies.get(item.name));
       this.#assertIndexReadable(state);
       const documents = documentsForIndex(state);
+      if (request.index_filter !== undefined) {
+        validateTermsLookups(request.index_filter, {
+          mappings: state.metadata.mappings,
+          settings: state.metadata.settings,
+          resolveGeoShape,
+          resolveTermsLookup,
+          resolvePercolateDocument,
+        });
+        this.#validatePercolateQueries(request.index_filter, {
+          mappings: state.metadata.mappings,
+          settings: state.metadata.settings,
+          resolveGeoShape,
+          resolveTermsLookup,
+          resolvePercolateDocument,
+        });
+      }
       if (request.index_filter !== undefined && !documents.some((document) => matchesStoredQuery(
         document,
         request.index_filter,
@@ -13606,6 +16561,7 @@ export class ElasticsearchEngine {
             ? { synonymSets: this.#loadedSynonymSetsByIndex.get(state.metadata.name)! }
             : {}),
           resolveGeoShape,
+          resolveTermsLookup,
         },
       ))) continue;
       successful += state.shards.length;
@@ -13727,16 +16683,37 @@ export class ElasticsearchEngine {
     }
   }
 
-  count(patterns: string | undefined, query: unknown = { match_all: {} }, routing?: string): number {
-    const metadata = this.listIndices(patterns);
+  count(
+    patterns: string | undefined,
+    query: unknown = { match_all: {} },
+    routing?: string,
+    options: ResolveIndexOptions = {},
+  ): number {
+    const metadata = this.listIndices(patterns ?? "*", options);
     const policies = this.#authorizeIndexRead(patterns, metadata);
     let count = 0;
     const resolveGeoShape = this.#createGeoShapeResolver();
+    const resolveTermsLookup = this.#createTermsLookupResolver();
+    const resolvePercolateDocument = this.#createPercolateDocumentResolver();
     for (const item of metadata) {
       const original = this.#indices.get(item.name);
       if (!original) continue;
       const state = applyIndexReadPolicy(original, policies.get(item.name));
       this.#assertIndexReadable(state);
+      validateTermsLookups(query, {
+        mappings: item.mappings,
+        settings: item.settings,
+        resolveGeoShape,
+        resolveTermsLookup,
+        resolvePercolateDocument,
+      });
+      this.#validatePercolateQueries(query, {
+        mappings: item.mappings,
+        settings: item.settings,
+        resolveGeoShape,
+        resolveTermsLookup,
+        resolvePercolateDocument,
+      });
       const shards = shardsForIndex(state, routing);
       if (query !== null && typeof query === "object" && Object.keys(query).length === 1
         && Object.hasOwn(query, "match_all") && (query as Record<string, unknown>).match_all !== undefined) {
@@ -13751,6 +16728,8 @@ export class ElasticsearchEngine {
           ? { synonymSets: this.#loadedSynonymSetsByIndex.get(item.name)! }
           : {}),
         resolveGeoShape,
+        resolveTermsLookup,
+        resolvePercolateDocument,
       })).length;
     }
     return count;
@@ -13875,6 +16854,8 @@ export class ElasticsearchEngine {
   async deleteByQuery(patterns: string, query: unknown, routing?: string): Promise<Record<string, unknown>> {
     const startedAt = performance.now();
     const resolveGeoShape = this.#createGeoShapeResolver();
+    const resolveTermsLookup = this.#createTermsLookupResolver();
+    const resolvePercolateDocument = this.#createPercolateDocumentResolver();
     return this.#mutex.runExclusive(async () => {
       let deleted = 0;
       const indices = this.listIndices(patterns);
@@ -13884,8 +16865,22 @@ export class ElasticsearchEngine {
         if (!original) continue;
         const state = applyIndexReadPolicy(original, policies.get(metadata.name));
         this.#assertIndexReadable(state);
-        this.#assertIndexWritable(state);
+        this.#assertIndexWritable(state, true);
         const documents = shardsForIndex(state, routing).flatMap((shard) => [...shard.documents.values()]);
+        validateTermsLookups(query, {
+          mappings: metadata.mappings,
+          settings: metadata.settings,
+          resolveGeoShape,
+          resolveTermsLookup,
+          resolvePercolateDocument,
+        });
+        this.#validatePercolateQueries(query, {
+          mappings: metadata.mappings,
+          settings: metadata.settings,
+          resolveGeoShape,
+          resolveTermsLookup,
+          resolvePercolateDocument,
+        });
         for (const document of documents) {
           if (!matchesStoredQuery(document, query, documents, metadata.mappings, {
             mappings: metadata.mappings,
@@ -13894,6 +16889,8 @@ export class ElasticsearchEngine {
               ? { synonymSets: this.#loadedSynonymSetsByIndex.get(metadata.name)! }
               : {}),
             resolveGeoShape,
+            resolveTermsLookup,
+            resolvePercolateDocument,
           })) continue;
           const shard = shardFor(state, document.id, document.routing);
           const event: StoreEvent = {
@@ -13928,6 +16925,8 @@ export class ElasticsearchEngine {
     assertSource(partial);
     const startedAt = performance.now();
     const resolveGeoShape = this.#createGeoShapeResolver();
+    const resolveTermsLookup = this.#createTermsLookupResolver();
+    const resolvePercolateDocument = this.#createPercolateDocumentResolver();
     return this.#mutex.runExclusive(async () => {
       let updated = 0;
       const indices = this.listIndices(patterns);
@@ -13939,6 +16938,20 @@ export class ElasticsearchEngine {
         this.#assertIndexReadable(state);
         this.#assertIndexWritable(state);
         const documents = shardsForIndex(state, routing).flatMap((shard) => [...shard.documents.values()]);
+        validateTermsLookups(query, {
+          mappings: metadata.mappings,
+          settings: metadata.settings,
+          resolveGeoShape,
+          resolveTermsLookup,
+          resolvePercolateDocument,
+        });
+        this.#validatePercolateQueries(query, {
+          mappings: metadata.mappings,
+          settings: metadata.settings,
+          resolveGeoShape,
+          resolveTermsLookup,
+          resolvePercolateDocument,
+        });
         for (const document of documents) {
           if (!matchesStoredQuery(document, query, documents, metadata.mappings, {
             mappings: metadata.mappings,
@@ -13947,6 +16960,8 @@ export class ElasticsearchEngine {
               ? { synonymSets: this.#loadedSynonymSetsByIndex.get(metadata.name)! }
               : {}),
             resolveGeoShape,
+            resolveTermsLookup,
+            resolvePercolateDocument,
           })) continue;
           const stored = shardFor(original, document.id, document.routing).documents.get(document.id)!;
           await this.#putDocumentUnlocked(metadata.name, document.id, mergeObjects(stored.source, partial), document.routing === undefined ? {} : { routing: document.routing });
@@ -13977,19 +16992,40 @@ export class ElasticsearchEngine {
     pipeline?: string,
   ): Promise<Record<string, unknown>> {
     const startedAt = performance.now();
+    const resolveGeoShape = this.#createGeoShapeResolver();
+    const resolveTermsLookup = this.#createTermsLookupResolver();
+    const resolvePercolateDocument = this.#createPercolateDocumentResolver();
     const sources = this.listIndices(sourcePattern);
     const policies = this.#authorizeIndexRead(sourcePattern, sources);
     const documents = sources.flatMap((metadata) => {
       const state = this.#indices.get(metadata.name);
       if (!state) return [];
       const readable = applyIndexReadPolicy(state, policies.get(metadata.name));
+      this.#assertIndexReadable(readable);
       const sourceDocuments = documentsForIndex(readable);
       return sourceDocuments.map((document) => ({ metadata, document, sourceDocuments, state: readable }));
     });
+    if (query) {
+      for (const metadata of sources) {
+        validateTermsLookups(query, {
+          mappings: metadata.mappings,
+          settings: metadata.settings,
+          resolveGeoShape,
+          resolveTermsLookup,
+          resolvePercolateDocument,
+        });
+        this.#validatePercolateQueries(query, {
+          mappings: metadata.mappings,
+          settings: metadata.settings,
+          resolveGeoShape,
+          resolveTermsLookup,
+          resolvePercolateDocument,
+        });
+      }
+    }
     let created = 0;
     let updated = 0;
     let total = 0;
-    const resolveGeoShape = this.#createGeoShapeResolver();
     for (const { metadata, document, sourceDocuments, state } of documents) {
       this.#assertIndexReadable(state);
       if (query && !matchesStoredQuery(document, query, sourceDocuments, state.metadata.mappings, {
@@ -13999,6 +17035,8 @@ export class ElasticsearchEngine {
           ? { synonymSets: this.#loadedSynonymSetsByIndex.get(state.metadata.name)! }
           : {}),
         resolveGeoShape,
+        resolveTermsLookup,
+        resolvePercolateDocument,
       })) continue;
       total += 1;
       const result = await this.indexDocument(destination, document.id, document.source, {
@@ -14059,7 +17097,15 @@ export class ElasticsearchEngine {
   }
 
   async close(): Promise<void> {
+    this.#closed = true;
     if (this.#compactionTimer) clearInterval(this.#compactionTimer);
+    if (this.#backgroundVectorMergeImmediate) clearImmediate(this.#backgroundVectorMergeImmediate);
+    this.#backgroundVectorMergeImmediate = undefined;
+    this.#pendingVectorSegmentMerges.clear();
+    const vectorMergeWorker = this.#vectorMergeWorker;
+    this.#vectorMergeWorker = undefined;
+    this.#activeVectorMergeJob = undefined;
+    if (vectorMergeWorker) await vectorMergeWorker.terminate();
     await this.#mutex.runExclusive(async () => undefined);
     await this.#geoIpDownloader.close();
     await this.#geoIpDatabases.close();

@@ -223,15 +223,24 @@ export function encodeTransportActionRequest(options: {
   action: string;
   payload: Buffer;
 }): Buffer {
+  return encodeTransportPacket(createTransportActionRequestPacket(options));
+}
+
+export function createTransportActionRequestPacket(options: {
+  requestId: bigint;
+  transportVersion: number;
+  action: string;
+  payload: Buffer;
+}): ElasticsearchTransportPacket {
   if (options.action.length === 0) throw new RangeError("transport action name must not be empty");
   const variableHeader = Buffer.concat([Buffer.from([0, 0]), encodeTransportString(options.action)]);
-  return encodeTransportPacket({
+  return {
     requestId: options.requestId,
     status: TRANSPORT_REQUEST_STATUS,
     transportVersion: options.transportVersion,
     variableHeaderLength: variableHeader.length,
     message: Buffer.concat([variableHeader, Buffer.from([0]), options.payload]),
-  });
+  };
 }
 
 export function decodeTransportHandshakeActionResponse(

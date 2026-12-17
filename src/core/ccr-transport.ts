@@ -52,10 +52,17 @@ function assertSafeInteger(value: number, field: string, minimum = 0): void {
   }
 }
 
-function encodeVLong(value: number): Buffer {
-  assertSafeInteger(value, "VLong");
-  let remaining = BigInt(value);
+function encodeString(value: string): Buffer {
+  const bytes = Buffer.from(value, "utf8");
+  return Buffer.concat([encodeTransportVInt(bytes.length), bytes]);
+}
+
+function encodeUnsignedVLong(value: bigint): Buffer {
+  if (value < 0n || value > 0x7fff_ffff_ffff_ffffn) {
+    throw new RangeError("CCR shard changes VLong is outside Elasticsearch's signed 64-bit range");
+  }
   const bytes: number[] = [];
+  let remaining = value;
   while (remaining >= 0x80n) {
     bytes.push(Number(remaining & 0x7fn) | 0x80);
     remaining >>= 7n;
@@ -64,15 +71,30 @@ function encodeVLong(value: number): Buffer {
   return Buffer.from(bytes);
 }
 
-function encodeZLong(value: number): Buffer {
-  if (!Number.isSafeInteger(value)) throw new RangeError("CCR shard changes [ZLong] must be a safe integer");
-  const integer = BigInt(value);
-  return encodeVLong(Number((integer << 1n) ^ (integer >> 63n)));
+function encodeVLong(value: number): Buffer {
+  assertSafeInteger(value, "VLong");
+  return encodeUnsignedVLong(BigInt(value));
 }
 
-function encodeString(value: string): Buffer {
-  const bytes = Buffer.from(value, "utf8");
-  return Buffer.concat([encodeTransportVInt(bytes.length), bytes]);
+function encodeZLong(value: number): Buffer {
+  if (!Number.isSafeInteger(value)) throw new RangeError("CCR shard changes ZLong must be a safe integer");
+  const integer = BigInt(value);
+  return encodeUnsignedVLong((integer << 1n) ^ (integer >> 63n));
+}
+
+function encodeLong(value: number): Buffer {
+  if (!Number.isSafeInteger(value)) throw new RangeError("CCR shard changes long must be a safe integer");
+  const bytes = Buffer.allocUnsafe(8);
+  bytes.writeBigInt64BE(BigInt(value));
+  return bytes;
+}
+
+function encodeOptionalString(value: string | undefined): Buffer {
+  return value === undefined ? Buffer.from([0]) : Buffer.concat([Buffer.from([1]), encodeString(value)]);
+}
+
+function encodeBytesReference(value: Buffer): Buffer {
+  return Buffer.concat([encodeTransportVInt(value.length), value]);
 }
 
 export function encodeCcrShardChangesRequest(request: CcrShardChangesRequest): Buffer {
@@ -89,7 +111,7 @@ export function encodeCcrShardChangesRequest(request: CcrShardChangesRequest): B
   assertSafeInteger(maxBatchSizeBytes, "maximum batch size", 1);
 
   return Buffer.concat([
-    Buffer.from([0, 1]),
+    Buffer.from([0, 0, 1]),
     encodeString(request.indexName),
     encodeVLong(request.fromSeqNo),
     encodeTransportVInt(request.maxOperationCount),
@@ -102,6 +124,50 @@ export function encodeCcrShardChangesRequest(request: CcrShardChangesRequest): B
     encodeZLong(maxBatchSizeBytes),
     encodeTransportVInt(0),
   ]);
+}
+
+export function decodeCcrShardChangesRequestPayload(payload: Buffer): CcrShardChangesRequest {
+  const reader = new TransportReader(payload, 0);
+  const parentTaskNodeId = reader.readString();
+  if (parentTaskNodeId.length > 0) reader.readLong();
+  if (reader.readBoolean()) throw new Error("CCR shard changes request must not contain an internal shard ID");
+  const requestedIndex = reader.readOptionalString();
+  if (requestedIndex === undefined || requestedIndex.length === 0) {
+    throw new Error("CCR shard changes request requires an index");
+  }
+  const fromSeqNo = reader.readVLong();
+  const maxOperationCount = reader.readVInt();
+  const indexName = reader.readString();
+  const indexUuid = reader.readString();
+  const shardId = reader.readVInt();
+  const historyUuid = reader.readString();
+  const pollTimeoutDuration = reader.readZLong();
+  const pollTimeoutUnit = reader.readByte();
+  const pollTimeoutFactors = [1 / 1_000_000, 1 / 1_000, 1, 1_000, 60_000, 3_600_000, 86_400_000];
+  const pollTimeoutFactor = pollTimeoutFactors[pollTimeoutUnit];
+  if (pollTimeoutFactor === undefined || pollTimeoutDuration < 0) {
+    throw new Error(`CCR shard changes request has an unsupported poll timeout unit [${pollTimeoutUnit}]`);
+  }
+  const maxBatchSizeBytes = reader.readZLong();
+  const maxBatchSizeUnit = reader.readVInt();
+  reader.expectEnd();
+  if (requestedIndex !== indexName) throw new Error("CCR shard changes request index names do not match");
+  if (indexUuid.length === 0 || historyUuid.length === 0) {
+    throw new Error("CCR shard changes request requires index and history identities");
+  }
+  if (maxBatchSizeUnit !== 0 || maxBatchSizeBytes <= 0) {
+    throw new Error("CCR shard changes request has an unsupported maximum batch size");
+  }
+  return {
+    indexName,
+    indexUuid,
+    shardId,
+    historyUuid,
+    fromSeqNo,
+    maxOperationCount,
+    pollTimeoutMs: Math.ceil(pollTimeoutDuration * pollTimeoutFactor),
+    maxBatchSizeBytes,
+  };
 }
 
 class TransportReader {
@@ -315,6 +381,74 @@ function readOperation(reader: TransportReader): CcrTranslogOperation {
   }
   if (operationType === 5) throw new Error("CCR shard changes returned an unsupported translog batch record");
   throw new Error(`CCR shard changes returned an unknown translog operation type [${operationType}]`);
+}
+
+function encodeCcrTranslogOperation(operation: CcrTranslogOperation): Buffer {
+  if (operation.type === "index" || operation.type === "create") {
+    assertName(operation.id, "document ID");
+    assertSafeInteger(operation.version, "document version", 1);
+    assertSafeInteger(operation.seqNo, "sequence number");
+    assertSafeInteger(operation.primaryTerm, "primary term", 1);
+    if (!Number.isSafeInteger(operation.autoGeneratedIdTimestamp)) {
+      throw new RangeError("CCR shard changes auto-generated ID timestamp must be a safe integer");
+    }
+    const source = Buffer.from(JSON.stringify(operation.source), "utf8");
+    if (source.length > MAX_SOURCE_BYTES) throw new RangeError("CCR shard changes source exceeds the supported size");
+    return Buffer.concat([
+      Buffer.from([operation.type === "create" ? 1 : 2, 12]),
+      encodeLong(operation.version),
+      encodeLong(operation.seqNo),
+      encodeLong(operation.primaryTerm),
+      encodeLong(operation.autoGeneratedIdTimestamp),
+      encodeBytesReference(Buffer.from(operation.id, "utf8")),
+      encodeOptionalString(operation.routing),
+      encodeBytesReference(source),
+    ]);
+  }
+  if (operation.type === "delete") {
+    assertName(operation.id, "document ID");
+    assertSafeInteger(operation.version, "document version", 1);
+    assertSafeInteger(operation.seqNo, "sequence number");
+    assertSafeInteger(operation.primaryTerm, "primary term", 1);
+    return Buffer.concat([
+      Buffer.from([3, 8]),
+      encodeLong(operation.version),
+      encodeLong(operation.seqNo),
+      encodeLong(operation.primaryTerm),
+      encodeBytesReference(Buffer.from(operation.id, "utf8")),
+    ]);
+  }
+  if (operation.type !== "noop") throw new Error(`unsupported CCR shard changes operation [${operation.type}]`);
+  assertSafeInteger(operation.seqNo, "sequence number");
+  assertSafeInteger(operation.primaryTerm, "primary term", 1);
+  assertName(operation.reason, "no-op reason");
+  return Buffer.concat([
+    Buffer.from([4]),
+    encodeLong(operation.seqNo),
+    encodeLong(operation.primaryTerm),
+    encodeString(operation.reason),
+  ]);
+}
+
+export function encodeCcrShardChangesResponsePayload(response: CcrShardChangesResponse): Buffer {
+  assertSafeInteger(response.mappingVersion, "mapping version");
+  assertSafeInteger(response.settingsVersion, "settings version");
+  assertSafeInteger(response.aliasesVersion, "aliases version");
+  assertSafeInteger(response.tookInMillis, "request duration");
+  if (response.operations.length > MAX_TRANSPORT_COLLECTION_SIZE) {
+    throw new RangeError("CCR shard changes operation count exceeds the supported limit");
+  }
+  return Buffer.concat([
+    encodeVLong(response.mappingVersion),
+    encodeVLong(response.settingsVersion),
+    encodeVLong(response.aliasesVersion),
+    encodeZLong(response.globalCheckpoint),
+    encodeZLong(response.maxSeqNo),
+    encodeZLong(response.maxSeqNoOfUpdatesOrDeletes),
+    encodeTransportVInt(response.operations.length),
+    ...response.operations.map(encodeCcrTranslogOperation),
+    encodeVLong(response.tookInMillis),
+  ]);
 }
 
 export function decodeCcrShardChangesResponse(packet: ElasticsearchTransportPacket): CcrShardChangesResponse {

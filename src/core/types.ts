@@ -1,3 +1,5 @@
+import type { GeoShapeFieldIndex } from "./geo-shape.js";
+
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonObject | JsonValue[];
 export type JsonObject = { [key: string]: JsonValue };
@@ -412,11 +414,31 @@ export interface StoredDocument {
   id: string;
   shardId?: number;
   source: DocumentSource;
+  inferenceFields?: Record<string, SemanticTextInferenceField>;
+  docValues?: Record<string, string[]>;
   version: number;
   seqNo: number;
   primaryTerm: number;
   routing?: string;
   indexedAt: string;
+}
+
+export interface SemanticTextInferenceChunk {
+  valueIndex: number;
+  startOffset: number;
+  endOffset: number;
+  embeddings: number[] | Record<string, number>;
+}
+
+export type SemanticTextVector = number[] | Record<string, number>;
+
+export interface SemanticTextInferenceField {
+  inferenceId: string;
+  service: string;
+  taskType: string;
+  elementType?: string;
+  similarity?: string;
+  chunks: SemanticTextInferenceChunk[];
 }
 
 export interface IndexState {
@@ -428,10 +450,20 @@ export interface IndexShardState {
   id: number;
   documents: Map<string, StoredDocument>;
   invertedIndex: InvertedIndex;
+  luceneSegments: LuceneSegmentState[];
+  nextLuceneSegmentGeneration: number;
+  activeLuceneSegmentGeneration: number | undefined;
   nextSeqNo: number;
   primaryTerm: number;
   retentionLeases: Map<string, CcrRetentionLeaseRecord>;
   retentionLeasesVersion: number;
+}
+
+export interface LuceneSegmentState {
+  generation: number;
+  documents: StoredDocument[];
+  committed: boolean;
+  search: boolean;
 }
 
 export interface CcrRetentionLeaseRecord {
@@ -464,21 +496,46 @@ export interface InvertedField {
 
 export interface InvertedIndex {
   fields: Map<string, InvertedField>;
+  geoShapeFields: Map<string, GeoShapeFieldIndex>;
   vectorFields: Map<string, HnswVectorFieldIndex>;
+  diskBbqFields: Map<string, DiskBbqVectorFieldIndex>;
+  scalarQuantizedFlatFields: Map<string, ScalarQuantizedFlatVectorFieldIndex>;
+  vectorSegments: VectorIndexSegment[];
+  vectorDocumentSequenceNumbers: Map<string, number>;
+  vectorSegmentOwners: Map<string, VectorIndexSegment>;
+}
+
+export interface VectorIndexSegment {
+  documentSequenceNumbers: Map<string, number>;
+  vectorFields: Map<string, HnswVectorFieldIndex>;
+  diskBbqFields: Map<string, DiskBbqVectorFieldIndex>;
+  scalarQuantizedFlatFields: Map<string, ScalarQuantizedFlatVectorFieldIndex>;
+  liveDocumentCount: number;
+  estimatedBytes?: number;
 }
 
 export interface HnswVectorNode {
   key: string;
   documentId: string;
-  vector: number[];
+  vector: number[] | QuantizedHnswVector;
   level: number;
   neighbors: Map<number, Set<string>>;
+}
+
+export interface QuantizedHnswVector {
+  bits: number;
+  dimensions: number;
+  minimum: number;
+  step: number;
+  values: Uint8Array;
 }
 
 export interface HnswVectorFieldIndex {
   similarity: string;
   elementType: string;
   dimensions: number;
+  indexType: string;
+  quantizationBits: number;
   maxConnections: number;
   efConstruction: number;
   maxLevel: number;
@@ -486,6 +543,77 @@ export interface HnswVectorFieldIndex {
   entryPoint?: string;
   nodes: Map<string, HnswVectorNode>;
   activeNodeByDocument: Map<string, string>;
+}
+
+export interface DiskBbqVectorCluster {
+  id: number;
+  centroid: number[];
+  sums: number[];
+  squaredSums: number[];
+  documentIds: Set<string>;
+  overspillDocumentIds: Set<string>;
+  nextQuantizationCentroidId: number;
+  quantizationCentroids: Map<number, DiskBbqVectorCentroid>;
+}
+
+export interface DiskBbqVectorCentroid {
+  id: number;
+  values: number[];
+  dotProduct: number;
+  sealed: boolean;
+  documentIds: Set<string>;
+  trainingVectors: Map<string, number[]>;
+}
+
+export interface DiskBbqQuantizedVector {
+  bits: number;
+  dimensions: number;
+  clusterId: number;
+  centroidId: number;
+  values: Uint8Array;
+  lowerInterval: number;
+  upperInterval: number;
+  additionalCorrection: number;
+  quantizedComponentSum: number;
+}
+
+export interface DiskBbqVectorFieldIndex {
+  similarity: string;
+  elementType: string;
+  dimensions: number;
+  indexType: string;
+  bits: number;
+  clusterSize: number;
+  defaultVisitPercentage: number;
+  rescoreOversample: number;
+  nextClusterId: number;
+  quantizationGroupSize: number;
+  centroidGraph: HnswVectorFieldIndex;
+  clusters: Map<number, DiskBbqVectorCluster>;
+  vectors: Map<string, DiskBbqQuantizedVector[]>;
+  clusterByDocument: Map<string, number>;
+  overspillClusterByDocument: Map<string, number>;
+}
+
+export interface ScalarQuantizedFlatVector {
+  bits: number;
+  dimensions: number;
+  values: Uint8Array;
+  lowerInterval: number;
+  upperInterval: number;
+  additionalCorrection: number;
+  quantizedComponentSum: number;
+}
+
+export interface ScalarQuantizedFlatVectorFieldIndex {
+  similarity: string;
+  elementType: string;
+  dimensions: number;
+  indexType: "int8_flat" | "int4_flat";
+  quantizationBits: 4 | 7;
+  centroid: number[];
+  centroidDotProduct: number;
+  vectors: Map<string, ScalarQuantizedFlatVector>;
 }
 
 export interface SnapshotRepositoryDefinition {
@@ -1160,6 +1288,7 @@ export interface SearchRequest {
   search_after?: unknown[];
   from?: number;
   size?: number;
+  min_score?: number;
   sort?: unknown;
   aggs?: Record<string, unknown>;
   aggregations?: Record<string, unknown>;

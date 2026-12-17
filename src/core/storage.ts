@@ -6,6 +6,7 @@ import { createInterface } from "node:readline";
 import { StringDecoder } from "node:string_decoder";
 import type { CcrRetentionLeaseRecord, StoredDocument, StoreEvent } from "./types.js";
 import { appendDurableLine } from "./durable-log.js";
+import { AsyncMutex } from "./mutex.js";
 
 export interface EventLogEntry {
   sequence: number;
@@ -153,6 +154,7 @@ function hashEvent(sequence: number, previousHash: string, event: StoreEvent): s
 
 export class EventLog {
   readonly path: string;
+  readonly #mutationMutex = new AsyncMutex();
   #events: EventLocation[] = [];
   #hashes: string[] = [];
   #committedPosition = 0;
@@ -166,6 +168,8 @@ export class EventLog {
   #commitPublisher: ((position: number) => Promise<void>) | undefined;
   #abortPublisher: ((position: number) => Promise<void>) | undefined;
   #activeAppend: { sequence: number; event: StoreEvent } | undefined;
+  #truncatingFrom: number | undefined;
+  #replacingCheckpoint = false;
 
   constructor(path: string) {
     this.path = path;
@@ -317,7 +321,7 @@ export class EventLog {
   }
 
   async readCheckpointChunk(position: number, offset: number, length: number): Promise<{ bytes: Buffer; total: number; hash: string } | undefined> {
-    if (position !== this.#basePosition || !this.#checkpointBytes
+    if (this.#replacingCheckpoint || position !== this.#basePosition || !this.#checkpointBytes
       || !Number.isSafeInteger(offset) || offset < 0 || offset >= this.#checkpointBytes
       || !Number.isSafeInteger(length) || length < 1 || length > 1024 * 1024) return undefined;
     const file = await open(this.path, "r");
@@ -357,30 +361,34 @@ export class EventLog {
   }
 
   async compact(state: unknown): Promise<boolean> {
-    if (this.#activeAppend || this.position !== this.#committedPosition) {
-      throw new Error("cannot compact an event log with an active or uncommitted append");
-    }
-    if (this.position === this.#basePosition) return false;
-    const events = [...this.#checkpointEvents];
-    for (let sequence = this.#basePosition; sequence < this.position; sequence += 1) {
-      const event = this.#readEvent(sequence);
-      if (!event) throw new Error(`event [${sequence}] is missing`);
-      if (!isShardEvent(event)) events.push(event);
-    }
-    await this.#replaceWithCheckpoint({ position: this.position, hash: this.hash, events, state });
-    return true;
+    return this.#mutationMutex.runExclusive(async () => {
+      if (this.#activeAppend || this.position !== this.#committedPosition) {
+        throw new Error("cannot compact an event log with an active or uncommitted append");
+      }
+      if (this.position === this.#basePosition) return false;
+      const events = [...this.#checkpointEvents];
+      for (let sequence = this.#basePosition; sequence < this.position; sequence += 1) {
+        const event = this.#readEvent(sequence);
+        if (!event) throw new Error(`event [${sequence}] is missing`);
+        if (!isShardEvent(event)) events.push(event);
+      }
+      await this.#replaceWithCheckpoint({ position: this.position, hash: this.hash, events, state });
+      return true;
+    });
   }
 
   async installCheckpoint(checkpoint: EventLogCheckpoint): Promise<void> {
-    if (this.#activeAppend || checkpoint.position < this.#committedPosition
-      || checkpoint.position === this.#committedPosition && checkpoint.hash !== this.committedHash) {
-      throw new Error("checkpoint conflicts with the committed event log");
-    }
-    if (!Number.isSafeInteger(checkpoint.position) || checkpoint.position < 0
-      || !/^[a-f0-9]{64}$/.test(checkpoint.hash) || !Array.isArray(checkpoint.events)) {
-      throw new Error("Invalid event log checkpoint");
-    }
-    await this.#replaceWithCheckpoint(checkpoint);
+    await this.#mutationMutex.runExclusive(async () => {
+      if (this.#activeAppend || checkpoint.position < this.#committedPosition
+        || checkpoint.position === this.#committedPosition && checkpoint.hash !== this.committedHash) {
+        throw new Error("checkpoint conflicts with the committed event log");
+      }
+      if (!Number.isSafeInteger(checkpoint.position) || checkpoint.position < 0
+        || !/^[a-f0-9]{64}$/.test(checkpoint.hash) || !Array.isArray(checkpoint.events)) {
+        throw new Error("Invalid event log checkpoint");
+      }
+      await this.#replaceWithCheckpoint(checkpoint);
+    });
   }
 
   async #replaceWithCheckpoint(checkpoint: EventLogCheckpoint): Promise<void> {
@@ -421,26 +429,31 @@ export class EventLog {
     } finally {
       await file.close();
     }
+    this.#replacingCheckpoint = true;
     try {
-      await rename(temporaryPath, this.path);
-      const directory = await open(dirname(this.path), "r");
       try {
-        await directory.sync();
-      } finally {
-        await directory.close();
+        await rename(temporaryPath, this.path);
+        const directory = await open(dirname(this.path), "r");
+        try {
+          await directory.sync();
+        } finally {
+          await directory.close();
+        }
+      } catch (error) {
+        await unlink(temporaryPath).catch(() => undefined);
+        throw error;
       }
-    } catch (error) {
-      await unlink(temporaryPath).catch(() => undefined);
-      throw error;
+      this.#basePosition = checkpoint.position;
+      this.#baseHash = checkpoint.hash;
+      this.#checkpointEvents = structuredClone(checkpoint.events);
+      this.#checkpointBytes = checkpointBytes;
+      this.#events = [];
+      this.#hashes = [];
+      this.#committedPosition = checkpoint.position;
+      await this.#persistCommitState(checkpoint.position);
+    } finally {
+      this.#replacingCheckpoint = false;
     }
-    this.#basePosition = checkpoint.position;
-    this.#baseHash = checkpoint.hash;
-    this.#checkpointEvents = structuredClone(checkpoint.events);
-    this.#checkpointBytes = checkpointBytes;
-    this.#events = [];
-    this.#hashes = [];
-    this.#committedPosition = checkpoint.position;
-    await this.#persistCommitState(checkpoint.position);
   }
 
   async append(event: StoreEvent): Promise<number> {
@@ -475,8 +488,13 @@ export class EventLog {
       const sequence = this.position;
       const previousHash = this.hash;
       const hash = hashEvent(sequence, previousHash, clonedEvent);
-      this.#events.push(await this.#write(clonedEvent));
-      this.#hashes.push(hash);
+      await this.#mutationMutex.runExclusive(async () => {
+        if (sequence !== this.position || previousHash !== this.hash || this.#committedPosition !== this.position) {
+          throw new Error("event log position changed while appending");
+        }
+        this.#events.push(await this.#write(clonedEvent));
+        this.#hashes.push(hash);
+      });
       try {
         await this.#publisher?.({ sequence, previousHash, hash, event: structuredClone(clonedEvent) });
         await this.commitThrough(sequence + 1);
@@ -514,74 +532,87 @@ export class EventLog {
   }
 
   async appendReplicated(entry: EventLogEntry): Promise<boolean> {
-    if (!Number.isSafeInteger(entry.sequence) || entry.sequence < 0) {
-      throw new Error(`replicated event sequence [${entry.sequence}] is invalid`);
-    }
-    if (entry.sequence < this.#basePosition) throw new Error("replicated event precedes the event log checkpoint");
-    if (entry.sequence < this.position) {
-      if (this.#hashes[entry.sequence - this.#basePosition] !== entry.hash) {
-        if (entry.sequence < this.#committedPosition) {
-          throw new Error(`replicated event [${entry.sequence}] conflicts with the committed event log`);
-        }
-        await this.truncateUncommittedFrom(entry.sequence);
-      } else {
-        const previousHash = this.hashAt(entry.sequence)!;
-        const expectedHash = hashEvent(entry.sequence, previousHash, entry.event);
-        if (entry.previousHash !== previousHash || entry.hash !== expectedHash) {
-          throw new Error(`replicated event [${entry.sequence}] has invalid contents`);
-        }
-        return false;
+    return this.#mutationMutex.runExclusive(async () => {
+      if (!Number.isSafeInteger(entry.sequence) || entry.sequence < 0) {
+        throw new Error(`replicated event sequence [${entry.sequence}] is invalid`);
       }
-    }
-    if (entry.sequence !== this.position) {
-      throw new Error(`replicated event sequence [${entry.sequence}] does not follow local position [${this.position}]`);
-    }
-    if (entry.previousHash !== this.hash) {
-      throw new Error(`replicated event [${entry.sequence}] does not continue the local event log hash`);
-    }
-    const expectedHash = hashEvent(entry.sequence, entry.previousHash, entry.event);
-    if (entry.hash !== expectedHash) throw new Error(`replicated event [${entry.sequence}] has an invalid hash`);
-    const event = structuredClone(entry.event);
-    this.#events.push(await this.#write(event));
-    this.#hashes.push(entry.hash);
-    return true;
+      if (entry.sequence < this.#basePosition) throw new Error("replicated event precedes the event log checkpoint");
+      if (entry.sequence < this.position) {
+        if (this.#hashes[entry.sequence - this.#basePosition] !== entry.hash) {
+          if (entry.sequence < this.#committedPosition) {
+            throw new Error(`replicated event [${entry.sequence}] conflicts with the committed event log`);
+          }
+          await this.#truncateUncommittedFrom(entry.sequence);
+        } else {
+          const previousHash = this.hashAt(entry.sequence)!;
+          const expectedHash = hashEvent(entry.sequence, previousHash, entry.event);
+          if (entry.previousHash !== previousHash || entry.hash !== expectedHash) {
+            throw new Error(`replicated event [${entry.sequence}] has invalid contents`);
+          }
+          return false;
+        }
+      }
+      if (entry.sequence !== this.position) {
+        throw new Error(`replicated event sequence [${entry.sequence}] does not follow local position [${this.position}]`);
+      }
+      if (entry.previousHash !== this.hash) {
+        throw new Error(`replicated event [${entry.sequence}] does not continue the local event log hash`);
+      }
+      const expectedHash = hashEvent(entry.sequence, entry.previousHash, entry.event);
+      if (entry.hash !== expectedHash) throw new Error(`replicated event [${entry.sequence}] has an invalid hash`);
+      const event = structuredClone(entry.event);
+      this.#events.push(await this.#write(event));
+      this.#hashes.push(entry.hash);
+      return true;
+    });
   }
 
   async commitThrough(position: number): Promise<StoreEvent[]> {
-    if (!Number.isSafeInteger(position) || position < this.#committedPosition || position > this.position) {
-      throw new Error(`commit position [${position}] is outside the event log range`);
-    }
-    if (position === this.#committedPosition) return [];
-    const events: StoreEvent[] = [];
-    for (let sequence = this.#committedPosition; sequence < position; sequence += 1) {
-      const event = this.#readEvent(sequence);
-      if (!event) throw new Error(`event [${sequence}] is missing`);
-      events.push(structuredClone(event));
-    }
-    await this.#persistCommitState(position);
-    this.#committedPosition = position;
-    for (let sequence = 0; sequence < events.length; sequence += 1) {
-      const location = this.#events[position - events.length + sequence - this.#basePosition];
-      if (location) delete location.pending;
-    }
-    return events;
+    return this.#mutationMutex.runExclusive(async () => {
+      if (!Number.isSafeInteger(position) || position < this.#committedPosition || position > this.position) {
+        throw new Error(`commit position [${position}] is outside the event log range`);
+      }
+      if (position === this.#committedPosition) return [];
+      const events: StoreEvent[] = [];
+      for (let sequence = this.#committedPosition; sequence < position; sequence += 1) {
+        const event = this.#readEvent(sequence);
+        if (!event) throw new Error(`event [${sequence}] is missing`);
+        events.push(structuredClone(event));
+      }
+      await this.#persistCommitState(position);
+      this.#committedPosition = position;
+      for (let sequence = 0; sequence < events.length; sequence += 1) {
+        const location = this.#events[position - events.length + sequence - this.#basePosition];
+        if (location) delete location.pending;
+      }
+      return events;
+    });
   }
 
   async truncateUncommittedFrom(position: number): Promise<void> {
+    await this.#mutationMutex.runExclusive(() => this.#truncateUncommittedFrom(position));
+  }
+
+  async #truncateUncommittedFrom(position: number): Promise<void> {
     if (!Number.isSafeInteger(position) || position < this.#committedPosition) {
       throw new Error(`cannot truncate committed event log entries from position [${position}]`);
     }
     if (position >= this.position) return;
     const offset = this.#events[position - this.#basePosition]!.offset;
-    const file = await open(this.path, "r+");
+    this.#truncatingFrom = position;
     try {
-      await file.truncate(offset);
-      await file.sync();
+      const file = await open(this.path, "r+");
+      try {
+        await file.truncate(offset);
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      this.#events.length = position - this.#basePosition;
+      this.#hashes.length = position - this.#basePosition;
     } finally {
-      await file.close();
+      this.#truncatingFrom = undefined;
     }
-    this.#events.length = position - this.#basePosition;
-    this.#hashes.length = position - this.#basePosition;
   }
 
   read(sequence: number): EventLogEntry | undefined {
@@ -596,6 +627,7 @@ export class EventLog {
   }
 
   #readEvent(sequence: number): StoreEvent | undefined {
+    if (this.#replacingCheckpoint || this.#truncatingFrom !== undefined && sequence >= this.#truncatingFrom) return undefined;
     const location = this.#events[sequence - this.#basePosition];
     if (!location) return undefined;
     if (location.pending !== undefined) return location.pending;

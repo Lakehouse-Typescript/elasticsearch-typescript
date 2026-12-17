@@ -133,11 +133,18 @@ test("a joining cluster node downloads a compacted log", async () => {
       });
       await node.start();
     }
-    for (let attempt = 0; attempt < 100 && follower.committedEventLogPosition < leader.committedEventLogPosition; attempt++) {
+    let replicatedDocument;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (follower.committedEventLogPosition >= leader.committedEventLogPosition) {
+        try {
+          replicatedDocument = follower.getDocument("items", "a");
+        } catch {}
+        if (replicatedDocument?._source.value.length === 700_000) break;
+      }
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     assert.equal(follower.committedEventLogHash, leader.committedEventLogHash);
-    assert.equal(follower.getDocument("items", "a")._source.value.length, 700_000);
+    assert.equal(replicatedDocument?._source.value.length, 700_000);
   } finally {
     for (const node of nodes.reverse()) await node.close();
     for (const engine of engines) await engine.close();

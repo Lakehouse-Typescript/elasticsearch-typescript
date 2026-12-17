@@ -1,10 +1,13 @@
 import { inflateRawSync } from "node:zlib";
 import type { ElasticsearchTransportPacket } from "./transport-wire.js";
 import { encodeTransportActionRequest, encodeTransportVInt } from "./transport-wire.js";
+import { decompressTransportPacket } from "./transport-compression.js";
+import { encodeCompressedTransportActionRequest, type TransportCompressionScheme } from "./transport-compression.js";
+
+export { decompressTransportPacket } from "./transport-compression.js";
 
 const TRANSPORT_RESPONSE_STATUS = 0x01;
 const TRANSPORT_ERROR_STATUS = 0x02;
-const TRANSPORT_COMPRESS_STATUS = 0x04;
 const TRANSPORT_HANDSHAKE_STATUS = 0x08;
 const MAX_DECOMPRESSED_MESSAGE_BYTES = 64 * 1024 * 1024;
 export const REMOTE_CLUSTER_STATE_ACTION = "cluster:monitor/state";
@@ -169,8 +172,9 @@ export function encodeRemoteClusterStateRequest(options: {
   indices?: string[];
   includeMetadata?: boolean;
   includeNodes?: boolean;
+  compressionScheme?: TransportCompressionScheme;
 }): Buffer {
-  return encodeTransportActionRequest({
+  const request = {
     requestId: options.requestId,
     transportVersion: options.transportVersion,
     action: REMOTE_CLUSTER_STATE_ACTION,
@@ -180,7 +184,10 @@ export function encodeRemoteClusterStateRequest(options: {
       ...(options.includeMetadata === undefined ? {} : { includeMetadata: options.includeMetadata }),
       ...(options.includeNodes === undefined ? {} : { includeNodes: options.includeNodes }),
     }),
-  });
+  };
+  return options.compressionScheme
+    ? encodeCompressedTransportActionRequest({ ...request, compressionScheme: options.compressionScheme })
+    : encodeTransportActionRequest(request);
 }
 
 class StreamReader {
@@ -492,8 +499,16 @@ function readAliasMetadata(reader: StreamReader): Record<string, unknown> {
   if (filter) value.filter = filter;
   if (reader.readBoolean()) value.index_routing = reader.readString();
   if (reader.readBoolean()) value.search_routing = reader.readString();
-  if (reader.readBoolean()) value.is_write_index = reader.readBoolean();
-  if (reader.readBoolean()) value.is_hidden = reader.readBoolean();
+  const readOptionalBoolean = (label: string): boolean | undefined => {
+    const state = reader.readByte();
+    if (state === 2) return undefined;
+    if (state !== 0 && state !== 1) throw new Error(`alias [${name}] has invalid [${label}] state [${state}]`);
+    return state === 1;
+  };
+  const writeIndex = readOptionalBoolean("is_write_index");
+  const hidden = readOptionalBoolean("is_hidden");
+  if (writeIndex !== undefined) value.is_write_index = writeIndex;
+  if (hidden !== undefined) value.is_hidden = hidden;
   return { [name]: value };
 }
 
@@ -694,6 +709,22 @@ export function decodeRemoteIndexMetadataResponse(
   expectedTransportVersion: number,
   expectedIndexName: string,
 ): RemoteIndexMetadata {
+  const indices = decodeRemoteIndexMetadataListResponse(packet, expectedRequestId, expectedTransportVersion);
+  if (indices.length !== 1) {
+    throw new Error(`index metadata response contains [${indices.length}] indices; expected one concrete index`);
+  }
+  const metadata = indices[0]!;
+  if (metadata.name !== expectedIndexName) {
+    throw new Error(`remote cluster returned index metadata for [${metadata.name}], expected [${expectedIndexName}]`);
+  }
+  return metadata;
+}
+
+export function decodeRemoteIndexMetadataListResponse(
+  packet: ElasticsearchTransportPacket,
+  expectedRequestId: bigint,
+  expectedTransportVersion: number,
+): RemoteIndexMetadata[] {
   packet = decompressTransportPacket(packet);
   validateResponsePacket(packet, expectedRequestId, expectedTransportVersion, "index metadata request");
   if (packet.transportVersion < TRANSPORT_VERSION_9_6_0) {
@@ -732,14 +763,7 @@ export function decodeRemoteIndexMetadataResponse(
   if (reader.readString() !== projectId) throw new Error("index metadata response contains inconsistent project IDs");
   const mappings = readMappingMetadataMap(reader);
   const indexCount = reader.readCount("index metadata");
-  if (indexCount !== 1) {
-    throw new Error(`index metadata response contains [${indexCount}] indices; expected one concrete index`);
-  }
-  const metadata = readIndexMetadata(reader, mappings);
-  if (metadata.name !== expectedIndexName) {
-    throw new Error(`remote cluster returned index metadata for [${metadata.name}], expected [${expectedIndexName}]`);
-  }
-  return metadata;
+  return Array.from({ length: indexCount }, () => readIndexMetadata(reader, mappings));
 }
 
 function validateResponsePacket(
@@ -856,122 +880,4 @@ function skipEmptyCollection(reader: StreamReader, label: string): void {
 function skipEmptyMap(reader: StreamReader, label: string): void {
   const count = reader.readCount(label);
   if (count !== 0) throw new Error(`cluster-state response included unrequested ${label}`);
-}
-
-export function decompressTransportPacket(packet: ElasticsearchTransportPacket): ElasticsearchTransportPacket {
-  if ((packet.status & TRANSPORT_COMPRESS_STATUS) === 0) return packet;
-  const compressed = packet.message.subarray(packet.variableHeaderLength);
-  let decompressed: Buffer;
-  if (compressed.length >= 4 && compressed.subarray(0, 4).equals(Buffer.from([0x44, 0x46, 0x4c, 0]))) {
-    decompressed = inflateRawSync(compressed.subarray(4), { maxOutputLength: MAX_DECOMPRESSED_MESSAGE_BYTES });
-  } else if (compressed.length >= 4 && compressed.subarray(0, 4).equals(Buffer.from([0x4c, 0x5a, 0x34, 0]))) {
-    decompressed = decompressLz4Blocks(compressed.subarray(4));
-  } else {
-    throw new Error("transport message is marked compressed but has an unknown compression header");
-  }
-  if (decompressed.length > MAX_DECOMPRESSED_MESSAGE_BYTES) {
-    throw new RangeError(`decompressed transport message exceeds [${MAX_DECOMPRESSED_MESSAGE_BYTES}] bytes`);
-  }
-  return {
-    ...packet,
-    status: packet.status & ~TRANSPORT_COMPRESS_STATUS,
-    message: Buffer.concat([packet.message.subarray(0, packet.variableHeaderLength), decompressed]),
-  };
-}
-
-function decompressLz4Blocks(stream: Buffer): Buffer {
-  const magic = Buffer.from("LZ4Block", "ascii");
-  const blocks: Buffer[] = [];
-  let totalLength = 0;
-  let offset = 0;
-  let terminated = false;
-
-  while (offset < stream.length) {
-    if (stream.length - offset < 17 || !stream.subarray(offset, offset + 8).equals(magic)) {
-      throw new Error("invalid LZ4 transport block header");
-    }
-    const token = stream[offset + 8]!;
-    const blockType = token & 0xf0;
-    const compressionLevel = (token & 0x0f) + 10;
-    const compressedLength = stream.readInt32LE(offset + 9);
-    const decompressedLength = stream.readInt32LE(offset + 13);
-    offset += 17; // includes the checksum field
-
-    if (compressedLength < 0 || decompressedLength < 0 || compressedLength > 32 * 1024 * 1024
-      || decompressedLength > 2 ** compressionLevel) {
-      throw new RangeError("invalid LZ4 transport block length");
-    }
-    if (decompressedLength === 0 && compressedLength === 0) {
-      terminated = true;
-      break;
-    }
-    if (decompressedLength === 0 || compressedLength === 0 || stream.length - offset < compressedLength) {
-      throw new Error("truncated LZ4 transport block");
-    }
-    const source = stream.subarray(offset, offset + compressedLength);
-    offset += compressedLength;
-    const block = blockType === 0x10
-      ? source
-      : blockType === 0x20
-        ? decompressLz4Block(source, decompressedLength)
-        : undefined;
-    if (!block) throw new Error(`unsupported LZ4 transport block type [${blockType}]`);
-    if (block.length !== decompressedLength) throw new Error("LZ4 transport block length did not match its header");
-    totalLength += block.length;
-    if (totalLength > MAX_DECOMPRESSED_MESSAGE_BYTES) {
-      throw new RangeError(`decompressed transport message exceeds [${MAX_DECOMPRESSED_MESSAGE_BYTES}] bytes`);
-    }
-    blocks.push(block);
-  }
-
-  if (!terminated || offset !== stream.length) throw new Error("LZ4 transport stream is missing its terminator or has trailing data");
-  return Buffer.concat(blocks, totalLength);
-}
-
-function decompressLz4Block(source: Buffer, expectedLength: number): Buffer {
-  const output = Buffer.allocUnsafe(expectedLength);
-  let inputOffset = 0;
-  let outputOffset = 0;
-
-  while (inputOffset < source.length) {
-    const token = source[inputOffset++]!;
-    let literalLength = token >>> 4;
-    if (literalLength === 15) {
-      let extension: number;
-      do {
-        if (inputOffset >= source.length) throw new Error("truncated LZ4 literal length");
-        extension = source[inputOffset++]!;
-        literalLength += extension;
-      } while (extension === 255);
-    }
-    if (inputOffset + literalLength > source.length || outputOffset + literalLength > expectedLength) {
-      throw new Error("invalid LZ4 literal run");
-    }
-    source.copy(output, outputOffset, inputOffset, inputOffset + literalLength);
-    inputOffset += literalLength;
-    outputOffset += literalLength;
-    if (inputOffset === source.length) break;
-    if (inputOffset + 2 > source.length) throw new Error("truncated LZ4 match offset");
-
-    const matchOffset = source.readUInt16LE(inputOffset);
-    inputOffset += 2;
-    if (matchOffset === 0 || matchOffset > outputOffset) throw new Error("invalid LZ4 match offset");
-    let matchLength = (token & 0x0f) + 4;
-    if ((token & 0x0f) === 15) {
-      let extension: number;
-      do {
-        if (inputOffset >= source.length) throw new Error("truncated LZ4 match length");
-        extension = source[inputOffset++]!;
-        matchLength += extension;
-      } while (extension === 255);
-    }
-    if (outputOffset + matchLength > expectedLength) throw new Error("invalid LZ4 match run");
-    for (let index = 0; index < matchLength; index += 1) {
-      output[outputOffset + index] = output[outputOffset + index - matchOffset]!;
-    }
-    outputOffset += matchLength;
-  }
-
-  if (outputOffset !== expectedLength) throw new Error("LZ4 block did not produce its declared decompressed length");
-  return output;
 }

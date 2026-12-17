@@ -1,6 +1,6 @@
 import type { ElasticsearchTransportPacket } from "./transport-wire.js";
 import { decodeTransportActionResponsePacket } from "./transport-cluster-state.js";
-import { encodeTransportVInt } from "./transport-wire.js";
+import { decodeTransportVInt, encodeTransportVInt } from "./transport-wire.js";
 
 export const CCR_RETENTION_LEASE_ADD_ACTION = "indices:admin/seq_no/add_retention_lease";
 export const CCR_RETENTION_LEASE_RENEW_ACTION = "indices:admin/seq_no/renew_retention_lease";
@@ -13,6 +13,12 @@ export interface CcrRetentionLeaseShard {
   indexName: string;
   indexUuid: string;
   shardId: number;
+}
+
+export interface CcrRetentionLeaseActionRequest extends CcrRetentionLeaseShard {
+  id: string;
+  retainingSequenceNumber?: number;
+  source?: string;
 }
 
 function assertText(value: string, label: string): void {
@@ -30,6 +36,105 @@ function assertShard(shard: CcrRetentionLeaseShard): void {
 function encodeString(value: string): Buffer {
   const bytes = Buffer.from(value, "utf8");
   return Buffer.concat([encodeTransportVInt(bytes.length), bytes]);
+}
+
+class RetentionLeaseRequestReader {
+  readonly #buffer: Buffer;
+  #offset = 0;
+
+  constructor(buffer: Buffer) {
+    this.#buffer = buffer;
+  }
+
+  readBoolean(): boolean {
+    const value = this.#readByte();
+    if (value !== 0 && value !== 1) throw new Error(`invalid CCR retention lease boolean [${value}]`);
+    return value === 1;
+  }
+
+  readVInt(): number {
+    const value = decodeTransportVInt(this.#buffer, this.#offset);
+    this.#offset += value.bytesRead;
+    return value.value;
+  }
+
+  readString(): string {
+    const length = this.readVInt();
+    const end = this.#offset + length;
+    if (end > this.#buffer.length) throw new RangeError("incomplete CCR retention lease string");
+    const value = UTF8.decode(this.#buffer.subarray(this.#offset, end));
+    this.#offset = end;
+    return value;
+  }
+
+  readLong(): void {
+    if (this.#buffer.length - this.#offset < 8) throw new RangeError("incomplete CCR retention lease task ID");
+    this.#offset += 8;
+  }
+
+  readZLong(): number {
+    let encoded = 0n;
+    let shift = 0n;
+    for (let index = 0; index < 9; index += 1) {
+      const byte = this.#readByte();
+      encoded |= BigInt(byte & 0x7f) << shift;
+      if ((byte & 0x80) === 0) {
+        const decoded = (encoded >> 1n) ^ -(encoded & 1n);
+        const value = Number(decoded);
+        if (!Number.isSafeInteger(value)) throw new RangeError("CCR retention lease sequence number exceeds the supported range");
+        return value;
+      }
+      shift += 7n;
+    }
+    throw new RangeError("CCR retention lease ZLong exceeds nine bytes");
+  }
+
+  expectEnd(): void {
+    if (this.#offset !== this.#buffer.length) {
+      throw new Error(`CCR retention lease request contains [${this.#buffer.length - this.#offset}] trailing bytes`);
+    }
+  }
+
+  #readByte(): number {
+    if (this.#offset >= this.#buffer.length) throw new RangeError("incomplete CCR retention lease request");
+    return this.#buffer[this.#offset++]!;
+  }
+}
+
+export function decodeCcrRetentionLeaseActionRequest(
+  action: string,
+  payload: Buffer,
+): CcrRetentionLeaseActionRequest {
+  if (action !== CCR_RETENTION_LEASE_ADD_ACTION
+    && action !== CCR_RETENTION_LEASE_RENEW_ACTION
+    && action !== CCR_RETENTION_LEASE_REMOVE_ACTION) {
+    throw new Error(`unsupported CCR retention lease action [${action}]`);
+  }
+  const reader = new RetentionLeaseRequestReader(payload);
+  if (reader.readString().length > 0) reader.readLong();
+  if (reader.readBoolean()) throw new Error("CCR retention lease request must not contain an internal shard ID");
+  if (!reader.readBoolean()) throw new Error("CCR retention lease request is missing its shard index");
+  const requestedIndex = reader.readString();
+  const indexName = reader.readString();
+  const indexUuid = reader.readString();
+  const shardId = reader.readVInt();
+  if (requestedIndex.length === 0 || indexName.length === 0 || indexUuid.length === 0) {
+    throw new Error("CCR retention lease request requires index identities");
+  }
+  if (requestedIndex !== indexName) throw new Error("CCR retention lease request index names do not match");
+  const id = reader.readString();
+  if (id.length === 0) throw new Error("CCR retention lease request requires a lease ID");
+  if (action === CCR_RETENTION_LEASE_REMOVE_ACTION) {
+    reader.expectEnd();
+    return { indexName, indexUuid, shardId, id };
+  }
+  const retainingSequenceNumber = reader.readZLong();
+  const source = reader.readString();
+  if (retainingSequenceNumber < -1 || source.length === 0) {
+    throw new Error("CCR retention lease request contains invalid lease metadata");
+  }
+  reader.expectEnd();
+  return { indexName, indexUuid, shardId, id, retainingSequenceNumber, source };
 }
 
 function encodeVLong(value: bigint): Buffer {
