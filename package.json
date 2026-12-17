@@ -30,6 +30,7 @@
   "files": [
     "dist/",
     "README.md",
+    "CHANGELOG.md",
     "ROADMAP.md",
     "docs/",
     "LICENSE",
@@ -62,6 +63,7 @@
     "@xmldom/xmldom": "^0.9.12",
     "apache-arrow": "21.2.0",
     "cbor2": "2.4.2",
+    "earcut": "3.2.4",
     "h3-js": "^4.5.0",
     "hyparquet": "^1.35.1",
     "hyparquet-compressors": "^1.1.5",
