@@ -388,6 +388,10 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
     model_id: "dense-text-model", dimensions: 3, max_input_tokens: 512, similarity: "cosine",
   });
   assert.equal(createdTextEmbedding.status, 200);
+  const createdMultimodalEmbedding = await createEndpoint("embedding", "semantic-field-embedding", {
+    model_id: "semantic-field-embedding-model", dimensions: 3, similarity: "cosine",
+  });
+  assert.equal(createdMultimodalEmbedding.status, 200);
   const textEmbeddingResponse = await fetch(`${baseUrl}/_inference/text_embedding/dense-text`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -402,6 +406,607 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
     model: "dense-text-model", input: ["first text", "second text"], dimensions: 3, usage_context: "search",
   });
   assert.equal(denseTextRequest.headers["x-elastic-product-use-case"], "internal_search");
+
+  const mmrIndex = await fetch(`${baseUrl}/mmr_text_embedding`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ mappings: { properties: {
+      id: { type: "keyword" },
+      vector: { type: "dense_vector", dims: 3 },
+    } } }),
+  });
+  assert.equal(mmrIndex.status, 200);
+  for (const [id, vector] of [["doc-1", [1, 0, 0]], ["doc-2", [0, 1, 0]], ["doc-3", [0, 0, 1]]]) {
+    const indexed = await fetch(`${baseUrl}/mmr_text_embedding/_doc/${id}?refresh=true`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id, vector }),
+    });
+    assert.ok([200, 201].includes(indexed.status));
+  }
+  const embeddingMmrQuery = await fetch(`${baseUrl}/_query`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query: [
+      "FROM mmr_text_embedding",
+      "| SORT id",
+      "| LIMIT 3",
+      '| EVAL query_embedding = TEXT_EMBEDDING("mmr query", "dense-text", {"timeout": "2s"})',
+      '| MMR TEXT_EMBEDDING("mmr query", "dense-text", {"timeout": "2s"}) ON vector LIMIT 2 WITH {"lambda": 0.9}',
+      "| KEEP id, query_embedding",
+    ].join(" ") }),
+  });
+  assert.equal(embeddingMmrQuery.status, 200, JSON.stringify(await embeddingMmrQuery.clone().json()));
+  const embeddingMmrResult = await embeddingMmrQuery.json();
+  assert.deepEqual(embeddingMmrResult.values, [
+    ["doc-2", [0.1, 0.2, 0.3]],
+    ["doc-3", [0.1, 0.2, 0.3]],
+  ]);
+  const mmrEmbeddingRequests = upstreamRequests.filter((entry) => entry.url === "/api/v1/embed/text/dense"
+    && entry.body.input?.includes("mmr query"));
+  assert.equal(mmrEmbeddingRequests.length, 1);
+  assert.deepEqual(mmrEmbeddingRequests[0].body, {
+    model: "dense-text-model", input: ["mmr query"], dimensions: 3, usage_context: "search",
+  });
+
+  const knnEmbeddingQuery = await fetch(`${baseUrl}/_query`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query: [
+      "FROM mmr_text_embedding METADATA _score",
+      '| WHERE KNN(vector, TEXT_EMBEDDING("knn query", "dense-text", {"timeout": "2s"}), {"k": 2, "min_candidates": 3})',
+      "| SORT _score DESC, id ASC",
+      "| KEEP id, _score",
+    ].join(" ") }),
+  });
+  assert.equal(knnEmbeddingQuery.status, 200, JSON.stringify(await knnEmbeddingQuery.clone().json()));
+  const knnEmbeddingResult = await knnEmbeddingQuery.json();
+  assert.deepEqual(knnEmbeddingResult.values.map(([id]) => id), ["doc-3", "doc-2"]);
+  const knnEmbeddingRequests = upstreamRequests.filter((entry) => entry.url === "/api/v1/embed/text/dense"
+    && entry.body.input?.includes("knn query"));
+  assert.equal(knnEmbeddingRequests.length, 1);
+
+  const semanticTextIndex = await fetch(`${baseUrl}/semantic_text`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ mappings: { properties: {
+      content: {
+        type: "semantic_text",
+        inference_id: "dense-text",
+        chunking_settings: { strategy: "none" },
+      },
+    } } }),
+  });
+  assert.equal(semanticTextIndex.status, 200, JSON.stringify(await semanticTextIndex.clone().json()));
+  const semanticTextDocument = await fetch(`${baseUrl}/semantic_text/_doc/one?refresh=true`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ content: "semantic text stored for indexing" }),
+  });
+  assert.ok([200, 201].includes(semanticTextDocument.status), JSON.stringify(await semanticTextDocument.clone().json()));
+  const ingestEmbeddingRequest = upstreamRequests.find((entry) => entry.url === "/api/v1/embed/text/dense"
+    && entry.body.input?.includes("semantic text stored for indexing"));
+  assert.ok(ingestEmbeddingRequest);
+  assert.equal(ingestEmbeddingRequest.body.usage_context, "ingest");
+
+  const semanticMatch = await fetch(`${baseUrl}/semantic_text/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query: { match: { content: "find semantic text" } } }),
+  });
+  assert.equal(semanticMatch.status, 200, JSON.stringify(await semanticMatch.clone().json()));
+  assert.deepEqual((await semanticMatch.json()).hits.hits.map((hit) => hit._id), ["one"]);
+  const semanticTextEsqlMatch = await fetch(`${baseUrl}/_query`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query: 'FROM semantic_text METADATA _id | WHERE MATCH(content, "astronauts in deep space") | KEEP _id' }),
+  });
+  assert.equal(semanticTextEsqlMatch.status, 200, JSON.stringify(await semanticTextEsqlMatch.clone().json()));
+  assert.deepEqual((await semanticTextEsqlMatch.json()).values, [["one"]]);
+  const semanticTextEsqlQueryRequest = upstreamRequests.findLast((entry) => entry.url === "/api/v1/embed/text/dense"
+    && entry.body.input?.includes("astronauts in deep space"));
+  assert.equal(semanticTextEsqlQueryRequest.body.usage_context, "search");
+  const semanticPrefilterIndex = await fetch(`${baseUrl}/semantic_prefilter`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ mappings: { properties: {
+      content: { type: "semantic_text", inference_id: "dense-text", chunking_settings: { strategy: "none" } },
+      status: { type: "keyword" },
+    } } }),
+  });
+  assert.equal(semanticPrefilterIndex.status, 200, JSON.stringify(await semanticPrefilterIndex.clone().json()));
+  for (const [id, status] of [["a", "draft"], ["b", "published"]]) {
+    const indexed = await fetch(`${baseUrl}/semantic_prefilter/_doc/${id}?refresh=true`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content: "identically embedded semantic passage", status }),
+    });
+    assert.ok([200, 201].includes(indexed.status), JSON.stringify(await indexed.clone().json()));
+  }
+  const semanticPrefilterSearch = await fetch(`${baseUrl}/semantic_prefilter/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      size: 1,
+      query: { bool: {
+        must: { match: { content: "prefiltered semantic query" } },
+        filter: { term: { status: "published" } },
+      } },
+    }),
+  });
+  assert.equal(semanticPrefilterSearch.status, 200, JSON.stringify(await semanticPrefilterSearch.clone().json()));
+  assert.deepEqual((await semanticPrefilterSearch.json()).hits.hits.map((hit) => hit._id), ["b"]);
+  const semanticTextEsqlPrefilter = await fetch(`${baseUrl}/_query`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query: 'FROM semantic_prefilter METADATA _id, _score | WHERE MATCH(content, "unrelated semantic request") | WHERE status == "published" | SORT _score DESC | LIMIT 1 | KEEP _id, _score' }),
+  });
+  assert.equal(semanticTextEsqlPrefilter.status, 200, JSON.stringify(await semanticTextEsqlPrefilter.clone().json()));
+  const semanticTextEsqlPrefilterValues = (await semanticTextEsqlPrefilter.json()).values;
+  assert.equal(semanticTextEsqlPrefilterValues[0]?.[0], "b");
+  assert.equal(typeof semanticTextEsqlPrefilterValues[0]?.[1], "number");
+  assert.ok(semanticTextEsqlPrefilterValues[0]?.[1] > 0);
+  const semanticMustNotPrefilterSearch = await fetch(`${baseUrl}/semantic_prefilter/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      size: 1,
+      query: { bool: {
+        must: { match: { content: "must not prefiltered semantic query" } },
+        must_not: { term: { status: "draft" } },
+      } },
+    }),
+  });
+  assert.equal(semanticMustNotPrefilterSearch.status, 200, JSON.stringify(await semanticMustNotPrefilterSearch.clone().json()));
+  assert.deepEqual((await semanticMustNotPrefilterSearch.json()).hits.hits.map((hit) => hit._id), ["b"]);
+  const semanticTextChunks = await fetch(`${baseUrl}/semantic_text/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      _source: false,
+      query: { match_all: {} },
+      fields: [{ field: "content", format: "chunks" }],
+    }),
+  });
+  assert.equal(semanticTextChunks.status, 200, JSON.stringify(await semanticTextChunks.clone().json()));
+  const semanticTextChunksHit = (await semanticTextChunks.json()).hits.hits[0];
+  assert.equal(Object.hasOwn(semanticTextChunksHit, "_source"), false);
+  assert.deepEqual(semanticTextChunksHit.fields.content, ["semantic text stored for indexing"]);
+  const semanticTextOriginalOrderHighlight = await fetch(`${baseUrl}/semantic_text/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      query: { match_all: {} },
+      highlight: { fields: { content: { number_of_fragments: 1, highlight_query: { match_all: {} } } } },
+    }),
+  });
+  assert.equal(semanticTextOriginalOrderHighlight.status, 200, JSON.stringify(await semanticTextOriginalOrderHighlight.clone().json()));
+  assert.deepEqual((await semanticTextOriginalOrderHighlight.json()).hits.hits[0].highlight.content, ["semantic text stored for indexing"]);
+  const semanticTextHighlight = await fetch(`${baseUrl}/semantic_text/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      query: { match: { content: "find semantic text" } },
+      highlight: { fields: { content: { number_of_fragments: 1, order: "score" } } },
+    }),
+  });
+  assert.equal(semanticTextHighlight.status, 200, JSON.stringify(await semanticTextHighlight.clone().json()));
+  assert.deepEqual((await semanticTextHighlight.json()).hits.hits[0].highlight.content, ["semantic text stored for indexing"]);
+  const semanticQueryRequest = upstreamRequests.find((entry) => entry.url === "/api/v1/embed/text/dense"
+    && entry.body.input?.includes("find semantic text"));
+  assert.equal(semanticQueryRequest.body.usage_context, "search");
+
+  const legacySemanticQuery = await fetch(`${baseUrl}/semantic_text/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query: { semantic: { field: "content", query: "legacy semantic query" } } }),
+  });
+  assert.equal(legacySemanticQuery.status, 200, JSON.stringify(await legacySemanticQuery.clone().json()));
+  assert.deepEqual((await legacySemanticQuery.json()).hits.hits.map((hit) => hit._id), ["one"]);
+
+  const semanticFieldIndex = await fetch(`${baseUrl}/semantic_field`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ mappings: { properties: {
+      content: { type: "semantic", inference_id: "semantic-field-embedding", chunking_settings: { strategy: "none" } },
+      title: { type: "text" },
+    } } }),
+  });
+  assert.equal(semanticFieldIndex.status, 200, JSON.stringify(await semanticFieldIndex.clone().json()));
+  const semanticFieldDocument = await fetch(`${baseUrl}/semantic_field/_doc/one?refresh=true`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ content: [
+      "semantic field text content",
+      { type: "image", value: "data:image/jpeg;base64,AA==" },
+    ], title: "semantic field query" }),
+  });
+  assert.ok([200, 201].includes(semanticFieldDocument.status), JSON.stringify(await semanticFieldDocument.clone().json()));
+  const semanticFieldPrefilterIndex = await fetch(`${baseUrl}/semantic_field_prefilter`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ mappings: { properties: {
+      content: { type: "semantic", inference_id: "semantic-field-embedding", chunking_settings: { strategy: "none" } },
+      status: { type: "keyword" },
+    } } }),
+  });
+  assert.equal(semanticFieldPrefilterIndex.status, 200, JSON.stringify(await semanticFieldPrefilterIndex.clone().json()));
+  for (const [id, status] of [["a", "draft"], ["b", "published"]]) {
+    const indexed = await fetch(`${baseUrl}/semantic_field_prefilter/_doc/${id}?refresh=true`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content: "identically embedded multimodal passage", status }),
+    });
+    assert.ok([200, 201].includes(indexed.status), JSON.stringify(await indexed.clone().json()));
+  }
+  const semanticFieldPrefilterSearch = await fetch(`${baseUrl}/semantic_field_prefilter/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      size: 1,
+      query: { bool: {
+        must: { match: { content: "prefiltered multimodal query" } },
+        filter: { term: { status: "published" } },
+      } },
+    }),
+  });
+  assert.equal(semanticFieldPrefilterSearch.status, 200, JSON.stringify(await semanticFieldPrefilterSearch.clone().json()));
+  assert.deepEqual((await semanticFieldPrefilterSearch.json()).hits.hits.map((hit) => hit._id), ["b"]);
+  const semanticFieldIngestRequest = upstreamRequests.findLast((entry) => entry.url === "/api/v1/embed/dense"
+    && entry.body.input?.some((item) => item.content?.some((content) => content.value === "semantic field text content")));
+  assert.deepEqual(semanticFieldIngestRequest.body.input, [
+    { content: [{ type: "text", format: "text", value: "semantic field text content" }] },
+    { content: [{ type: "image", format: "base64", value: "data:image/jpeg;base64,AA==" }] },
+  ]);
+  assert.equal(semanticFieldIngestRequest.body.usage_context, "ingest");
+
+  const semanticFieldQuery = await fetch(`${baseUrl}/semantic_field/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      _source: { exclude_vectors: false },
+      query: { semantic: { field: "content", query: "find multimodal content" } },
+    }),
+  });
+  assert.equal(semanticFieldQuery.status, 200, JSON.stringify(await semanticFieldQuery.clone().json()));
+  const semanticFieldHit = (await semanticFieldQuery.json()).hits.hits[0];
+  assert.equal(semanticFieldHit._id, "one");
+  assert.equal(semanticFieldHit._source._inference_fields.content.inference.inference_id, "semantic-field-embedding");
+  assert.equal(semanticFieldHit._source._inference_fields.content.inference.model_settings.task_type, "embedding");
+  assert.equal(semanticFieldHit._source._inference_fields.content.inference.chunks.content.length, 2);
+  const semanticFieldSearchRequest = upstreamRequests.findLast((entry) => entry.url === "/api/v1/embed/dense"
+    && entry.body.input?.some((item) => item.content?.some((content) => content.value === "find multimodal content")));
+  assert.equal(semanticFieldSearchRequest.body.usage_context, "search");
+
+  const semanticFieldMatch = await fetch(`${baseUrl}/semantic_field/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      query: { match: { content: "semantic field match" } },
+      highlight: { fields: { content: { number_of_fragments: 2, order: "score" } } },
+    }),
+  });
+  assert.equal(semanticFieldMatch.status, 200, JSON.stringify(await semanticFieldMatch.clone().json()));
+  const semanticFieldMatchHit = (await semanticFieldMatch.json()).hits.hits[0];
+  assert.equal(semanticFieldMatchHit._id, "one");
+  assert.deepEqual(new Set(semanticFieldMatchHit.highlight.content), new Set([
+    "semantic field text content",
+    "data:image/jpeg;base64,AA==",
+  ]));
+  const semanticFieldEsqlMatch = await fetch(`${baseUrl}/_query`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query: 'FROM semantic_field | WHERE MATCH(content, "semantic field query")' }),
+  });
+  assert.equal(semanticFieldEsqlMatch.status, 400, JSON.stringify(await semanticFieldEsqlMatch.clone().json()));
+  assert.match(JSON.stringify(await semanticFieldEsqlMatch.json()), /does not support querying semantic field \[content\]/);
+  for (const [name, query] of [
+    ["QSTR", 'FROM semantic_field | WHERE QSTR("content:semantic")'],
+    ["KQL", 'FROM semantic_field | WHERE KQL("content:semantic")'],
+  ]) {
+    const response = await fetch(`${baseUrl}/_query`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query }),
+    });
+    assert.equal(response.status, 400, `${name}: ${JSON.stringify(await response.clone().json())}`);
+    assert.match(JSON.stringify(await response.json()), /does not support querying semantic field \[content\]/);
+  }
+  for (const [name, query] of [
+    ["QSTR", 'FROM semantic_field METADATA _id | WHERE QSTR("title:semantic") | KEEP _id'],
+    ["KQL", 'FROM semantic_field METADATA _id | WHERE KQL("title:semantic") | KEEP _id'],
+  ]) {
+    const response = await fetch(`${baseUrl}/_query`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query }),
+    });
+    assert.equal(response.status, 200, `${name}: ${JSON.stringify(await response.clone().json())}`);
+    assert.deepEqual((await response.json()).values, [["one"]]);
+  }
+  const semanticFieldEsqlComputedMatch = await fetch(`${baseUrl}/_query`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query: 'FROM semantic_field | WHERE MATCH(TO_TEXT(content), "semantic field query")' }),
+  });
+  assert.equal(semanticFieldEsqlComputedMatch.status, 400, JSON.stringify(await semanticFieldEsqlComputedMatch.clone().json()));
+  const semanticFieldEmptyIndex = await fetch(`${baseUrl}/semantic_field_empty`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ mappings: { properties: {
+      content: { type: "semantic", inference_id: "semantic-field-embedding", chunking_settings: { strategy: "none" } },
+    } } }),
+  });
+  assert.equal(semanticFieldEmptyIndex.status, 200, JSON.stringify(await semanticFieldEmptyIndex.clone().json()));
+  const semanticFieldEmptyEsqlMatch = await fetch(`${baseUrl}/_query`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query: 'FROM semantic_field_empty | WHERE MATCH(content, "semantic field query")' }),
+  });
+  assert.equal(semanticFieldEmptyEsqlMatch.status, 400, JSON.stringify(await semanticFieldEmptyEsqlMatch.clone().json()));
+  for (const [name, query] of [
+    ["QSTR", 'FROM semantic_field_empty | WHERE QSTR("semantic field query")'],
+    ["KQL", 'FROM semantic_field_empty | WHERE KQL("semantic field query")'],
+  ]) {
+    const response = await fetch(`${baseUrl}/_query`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query }),
+    });
+    assert.equal(response.status, 400, `${name}: ${JSON.stringify(await response.clone().json())}`);
+    assert.match(JSON.stringify(await response.json()), /does not support querying semantic field \[content\]/);
+  }
+  const semanticFieldChunks = await fetch(`${baseUrl}/semantic_field/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      _source: false,
+      query: { match_all: {} },
+      fields: [{ field: "content", format: "chunks" }],
+    }),
+  });
+  assert.equal(semanticFieldChunks.status, 200, JSON.stringify(await semanticFieldChunks.clone().json()));
+  const semanticFieldChunksHit = (await semanticFieldChunks.json()).hits.hits[0];
+  assert.equal(Object.hasOwn(semanticFieldChunksHit, "_source"), false);
+  assert.deepEqual(semanticFieldChunksHit.fields.content, [
+    "semantic field text content",
+    { type: "image", value: "data:image/jpeg;base64,AA==" },
+  ]);
+
+  const semanticFieldImageQuery = await fetch(`${baseUrl}/semantic_field/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      knn: {
+        field: "content",
+        query_vector_builder: {
+          embedding: { input: { type: "image", value: "data:image/jpeg;base64,AQ==" } },
+        },
+        k: 1,
+        num_candidates: 1,
+      },
+      highlight: { fields: { content: { number_of_fragments: 2, order: "score" } } },
+    }),
+  });
+  assert.equal(semanticFieldImageQuery.status, 200, JSON.stringify(await semanticFieldImageQuery.clone().json()));
+  const semanticFieldImageHit = (await semanticFieldImageQuery.json()).hits.hits[0];
+  assert.equal(semanticFieldImageHit._id, "one");
+  assert.deepEqual(new Set(semanticFieldImageHit.highlight.content), new Set([
+    "semantic field text content",
+    "data:image/jpeg;base64,AA==",
+  ]));
+  const semanticFieldImageRequest = upstreamRequests.findLast((entry) => entry.url === "/api/v1/embed/dense"
+    && entry.body.input?.some((item) => item.content?.some((content) => content.value === "data:image/jpeg;base64,AQ==")));
+  assert.equal(semanticFieldImageRequest.body.usage_context, "search");
+
+  const semanticFieldTermQuery = await fetch(`${baseUrl}/semantic_field/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query: { term: { content: "semantic field text content" } } }),
+  });
+  assert.equal(semanticFieldTermQuery.status, 400);
+  const semanticFieldSort = await fetch(`${baseUrl}/semantic_field/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query: { match_all: {} }, sort: [{ content: "asc" }] }),
+  });
+  assert.equal(semanticFieldSort.status, 400);
+  const semanticFieldAggregation = await fetch(`${baseUrl}/semantic_field/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ aggs: { content_values: { terms: { field: "content" } } } }),
+  });
+  assert.equal(semanticFieldAggregation.status, 400);
+
+  const semanticTextEmbeddingIndex = await fetch(`${baseUrl}/semantic_text_embedding`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ mappings: { properties: {
+      content: {
+        type: "semantic_text",
+        inference_id: "semantic-field-embedding",
+        chunking_settings: { strategy: "none" },
+      },
+    } } }),
+  });
+  assert.equal(semanticTextEmbeddingIndex.status, 200, JSON.stringify(await semanticTextEmbeddingIndex.clone().json()));
+  const semanticTextEmbeddingDocument = await fetch(`${baseUrl}/semantic_text_embedding/_doc/one?refresh=true`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ content: "semantic text with an embedding endpoint" }),
+  });
+  assert.ok([200, 201].includes(semanticTextEmbeddingDocument.status), JSON.stringify(await semanticTextEmbeddingDocument.clone().json()));
+  const semanticTextEmbeddingMatch = await fetch(`${baseUrl}/semantic_text_embedding/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query: { match: { content: "semantic text embedding query" } } }),
+  });
+  assert.equal(semanticTextEmbeddingMatch.status, 200, JSON.stringify(await semanticTextEmbeddingMatch.clone().json()));
+  assert.deepEqual((await semanticTextEmbeddingMatch.json()).hits.hits.map((hit) => hit._id), ["one"]);
+
+  const invalidSemanticMapping = await fetch(`${baseUrl}/semantic_field_missing_endpoint`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ mappings: { properties: { content: { type: "semantic" } } } }),
+  });
+  assert.equal(invalidSemanticMapping.status, 400);
+  const nestedSemanticMapping = await fetch(`${baseUrl}/semantic_field_nested`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ mappings: { properties: {
+      nested: { type: "nested", properties: { content: { type: "semantic", inference_id: "semantic-field-embedding" } } },
+    } } }),
+  });
+  assert.equal(nestedSemanticMapping.status, 400);
+
+  const semanticKnn = await fetch(`${baseUrl}/semantic_text/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      _source: { exclude_vectors: false },
+      knn: {
+        field: "content",
+        query_vector_builder: { text_embedding: { model_text: "semantic knn query" } },
+        k: 1,
+        num_candidates: 1,
+      },
+    }),
+  });
+  assert.equal(semanticKnn.status, 200, JSON.stringify(await semanticKnn.clone().json()));
+  const semanticKnnHit = (await semanticKnn.json()).hits.hits[0];
+  assert.equal(semanticKnnHit._id, "one");
+  assert.equal(semanticKnnHit._source.content, "semantic text stored for indexing");
+  assert.equal(semanticKnnHit._source._inference_fields.content.inference.inference_id, "dense-text");
+  assert.deepEqual(semanticKnnHit._source._inference_fields.content.inference.chunks.content[0], {
+    start_offset: 0,
+    end_offset: "semantic text stored for indexing".length,
+    embeddings: [0.1, 0.2, 0.3],
+  });
+  const semanticKnnRetriever = await fetch(`${baseUrl}/semantic_text/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      _source: { exclude_vectors: false },
+      retriever: {
+        knn: {
+          field: "content",
+          query_vector_builder: { text_embedding: { model_text: "semantic retriever knn query" } },
+          k: 1,
+          num_candidates: 1,
+        },
+      },
+    }),
+  });
+  assert.equal(semanticKnnRetriever.status, 200, JSON.stringify(await semanticKnnRetriever.clone().json()));
+  const semanticKnnRetrieverHit = (await semanticKnnRetriever.json()).hits.hits[0];
+  assert.equal(semanticKnnRetrieverHit._id, "one");
+  assert.equal(semanticKnnRetrieverHit._source._inference_fields.content.inference.inference_id, "dense-text");
+  const semanticKnnRetrieverRequest = upstreamRequests.find((entry) => entry.url === "/api/v1/embed/text/dense"
+    && entry.body.input?.includes("semantic retriever knn query"));
+  assert.equal(semanticKnnRetrieverRequest.body.usage_context, "search");
+  const semanticDiversify = await fetch(`${baseUrl}/semantic_text/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      retriever: {
+        diversify: {
+          retriever: { standard: { query: { match_all: {} } } },
+          type: "mmr",
+          field: "content",
+          query_vector_builder: { text_embedding: { model_text: "semantic diversify query" } },
+          lambda: 0.5,
+          rank_window_size: 1,
+          size: 1,
+        },
+      },
+      size: 1,
+    }),
+  });
+  assert.equal(semanticDiversify.status, 200, JSON.stringify(await semanticDiversify.clone().json()));
+  assert.deepEqual((await semanticDiversify.json()).hits.hits.map((hit) => hit._id), ["one"]);
+  const semanticDiversifyRequest = upstreamRequests.find((entry) => entry.url === "/api/v1/embed/text/dense"
+    && entry.body.input?.includes("semantic diversify query"));
+  assert.equal(semanticDiversifyRequest.body.usage_context, "search");
+
+  const semanticGet = await fetch(`${baseUrl}/semantic_text/_doc/one?_source_exclude_vectors=false`);
+  assert.equal(semanticGet.status, 200, JSON.stringify(await semanticGet.clone().json()));
+  assert.equal((await semanticGet.json())._source._inference_fields.content.inference.inference_id, "dense-text");
+  const semanticGetWithoutSource = await fetch(`${baseUrl}/semantic_text/_doc/one?_source=false`);
+  assert.equal(semanticGetWithoutSource.status, 200);
+  assert.equal(Object.hasOwn(await semanticGetWithoutSource.json(), "_source"), false);
+  const semanticSourceGet = await fetch(`${baseUrl}/semantic_text/_source/one?_source_exclude_vectors=false`);
+  assert.equal(semanticSourceGet.status, 200, JSON.stringify(await semanticSourceGet.clone().json()));
+  assert.equal((await semanticSourceGet.json())._inference_fields.content.inference.inference_id, "dense-text");
+  const semanticMget = await fetch(`${baseUrl}/_mget`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ docs: [{ _index: "semantic_text", _id: "one", _source: { exclude_vectors: false } }] }),
+  });
+  assert.equal(semanticMget.status, 200, JSON.stringify(await semanticMget.clone().json()));
+  assert.equal((await semanticMget.json()).docs[0]._source._inference_fields.content.inference.inference_id, "dense-text");
+  const semanticMgetWithoutSource = await fetch(`${baseUrl}/_mget`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ docs: [{ _index: "semantic_text", _id: "one", _source: false }] }),
+  });
+  assert.equal(semanticMgetWithoutSource.status, 200);
+  assert.equal(Object.hasOwn((await semanticMgetWithoutSource.json()).docs[0], "_source"), false);
+
+  const semanticCopyIndex = await fetch(`${baseUrl}/semantic_text_copy`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ mappings: { properties: {
+      content: { type: "semantic_text", inference_id: "dense-text", chunking_settings: { strategy: "none" } },
+    } } }),
+  });
+  assert.equal(semanticCopyIndex.status, 200);
+  const embeddingRequestCountBeforeReindex = upstreamRequests.filter((entry) => entry.url === "/api/v1/embed/text/dense").length;
+  const semanticReindex = await fetch(`${baseUrl}/_reindex`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      source: { index: "semantic_text", _source: { exclude_vectors: false } },
+      dest: { index: "semantic_text_copy" },
+    }),
+  });
+  assert.equal(semanticReindex.status, 200, JSON.stringify(await semanticReindex.clone().json()));
+  assert.equal((await semanticReindex.json()).created, 1);
+  assert.equal(upstreamRequests.filter((entry) => entry.url === "/api/v1/embed/text/dense").length, embeddingRequestCountBeforeReindex);
+  const semanticCopyHit = await fetch(`${baseUrl}/semantic_text_copy/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ _source: { exclude_vectors: false }, query: { match_all: {} } }),
+  });
+  assert.equal(semanticCopyHit.status, 200, JSON.stringify(await semanticCopyHit.clone().json()));
+  assert.equal((await semanticCopyHit.json()).hits.hits[0]._source._inference_fields.content.inference.inference_id, "dense-text");
+  const semanticMismatchIndex = await fetch(`${baseUrl}/semantic_text_mismatch`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ mappings: { properties: {
+      content: { type: "semantic_text", inference_id: "dense-text-other", chunking_settings: { strategy: "none" } },
+    } } }),
+  });
+  assert.equal(semanticMismatchIndex.status, 200);
+  const semanticMismatchReindex = await fetch(`${baseUrl}/_reindex`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      source: { index: "semantic_text", _source: { exclude_vectors: false } },
+      dest: { index: "semantic_text_mismatch" },
+    }),
+  });
+  assert.equal(semanticMismatchReindex.status, 200, JSON.stringify(await semanticMismatchReindex.clone().json()));
+  const semanticMismatchResult = await semanticMismatchReindex.json();
+  assert.equal(semanticMismatchResult.created, 0);
+  assert.match(semanticMismatchResult.failures[0].cause.reason, /inference endpoint \[dense-text\].*\[dense-text-other\]/);
+
+  const invalidEmbeddingExpression = await fetch(`${baseUrl}/_query`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query: 'FROM mmr_text_embedding | EVAL query_embedding = TEXT_EMBEDDING(id, "dense-text")' }),
+  });
+  assert.equal(invalidEmbeddingExpression.status, 400);
+  assert.match((await invalidEmbeddingExpression.json()).error.reason, /text must be a literal string/);
 
   const createdEmbedding = await createEndpoint("embedding", "dense-multimodal", {
     model_id: "dense-multimodal-model", dimensions: 3,
@@ -421,7 +1026,7 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
   });
   assert.equal(embeddingResponse.status, 200);
   assert.deepEqual(await embeddingResponse.json(), { embeddings: [{ embedding: [0.1, 0.2, 0.3] }] });
-  const denseMultimodalRequest = upstreamRequests.find((entry) => entry.url === "/api/v1/embed/dense");
+  const denseMultimodalRequest = upstreamRequests.findLast((entry) => entry.url === "/api/v1/embed/dense");
   assert.deepEqual(denseMultimodalRequest.body, {
     model: "dense-multimodal-model",
     input: [{ content: [

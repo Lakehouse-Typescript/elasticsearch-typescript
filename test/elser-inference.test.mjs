@@ -73,7 +73,7 @@ test("ELSER endpoint lifecycle and sparse inference use the compatible runtime r
   process.env.ELASTICSEARCH_TS_ELSER_INFERENCE_AUTHORIZATION = "ApiKey local-test";
 
   const dataPath = await mkdtemp(join(tmpdir(), "elasticsearch-ts-elser-inference-"));
-  const server = await listenElasticsearchServer({
+  let server = await listenElasticsearchServer({
     dataPath,
     host: "127.0.0.1",
     port: 0,
@@ -95,7 +95,7 @@ test("ELSER endpoint lifecycle and sparse inference use the compatible runtime r
 
   const address = server.address();
   assert.ok(address && typeof address !== "string");
-  const baseUrl = `http://127.0.0.1:${address.port}`;
+  let baseUrl = `http://127.0.0.1:${address.port}`;
   const createResponse = await fetch(`${baseUrl}/_inference/sparse_embedding/articles`, {
     method: "PUT",
     headers: { "content-type": "application/json" },
@@ -114,6 +114,73 @@ test("ELSER endpoint lifecycle and sparse inference use the compatible runtime r
     task_settings: {},
     chunking_settings: { strategy: "word", max_chunk_size: 200, overlap: 20 },
   });
+
+  const defaultSemanticEndpoint = await fetch(`${baseUrl}/_inference/sparse_embedding/.elser-2-elasticsearch`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ service: "elser", service_settings: { num_allocations: 1, num_threads: 1 } }),
+  });
+  assert.equal(defaultSemanticEndpoint.status, 200, JSON.stringify(await defaultSemanticEndpoint.clone().json()));
+  const semanticIndex = await fetch(`${baseUrl}/semantic_elser`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ mappings: { properties: {
+      content: { type: "semantic_text", chunking_settings: { strategy: "none" } },
+    } } }),
+  });
+  assert.equal(semanticIndex.status, 200, JSON.stringify(await semanticIndex.clone().json()));
+  const semanticDocumentText = "A semantic text document for ELSER";
+  const semanticDocument = await fetch(`${baseUrl}/semantic_elser/_doc/one?refresh=true`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ content: semanticDocumentText }),
+  });
+  assert.ok([200, 201].includes(semanticDocument.status), JSON.stringify(await semanticDocument.clone().json()));
+  await close(server);
+  server = await listenElasticsearchServer({
+    dataPath,
+    host: "127.0.0.1",
+    port: 0,
+    transportHost: "127.0.0.1",
+    transportPort: 0,
+    securityEnabled: false,
+    httpTls: false,
+    transportTls: false,
+  });
+  const recoveredAddress = server.address();
+  assert.ok(recoveredAddress && typeof recoveredAddress !== "string");
+  baseUrl = `http://127.0.0.1:${recoveredAddress.port}`;
+  const semanticMatch = await fetch(`${baseUrl}/semantic_elser/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      _source: { exclude_vectors: false },
+      query: { match: { content: semanticDocumentText } },
+    }),
+  });
+  assert.equal(semanticMatch.status, 200, JSON.stringify(await semanticMatch.clone().json()));
+  const semanticHit = (await semanticMatch.json()).hits.hits[0];
+  assert.equal(semanticHit._id, "one");
+  assert.equal(semanticHit._source._inference_fields.content.inference.inference_id, ".elser-2-elasticsearch");
+  assert.deepEqual(semanticHit._source._inference_fields.content.inference.chunks.content[0].embeddings, {
+    a_semantic_text_document_for_elser: 0.75,
+  });
+  const semanticKnn = await fetch(`${baseUrl}/semantic_elser/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      knn: {
+        field: "content",
+        query_vector_builder: { text_embedding: { model_text: semanticDocumentText } },
+        k: 1,
+        num_candidates: 1,
+      },
+    }),
+  });
+  assert.equal(semanticKnn.status, 200, JSON.stringify(await semanticKnn.clone().json()));
+  assert.equal((await semanticKnn.json()).hits.hits[0]._id, "one");
+  const semanticEndpointDelete = await fetch(`${baseUrl}/_inference/sparse_embedding/.elser-2-elasticsearch`, { method: "DELETE" });
+  assert.equal(semanticEndpointDelete.status, 409);
 
   const invalidSettings = await fetch(`${baseUrl}/_inference/sparse_embedding/invalid`, {
     method: "PUT",
@@ -142,9 +209,9 @@ test("ELSER endpoint lifecycle and sparse inference use the compatible runtime r
       { is_truncated: false, embedding: { second_document: 0.75 } },
     ],
   });
-  assert.deepEqual(upstreamRequests[0].body, { input: ["First document", "Second document"], input_type: "search" });
-  assert.equal(upstreamRequests[0].url, "/_inference/sparse_embedding/articles");
-  assert.equal(upstreamRequests[0].headers.authorization, "ApiKey local-test");
+  const articlesInferenceRequest = upstreamRequests.find((entry) => entry.url === "/_inference/sparse_embedding/articles");
+  assert.deepEqual(articlesInferenceRequest.body, { input: ["First document", "Second document"], input_type: "search" });
+  assert.equal(articlesInferenceRequest.headers.authorization, "ApiKey local-test");
 
   const configuredUrl = process.env.ELASTICSEARCH_TS_ELSER_INFERENCE_URL;
   delete process.env.ELASTICSEARCH_TS_ELSER_INFERENCE_URL;

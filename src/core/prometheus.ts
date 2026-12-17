@@ -6,6 +6,20 @@ export interface PrometheusSample {
   timestamp: number;
 }
 
+export interface PrometheusHistogramValue {
+  scale: number;
+  zero: { threshold: number; count: number };
+  positive: { indices: number[]; counts: number[] };
+  negative: { indices: number[]; counts: number[] };
+  sum: number;
+}
+
+export interface PrometheusHistogramSample {
+  value: PrometheusHistogramValue;
+  timestamp: number;
+  resetHint: number;
+}
+
 export interface PrometheusExemplar {
   labels: Record<string, string>;
   value: number;
@@ -15,6 +29,7 @@ export interface PrometheusExemplar {
 export interface PrometheusTimeSeries {
   labels: Record<string, string>;
   samples: PrometheusSample[];
+  histograms: PrometheusHistogramSample[];
   exemplars: PrometheusExemplar[];
 }
 
@@ -164,10 +179,162 @@ function decodeExemplar(buffer: Buffer): PrometheusExemplar {
   return { labels: decodeLabels(labels), value, ...(timestamp === undefined ? {} : { timestamp }) };
 }
 
+function zigZag(value: bigint): bigint {
+  return (value >> 1n) ^ (-(value & 1n));
+}
+
+function signedInt64(value: bigint): number {
+  return Number(value >= (1n << 63n) ? value - (1n << 64n) : value);
+}
+
+function packedVarints(field: ProtoField): bigint[] {
+  if (field.wire === 0) return [field.value as bigint];
+  if (field.wire !== 2) return [];
+  const buffer = field.value as Buffer;
+  const values: bigint[] = [];
+  let offset = 0;
+  while (offset < buffer.length) {
+    const decoded = readVarint(buffer, offset);
+    values.push(decoded.value);
+    offset = decoded.offset;
+  }
+  return values;
+}
+
+function packedDoubles(field: ProtoField): number[] {
+  if (field.wire === 1) return [field.value as number];
+  if (field.wire !== 2) return [];
+  const buffer = field.value as Buffer;
+  if (buffer.length % 8 !== 0) malformedRemoteWrite("packed histogram bucket counts have an invalid length");
+  const values: number[] = [];
+  for (let offset = 0; offset < buffer.length; offset += 8) values.push(buffer.readDoubleLE(offset));
+  return values;
+}
+
+interface HistogramSpan {
+  offset: number;
+  length: number;
+}
+
+function decodeHistogramSpan(buffer: Buffer): HistogramSpan {
+  let offset = 0;
+  let start = 0;
+  let length = 0;
+  while (offset < buffer.length) {
+    const field = nextProtoField(buffer, offset);
+    offset = field.offset;
+    if (field.number === 1 && field.wire === 0) start = Number(zigZag(field.value as bigint));
+    else if (field.number === 2 && field.wire === 0) length = Number(field.value as bigint);
+  }
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(length) || length < 1 || length > 1_000_000) {
+    malformedRemoteWrite("histogram bucket span is outside the supported range");
+  }
+  return { offset: start, length };
+}
+
+function decodeHistogramBuckets(
+  spans: HistogramSpan[],
+  deltas: number[],
+  absoluteCounts: number[],
+): { indices: number[]; counts: number[] } {
+  const countEncoding = deltas.length > 0 ? deltas : absoluteCounts;
+  const bucketCount = spans.reduce((total, span) => total + span.length, 0);
+  if (bucketCount !== countEncoding.length || bucketCount > 1_000_000) {
+    malformedRemoteWrite("histogram bucket spans do not match their bucket counts");
+  }
+  const indices: number[] = [];
+  const counts: number[] = [];
+  let index = 0;
+  let previousCount = 0;
+  let cursor = 0;
+  for (const span of spans) {
+    index += span.offset;
+    if (!Number.isSafeInteger(index) || Math.abs(index) > 1_000_000_000) malformedRemoteWrite("histogram bucket index is outside the supported range");
+    for (let bucket = 0; bucket < span.length; bucket += 1) {
+      const raw = countEncoding[cursor++]!;
+      const count = deltas.length > 0 ? previousCount + raw : raw;
+      if (!Number.isFinite(count) || count < 0) malformedRemoteWrite("histogram bucket count must be finite and non-negative");
+      indices.push(index + bucket);
+      counts.push(count);
+      previousCount = count;
+    }
+    index += span.length;
+  }
+  return { indices, counts };
+}
+
+function decodeHistogram(buffer: Buffer): PrometheusHistogramSample {
+  let offset = 0;
+  let countInt: bigint | undefined;
+  let countFloat: number | undefined;
+  let sum = 0;
+  let schema = 0;
+  let zeroThreshold = 0;
+  let zeroCountInt: bigint | undefined;
+  let zeroCountFloat: number | undefined;
+  const negativeSpans: HistogramSpan[] = [];
+  const negativeDeltas: number[] = [];
+  const negativeCounts: number[] = [];
+  const positiveSpans: HistogramSpan[] = [];
+  const positiveDeltas: number[] = [];
+  const positiveCounts: number[] = [];
+  let timestamp = 0;
+  let resetHint = 0;
+  while (offset < buffer.length) {
+    const field = nextProtoField(buffer, offset);
+    offset = field.offset;
+    if (field.number === 1 && field.wire === 0) countInt = field.value as bigint;
+    else if (field.number === 2 && field.wire === 1) countFloat = field.value as number;
+    else if (field.number === 3 && field.wire === 1) sum = field.value as number;
+    else if (field.number === 4 && field.wire === 0) schema = Number(zigZag(field.value as bigint));
+    else if (field.number === 5 && field.wire === 1) zeroThreshold = field.value as number;
+    else if (field.number === 6 && field.wire === 0) zeroCountInt = field.value as bigint;
+    else if (field.number === 7 && field.wire === 1) zeroCountFloat = field.value as number;
+    else if (field.number === 8 && field.wire === 2) negativeSpans.push(decodeHistogramSpan(field.value as Buffer));
+    else if (field.number === 9 || field.number === 10) {
+      if (field.number === 9) negativeDeltas.push(...packedVarints(field).map((value) => Number(zigZag(value))));
+      else negativeCounts.push(...packedDoubles(field));
+    } else if (field.number === 11 && field.wire === 2) positiveSpans.push(decodeHistogramSpan(field.value as Buffer));
+    else if (field.number === 12 || field.number === 13) {
+      if (field.number === 12) positiveDeltas.push(...packedVarints(field).map((value) => Number(zigZag(value))));
+      else positiveCounts.push(...packedDoubles(field));
+    } else if (field.number === 14 && field.wire === 0) resetHint = Number(field.value as bigint);
+    else if (field.number === 15 && field.wire === 0) timestamp = signedInt64(field.value as bigint);
+  }
+  const selectedCount = countFloat ?? (countInt === undefined ? 0 : Number(countInt));
+  const selectedZeroCount = zeroCountFloat ?? (zeroCountInt === undefined ? 0 : Number(zeroCountInt));
+  if (!Number.isSafeInteger(timestamp) || Math.abs(timestamp) > MAX_TIMESTAMP) malformedRemoteWrite("histogram timestamp is outside the supported range");
+  if (!Number.isFinite(selectedCount) || selectedCount < 0
+    || !Number.isFinite(selectedZeroCount) || selectedZeroCount < 0
+    || !Number.isFinite(sum) || !Number.isFinite(zeroThreshold) || zeroThreshold < 0
+    || !Number.isInteger(schema) || schema < -4 || schema > 8
+    || !Number.isInteger(resetHint) || resetHint < 0 || resetHint > 3) {
+    malformedRemoteWrite("histogram fields are outside the supported range");
+  }
+  const negative = decodeHistogramBuckets(negativeSpans, negativeDeltas, negativeCounts);
+  const positive = decodeHistogramBuckets(positiveSpans, positiveDeltas, positiveCounts);
+  const bucketTotal = selectedZeroCount + [...negative.counts, ...positive.counts].reduce((total, count) => total + count, 0);
+  if (Math.abs(bucketTotal - selectedCount) > Math.max(1e-9, selectedCount * 1e-12)) {
+    malformedRemoteWrite("histogram count does not match its bucket counts");
+  }
+  return {
+    value: {
+      scale: schema,
+      zero: { threshold: zeroThreshold, count: selectedZeroCount },
+      positive,
+      negative,
+      sum,
+    },
+    timestamp,
+    resetHint,
+  };
+}
+
 function decodeTimeSeries(buffer: Buffer): PrometheusTimeSeries {
   let offset = 0;
   const rawLabels: Buffer[] = [];
   const samples: PrometheusSample[] = [];
+  const histograms: PrometheusHistogramSample[] = [];
   const exemplars: PrometheusExemplar[] = [];
   while (offset < buffer.length) {
     const field = nextProtoField(buffer, offset);
@@ -175,10 +342,11 @@ function decodeTimeSeries(buffer: Buffer): PrometheusTimeSeries {
     if (field.number === 1 && field.wire === 2) rawLabels.push(field.value as Buffer);
     else if (field.number === 2 && field.wire === 2) samples.push(decodeSample(field.value as Buffer));
     else if (field.number === 3 && field.wire === 2) exemplars.push(decodeExemplar(field.value as Buffer));
+    else if (field.number === 4 && field.wire === 2) histograms.push(decodeHistogram(field.value as Buffer));
   }
   const labels = decodeLabels(rawLabels);
   if (labels.__name__ && !METRIC_NAME.test(labels.__name__)) malformedRemoteWrite(`invalid metric name [${labels.__name__}]`);
-  return { labels, samples, exemplars };
+  return { labels, samples, histograms, exemplars };
 }
 
 function decodeMetricMetadata(buffer: Buffer): [string, PrometheusMetricMetadata] | undefined {

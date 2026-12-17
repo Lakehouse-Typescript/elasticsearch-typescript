@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { performance } from "node:perf_hooks";
 import { ApiError, badRequest } from "../core/errors.js";
 import { ElasticsearchEngine } from "../core/engine.js";
-import { evaluatePromQL, parsePromQL, parsePromQLDuration, PromQLExecutionError, PromQLSyntaxError, type PromQLMatrixSeries, type PromQLPoint, type PromQLValue, type PromQLVectorSample } from "../core/promql.js";
+import { evaluatePromQL, parsePromQL, parsePromQLDuration, PromQLExecutionError, PromQLSyntaxError, PromQLTimeoutError, type PromQLMatrixSeries, type PromQLPoint, type PromQLQueryRange, type PromQLValue, type PromQLVectorSample } from "../core/promql.js";
 import {
   decodePrometheusLabelName,
   decodePrometheusRemoteWrite,
@@ -12,6 +13,7 @@ import {
   prometheusSelectorMatches,
   sanitizePrometheusDataStreamPart,
   type PrometheusMetricMetadata,
+  type PrometheusHistogramValue,
   type PrometheusSelector,
   type PrometheusWriteRequest,
 } from "../core/prometheus.js";
@@ -29,6 +31,8 @@ interface PrometheusPoint {
   labels: Record<string, string>;
   timestamp: number;
   value: number;
+  histogram?: PrometheusHistogramValue;
+  resetHint?: number;
   metadata: PrometheusMetricMetadata;
 }
 
@@ -37,6 +41,7 @@ interface PrometheusSource extends Record<string, unknown> {
   labels?: Record<string, unknown>;
   metrics?: Record<string, unknown>;
   prometheus_metadata?: PrometheusMetricMetadata;
+  prometheus_histogram_reset_hint?: unknown;
 }
 
 function sendJson(response: ServerResponse, statusCode: number, value: unknown): void {
@@ -73,6 +78,56 @@ function requiredParameter(parameters: URLSearchParams, name: string): string {
   const value = oneParameter(parameters, name);
   if (value === undefined || value.length === 0) throw badRequest(`Prometheus parameter [${name}] is required`);
   return value;
+}
+
+function requestTimeoutMilliseconds(value: string): number {
+  let milliseconds: number;
+  if (/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(value)) {
+    milliseconds = Number(value) * 1_000;
+  } else {
+    try {
+      milliseconds = parsePromQLDuration(value);
+    } catch {
+      throw badRequest(`invalid Prometheus [timeout] duration [${value}]`);
+    }
+  }
+  if (!Number.isFinite(milliseconds) || milliseconds <= 0) {
+    throw badRequest(`Prometheus [timeout] must be positive`);
+  }
+  return milliseconds;
+}
+
+function clusterSettingDurationMilliseconds(value: unknown, settingName: string): number {
+  if (value === -1 || value === "-1") return Number.POSITIVE_INFINITY;
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  if (typeof value === "string") {
+    if (/^\d+(?:\.\d+)?$/.test(value)) {
+      const milliseconds = Number(value);
+      if (milliseconds > 0 && Number.isFinite(milliseconds)) return milliseconds;
+    }
+    try {
+      const milliseconds = parsePromQLDuration(value);
+      if (milliseconds > 0) return milliseconds;
+    } catch {
+      // Cluster setting validation rejects invalid values before they are stored.
+    }
+  }
+  throw new Error(`invalid [${settingName}] setting [${String(value)}]`);
+}
+
+function prometheusQueryDeadline(engine: ElasticsearchEngine, parameters: URLSearchParams): () => void {
+  const configuredTimeout = clusterSettingDurationMilliseconds(
+    engine.getEffectiveClusterSetting("xpack.prometheus.query.timeout") ?? "2m",
+    "xpack.prometheus.query.timeout",
+  );
+  const requestedValue = oneParameter(parameters, "timeout");
+  const timeout = requestedValue === undefined
+    ? configuredTimeout
+    : Math.min(requestTimeoutMilliseconds(requestedValue), configuredTimeout);
+  const deadline = Number.isFinite(timeout) ? performance.now() + timeout : Number.POSITIVE_INFINITY;
+  return () => {
+    if (performance.now() >= deadline) throw new PromQLTimeoutError();
+  };
 }
 
 function stepMilliseconds(value: string): number {
@@ -118,20 +173,37 @@ function queryInstantResult(value: PromQLValue, timestamp: number, limit: number
   if (value.type === "scalar") return { resultType: "scalar", result: scalarResult(value.value, timestamp) };
   if (value.type === "string") return { resultType: "string", result: [timestamp / 1000, value.value] };
   if (value.type === "vector") return vectorResult(value.samples, limit);
-  return matrixResult(value.series, limit);
+  throw new PromQLExecutionError("instant queries cannot return a range vector result");
 }
 
-function sendPrometheusSuccess(response: ServerResponse, data: Record<string, unknown>): void {
+function sendPrometheusSuccess(response: ServerResponse, data: Record<string, unknown>, checkDeadline?: () => void): void {
   const { warnings, ...result } = data;
-  sendJson(response, 200, { status: "success", data: result, ...(warnings ? { warnings } : {}) });
+  const value = { status: "success", data: result, ...(warnings ? { warnings } : {}) };
+  checkDeadline?.();
+  const body = JSON.stringify(value);
+  checkDeadline?.();
+  response.statusCode = 200;
+  response.setHeader("content-type", "application/json; charset=utf-8");
+  response.setHeader("x-elastic-product", "Elasticsearch");
+  response.end(body);
 }
 
-function queryRangeResult(points: PromQLPoint[], expression: unknown, start: number, end: number, step: number, limit: number, lookbackMs: number): Record<string, unknown> {
+function queryRangeResult(
+  points: PromQLPoint[],
+  expression: unknown,
+  start: number,
+  end: number,
+  step: number,
+  limit: number,
+  lookbackMs: number,
+  checkDeadline?: () => void,
+): Record<string, unknown> {
   const values = new Map<string, { labels: Record<string, string>; samples: PromQLPoint[] }>();
   const scalarSamples: PromQLPoint[] = [];
   let scalar = false;
   for (let timestamp = start, count = 0; timestamp <= end + step * 1e-9; timestamp = start + (++count) * step) {
-    const value = evaluatePromQL(expression, points, timestamp, lookbackMs);
+    checkDeadline?.();
+    const value = evaluatePromQL(expression, points, timestamp, lookbackMs, { start, end, stepMs: step }, checkDeadline);
     if (value.type === "scalar") {
       scalar = true;
       scalarSamples.push({ labels: {}, timestamp, value: value.value });
@@ -139,6 +211,7 @@ function queryRangeResult(points: PromQLPoint[], expression: unknown, start: num
     }
     if (value.type !== "vector") throw new PromQLExecutionError("range queries require a scalar or instant vector expression");
     for (const sample of value.samples) {
+      checkDeadline?.();
       const key = seriesIdentity(sample.labels);
       const current = values.get(key) ?? { labels: sample.labels, samples: [] };
       current.samples.push({ ...sample, timestamp });
@@ -146,6 +219,7 @@ function queryRangeResult(points: PromQLPoint[], expression: unknown, start: num
     }
     if (count >= 11_000) break;
   }
+  checkDeadline?.();
   if (scalar) return matrixResult([{ labels: {}, samples: scalarSamples }], limit);
   const result = [...values.values()].sort((left, right) => seriesIdentity(left.labels).localeCompare(seriesIdentity(right.labels)));
   return matrixResult(result, limit);
@@ -165,6 +239,13 @@ function prometheusTemplate(): IndexTemplateDefinition {
       mappings: {
         dynamic: true,
         dynamic_templates: [
+          {
+            prometheus_histograms: {
+              path_match: "metrics.*",
+              match_mapping_type: "object",
+              mapping: { type: "exponential_histogram", time_series_metric: "histogram" },
+            },
+          },
           {
             prometheus_counters: {
               path_match: ["metrics.*_sum", "metrics.*_count", "metrics.*_total", "metrics.*_bucket"],
@@ -203,6 +284,7 @@ function prometheusTemplate(): IndexTemplateDefinition {
           metrics: { type: "object", dynamic: true },
           metric_name: { type: "keyword" },
           value: { type: "double" },
+          prometheus_histogram_reset_hint: { type: "integer" },
           exemplar_labels: { type: "object", dynamic: true },
           prometheus_metadata: {
             properties: {
@@ -219,11 +301,15 @@ function prometheusTemplate(): IndexTemplateDefinition {
 }
 
 async function ensurePrometheusTemplate(engine: ElasticsearchEngine): Promise<void> {
+  const template = prometheusTemplate();
   try {
-    engine.getIndexTemplates(PROMETHEUS_TEMPLATE_NAME);
+    const existing = engine.getIndexTemplates(PROMETHEUS_TEMPLATE_NAME)[0]?.index_template;
+    if (!existing || JSON.stringify(existing) !== JSON.stringify(template)) {
+      await engine.putIndexTemplate(PROMETHEUS_TEMPLATE_NAME, template);
+    }
   } catch (error) {
     if (!isPrometheusNotFound(error)) throw error;
-    await engine.putIndexTemplate(PROMETHEUS_TEMPLATE_NAME, prometheusTemplate());
+    await engine.putIndexTemplate(PROMETHEUS_TEMPLATE_NAME, template);
   }
 }
 
@@ -237,6 +323,43 @@ async function ensurePrometheusStream(engine: ElasticsearchEngine, name: string)
     await engine.createDataStream(name);
   } catch (error) {
     if (engine.getDataStreams(name, { allowNoMatch: true }).length === 0) throw error;
+  }
+}
+
+async function ensurePrometheusHistogramMappings(
+  engine: ElasticsearchEngine,
+  request: PrometheusWriteRequest,
+  target: { dataset: string; namespace: string },
+): Promise<void> {
+  const fieldsByStream = new Map<string, Record<string, unknown>>();
+  for (const series of request.timeseries) {
+    const metricName = series.labels.__name__;
+    if (!metricName || series.histograms.length === 0) continue;
+    const dataset = sanitizePrometheusDataStreamPart(series.labels.data_stream_dataset ?? target.dataset, "generic");
+    const namespace = sanitizePrometheusDataStreamPart(series.labels.data_stream_namespace ?? target.namespace, "default");
+    const fields = fieldsByStream.get(metricStreamName(dataset, namespace)) ?? {};
+    fields[metricName] = { type: "exponential_histogram", time_series_metric: "histogram" };
+    fieldsByStream.set(metricStreamName(dataset, namespace), fields);
+  }
+  for (const [stream, properties] of fieldsByStream) {
+    const pendingProperties: Record<string, unknown> = {};
+    const indices = engine.listIndices(stream);
+    for (const [metricName, definition] of Object.entries(properties)) {
+      const mappedTypes = indices.map((index) => {
+        const mappings = index.mappings as Record<string, unknown>;
+        const rootProperties = mappings.properties && typeof mappings.properties === "object" ? mappings.properties as Record<string, unknown> : {};
+        const metrics = rootProperties.metrics && typeof rootProperties.metrics === "object" ? rootProperties.metrics as Record<string, unknown> : {};
+        const metricProperties = metrics.properties && typeof metrics.properties === "object" ? metrics.properties as Record<string, unknown> : {};
+        const metric = metricProperties[metricName] && typeof metricProperties[metricName] === "object" ? metricProperties[metricName] as Record<string, unknown> : {};
+        return typeof metric.type === "string" ? metric.type : undefined;
+      });
+      const conflict = mappedTypes.find((type) => type !== undefined && type !== "exponential_histogram");
+      if (conflict) throw new ApiError(400, "mapper_parsing_exception", `cannot index a native histogram in [metrics.${metricName}] because the field is mapped as [${conflict}]`);
+      if (mappedTypes.some((type) => type === undefined)) pendingProperties[metricName] = definition;
+    }
+    if (Object.keys(pendingProperties).length > 0) {
+      await engine.putMapping(stream, { properties: { metrics: { properties: pendingProperties } } });
+    }
   }
 }
 
@@ -264,8 +387,9 @@ function sourceDocument(
   metricName: string,
   labels: Record<string, string>,
   timestamp: number,
-  value: number,
+  value: number | PrometheusHistogramValue,
   metadata: PrometheusMetricMetadata,
+  resetHint?: number,
 ): Record<string, unknown> {
   return {
     "@timestamp": new Date(timestamp).toISOString(),
@@ -273,6 +397,7 @@ function sourceDocument(
     metrics: { [metricName]: value },
     labels,
     prometheus_metadata: metadata,
+    ...(resetHint === undefined ? {} : { prometheus_histogram_reset_hint: resetHint }),
   };
 }
 
@@ -314,7 +439,7 @@ function requestTarget(parts: string[], method: string): { dataset: string; name
 function writableMetricStreamNames(request: PrometheusWriteRequest, target: { dataset: string; namespace: string }): string[] {
   const names = new Set<string>();
   for (const series of request.timeseries) {
-    if (!series.labels.__name__ || !series.samples.some((sample) => Number.isFinite(sample.value))) continue;
+    if (!series.labels.__name__ || !series.samples.some((sample) => Number.isFinite(sample.value)) && series.histograms.length === 0) continue;
     const dataset = sanitizePrometheusDataStreamPart(series.labels.data_stream_dataset ?? target.dataset, "generic");
     const namespace = sanitizePrometheusDataStreamPart(series.labels.data_stream_namespace ?? target.namespace, "default");
     names.add(metricStreamName(dataset, namespace));
@@ -344,6 +469,7 @@ async function writePrometheusSamples(
   if (metricStreams.length === 0 && exemplarStreams.length === 0) return { samples: 0, indexedSamples: 0 };
   await ensurePrometheusTemplate(engine);
   for (const streamName of metricStreams) await ensurePrometheusStream(engine, streamName);
+  await ensurePrometheusHistogramMappings(engine, request, target);
 
   let samples = 0;
   let indexedSamples = 0;
@@ -361,6 +487,16 @@ async function writePrometheusSamples(
       const id = sampleDocumentId(streamName, metricName, labels, sample.timestamp);
       try {
         await engine.indexDocument(streamName, id, sourceDocument(dataset, namespace, metricName, labels, sample.timestamp, sample.value, metadata));
+        indexedSamples += 1;
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.statusCode !== 409) throw error;
+      }
+    }
+    for (const sample of series.histograms) {
+      samples += 1;
+      const id = sampleDocumentId(streamName, metricName, labels, sample.timestamp);
+      try {
+        await engine.indexDocument(streamName, id, sourceDocument(dataset, namespace, metricName, labels, sample.timestamp, sample.value, metadata, sample.resetHint));
         indexedSamples += 1;
       } catch (error) {
         if (!(error instanceof ApiError) || error.statusCode !== 409) throw error;
@@ -418,7 +554,13 @@ function metadataForMetric(request: PrometheusWriteRequest, metricName: string):
   return family?.[1] ?? { type: "unknown", help: "", unit: "" };
 }
 
-function readPrometheusPoints(engine: ElasticsearchEngine, indexSelector: string): PrometheusPoint[] {
+export function readPrometheusPoints(
+  engine: ElasticsearchEngine,
+  indexSelector: string,
+  filter?: unknown,
+  checkDeadline?: () => void,
+): PrometheusPoint[] {
+  checkDeadline?.();
   let indices;
   try {
     indices = engine.listIndices(indexSelector);
@@ -426,20 +568,47 @@ function readPrometheusPoints(engine: ElasticsearchEngine, indexSelector: string
     if (isPrometheusNotFound(error) && (indexSelector.includes("*") || indexSelector.includes("?"))) return [];
     throw error;
   }
+  checkDeadline?.();
   const timeSeriesIndices = indices.filter((metadata) => metadata.settings["index.mode"] === "time_series").map((metadata) => metadata.name);
   if (timeSeriesIndices.length === 0) return [];
 
   const points: PrometheusPoint[] = [];
-  let page = engine.search(timeSeriesIndices.join(","), { size: 10_000, scroll: "1m", _source: true });
+  let page = engine.search(timeSeriesIndices.join(","), {
+    size: 10_000,
+    scroll: "1m",
+    _source: true,
+    query: filter ?? { match_all: {} },
+  });
+  checkDeadline?.();
   const scrollId = page._scroll_id;
   try {
     while (true) {
       for (const hit of page.hits.hits) {
+        checkDeadline?.();
         const source = hit._source as PrometheusSource | undefined;
         if (!source) continue;
         const timestamp = sourceTimestamp(source["@timestamp"]);
         if (timestamp === undefined) continue;
         for (const [metricName, rawValue] of Object.entries(source.metrics ?? {})) {
+          checkDeadline?.();
+          if (rawValue && typeof rawValue === "object" && !Array.isArray(rawValue)) {
+            const histogram = rawValue as PrometheusHistogramValue;
+            if (typeof histogram.scale !== "number" || !histogram.zero || !histogram.positive || !histogram.negative
+              || !Array.isArray(histogram.positive.indices) || !Array.isArray(histogram.positive.counts)
+              || !Array.isArray(histogram.negative.indices) || !Array.isArray(histogram.negative.counts)) continue;
+            const metadata = source.prometheus_metadata;
+            points.push({
+              labels: sourceMetricLabels(source, metricName),
+              timestamp,
+              value: Number.NaN,
+              histogram,
+              ...(typeof source.prometheus_histogram_reset_hint === "number" ? { resetHint: source.prometheus_histogram_reset_hint } : {}),
+              metadata: metadata && typeof metadata.type === "string"
+                ? metadata
+                : { type: "unknown", help: "", unit: "" },
+            });
+            continue;
+          }
           if (typeof rawValue !== "number" && typeof rawValue !== "string") continue;
           const value = typeof rawValue === "number"
             ? rawValue
@@ -460,11 +629,14 @@ function readPrometheusPoints(engine: ElasticsearchEngine, indexSelector: string
         }
       }
       if (!scrollId || page.hits.hits.length === 0) break;
+      checkDeadline?.();
       page = engine.scroll(scrollId, "1m");
+      checkDeadline?.();
     }
   } finally {
     if (scrollId) engine.clearScroll(scrollId);
   }
+  checkDeadline?.();
   return points;
 }
 
@@ -508,11 +680,17 @@ function limitParameter(parameters: URLSearchParams, name = "limit"): number {
   return value;
 }
 
-function timeWindow(parameters: URLSearchParams): { start: number; end: number } {
+function timeWindow(engine: ElasticsearchEngine, parameters: URLSearchParams): { start: number; end: number } {
   const end = parsePrometheusTime(parameters.get("end") ?? undefined, Date.now());
   const start = parsePrometheusTime(parameters.get("start") ?? undefined, end - 24 * 60 * 60 * 1000);
   if (start > end) throw badRequest("Prometheus [start] must not be after [end]");
-  return { start, end };
+  const maxRange = clusterSettingDurationMilliseconds(
+    engine.getEffectiveClusterSetting("esql.query.metrics_info_max_time_range") ?? "1d",
+    "esql.query.metrics_info_max_time_range",
+  );
+  return Number.isFinite(maxRange) && end - start > maxRange
+    ? { start: end - maxRange, end }
+    : { start, end };
 }
 
 function selectorsFromParameters(parameters: URLSearchParams, required: boolean): PrometheusSelector[] {
@@ -568,24 +746,31 @@ async function dispatchPrometheusReadRequest(
 
   if ((operation === "query" || operation === "query_range") && operationParts.length === 1 && (method === "GET" || method === "POST")) {
     const parameters = await parseReadParameters(request, method, url, principal !== undefined, maxRequestBytes);
-    const expression = parsePromQL(requiredParameter(parameters, "query"));
+    for (const unsupportedParameter of ["lookback_delta", "stats"]) {
+      if (parameters.has(unsupportedParameter)) throw badRequest(`Prometheus parameter [${unsupportedParameter}] is not supported`);
+    }
+    const maxOrOperands = Number(engine.getEffectiveClusterSetting("esql.query.max_branch_count_per_merge") ?? 8);
+    const expression = parsePromQL(requiredParameter(parameters, "query"), undefined, maxOrOperands);
     const limit = limitParameter(parameters);
-    const rawLookback = oneParameter(parameters, "lookback_delta");
-    const lookbackMs = rawLookback === undefined ? 5 * 60_000 : parsePromQLDuration(rawLookback);
-    const points = readPrometheusPoints(engine, normalizedIndexSelector(index));
+    const checkDeadline = prometheusQueryDeadline(engine, parameters);
+    checkDeadline();
+    const lookbackMs = 5 * 60_000;
+    const points = readPrometheusPoints(engine, normalizedIndexSelector(index), undefined, checkDeadline);
     if (operation === "query") {
       const timestamp = parsePrometheusTime(oneParameter(parameters, "time"), Date.now());
-      const value = evaluatePromQL(expression, points, timestamp, lookbackMs);
+      const value = evaluatePromQL(expression, points, timestamp, lookbackMs, undefined, checkDeadline);
       const result = queryInstantResult(value, timestamp, limit);
-      sendPrometheusSuccess(response, result);
+      checkDeadline();
+      sendPrometheusSuccess(response, result, checkDeadline);
     } else {
       const start = parsePrometheusTime(requiredParameter(parameters, "start"), Date.now());
       const end = parsePrometheusTime(requiredParameter(parameters, "end"), Date.now());
       const step = stepMilliseconds(requiredParameter(parameters, "step"));
       if (start > end) throw badRequest("Prometheus [start] must not be after [end]");
       if ((end - start) / step > 11_000) throw badRequest("Prometheus range query exceeds the maximum of 11000 steps");
-      const result = queryRangeResult(points, expression, start, end, step, limit, lookbackMs);
-      sendPrometheusSuccess(response, result);
+      const result = queryRangeResult(points, expression, start, end, step, limit, lookbackMs, checkDeadline);
+      checkDeadline();
+      sendPrometheusSuccess(response, result, checkDeadline);
     }
     return true;
   }
@@ -595,7 +780,7 @@ async function dispatchPrometheusReadRequest(
     const parameters = await parseReadParameters(request, method, url, principal !== undefined, maxRequestBytes);
     const limit = limitParameter(parameters);
     const selectors = selectorsFromParameters(parameters, operation === "series");
-    const window = timeWindow(parameters);
+    const window = timeWindow(engine, parameters);
     const points = filterPoints(readPrometheusPoints(engine, normalizedIndexSelector(index)), selectors, window);
     if (operation === "labels") {
       const labels = [...new Set(points.flatMap((point) => Object.keys(point.labels)))].sort();
@@ -615,7 +800,7 @@ async function dispatchPrometheusReadRequest(
     const parameters = new URLSearchParams(url.searchParams.toString());
     const limit = limitParameter(parameters);
     const selectors = selectorsFromParameters(parameters, false);
-    const window = timeWindow(parameters);
+    const window = timeWindow(engine, parameters);
     const labelName = decodePrometheusLabelName(name);
     const values = [...new Set(filterPoints(readPrometheusPoints(engine, normalizedIndexSelector(index)), selectors, window)
       .map((point) => point.labels[labelName])
@@ -721,8 +906,8 @@ export async function dispatchPrometheusRequest(
     }
     return await dispatchPrometheusReadRequest(engine, request, response, method, url, index, operationParts, principal, maxRequestBytes);
   } catch (error) {
-    const statusCode = error instanceof ApiError ? error.statusCode : error instanceof PromQLExecutionError ? 422 : error instanceof PromQLSyntaxError ? 400 : 500;
-    const errorType = error instanceof PromQLExecutionError ? "execution" : error instanceof PromQLSyntaxError || error instanceof ApiError && statusCode < 500 ? "bad_data" : "internal";
+    const statusCode = error instanceof PromQLTimeoutError ? 503 : error instanceof ApiError ? error.statusCode : error instanceof PromQLExecutionError ? 422 : error instanceof PromQLSyntaxError ? 400 : 500;
+    const errorType = error instanceof PromQLTimeoutError ? "timeout" : error instanceof PromQLExecutionError ? "execution" : error instanceof PromQLSyntaxError || error instanceof ApiError && statusCode < 500 ? "bad_data" : "internal";
     const message = error instanceof Error ? error.message : String(error);
     sendPrometheusError(response, statusCode, errorType, message);
     return true;

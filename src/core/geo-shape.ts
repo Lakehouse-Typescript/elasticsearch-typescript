@@ -1,6 +1,8 @@
+import earcut from "earcut";
 import type { GeoPoint } from "./geo.js";
 
 export type GeoShapeRelation = "intersects" | "contains" | "within" | "disjoint";
+export type GeoShapeOrientation = "right" | "left";
 
 export type GeoShapeGeometry =
   | { type: "Point"; coordinates: GeoPoint }
@@ -14,11 +16,62 @@ export type GeoShapeGeometry =
 export interface GeoShapeParseOptions {
   coerce?: boolean;
   ignoreZ?: boolean;
+  orientation?: unknown;
+}
+
+export interface GeoShapeBounds {
+  minLon: number;
+  maxLon: number;
+  minLat: number;
+  maxLat: number;
+}
+
+export interface GeoShapeTriangle {
+  vertices: [GeoPoint, GeoPoint, GeoPoint];
+  bounds: GeoShapeBounds;
+  edgesFromShape: [boolean, boolean, boolean];
+}
+
+export interface GeoShapeFieldEntry {
+  shape: GeoShapeGeometry;
+  bounds: GeoShapeBounds[];
+  triangles: GeoShapeTriangle[];
+  source: object;
+}
+
+interface GeoShapeRTreeNode {
+  bounds: GeoShapeBounds;
+  entries?: Array<{ id: string; bounds: GeoShapeBounds }>;
+  children?: GeoShapeRTreeNode[];
+}
+
+export interface GeoShapeFieldIndex {
+  documents: Map<string, GeoShapeFieldEntry>;
+  version: number;
+  treeVersion: number;
+  tree?: GeoShapeRTreeNode;
 }
 
 const GEOMETRY_EPSILON = 1e-10;
 const GEOJSON_LONGITUDE_LIMIT = 180;
 const GEOJSON_LATITUDE_LIMIT = 90;
+
+export function parseGeoShapeOrientation(value: unknown, defaultOrientation: GeoShapeOrientation = "right"): GeoShapeOrientation {
+  if (value === undefined) return defaultOrientation;
+  if (typeof value !== "string") throw new Error(`unknown geo_shape orientation [${String(value)}]`);
+  switch (value.toLowerCase()) {
+    case "right":
+    case "counterclockwise":
+    case "ccw":
+      return "right";
+    case "left":
+    case "clockwise":
+    case "cw":
+      return "left";
+    default:
+      throw new Error(`unknown geo_shape orientation [${value}]`);
+  }
+}
 
 function objectValue(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -53,6 +106,42 @@ function parsePositions(value: unknown, options: GeoShapeParseOptions, minimum: 
   const positions = value.map((entry) => parsePosition(entry, options));
   if (positions.length < minimum) throw new Error(`${label} requires at least [${minimum}] coordinates`);
   return positions;
+}
+
+function splitLineAtDateline(line: GeoPoint[]): GeoPoint[][] {
+  const pieces: GeoPoint[][] = [[line[0]!]];
+  for (let position = 1; position < line.length; position += 1) {
+    const start = line[position - 1]!;
+    const end = line[position]!;
+    const longitudeDifference = end.lon - start.lon;
+    if (Math.abs(longitudeDifference) <= 180) {
+      pieces.at(-1)!.push(end);
+      continue;
+    }
+    if (Math.abs(Math.abs(longitudeDifference) - 360) <= GEOMETRY_EPSILON) {
+      pieces.at(-1)!.push({ ...end, lon: start.lon });
+      continue;
+    }
+    const crossesEastward = longitudeDifference < -180;
+    const dateline = crossesEastward ? 180 : -180;
+    const unwrappedEndLongitude = end.lon + (crossesEastward ? 360 : -360);
+    const ratio = (dateline - start.lon) / (unwrappedEndLongitude - start.lon);
+    const latitude = start.lat + (end.lat - start.lat) * ratio;
+    pieces.at(-1)!.push({ lon: dateline, lat: latitude });
+    pieces.push([{ lon: -dateline, lat: latitude }, end]);
+  }
+  return pieces;
+}
+
+function lineGeometry(line: GeoPoint[]): GeoShapeGeometry {
+  const pieces = splitLineAtDateline(line);
+  return pieces.length === 1
+    ? { type: "LineString", coordinates: pieces[0]! }
+    : { type: "MultiLineString", coordinates: pieces };
+}
+
+function multiLineGeometry(lines: GeoPoint[][]): GeoShapeGeometry {
+  return { type: "MultiLineString", coordinates: lines.flatMap(splitLineAtDateline) };
 }
 
 function samePosition(left: GeoPoint, right: GeoPoint): boolean {
@@ -93,7 +182,7 @@ function parseCoordinateGeometry(type: string, coordinates: unknown, options: Ge
     case "point":
       return { type: "Point", coordinates: parsePosition(coordinates, options) };
     case "linestring":
-      return { type: "LineString", coordinates: parsePositions(coordinates, options, 2, "geo_shape LineString") };
+      return lineGeometry(parsePositions(coordinates, options, 2, "geo_shape LineString"));
     case "polygon": {
       if (!Array.isArray(coordinates) || coordinates.length === 0) throw new Error("geo_shape Polygon requires at least one ring");
       return { type: "Polygon", coordinates: coordinates.map((ring) => parseRing(ring, options)) };
@@ -102,10 +191,7 @@ function parseCoordinateGeometry(type: string, coordinates: unknown, options: Ge
       return { type: "MultiPoint", coordinates: parsePositions(coordinates, options, 1, "geo_shape MultiPoint") };
     case "multilinestring": {
       if (!Array.isArray(coordinates) || coordinates.length === 0) throw new Error("geo_shape MultiLineString requires at least one line");
-      return {
-        type: "MultiLineString",
-        coordinates: coordinates.map((line) => parsePositions(line, options, 2, "geo_shape MultiLineString")),
-      };
+      return multiLineGeometry(coordinates.map((line) => parsePositions(line, options, 2, "geo_shape MultiLineString")));
     }
     case "multipolygon": {
       if (!Array.isArray(coordinates) || coordinates.length === 0) throw new Error("geo_shape MultiPolygon requires at least one polygon");
@@ -191,7 +277,7 @@ function parseWkt(value: string, options: GeoShapeParseOptions): GeoShapeGeometr
     return polygonFromEnvelope([[values[0], values[2]], [values[1], values[3]]], options);
   }
   if (type === "POINT") return { type: "Point", coordinates: parseWktPosition(stripParentheses(body, "POINT"), options) };
-  if (type === "LINESTRING") return { type: "LineString", coordinates: parseWktLine(body, options, "LINESTRING") };
+  if (type === "LINESTRING") return lineGeometry(parseWktLine(body, options, "LINESTRING"));
   if (type === "POLYGON") return parseWktPolygon(body, options);
   if (type === "MULTIPOINT") {
     const points = splitWktParts(stripParentheses(body, "MULTIPOINT")).map((part) =>
@@ -200,9 +286,10 @@ function parseWkt(value: string, options: GeoShapeParseOptions): GeoShapeGeometr
     return { type: "MultiPoint", coordinates: points };
   }
   if (type === "MULTILINESTRING") {
-    const lines = splitWktParts(stripParentheses(body, "MULTILINESTRING")).map((line) => parseWktLine(line, options, "MULTILINESTRING line"));
+    const lines = splitWktParts(stripParentheses(body, "MULTILINESTRING"))
+      .map((line) => parseWktLine(line, options, "MULTILINESTRING line"));
     if (lines.length === 0) throw new Error("geo_shape WKT MULTILINESTRING requires at least one line");
-    return { type: "MultiLineString", coordinates: lines };
+    return multiLineGeometry(lines);
   }
   if (type === "MULTIPOLYGON") {
     const polygons = splitWktParts(stripParentheses(body, "MULTIPOLYGON")).map((polygon) => {
@@ -219,23 +306,142 @@ function parseWkt(value: string, options: GeoShapeParseOptions): GeoShapeGeometr
   throw new Error(`unsupported geo_shape WKT type [${type}]`);
 }
 
-function parseGeometry(value: unknown, options: GeoShapeParseOptions): GeoShapeGeometry {
-  if (typeof value === "string") return parseWkt(value, options);
+function signedRingArea(ring: GeoPoint[]): number {
+  let area = 0;
+  for (let position = 1; position < ring.length; position += 1) {
+    const previous = ring[position - 1]!;
+    const current = ring[position]!;
+    area += previous.lon * current.lat - previous.lat * current.lon;
+  }
+  return area;
+}
+
+function polygonNeedsDatelineTranslation(polygon: GeoPoint[][], orientation: GeoShapeOrientation): boolean {
+  const shell = polygon[0];
+  if (!shell || shell.length === 0) return false;
+  let minLon = Number.POSITIVE_INFINITY;
+  let maxLon = Number.NEGATIVE_INFINITY;
+  for (const point of shell) {
+    minLon = Math.min(minLon, point.lon);
+    maxLon = Math.max(maxLon, point.lon);
+  }
+  const longitudeRange = maxLon - minLon;
+  if (longitudeRange <= 180 || longitudeRange === 360) return false;
+  const area = signedRingArea(shell);
+  if (area === 0) return false;
+  const ringIsClockwise = area < 0;
+  const expectedClockwise = orientation === "left";
+  return ringIsClockwise !== expectedClockwise;
+}
+
+function clipConvexRingAtLongitude(ring: GeoPoint[], longitude: number, keepWest: boolean): GeoPoint[] {
+  if (ring.length === 0) return [];
+  const isInside = (point: GeoPoint): boolean => keepWest
+    ? point.lon <= longitude + GEOMETRY_EPSILON
+    : point.lon >= longitude - GEOMETRY_EPSILON;
+  const intersection = (start: GeoPoint, end: GeoPoint): GeoPoint => {
+    const delta = end.lon - start.lon;
+    if (Math.abs(delta) <= GEOMETRY_EPSILON) return { lon: longitude, lat: start.lat };
+    const ratio = (longitude - start.lon) / delta;
+    return { lon: longitude, lat: start.lat + (end.lat - start.lat) * ratio };
+  };
+  const clipped: GeoPoint[] = [];
+  let previous = ring.at(-1)!;
+  for (const current of ring) {
+    const previousInside = isInside(previous);
+    const currentInside = isInside(current);
+    if (currentInside) {
+      if (!previousInside) clipped.push(intersection(previous, current));
+      clipped.push(current);
+    } else if (previousInside) {
+      clipped.push(intersection(previous, current));
+    }
+    previous = current;
+  }
+  return clipped.filter((point, position) => position === 0 || !samePosition(point, clipped[position - 1]!));
+}
+
+function ringArea(ring: GeoPoint[]): number {
+  return Math.abs(signedRingArea([...ring, ...(ring.length > 0 ? [ring[0]!] : [])])) / 2;
+}
+
+function shiftedPolygonPieces(polygon: GeoPoint[][]): GeoPoint[][][] {
+  const shifted = polygon.map((ring) => ring.map((point) => ({
+    lon: point.lon < 0 ? point.lon + 360 : point.lon,
+    lat: point.lat,
+  })));
+  const triangles = tessellateGeoPolygon(shifted);
+  if (triangles.length === 0) return [];
+  const pieces: GeoPoint[][][] = [];
+  for (const triangle of triangles) {
+    const openRing = triangle.vertices;
+    const west = clipConvexRingAtLongitude(openRing, 180, true);
+    if (west.length >= 3 && ringArea(west) > 0) {
+      const normalized = west.map((point) => ({ ...point }));
+      normalized.push({ ...normalized[0]! });
+      pieces.push([normalized]);
+    }
+    const east = clipConvexRingAtLongitude(openRing, 180, false);
+    if (east.length >= 3 && ringArea(east) > 0) {
+      const normalized = east.map((point) => ({ lon: point.lon >= 180 ? point.lon - 360 : point.lon, lat: point.lat }));
+      normalized.push({ ...normalized[0]! });
+      pieces.push([normalized]);
+    }
+  }
+  return pieces;
+}
+
+function normalizeGeoShapeOrientation(geometry: GeoShapeGeometry, orientation: GeoShapeOrientation): GeoShapeGeometry {
+  switch (geometry.type) {
+    case "Polygon": {
+      if (!polygonNeedsDatelineTranslation(geometry.coordinates, orientation)) return geometry;
+      const pieces = shiftedPolygonPieces(geometry.coordinates);
+      return pieces.length > 0 ? { type: "MultiPolygon", coordinates: pieces } : geometry;
+    }
+    case "MultiPolygon": {
+      const polygons = geometry.coordinates.flatMap((polygon) => {
+        if (!polygonNeedsDatelineTranslation(polygon, orientation)) return [polygon];
+        const pieces = shiftedPolygonPieces(polygon);
+        return pieces.length > 0 ? pieces : [polygon];
+      });
+      return polygons.length === geometry.coordinates.length && polygons.every((polygon, index) => polygon === geometry.coordinates[index])
+        ? geometry
+        : { type: "MultiPolygon", coordinates: polygons };
+    }
+    case "GeometryCollection":
+      return { type: "GeometryCollection", geometries: geometry.geometries.map((child) => normalizeGeoShapeOrientation(child, orientation)) };
+    case "Point":
+    case "LineString":
+    case "MultiPoint":
+    case "MultiLineString":
+      return geometry;
+  }
+}
+
+function parseGeometry(
+  value: unknown,
+  options: GeoShapeParseOptions,
+  geoJsonOrientation: GeoShapeOrientation = "right",
+): GeoShapeGeometry {
+  if (typeof value === "string") {
+    return normalizeGeoShapeOrientation(parseWkt(value, options), parseGeoShapeOrientation(options.orientation));
+  }
   if (Array.isArray(value)) {
     if (value.length >= 2 && value.length <= 3 && value.every((entry) => typeof entry === "number")) {
       return { type: "Point", coordinates: parsePosition(value, options) };
     }
     if (value.length === 0) throw new Error("geo_shape arrays must contain at least one shape");
-    return geometryCollection(value.map((entry) => parseGeometry(entry, options)));
+    return geometryCollection(value.map((entry) => parseGeometry(entry, options, geoJsonOrientation)));
   }
   const object = objectValue(value);
   if (!object || typeof object.type !== "string") throw new Error("geo_shape value must be GeoJSON, WKT, or an array of shapes");
   const type = object.type.toLowerCase();
+  const orientation = parseGeoShapeOrientation(object.orientation, geoJsonOrientation);
   if (type === "geometrycollection") {
     if (!Array.isArray(object.geometries)) throw new Error("geo_shape GeometryCollection requires a geometries array");
-    return geometryCollection(object.geometries.map((entry) => parseGeometry(entry, options)));
+    return geometryCollection(object.geometries.map((entry) => parseGeometry(entry, options, orientation)));
   }
-  return parseCoordinateGeometry(object.type, object.coordinates, options);
+  return normalizeGeoShapeOrientation(parseCoordinateGeometry(object.type, object.coordinates, options), orientation);
 }
 
 export function parseGeoShape(value: unknown, options: GeoShapeParseOptions = {}): GeoShapeGeometry {
@@ -263,6 +469,227 @@ function geometryPoints(geometry: GeoShapeGeometry): GeoPoint[] {
     case "MultiPolygon": return geometry.coordinates.flat(2);
     case "GeometryCollection": return geometry.geometries.flatMap(geometryPoints);
   }
+}
+
+function boundsForPoints(points: GeoPoint[]): GeoShapeBounds | undefined {
+  if (points.length === 0) return undefined;
+  return points.reduce<GeoShapeBounds>((bounds, point) => ({
+    minLon: Math.min(bounds.minLon, point.lon),
+    maxLon: Math.max(bounds.maxLon, point.lon),
+    minLat: Math.min(bounds.minLat, point.lat),
+    maxLat: Math.max(bounds.maxLat, point.lat),
+  }), {
+    minLon: points[0]!.lon,
+    maxLon: points[0]!.lon,
+    minLat: points[0]!.lat,
+    maxLat: points[0]!.lat,
+  });
+}
+
+function mergeGeoShapeBounds(bounds: GeoShapeBounds[]): GeoShapeBounds {
+  return bounds.reduce<GeoShapeBounds>((merged, current) => ({
+    minLon: Math.min(merged.minLon, current.minLon),
+    maxLon: Math.max(merged.maxLon, current.maxLon),
+    minLat: Math.min(merged.minLat, current.minLat),
+    maxLat: Math.max(merged.maxLat, current.maxLat),
+  }), { ...bounds[0]! });
+}
+
+export function geoShapeBounds(geometry: GeoShapeGeometry): GeoShapeBounds | undefined {
+  return boundsForPoints(geometryPoints(geometry));
+}
+
+function triangleEdgeKey(left: number, right: number): string {
+  return left < right ? `${left}:${right}` : `${right}:${left}`;
+}
+
+function tessellateGeoPolygon(polygon: GeoPoint[][]): GeoShapeTriangle[] {
+  if (polygon.length === 0) return [];
+  const vertices: GeoPoint[] = [];
+  const coordinates: number[] = [];
+  const holeIndices: number[] = [];
+  const shapeEdges = new Set<string>();
+  for (let ringPosition = 0; ringPosition < polygon.length; ringPosition += 1) {
+    const ring = polygon[ringPosition]!;
+    const openRing = ring.length > 1 && samePosition(ring[0]!, ring.at(-1)!) ? ring.slice(0, -1) : ring;
+    if (ringPosition > 0) holeIndices.push(vertices.length);
+    const ringStart = vertices.length;
+    vertices.push(...openRing);
+    for (const point of openRing) coordinates.push(point.lon, point.lat);
+    for (let position = 0; position < openRing.length; position += 1) {
+      shapeEdges.add(triangleEdgeKey(ringStart + position, ringStart + (position + 1) % openRing.length));
+    }
+  }
+  const triangleIndices = earcut(coordinates, holeIndices, 2);
+  const triangles: GeoShapeTriangle[] = [];
+  for (let position = 0; position + 2 < triangleIndices.length; position += 3) {
+    const aIndex = triangleIndices[position]!;
+    const bIndex = triangleIndices[position + 1]!;
+    const cIndex = triangleIndices[position + 2]!;
+    const verticesForTriangle: [GeoPoint, GeoPoint, GeoPoint] = [vertices[aIndex]!, vertices[bIndex]!, vertices[cIndex]!];
+    const bounds = boundsForPoints(verticesForTriangle);
+    if (!bounds) continue;
+    triangles.push({
+      vertices: verticesForTriangle,
+      bounds,
+      edgesFromShape: [
+        shapeEdges.has(triangleEdgeKey(aIndex, bIndex)),
+        shapeEdges.has(triangleEdgeKey(bIndex, cIndex)),
+        shapeEdges.has(triangleEdgeKey(cIndex, aIndex)),
+      ],
+    });
+  }
+  return triangles;
+}
+
+interface GeoShapeIndexData {
+  bounds: GeoShapeBounds[];
+  triangles: GeoShapeTriangle[];
+}
+
+function boundsAsIndexData(bounds: GeoShapeBounds | undefined): GeoShapeIndexData {
+  return { bounds: bounds ? [bounds] : [], triangles: [] };
+}
+
+function lineIndexData(line: GeoPoint[]): GeoShapeIndexData {
+  if (line.length === 1) return boundsAsIndexData(boundsForPoints(line));
+  const bounds: GeoShapeBounds[] = [];
+  for (let position = 1; position < line.length; position += 1) {
+    const segmentBounds = boundsForPoints([line[position - 1]!, line[position]!]);
+    if (segmentBounds) bounds.push(segmentBounds);
+  }
+  return { bounds, triangles: [] };
+}
+
+function polygonIndexData(polygon: GeoPoint[][]): GeoShapeIndexData {
+  const triangles = tessellateGeoPolygon(polygon);
+  if (triangles.length > 0) return { bounds: triangles.map(({ bounds }) => bounds), triangles };
+  return boundsAsIndexData(boundsForPoints(polygon.flat()));
+}
+
+function combineGeoShapeIndexData(parts: GeoShapeIndexData[]): GeoShapeIndexData {
+  return {
+    bounds: parts.flatMap(({ bounds }) => bounds),
+    triangles: parts.flatMap(({ triangles }) => triangles),
+  };
+}
+
+function geoShapeIndexData(geometry: GeoShapeGeometry): GeoShapeIndexData {
+  switch (geometry.type) {
+    case "Point": return boundsAsIndexData(boundsForPoints([geometry.coordinates]));
+    case "LineString": return lineIndexData(geometry.coordinates);
+    case "Polygon": return polygonIndexData(geometry.coordinates);
+    case "MultiPoint": return combineGeoShapeIndexData(geometry.coordinates.map((point) => boundsAsIndexData(boundsForPoints([point]))));
+    case "MultiLineString": return combineGeoShapeIndexData(geometry.coordinates.map(lineIndexData));
+    case "MultiPolygon": return combineGeoShapeIndexData(geometry.coordinates.map(polygonIndexData));
+    case "GeometryCollection": return combineGeoShapeIndexData(geometry.geometries.map(geoShapeIndexData));
+  }
+}
+
+function geoShapeBoundsIntersect(left: GeoShapeBounds, right: GeoShapeBounds): boolean {
+  return left.minLon <= right.maxLon + GEOMETRY_EPSILON
+    && left.maxLon + GEOMETRY_EPSILON >= right.minLon
+    && left.minLat <= right.maxLat + GEOMETRY_EPSILON
+    && left.maxLat + GEOMETRY_EPSILON >= right.minLat;
+}
+
+const geoShapeRTreeMaximumEntries = 16;
+
+function groupGeoShapeSpatially<T extends { bounds: GeoShapeBounds }>(items: T[]): T[][] {
+  const leafCount = Math.ceil(items.length / geoShapeRTreeMaximumEntries);
+  const sliceCount = Math.max(1, Math.ceil(Math.sqrt(leafCount)));
+  const sliceSize = Math.ceil(items.length / sliceCount);
+  const sorted = [...items].sort((left, right) =>
+    (left.bounds.minLon + left.bounds.maxLon) - (right.bounds.minLon + right.bounds.maxLon));
+  const groups: T[][] = [];
+  for (let start = 0; start < sorted.length; start += sliceSize) {
+    const slice = sorted.slice(start, start + sliceSize).sort((left, right) =>
+      (left.bounds.minLat + left.bounds.maxLat) - (right.bounds.minLat + right.bounds.maxLat));
+    for (let position = 0; position < slice.length; position += geoShapeRTreeMaximumEntries) {
+      groups.push(slice.slice(position, position + geoShapeRTreeMaximumEntries));
+    }
+  }
+  return groups;
+}
+
+function buildGeoShapeRTree(entries: Array<{ id: string; bounds: GeoShapeBounds }>): GeoShapeRTreeNode | undefined {
+  if (entries.length === 0) return undefined;
+  let nodes: GeoShapeRTreeNode[] = groupGeoShapeSpatially(entries).map((group) => ({
+    bounds: mergeGeoShapeBounds(group.map((entry) => entry.bounds)),
+    entries: group,
+  }));
+  while (nodes.length > 1) {
+    nodes = groupGeoShapeSpatially(nodes).map((group) => ({
+      bounds: mergeGeoShapeBounds(group.map((node) => node.bounds)),
+      children: group,
+    }));
+  }
+  return nodes[0];
+}
+
+function findGeoShapeCandidates(
+  node: GeoShapeRTreeNode | undefined,
+  queryBounds: GeoShapeBounds,
+  result: Set<string>,
+): void {
+  if (!node || !geoShapeBoundsIntersect(node.bounds, queryBounds)) return;
+  for (const entry of node.entries ?? []) {
+    if (geoShapeBoundsIntersect(entry.bounds, queryBounds)) result.add(entry.id);
+  }
+  for (const child of node.children ?? []) findGeoShapeCandidates(child, queryBounds, result);
+}
+
+export function setGeoShapeFieldDocument(
+  fields: Map<string, GeoShapeFieldIndex>,
+  field: string,
+  id: string,
+  shape: GeoShapeGeometry,
+  source: object,
+): void {
+  const indexData = geoShapeIndexData(shape);
+  if (indexData.bounds.length === 0) return;
+  const index = fields.get(field) ?? { documents: new Map<string, GeoShapeFieldEntry>(), version: 0, treeVersion: -1 };
+  index.documents.set(id, { shape, ...indexData, source });
+  index.version += 1;
+  delete index.tree;
+  index.treeVersion = -1;
+  fields.set(field, index);
+}
+
+export function removeGeoShapeFieldDocument(fields: Map<string, GeoShapeFieldIndex>, id: string): void {
+  for (const [field, index] of fields) {
+    if (!index.documents.delete(id)) continue;
+    index.version += 1;
+    delete index.tree;
+    index.treeVersion = -1;
+    if (index.documents.size === 0) fields.delete(field);
+  }
+}
+
+export function indexedGeoShape(
+  index: Map<string, GeoShapeFieldIndex> | undefined,
+  field: string,
+  id: string,
+): GeoShapeFieldEntry | undefined {
+  return index?.get(field)?.documents.get(id);
+}
+
+export function geoShapeFieldCandidates(
+  field: GeoShapeFieldIndex,
+  queryShape: GeoShapeGeometry,
+): Set<string> {
+  const queryBounds = geoShapeIndexData(queryShape).bounds;
+  if (queryBounds.length === 0) return new Set();
+  if (field.treeVersion !== field.version) {
+    const tree = buildGeoShapeRTree([...field.documents].flatMap(([id, entry]) =>
+      entry.bounds.map((bounds) => ({ id, bounds }))));
+    if (tree) field.tree = tree;
+    else delete field.tree;
+    field.treeVersion = field.version;
+  }
+  const candidates = new Set<string>();
+  for (const bounds of queryBounds) findGeoShapeCandidates(field.tree, bounds, candidates);
+  return candidates;
 }
 
 function geometrySegments(geometry: GeoShapeGeometry): Array<[GeoPoint, GeoPoint]> {

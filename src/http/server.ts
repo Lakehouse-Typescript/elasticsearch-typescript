@@ -7,31 +7,98 @@ import { encode as encodeCbor } from "cbor2";
 import { encode as encodeSmile } from "smile-js";
 import { stringify as stringifyYaml } from "yaml";
 import { ClusterMembership, type ClusterNodeInfo } from "../core/cluster.js";
-import { assignmentsFromPlan, planShardAllocations, type ShardCopyAllocation, type ShardAllocationPlan } from "../core/allocation.js";
+import { loadClusterFaultDetectionSettings } from "../core/cluster-fault-detection.js";
+import { loadNodeAttributes } from "../core/node-attributes.js";
+import {
+  allocationActivityConditions,
+  assignmentsFromPlan,
+  planShardAllocations,
+  type ShardCopyAllocation,
+  type ShardAllocationPlan,
+} from "../core/allocation.js";
+import { allocationFilterDecisions } from "../core/allocation-filters.js";
+import { allocationAwarenessDecisions } from "../core/allocation-awareness.js";
+import { allocationTierDecisions } from "../core/allocation-tiers.js";
+import { allocationDiskDecision, diskNodeInfo, diskRerouteIntervalMilliseconds, diskWatermarkBlockChanges } from "../core/allocation-disk.js";
+import { allocationSameShardHostDecision } from "../core/allocation-same-shard.js";
+import { allocationRecoveryLimits, recoveryLimitAllows } from "../core/allocation-recovery.js";
+import {
+  allocationAllowRebalanceDecision,
+  allocationClusterRebalanceDecision,
+  allocationEnableDecision,
+  allocationRebalanceDecision,
+  allocationShardLimitDecision,
+} from "../core/allocation-controls.js";
 import { configuredRemoteClusters, remoteClusterInfo } from "../core/remote-clusters.js";
 import { RemoteClusterConnections } from "../core/remote-cluster-connections.js";
+import { INDEX_MODES, resolveLocalIndices, type IndexModeName, type ResolveIndexOptions, type ResolveIndexResponse } from "../core/resolve-index.js";
+import {
+  decodeResolveIndexRequestPayload,
+  encodeResolveIndexResponsePayload,
+  RESOLVE_INDEX_ACTION,
+  RemoteResolveIndexActionError,
+} from "../core/resolve-index-transport.js";
 import { CcrFollowerService } from "../core/ccr-follower.js";
+import { CcrRestoreSourceService } from "../core/ccr-restore-source.js";
+import {
+  CCR_CLEAR_RESTORE_SESSION_ACTION,
+  CCR_RESTORE_FILE_CHUNK_ACTION,
+  CCR_RESTORE_SESSION_ACTION,
+  decodeCcrClearRestoreSessionRequest,
+  decodeCcrRestoreFileChunkRequest,
+  decodeCcrRestoreSessionRequest,
+  encodeCcrRestoreFileChunkResponsePayload,
+  encodeCcrRestoreSessionResponsePayload,
+} from "../core/ccr-restore-transport.js";
 import { ccrRetentionLeaseId } from "../core/ccr-retention-transport.js";
+import {
+  CCR_RETENTION_LEASE_ADD_ACTION,
+  CCR_RETENTION_LEASE_REMOVE_ACTION,
+  CCR_RETENTION_LEASE_RENEW_ACTION,
+  decodeCcrRetentionLeaseActionRequest,
+} from "../core/ccr-retention-transport.js";
+import {
+  decodeIndicesStatsIndexRequestPayload,
+  encodeLeaderShardStatsResponsePayload,
+  INDICES_STATS_ACTION,
+} from "../core/ccr-stats-transport.js";
+import {
+  CCR_SHARD_CHANGES_ACTION,
+  decodeCcrShardChangesRequestPayload,
+  encodeCcrShardChangesResponsePayload,
+} from "../core/ccr-transport.js";
 import { analyzedTokens } from "../core/analysis.js";
-import { compareSearchSortValues, matchesQuery, moreLikeThisReferenceIndices, reduceAggregations, supportsAggregationShardReduction } from "../core/query.js";
+import { compareSearchSortValues, matchesQuery, moreLikeThisReferenceIndices, reduceAggregations, supportsAggregationShardReduction, termsLookupReferenceIndices } from "../core/query.js";
 import { GROK_PATTERNS, matchGrokPattern } from "../core/grok.js";
 import { ApiError, badRequest, conflict, notFound } from "../core/errors.js";
 import { safePathSegments, setSafePathValue } from "../core/safe-path.js";
-import { ElasticsearchEngine, type AliasAction, type DataStreamModifyAction, type DocumentResult, type IndexTransform, type LocalShardCopy, type QueryDocumentSnapshot, type ShardRecoveryDescriptor, type ShardRecoveryPage, type WriteOptions } from "../core/engine.js";
-import { primaryShardCount, shardsForRouting } from "../core/routing.js";
+import { DEFAULT_SEMANTIC_TEXT_INFERENCE_ID, ElasticsearchEngine, type AliasAction, type DataStreamModifyAction, type DocumentResult, type IndexTransform, type LocalShardCopy, type QueryDocumentSnapshot, type ShardRecoveryDescriptor, type ShardRecoveryPage, type WriteOptions } from "../core/engine.js";
+import { primaryShardCount, shardForDocument, shardsForRouting } from "../core/routing.js";
 import { combineRankEvaluationScores, evaluateRankMetric, type RankEvaluationMetricName, type RankEvaluationRating } from "../core/rank-eval.js";
 import {
   compileSqlQuery,
+  compareSqlValues,
   matchesSqlPredicate,
   parseSqlQuery,
   sqlAggregateReference,
+  sqlLikeExpression,
   sqlPlanAggregates,
   sqlProjectionFields,
+  type SqlCaseCondition,
   type SqlExpression,
+  type SqlIntervalValue,
   type SqlPlan,
   type SqlProjection,
 } from "../core/sql.js";
-import { executeEsql, type EsqlResult, validateEsqlQuerySyntax } from "../core/esql.js";
+import {
+  dateValue,
+  executeEsql,
+  formatJavaDate,
+  parseJavaDate,
+  type EsqlResult,
+  validateEsqlQuerySyntax,
+  zonedLocalDateTimeToEpoch,
+} from "../core/esql.js";
 import { encodeEsqlArrow } from "./esql-arrow.js";
 import {
   loadEsqlExternalAllowedEndpointHosts,
@@ -40,6 +107,7 @@ import {
 } from "../core/esql-federation.js";
 import {
   executeEql,
+  eqlIndexOptions,
   isEqlSequenceQuery,
   prepareEqlSearchRequest,
   type EqlSearchOptions,
@@ -108,8 +176,9 @@ import {
 } from "../core/saml.js";
 import type { TlsMaterial } from "./tls.js";
 import { readSecureSettingsKeystore } from "../core/secure-settings.js";
-import { dispatchPrometheusRequest } from "./prometheus.js";
-import { dispatchInferenceRequest } from "./inference.js";
+import { dispatchPrometheusRequest, readPrometheusPoints } from "./prometheus.js";
+import { dispatchOtlpRequest } from "./otlp.js";
+import { dispatchInferenceRequest, executeEsqlCompletion, executeEsqlRerank, executeEsqlTextEmbedding, executeSemanticEmbeddingInference, executeSemanticTextInference } from "./inference.js";
 import { dispatchMvtRequest } from "./mvt.js";
 import { BUILT_IN_SERVICE_ACCOUNTS } from "../core/security-service-accounts.js";
 import { mlTrainedModelResponse } from "../core/ml-trained-model.js";
@@ -128,6 +197,8 @@ import type {
   SearchApplicationTemplateDefinition,
   SearchRequest,
   SearchResult,
+  SemanticTextInferenceField,
+  SemanticTextVector,
   SynonymRuleDefinition,
   EsqlResourceDefinition,
   EsqlResourceKind,
@@ -207,6 +278,11 @@ interface SqlColumn {
   projection: SqlProjection;
 }
 
+interface SqlEvaluationContext {
+  queryNow: number;
+  timeZone: string;
+}
+
 interface SqlCursorContext {
   columns: SqlColumn[];
   plan: SqlPlan;
@@ -215,6 +291,7 @@ interface SqlCursorContext {
   rowsReturned: number;
   maxRows: number;
   fieldMultiValueLeniency: boolean;
+  evaluationContext: SqlEvaluationContext;
   remainingRows?: unknown[][];
   distributed?: SqlDistributedCursorState;
   expiresAt?: number;
@@ -297,9 +374,13 @@ interface EnrichTaskContext {
 
 interface EqlAsyncContext {
   id: string;
+  documentId: string;
+  ownerNodeId: string;
+  taskNumericId: number;
   ownerUsername?: string;
   indices: string;
   options: EqlSearchOptions;
+  abortController: AbortController;
   isRunning: boolean;
   isStopped: boolean;
   startTime: number;
@@ -311,6 +392,9 @@ interface EqlAsyncContext {
   completionTime?: number;
   completion: Promise<void>;
   complete: () => void;
+  retainResult: boolean;
+  persistence: Promise<void>;
+  deleted: boolean;
 }
 
 interface ReindexProgress {
@@ -339,7 +423,13 @@ interface ReindexTaskContext {
   description: string;
   opType: "index" | "create";
   pipeline?: string;
-  documents: Array<{ _index: string; _id: string; _source: DocumentSource; _routing?: string }>;
+  documents: Array<{
+    _index: string;
+    _id: string;
+    _source: DocumentSource;
+    _routing?: string;
+    semanticTextInferenceFields?: Record<string, SemanticTextInferenceField>;
+  }>;
   startTime: number;
   running: boolean;
   cancelled: boolean;
@@ -436,6 +526,7 @@ interface RequestContext {
   nodeUsage: { since: number; restActions: Map<string, number> };
   allocationSyncKey?: string;
   allocationSyncPromise?: Promise<void>;
+  lastDiskRerouteAt?: number;
   localShardSyncKey?: string;
   localShardSyncPromise?: Promise<void>;
   shardRecoveries: Map<string, ShardRecoveryStatus>;
@@ -523,6 +614,70 @@ function queryBooleanParameter(url: URL, name: string, defaultValue: boolean): b
   if (value === "true") return true;
   if (value === "false") return false;
   throw badRequest(`[${name}] must be a boolean`);
+}
+
+function splitSourceFieldParameters(values: string[]): string[] {
+  return values.flatMap((value) => value.split(",")).map((value) => value.trim()).filter(Boolean);
+}
+
+function normalizeDocumentSourceSelector(value: unknown): SearchRequest["_source"] {
+  if (typeof value === "boolean" || typeof value === "string" || Array.isArray(value)) {
+    return value as SearchRequest["_source"];
+  }
+  const object = asObject(value);
+  if (!object) return undefined;
+  const includes = splitSourceFieldParameters([object.includes ?? object.include]
+    .flatMap((entry) => typeof entry === "string" ? [entry] : Array.isArray(entry) ? entry.map(String) : []));
+  const excludes = splitSourceFieldParameters([object.excludes ?? object.exclude]
+    .flatMap((entry) => typeof entry === "string" ? [entry] : Array.isArray(entry) ? entry.map(String) : []));
+  const excludeVectors = object.exclude_vectors;
+  if (excludeVectors !== undefined && typeof excludeVectors !== "boolean") {
+    throw badRequest("[_source.exclude_vectors] must be a boolean");
+  }
+  return {
+    ...(includes.length === 0 ? {} : { includes }),
+    ...(excludes.length === 0 ? {} : { excludes }),
+    ...(excludeVectors === undefined ? {} : { exclude_vectors: excludeVectors }),
+  };
+}
+
+function sourceSelectorFromUrl(url: URL): SearchRequest["_source"] {
+  const raw = url.searchParams.get("_source");
+  const includes = splitSourceFieldParameters(url.searchParams.getAll("_source_includes"));
+  const excludes = splitSourceFieldParameters(url.searchParams.getAll("_source_excludes"));
+  const hasExcludeVectors = url.searchParams.has("_source_exclude_vectors");
+  const excludeVectors = hasExcludeVectors ? queryBooleanParameter(url, "_source_exclude_vectors", true) : undefined;
+  if (raw === "false") return false;
+  const rawIncludes = raw !== null && raw !== "true" ? splitSourceFieldParameters([raw]) : [];
+  if (includes.length > 0 || excludes.length > 0 || excludeVectors !== undefined) {
+    return {
+      ...(includes.length > 0 ? { includes } : rawIncludes.length > 0 ? { includes: rawIncludes } : {}),
+      ...(excludes.length > 0 ? { excludes } : {}),
+      ...(excludeVectors === undefined ? {} : { exclude_vectors: excludeVectors }),
+    };
+  }
+  if (raw === "true") return true;
+  return rawIncludes.length > 0 ? rawIncludes : undefined;
+}
+
+function internalSemanticTextReindexPayload(
+  context: RequestContext,
+  request: IncomingMessage,
+  value: unknown,
+): { source: unknown; semanticTextInferenceFields?: Record<string, SemanticTextInferenceField> } {
+  const expectedToken = context.engine.getSecurityInternalToken();
+  if (!expectedToken || request.headers[INTERNAL_AUTH_HEADER] !== expectedToken) return { source: value };
+  const envelope = asObject(asObject(value)?.[INTERNAL_SEMANTIC_TEXT_REINDEX_FIELD]);
+  if (!envelope) return { source: value };
+  const source = envelope.source;
+  const semanticTextInferenceFields = asObject(envelope.semanticTextInferenceFields);
+  if (!asObject(source) || !semanticTextInferenceFields) {
+    throw badRequest("internal semantic_text reindex write is malformed");
+  }
+  return {
+    source,
+    semanticTextInferenceFields: semanticTextInferenceFields as Record<string, SemanticTextInferenceField>,
+  };
 }
 
 function resolvePainlessUpdateScript(
@@ -622,13 +777,17 @@ function decodeTextStructureBody(bytes: Buffer, requestedCharset?: string): { te
   }
 }
 
-function resolveClusterResponse(context: RequestContext, expression: string | undefined, url: URL): Record<string, unknown> {
+async function resolveClusterResponse(context: RequestContext, expression: string | undefined, url: URL): Promise<Record<string, unknown>> {
   const indexOptions = ["allow_no_indices", "expand_wildcards", "ignore_throttled", "ignore_unavailable"];
+  const timeoutMs = url.searchParams.has("timeout")
+    ? eqlDurationMilliseconds(url.searchParams.get("timeout"), 30_000)
+    : 30_000;
   if (expression === undefined) {
     const unsupported = indexOptions.find((name) => url.searchParams.has(name));
     if (unsupported) throw badRequest(`[${unsupported}] requires an index expression`);
-    if (url.searchParams.has("timeout")) eqlDurationMilliseconds(url.searchParams.get("timeout"), 30_000);
-    return {};
+    const entries = await Promise.all(context.remoteClusters.remoteClusterAliases().map(async (alias) =>
+      [alias, await context.remoteClusters.resolveCluster(alias, undefined, timeoutMs)] as const));
+    return Object.fromEntries(entries);
   }
 
   const allowNoIndices = queryBooleanParameter(url, "allow_no_indices", true);
@@ -641,43 +800,81 @@ function resolveClusterResponse(context: RequestContext, expression: string | un
     || (expandWildcards.includes("none") && expandWildcards.length > 1)) {
     throw badRequest("[expand_wildcards] must contain supported values [all], [open], [closed], [hidden], or [none]");
   }
-  if (url.searchParams.has("timeout")) eqlDurationMilliseconds(url.searchParams.get("timeout"), 30_000);
-
-  const localPatterns: string[] = [];
-  const localExclusions: string[] = [];
+  const localExpressions: string[] = [];
   const remoteErrors = new Map<string, Record<string, unknown>>();
-  let localIncluded = false;
+  const remoteSelections = new Map<string, string[]>();
+  const includedRemoteAliases = new Set<string>();
+  const configuredRemoteAliases = context.remoteClusters.remoteClusterAliases();
+  let localClusterExcluded = false;
+  const selectRemote = (alias: string, pattern: string, excluded: boolean): void => {
+    const expressions = remoteSelections.get(alias) ?? [];
+    expressions.push(excluded ? `-${pattern}` : pattern);
+    remoteSelections.set(alias, expressions);
+    includedRemoteAliases.add(alias);
+  };
   for (const rawExpression of expression.split(",").map((item) => item.trim()).filter(Boolean)) {
-    const excluded = rawExpression.startsWith("-");
-    const item = excluded ? rawExpression.slice(1) : rawExpression;
+    const clusterExcluded = rawExpression.startsWith("-");
+    const item = clusterExcluded ? rawExpression.slice(1) : rawExpression;
     const separator = item.indexOf(":");
-    const clusterPattern = separator < 0 ? undefined : item.slice(0, separator);
-    const indexPattern = separator < 0 ? item : item.slice(separator + 1);
-    const includesLocal = clusterPattern === undefined
-      || clusterPattern === "_local"
-      || clusterPattern === "*"
-      || clusterPattern === "_all";
-    if (includesLocal) {
-      if (excluded) localExclusions.push(indexPattern || "*");
+    if (separator < 0) {
+      localExpressions.push(clusterExcluded ? `-${item || "*"}` : item || "*");
+      localClusterExcluded = false;
+      continue;
+    }
+    const clusterPattern = item.slice(0, separator);
+    const rawIndexPattern = item.slice(separator + 1) || "*";
+    if (!clusterPattern) throw badRequest("remote cluster alias cannot be empty in an index expression");
+    const indexExcluded = rawIndexPattern.startsWith("-");
+    if (clusterExcluded && indexExcluded) {
+      throw badRequest("cannot apply exclusions to both the cluster and index expression");
+    }
+    const indexPattern = clusterExcluded ? rawIndexPattern : indexExcluded ? rawIndexPattern.slice(1) : rawIndexPattern;
+    if (!indexPattern) throw badRequest("index expression cannot be empty after an exclusion prefix");
+
+    if (clusterPattern === "_local") {
+      if (clusterExcluded && indexPattern === "*") localClusterExcluded = true;
       else {
-        localIncluded = true;
-        localPatterns.push(indexPattern || "*");
+        localClusterExcluded = false;
+        localExpressions.push(clusterExcluded || indexExcluded ? `-${indexPattern}` : indexPattern);
       }
-    } else if (!excluded && clusterPattern && !clusterPattern.includes("*") && !clusterPattern.includes("?")) {
+      continue;
+    }
+
+    const aliases = clusterPattern === "*" || clusterPattern === "_all"
+      ? configuredRemoteAliases
+      : configuredRemoteAliases.filter((alias) => wildcardMatch(clusterPattern, alias));
+    if (clusterExcluded && indexPattern === "*") {
+      const notPreviouslyIncluded = aliases.find((alias) => !includedRemoteAliases.has(alias));
+      if (notPreviouslyIncluded) {
+        throw badRequest(`cannot exclude remote cluster [${notPreviouslyIncluded}] because it has not been included`);
+      }
+      for (const alias of aliases) {
+        remoteSelections.delete(alias);
+        remoteErrors.delete(alias);
+      }
+      continue;
+    }
+    const excludeIndex = clusterExcluded || indexExcluded;
+    if (aliases.length === 0 && !clusterExcluded && !clusterPattern.includes("*") && !clusterPattern.includes("?")) {
       remoteErrors.set(clusterPattern, {
         connected: false,
         skip_unavailable: false,
         error: `remote cluster [${clusterPattern}] is not configured`,
       });
     }
+    for (const alias of aliases) selectRemote(alias, indexPattern, excludeIndex);
   }
 
   const result: Record<string, unknown> = Object.fromEntries(remoteErrors);
-  if (!localIncluded && localExclusions.length > 0) {
-    localIncluded = true;
-    localPatterns.push("*");
-  }
-  if (!localIncluded) return result;
+  const remoteEntries = await Promise.all([...remoteSelections].map(async ([alias, selection]) => {
+    const details = await context.remoteClusters.resolveCluster(alias, selection, timeoutMs, {
+      allowNoIndices,
+      ignoreUnavailable,
+    });
+    return [alias, details] as const;
+  }));
+  for (const [alias, details] of remoteEntries) result[alias] = details;
+  if (localClusterExcluded || localExpressions.length === 0) return result;
 
   const targets = new Map<string, { open: boolean; hidden: boolean }>();
   for (const metadata of context.engine.listIndices()) {
@@ -703,9 +900,17 @@ function resolveClusterResponse(context: RequestContext, expression: string | un
     if (!wildcard && !target.open && !expandClosed) return false;
     return wildcardMatch(pattern, name);
   };
-  const positivePatterns = localPatterns.length > 0 ? localPatterns : ["*"];
-  const matches = [...targets].filter(([name, target]) => positivePatterns.some((pattern) => matchesPattern(pattern, name, target))
-    && !localExclusions.some((pattern) => matchesPattern(pattern, name, target)));
+  const positivePatterns = localExpressions.filter((pattern) => !pattern.startsWith("-"));
+  const matchesExpressionList = (name: string, target: { open: boolean; hidden: boolean }, patterns: string[]): boolean => {
+    let selected = false;
+    for (const expressionPattern of patterns) {
+      const excluded = expressionPattern.startsWith("-");
+      const pattern = excluded ? expressionPattern.slice(1) : expressionPattern;
+      if (matchesPattern(pattern, name, target)) selected = !excluded;
+    }
+    return selected;
+  };
+  const matches = [...targets].filter(([name, target]) => matchesExpressionList(name, target, localExpressions));
   const unavailableConcrete = positivePatterns.filter((pattern) => !hasWildcard(pattern)
     && (!targets.has(pattern) || !targets.get(pattern)!.open && !expandClosed));
   const unmatchedWildcards = positivePatterns.filter((pattern) => hasWildcard(pattern)
@@ -724,6 +929,182 @@ function resolveClusterResponse(context: RequestContext, expression: string | un
     }),
   };
   return result;
+}
+
+function resolveRequestIndexOptions(
+  url: URL,
+  forbidClosed = false,
+  defaults: { ignoreUnavailable?: boolean } = {},
+): ResolveIndexOptions {
+  const allowNoIndices = queryBooleanParameter(url, "allow_no_indices", true);
+  const ignoreUnavailable = queryBooleanParameter(url, "ignore_unavailable", defaults.ignoreUnavailable ?? false);
+  if (url.searchParams.has("ignore_throttled")) queryBooleanParameter(url, "ignore_throttled", true);
+  const rawWildcards = url.searchParams.getAll("expand_wildcards");
+  const wildcardValues = splitSourceFieldParameters(rawWildcards);
+  if (rawWildcards.length > 0 && wildcardValues.length === 0) {
+    throw badRequest("[expand_wildcards] must contain [all], [open], [closed], [hidden], or [none]");
+  }
+  const states = wildcardValues.length > 0 ? wildcardValues : ["open"];
+  let expandOpen = wildcardValues.length === 0;
+  let expandClosed = false;
+  let expandHidden = false;
+  for (const value of states) {
+    switch (value) {
+      case "open": expandOpen = true; break;
+      case "closed": expandClosed = true; break;
+      case "hidden": expandHidden = true; break;
+      case "all": expandOpen = true; expandClosed = true; expandHidden = true; break;
+      case "none": expandOpen = false; expandClosed = false; expandHidden = false; break;
+      default: throw badRequest("[expand_wildcards] must contain [all], [open], [closed], [hidden], or [none]");
+    }
+  }
+  return {
+    allowNoIndices,
+    ignoreUnavailable,
+    expandOpen,
+    expandClosed,
+    expandHidden,
+    ...(forbidClosed ? { forbidClosed: true } : {}),
+  };
+}
+
+function resolveIndexQueryOptions(url: URL): ResolveIndexOptions & { modes: IndexModeName[] } {
+  const options = resolveRequestIndexOptions(url);
+  const modes = splitSourceFieldParameters(url.searchParams.getAll("mode"));
+  const unsupportedMode = modes.find((mode) => !(INDEX_MODES as readonly string[]).includes(mode));
+  if (unsupportedMode) throw badRequest(`[mode] contains unsupported index mode [${unsupportedMode}]`);
+  return { ...options, modes: modes as IndexModeName[] };
+}
+
+async function resolveIndexResponse(
+  context: RequestContext,
+  expression: string,
+  url: URL,
+): Promise<ResolveIndexResponse> {
+  const options = resolveIndexQueryOptions(url);
+  const localExpressions: string[] = [];
+  const remoteSelections = new Map<string, string[]>();
+  const includedRemoteAliases = new Set<string>();
+  const configuredRemoteAliases = context.remoteClusters.remoteClusterAliases();
+  let localClusterExcluded = false;
+  const selectRemote = (alias: string, pattern: string, excluded: boolean): void => {
+    const selected = remoteSelections.get(alias) ?? [];
+    selected.push(excluded ? `-${pattern}` : pattern);
+    remoteSelections.set(alias, selected);
+    includedRemoteAliases.add(alias);
+  };
+
+  for (const rawExpression of expression.split(",").map((item) => item.trim()).filter(Boolean)) {
+    const clusterExcluded = rawExpression.startsWith("-");
+    const item = clusterExcluded ? rawExpression.slice(1) : rawExpression;
+    const separator = item.indexOf(":");
+    if (separator < 0) {
+      localExpressions.push(rawExpression);
+      if (!clusterExcluded) localClusterExcluded = false;
+      continue;
+    }
+    const clusterPattern = item.slice(0, separator);
+    const rawIndexPattern = item.slice(separator + 1) || "*";
+    if (!clusterPattern) throw badRequest("remote cluster alias cannot be empty in an index expression");
+    const indexExcluded = rawIndexPattern.startsWith("-");
+    if (clusterExcluded && indexExcluded) {
+      throw badRequest("cannot apply exclusions to both the cluster and index expression");
+    }
+    const indexPattern = indexExcluded ? rawIndexPattern.slice(1) : rawIndexPattern;
+    if (!indexPattern) throw badRequest("index expression cannot be empty after an exclusion prefix");
+    if (clusterPattern === "_local") {
+      if (clusterExcluded && indexPattern === "*") {
+        localClusterExcluded = true;
+        localExpressions.length = 0;
+      } else {
+        localClusterExcluded = false;
+        localExpressions.push(clusterExcluded || indexExcluded ? `-${indexPattern}` : indexPattern);
+      }
+      continue;
+    }
+
+    const aliases = clusterPattern === "*" || clusterPattern === "_all"
+      ? configuredRemoteAliases
+      : configuredRemoteAliases.filter((alias) => wildcardMatch(clusterPattern, alias));
+    if (clusterExcluded && indexPattern === "*") {
+      const notPreviouslyIncluded = aliases.find((alias) => !includedRemoteAliases.has(alias));
+      if (notPreviouslyIncluded) {
+        throw badRequest(`cannot exclude remote cluster [${notPreviouslyIncluded}] because it has not been included`);
+      }
+      for (const alias of aliases) remoteSelections.delete(alias);
+      continue;
+    }
+    if (aliases.length === 0 && !clusterExcluded && !clusterPattern.includes("*") && !clusterPattern.includes("?")) {
+      throw notFound("remote_cluster_not_found_exception", `remote cluster [${clusterPattern}] is not configured`);
+    }
+    for (const alias of aliases) selectRemote(alias, indexPattern, clusterExcluded || indexExcluded);
+  }
+
+  const resolved: ResolveIndexResponse = localClusterExcluded || localExpressions.length === 0
+    ? { indices: [], aliases: [], data_streams: [] }
+    : resolveLocalIndices(context.engine, localExpressions, options);
+  const resolveRemote = async (alias: string, names: string[]): Promise<ResolveIndexResponse> => {
+    const wireOptions = { ...options, modes: [] };
+    try {
+      return await context.remoteClusters.resolveIndex(alias, names, wireOptions);
+    } catch (error) {
+      if (!(error instanceof RemoteResolveIndexActionError)) throw error;
+      const lenientOptions = { ...wireOptions, allowNoIndices: true, ignoreUnavailable: true };
+      const response = await context.remoteClusters.resolveIndex(alias, names, lenientOptions);
+      for (const rawName of names) {
+        const excluded = rawName.startsWith("-");
+        const name = excluded ? rawName.slice(1) : rawName;
+        const wildcard = name === "_all" || name.includes("*") || name.includes("?");
+        const singleExpression = await context.remoteClusters.resolveIndex(alias, [name], lenientOptions);
+        const matched = singleExpression.indices.length > 0
+          || singleExpression.aliases.length > 0
+          || singleExpression.data_streams.length > 0;
+        if (wildcard && !matched && !options.allowNoIndices) {
+          throw notFound("index_not_found_exception", `wildcard expression [${name}] did not match any indices`);
+        }
+        if (!excluded && !wildcard && !matched && !options.ignoreUnavailable) {
+          throw notFound("index_not_found_exception", `no such index [${name}]`);
+        }
+      }
+      return response;
+    }
+  };
+  const remoteEntries = await Promise.all([...remoteSelections].map(async ([alias, names]) => {
+    const response = await resolveRemote(alias, names);
+    const modeFilter = new Set(options.modes);
+    const acceptedIndices = response.indices.filter((index) => modeFilter.size === 0
+      || index.mode !== undefined && modeFilter.has(index.mode));
+    const acceptedNames = new Set(acceptedIndices.map((index) => index.name));
+    return {
+      indices: acceptedIndices.map((index) => ({
+        ...index,
+        name: `${alias}:${index.name}`,
+      })),
+      aliases: response.aliases.flatMap((entry) => {
+        const indices = modeFilter.size === 0 ? entry.indices : entry.indices.filter((name) => acceptedNames.has(name));
+        return indices.length === 0 ? [] : [{ name: `${alias}:${entry.name}`, indices }];
+      }),
+      data_streams: response.data_streams.flatMap((stream) => {
+        const backing_indices = modeFilter.size === 0
+          ? stream.backing_indices
+          : stream.backing_indices.filter((name) => acceptedNames.has(name));
+        return backing_indices.length === 0 ? [] : [{
+          ...stream,
+          name: `${alias}:${stream.name}`,
+          backing_indices,
+        }];
+      }),
+    };
+  }));
+  for (const remote of remoteEntries) {
+    resolved.indices.push(...remote.indices);
+    resolved.aliases.push(...remote.aliases);
+    resolved.data_streams.push(...remote.data_streams);
+  }
+  resolved.indices.sort((left, right) => left.name.localeCompare(right.name));
+  resolved.aliases.sort((left, right) => left.name.localeCompare(right.name));
+  resolved.data_streams.sort((left, right) => left.name.localeCompare(right.name));
+  return resolved;
 }
 
 function resolveFieldUsageIndexNames(context: RequestContext, expression: string, url: URL): string[] {
@@ -865,6 +1246,7 @@ const FORWARDED_HEADER = "x-elasticsearch-typescript-forwarded";
 const PRIMARY_FORWARDED_HEADER = "x-elasticsearch-typescript-primary-forwarded";
 const LOCAL_SHARD_REQUEST_HEADER = "x-elasticsearch-typescript-local-shard-request";
 const INTERNAL_AUTH_HEADER = "x-elasticsearch-typescript-internal-auth";
+const INTERNAL_SEMANTIC_TEXT_REINDEX_FIELD = "_elasticsearch_typescript_internal_semantic_text_reindex";
 const BUILTIN_CLUSTER_PRIVILEGES = [
   "all", "cancel_task", "clone_api_key", "create_snapshot", "cross_cluster_replication", "cross_cluster_search", "delegate_pki",
   "grant_api_key", "manage", "manage_api_key", "manage_autoscaling", "manage_behavioral_analytics", "manage_ccr", "manage_connector",
@@ -1531,7 +1913,7 @@ async function authorizeRequest(context: RequestContext, request: IncomingMessag
     }
   };
 
-  if (first === "_prometheus") {
+  if (first === "_prometheus" || first === "_otlp") {
     return;
   }
 
@@ -2445,16 +2827,29 @@ function requestNodeJson(
   method: "GET" | "DELETE" | "POST" = "GET",
   body?: unknown,
   maxResponseBytes = 4 * 1024 * 1024,
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const error = new Error("remote node request was aborted");
+      error.name = "AbortError";
+      reject(error);
+      return;
+    }
     const encodedBody = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
     let settled = false;
+    let abortListener: (() => void) | undefined;
+    let upstream: ClientRequest | undefined;
+    const removeAbortListener = (): void => {
+      if (abortListener) signal?.removeEventListener("abort", abortListener);
+    };
     const fail = (error: Error): void => {
       if (settled) return;
       settled = true;
+      removeAbortListener();
       reject(error);
     };
-    const upstream = requestNode(node, {
+    const upstreamRequest = requestNode(node, {
       host: node.httpHost,
       port: node.httpPort,
       method,
@@ -2492,6 +2887,7 @@ function requestNodeJson(
           const value = asObject(JSON.parse(body));
           if (!value) throw new Error("remote node usage response must be an object");
           settled = true;
+          removeAbortListener();
           resolve(value);
         } catch (error) {
           fail(error instanceof Error ? error : new Error(String(error)));
@@ -2500,9 +2896,20 @@ function requestNodeJson(
       upstreamResponse.on("aborted", () => fail(new Error("remote node usage response was interrupted")));
       upstreamResponse.on("error", fail);
     });
-    upstream.on("timeout", () => upstream.destroy(new Error("remote node usage request timed out")));
-    upstream.on("error", fail);
-    upstream.end(encodedBody);
+    upstream = upstreamRequest;
+    if (signal) {
+      abortListener = () => {
+        const error = new Error("remote node request was aborted");
+        error.name = "AbortError";
+        fail(error);
+        upstreamRequest.destroy(error);
+      };
+      signal.addEventListener("abort", abortListener, { once: true });
+      if (signal.aborted) abortListener();
+    }
+    upstreamRequest.on("timeout", () => upstreamRequest.destroy(new Error("remote node usage request timed out")));
+    upstreamRequest.on("error", fail);
+    upstreamRequest.end(encodedBody);
   });
 }
 
@@ -2750,12 +3157,37 @@ function writeResponse(
   context: RequestContext,
   result: Awaited<ReturnType<ElasticsearchEngine["indexDocument"]>>,
   refresh: string | null,
+  routing?: string,
 ): Record<string, unknown> {
   return {
     ...result,
-    _shards: context.engine.writeShardStats(result._index, context.cluster.dataNodeCount),
+    _shards: writeShardStatsForDocument(context, result._index, result._id, routing),
     ...(refresh === "wait_for" || refresh === "true" ? { forced_refresh: true } : {}),
   };
+}
+
+async function refreshAfterWrite(context: RequestContext, indexName: string, refresh: string | null): Promise<void> {
+  if (refresh === "wait_for" || refresh === "true") await context.engine.refresh(indexName);
+}
+
+function writeShardStatsForDocument(
+  context: RequestContext,
+  indexName: string,
+  id: string,
+  routing?: string,
+): { total: number; successful: number; failed: number } {
+  const metadata = context.engine.getIndex(indexName);
+  const shardId = shardForDocument(metadata, id, routing);
+  const activeDataNodeIds = new Set(context.cluster.nodes()
+    .filter((node) => node.roles.some((role) => role === "data" || role.startsWith("data_")))
+    .map((node) => node.id));
+  const activeCopies = context.engine.getShardAllocationAssignments().filter((assignment) =>
+    assignment.index === metadata.name
+    && assignment.shard === shardId
+    && assignment.state === "STARTED"
+    && assignment.nodeId !== undefined
+    && activeDataNodeIds.has(assignment.nodeId)).length;
+  return context.engine.writeShardStats(metadata.name, activeCopies);
 }
 
 function decodePath(pathname: string): string[] {
@@ -2806,7 +3238,7 @@ function nodeInfoResponse(node: ClusterNodeInfo): Record<string, unknown> {
     build_snapshot: false,
     lucene_version: "10.5.1",
     roles: node.roles,
-    attributes: {},
+    attributes: node.attributes ?? {},
   };
 }
 
@@ -2907,7 +3339,7 @@ function nodeStatsResponse(
     host: node.host,
     ip: node.ip,
     roles: node.roles,
-    attributes: {},
+    attributes: node.attributes ?? {},
   };
   if (includes("indices")) result.indices = nodeIndexStats(context, node.id, indexMetrics, level);
   if (includes("os")) {
@@ -3177,14 +3609,38 @@ function eligibleDataNodes(engine: ElasticsearchEngine, cluster: ClusterMembersh
     && node.logHash === engine.committedEventLogHash);
 }
 
+function clusterDataNodes(cluster: ClusterMembership): ClusterNodeInfo[] {
+  return cluster.nodes().filter((node) => node.roles.some((role) => role === "data" || role.startsWith("data_")));
+}
+
+function effectiveClusterSettings(engine: ElasticsearchEngine): Record<string, unknown> {
+  const settings = engine.getClusterSettings();
+  return { ...settings.persistent, ...settings.transient };
+}
+
+function clusterAllocationSettingsKey(engine: ElasticsearchEngine): string {
+  return JSON.stringify(Object.fromEntries(Object.entries(effectiveClusterSettings(engine))
+    .filter(([name]) => name.startsWith("cluster.routing.allocation.") || name.startsWith("cluster.routing.rebalance."))));
+}
+
 function shardAllocationPlan(
   engine: ElasticsearchEngine,
   cluster: ClusterMembership,
   indices = engine.listIndices(),
   nodes = eligibleDataNodes(engine, cluster),
   assignments = engine.getShardAllocationAssignments(),
+  awarenessNodes = clusterDataNodes(cluster),
+  rebalance = true,
+  diskRelocationAllowed = true,
 ): ShardAllocationPlan {
-  return planShardAllocations(indices, nodes, assignments);
+  const shardSizes = new Map<string, number>();
+  for (const metadata of indices) {
+    if (metadata.state === "closed") continue;
+    for (let shard = 0; shard < primaryShardCount(metadata); shard += 1) {
+      shardSizes.set(`${metadata.name}\u0000${shard}`, engine.shardStats(metadata.name, shard).storeBytes);
+    }
+  }
+  return planShardAllocations(indices, nodes, assignments, effectiveClusterSettings(engine), awarenessNodes, rebalance, shardSizes, diskRelocationAllowed);
 }
 
 function allocationAssignmentKey(assignment: ShardAllocationAssignment): string {
@@ -3398,14 +3854,144 @@ async function recoverDesiredShardCopies(
   current: ShardAllocationAssignment[],
   desired: ShardAllocationAssignment[],
   eligibleNodes: ClusterNodeInfo[],
-): Promise<void> {
-  const currentByKey = new Map(current.map((assignment) => [allocationAssignmentKey(assignment), assignment]));
+): Promise<ShardAllocationAssignment[]> {
+  const recoveryCurrent = current.map((assignment) => ({ ...assignment }));
+  const currentByKey = new Map(recoveryCurrent.map((assignment) => [allocationAssignmentKey(assignment), assignment]));
+  const originalByKey = new Map(current.map((assignment) => [allocationAssignmentKey(assignment), { ...assignment }]));
+  const eligibleNodeIds = new Set(eligibleNodes.map((node) => node.id));
+  const recoveryLimits = allocationRecoveryLimits(effectiveClusterSettings(context.engine));
+  const activeInitialPrimaryRecoveries = new Map<string, number>();
+  const activeIncomingRecoveries = new Map<string, number>();
+  const activeOutgoingRecoveries = new Map<string, number>();
+  const increment = (counts: Map<string, number>, nodeId: string, amount: number): void => {
+    const next = (counts.get(nodeId) ?? 0) + amount;
+    if (next > 0) counts.set(nodeId, next);
+    else counts.delete(nodeId);
+  };
+  for (const recovery of context.shardRecoveries.values()) {
+    if (recovery.stage === "DONE" || recovery.stage === "FAILURE") continue;
+    if (recovery.type === "LOCAL_SHARDS" && recovery.primary) {
+      increment(activeInitialPrimaryRecoveries, recovery.target.id, 1);
+    } else if (recovery.type === "PEER") {
+      increment(activeIncomingRecoveries, recovery.target.id, 1);
+      increment(activeOutgoingRecoveries, recovery.source.id, 1);
+    }
+  }
+
+  const recoveryCandidates = new Map<string, ShardAllocationAssignment>();
+  const completedRecoveryKeys = new Set<string>();
+  const pending = [] as ShardAllocationAssignment[];
+  const recoverySourceNodeId = (assignment: ShardAllocationAssignment): string | undefined => recoveryCurrent
+    .filter((candidate) => candidate.index === assignment.index
+      && candidate.shard === assignment.shard
+      && candidate.state === "STARTED"
+      && candidate.nodeId !== undefined
+      && candidate.nodeId !== assignment.nodeId
+      && eligibleNodeIds.has(candidate.nodeId))
+    .sort((left, right) => Number(right.primary) - Number(left.primary) || left.copy - right.copy)[0]?.nodeId;
+
   for (const assignment of desired) {
     if (assignment.state !== "STARTED" || !assignment.nodeId) continue;
-    const previous = currentByKey.get(allocationAssignmentKey(assignment));
+    const key = allocationAssignmentKey(assignment);
+    const previous = currentByKey.get(key);
     if (previous?.state === "STARTED" && previous.nodeId === assignment.nodeId) continue;
-    await recoverShardCopy(context, assignment, current, eligibleNodes);
+    const promotedReplicaAlreadyOnTarget = assignment.primary && current.some((candidate) =>
+      candidate.index === assignment.index
+      && candidate.shard === assignment.shard
+      && candidate.copy > 0
+      && candidate.state === "STARTED"
+      && candidate.nodeId === assignment.nodeId);
+    if (promotedReplicaAlreadyOnTarget) {
+      completedRecoveryKeys.add(key);
+      continue;
+    }
+    recoveryCandidates.set(key, assignment);
+    pending.push(assignment);
   }
+
+  const running = new Set<Promise<void>>();
+  let recoveryFailure: unknown;
+  while (pending.length > 0 || running.size > 0) {
+    if (recoveryFailure === undefined) {
+      for (let position = 0; position < pending.length;) {
+        const assignment = pending[position]!;
+        const targetNodeId = assignment.nodeId!;
+        const sourceNodeId = recoverySourceNodeId(assignment);
+        if (!assignment.primary && !sourceNodeId) {
+          position += 1;
+          continue;
+        }
+        const initialPrimary = assignment.primary && sourceNodeId === undefined;
+        const canRecover = initialPrimary
+          ? recoveryLimitAllows(recoveryLimits.initialPrimaries, activeInitialPrimaryRecoveries.get(targetNodeId) ?? 0)
+          : sourceNodeId !== undefined
+            && recoveryLimitAllows(recoveryLimits.incoming, activeIncomingRecoveries.get(targetNodeId) ?? 0)
+            && recoveryLimitAllows(recoveryLimits.outgoing, activeOutgoingRecoveries.get(sourceNodeId) ?? 0);
+        if (!canRecover) {
+          position += 1;
+          continue;
+        }
+
+        pending.splice(position, 1);
+        const key = allocationAssignmentKey(assignment);
+        if (initialPrimary) increment(activeInitialPrimaryRecoveries, targetNodeId, 1);
+        else {
+          increment(activeIncomingRecoveries, targetNodeId, 1);
+          increment(activeOutgoingRecoveries, sourceNodeId!, 1);
+        }
+        let task: Promise<void>;
+        task = recoverShardCopy(context, assignment, recoveryCurrent, eligibleNodes)
+          .then(() => {
+            const existing = currentByKey.get(key);
+            if (existing) {
+              existing.state = "STARTED";
+              existing.nodeId = targetNodeId;
+              if (assignment.allocationId === undefined) delete existing.allocationId;
+              else existing.allocationId = assignment.allocationId;
+              delete existing.unassignedReason;
+            } else {
+              const recovered = { ...assignment };
+              recoveryCurrent.push(recovered);
+              currentByKey.set(key, recovered);
+            }
+            completedRecoveryKeys.add(key);
+          })
+          .catch((error: unknown) => {
+            recoveryFailure ??= error;
+          })
+          .finally(() => {
+            if (initialPrimary) increment(activeInitialPrimaryRecoveries, targetNodeId, -1);
+            else {
+              increment(activeIncomingRecoveries, targetNodeId, -1);
+              increment(activeOutgoingRecoveries, sourceNodeId!, -1);
+            }
+            running.delete(task);
+          });
+        running.add(task);
+      }
+    }
+    if (running.size > 0) await Promise.race(running);
+    else if (pending.length > 0) break;
+  }
+  if (recoveryFailure !== undefined) {
+    throw recoveryFailure;
+  }
+
+  return desired.map((assignment) => {
+    const key = allocationAssignmentKey(assignment);
+    if (!recoveryCandidates.has(key) || completedRecoveryKeys.has(key)) return { ...assignment };
+    const previous = originalByKey.get(key);
+    if (previous?.state === "STARTED" && previous.nodeId !== undefined && eligibleNodeIds.has(previous.nodeId)) {
+      return previous;
+    }
+    const unassigned = { ...assignment, state: "UNASSIGNED" as const };
+    delete unassigned.nodeId;
+    delete unassigned.allocationId;
+    unassigned.unassignedReason = previous?.unassignedReason
+      ?? assignment.unassignedReason
+      ?? (assignment.primary ? "INDEX_CREATED" : "REPLICA_ADDED");
+    return unassigned;
+  });
 }
 
 async function reconcileClusterShardAllocations(context: RequestContext): Promise<void> {
@@ -3424,14 +4010,37 @@ async function reconcileClusterShardAllocationsOnce(context: RequestContext): Pr
   const coordinatorId = cluster.masterNodeId;
   if (!coordinatorId || coordinatorId !== cluster.localNode.id) return;
 
+  await reconcileDiskWatermarkBlocks(engine, cluster);
   const nodes = eligibleDataNodes(engine, cluster);
-  const syncKey = `${coordinatorId}:${engine.allocationGeneration}:${nodes.map((node) => node.id).sort().join(",")}`;
+  const current = engine.getShardAllocationAssignments();
+  const clusterSettings = effectiveClusterSettings(engine);
+  const dataNodes = clusterDataNodes(cluster);
+  const nodeById = new Map(dataNodes.map((node) => [node.id, node]));
+  const metadataByName = new Map(engine.listIndices().map((metadata) => [metadata.name, metadata]));
+  const diskPressure = current.some((assignment) => {
+    if (assignment.state !== "STARTED" || !assignment.nodeId) return false;
+    const node = nodeById.get(assignment.nodeId);
+    const metadata = metadataByName.get(assignment.index);
+    return node !== undefined && metadata !== undefined
+      && allocationDiskDecision(metadata, node, clusterSettings, "remain", 0, assignment.primary).decision === "NO";
+  });
+  const diskRelocationAllowed = !diskPressure
+    || Date.now() - (context.lastDiskRerouteAt ?? 0) >= diskRerouteIntervalMilliseconds(clusterSettings);
+  const syncKey = `${coordinatorId}:${engine.allocationGeneration}:${clusterAllocationSettingsKey(engine)}:${allocationDiskMetricsKey(nodes)}:${diskRelocationAllowed}:${nodes.map((node) => node.id).sort().join(",")}`;
   if (context.allocationSyncKey === syncKey) return;
 
-  const current = engine.getShardAllocationAssignments();
   const currentByKey = new Map(current.map((assignment) => [allocationAssignmentKey(assignment), assignment]));
   const eligibleNodeIds = new Set(nodes.map((node) => node.id));
-  const desired = assignmentsFromPlan(planShardAllocations(engine.listIndices(), nodes, current));
+  const desired = assignmentsFromPlan(shardAllocationPlan(
+    engine,
+    cluster,
+    engine.listIndices(),
+    nodes,
+    current,
+    dataNodes,
+    true,
+    diskRelocationAllowed,
+  ));
   const desiredByKey = new Map(desired.map((assignment) => [allocationAssignmentKey(assignment), assignment]));
   const primaryTerms: ShardPrimaryTermUpdate[] = [];
 
@@ -3458,11 +4067,51 @@ async function reconcileClusterShardAllocationsOnce(context: RequestContext): Pr
     })
     || current.some((assignment) => !desiredByKey.has(allocationAssignmentKey(assignment)));
   if (assignmentsChanged || primaryTerms.length > 0) {
-    await recoverDesiredShardCopies(context, current, desired, nodes);
-    await engine.updateShardAllocationAssignments(desired, primaryTerms);
+    const recoveredAssignments = await recoverDesiredShardCopies(context, current, desired, nodes);
+    const recoveredByKey = new Map(recoveredAssignments.map((assignment) => [allocationAssignmentKey(assignment), assignment]));
+    const recoveredPrimaryTerms = primaryTerms.filter((update) => {
+      const primaryKey = `${update.index}\u0000${update.shard}\u0000${0}`;
+      const primary = recoveredByKey.get(primaryKey);
+      return primary?.primary === true && primary.state === "STARTED" && primary.nodeId !== undefined;
+    });
+    const recoveredAssignmentsChanged = current.length !== recoveredAssignments.length
+      || recoveredAssignments.some((assignment) => {
+        const previous = currentByKey.get(allocationAssignmentKey(assignment));
+        return !previous || !sameAllocationAssignment(previous, assignment);
+      })
+      || current.some((assignment) => !recoveredByKey.has(allocationAssignmentKey(assignment)));
+    if (recoveredAssignmentsChanged || recoveredPrimaryTerms.length > 0) {
+      await engine.updateShardAllocationAssignments(recoveredAssignments, recoveredPrimaryTerms);
+    }
   }
-  context.allocationSyncKey = `${coordinatorId}:${engine.allocationGeneration}:${eligibleDataNodes(engine, cluster)
+  if (diskPressure && diskRelocationAllowed) context.lastDiskRerouteAt = Date.now();
+  const reconciledNodes = eligibleDataNodes(engine, cluster);
+  context.allocationSyncKey = `${coordinatorId}:${engine.allocationGeneration}:${clusterAllocationSettingsKey(engine)}:${allocationDiskMetricsKey(reconciledNodes)}:${diskRelocationAllowed}:${reconciledNodes
     .map((node) => node.id).sort().join(",")}`;
+}
+
+function allocationDiskMetricsKey(nodes: ClusterNodeInfo[]): string {
+  return JSON.stringify(nodes.map((node) => [
+    node.id,
+    node.metrics?.dataPath,
+    node.metrics?.fsTotalBytes,
+    node.metrics?.fsAvailableBytes,
+  ]).sort(([left], [right]) => String(left).localeCompare(String(right))));
+}
+
+async function reconcileDiskWatermarkBlocks(engine: ElasticsearchEngine, cluster: ClusterMembership): Promise<void> {
+  const changes = diskWatermarkBlockChanges(
+    engine.listIndices(),
+    engine.getShardAllocationAssignments(),
+    clusterDataNodes(cluster),
+    effectiveClusterSettings(engine),
+  );
+  if (changes.set.length > 0) {
+    await engine.putSettings(changes.set.join(","), { "index.blocks.read_only_allow_delete": true });
+  }
+  if (changes.clear.length > 0) {
+    await engine.putSettings(changes.clear.join(","), { "index.blocks.read_only_allow_delete": false });
+  }
 }
 
 function rerouteCommands(
@@ -3476,9 +4125,11 @@ function rerouteCommands(
   const commands = (body.commands ?? []) as unknown[];
   const indices = context.engine.listIndices();
   const nodes = eligibleDataNodes(context.engine, context.cluster);
+  const awarenessNodes = clusterDataNodes(context.cluster);
   const plan = commands.length === 0
-    ? planShardAllocations(indices, nodes)
-    : shardAllocationPlan(context.engine, context.cluster, indices, nodes);
+    ? planShardAllocations(indices, nodes, [], effectiveClusterSettings(context.engine), awarenessNodes)
+    : shardAllocationPlan(context.engine, context.cluster, indices, nodes,
+      context.engine.getShardAllocationAssignments(), awarenessNodes, false);
   const assignments = assignmentsFromPlan(plan);
   const emptyPrimaries: Array<{ index: string; shard: number }> = [];
   const primaryTerms: Array<{ index: string; shard: number; primaryTerm: number }> = [];
@@ -3520,9 +4171,15 @@ function rerouteCommands(
       throw badRequest(`reroute [${name}] has an invalid shard for index [${index}]`);
     }
     const copies = assignments.filter((assignment) => assignment.index === index && assignment.shard === shard);
+    const currentCopies = copies.map((assignment) => {
+      const node = assignment.nodeId ? context.cluster.nodeById(assignment.nodeId) : undefined;
+      return { state: assignment.state, ...(node ? { node } : {}) };
+    });
     const usedNode = (nodeId: string, exceptCopy: number): boolean => copies.some((assignment) =>
       assignment.copy !== exceptCopy && assignment.state === "STARTED" && assignment.nodeId === nodeId);
     let selectedNode: ClusterNodeInfo | undefined;
+    let currentNodeForAllocation: ClusterNodeInfo | undefined;
+    let selectedCopyPrimary = false;
     let fromNode: string | undefined;
     let toNode: string | undefined;
     let allowPrimary = false;
@@ -3536,6 +4193,8 @@ function rerouteCommands(
       if (usedNode(selectedNode.id, -1)) throw badRequest(`reroute [move] target node [${toNode}] already holds a copy of [${index}][${shard}]`);
       const moving = copies.find((assignment) => assignment.state === "STARTED" && assignment.nodeId === source.id);
       if (!moving) throw badRequest(`reroute [move] found no started shard copy on node [${fromNode}]`);
+      currentNodeForAllocation = source;
+      selectedCopyPrimary = moving.primary;
       moving.nodeId = selectedNode.id;
       moving.allocationId = `${metadata.uuid ?? metadata.createdAt}:${shard}:${selectedNode.id}:${randomUUID()}`;
     } else if (name === "cancel") {
@@ -3559,6 +4218,7 @@ function rerouteCommands(
       if (!replica) throw badRequest(`reroute [allocate_replica] found no unassigned replica for [${index}][${shard}]`);
       if (usedNode(selectedNode.id, replica.copy)) throw badRequest(`reroute [allocate_replica] node [${nodeName}] already holds a copy of [${index}][${shard}]`);
       replica.state = "STARTED";
+      selectedCopyPrimary = false;
       replica.nodeId = selectedNode.id;
       replica.allocationId = `${metadata.uuid ?? metadata.createdAt}:${shard}:${selectedNode.id}:${randomUUID()}`;
       delete replica.unassignedReason;
@@ -3572,11 +4232,58 @@ function rerouteCommands(
       }
       if (usedNode(selectedNode.id, primary.copy)) throw badRequest(`reroute [${name}] node [${nodeName}] already holds a copy of [${index}][${shard}]`);
       primary.state = "STARTED";
+      selectedCopyPrimary = true;
       primary.nodeId = selectedNode.id;
       primary.allocationId = `${metadata.uuid ?? metadata.createdAt}:${shard}:${selectedNode.id}:${randomUUID()}`;
       delete primary.unassignedReason;
       primaryTerms.push({ index, shard, primaryTerm: context.engine.getShardPrimaryTerm(index, shard) + 1 });
       if (name === "allocate_empty_primary") emptyPrimaries.push({ index, shard });
+    }
+
+    if (name !== "cancel" && selectedNode) {
+      const clusterSettings = effectiveClusterSettings(context.engine);
+      const rejectedFilter = allocationFilterDecisions(metadata, selectedNode, clusterSettings)
+        .find((decision) => decision.decision === "NO");
+      if (rejectedFilter) {
+        throw badRequest(`reroute [${name}] node [${selectedNode.name}] does not satisfy allocation filter [${rejectedFilter.setting}]`);
+      }
+      const rejectedTier = allocationTierDecisions(metadata, selectedNode, awarenessNodes)
+        .find((decision) => decision.decision === "NO");
+      if (rejectedTier) {
+        throw badRequest(`reroute [${name}] node [${selectedNode.name}] does not satisfy index data tier preference`);
+      }
+      const rejectedSameHost = name === "allocate_empty_primary"
+        ? undefined
+        : allocationSameShardHostDecision(metadata, selectedNode, currentCopies, effectiveClusterSettings(context.engine));
+      if (rejectedSameHost?.decision === "NO") {
+        throw badRequest(`reroute [${name}] node [${selectedNode.name}] does not satisfy same-shard host allocation setting`);
+      }
+      const rejectedShardLimit = allocationShardLimitDecision(
+        metadata,
+        selectedNode,
+        context.engine.getShardAllocationAssignments(),
+        clusterSettings,
+      );
+      if (rejectedShardLimit.decision === "NO") {
+        throw badRequest(`reroute [${name}] node [${selectedNode.name}] does not satisfy shard allocation limit [${rejectedShardLimit.setting}]`);
+      }
+      const rejectedDisk = allocationDiskDecision(
+        metadata,
+        selectedNode,
+        clusterSettings,
+        "allocate",
+        context.engine.shardStats(index, shard).storeBytes,
+        selectedCopyPrimary,
+        name === "allocate_empty_primary" ? "INDEX_CREATED" : undefined,
+      );
+      if (rejectedDisk.decision === "NO") {
+        throw badRequest(`reroute [${name}] node [${selectedNode.name}] does not satisfy disk watermark [${rejectedDisk.setting}]`);
+      }
+      const rejectedAwareness = allocationAwarenessDecisions(metadata, selectedNode, currentCopies, awarenessNodes, clusterSettings, currentNodeForAllocation)
+        .find((decision) => decision.decision === "NO");
+      if (rejectedAwareness) {
+        throw badRequest(`reroute [${name}] node [${selectedNode.name}] does not satisfy awareness for [${rejectedAwareness.attribute}]`);
+      }
     }
 
     const parameters: Record<string, unknown> = {
@@ -3589,11 +4296,71 @@ function rerouteCommands(
     };
     explanations.push({
       command: name,
-      decisions: [{ decider: "same_shard", decision: "YES", explanation: "the command preserves one shard copy per node" }],
+      decisions: [
+        ...(name === "cancel" || !selectedNode ? [] : [
+          ...allocationFilterDecisions(metadata, selectedNode, effectiveClusterSettings(context.engine)),
+          ...allocationTierDecisions(metadata, selectedNode, awarenessNodes),
+          allocationEnableDecision(metadata, true, undefined, effectiveClusterSettings(context.engine), true),
+          allocationShardLimitDecision(
+            metadata,
+            selectedNode,
+            context.engine.getShardAllocationAssignments(),
+            effectiveClusterSettings(context.engine),
+          ),
+          allocationDiskDecision(
+            metadata,
+            selectedNode,
+            effectiveClusterSettings(context.engine),
+            "allocate",
+            context.engine.shardStats(index, shard).storeBytes,
+            selectedCopyPrimary,
+            name === "allocate_empty_primary" ? "INDEX_CREATED" : undefined,
+          ),
+          ...(name === "allocate_empty_primary" ? [] : [
+            allocationSameShardHostDecision(metadata, selectedNode, currentCopies, effectiveClusterSettings(context.engine)),
+          ]),
+          ...allocationAwarenessDecisions(metadata, selectedNode, currentCopies, awarenessNodes, effectiveClusterSettings(context.engine), currentNodeForAllocation),
+        ]),
+        { decider: "same_shard", decision: "YES", explanation: "the command preserves one shard copy per node" },
+      ],
       parameters,
     });
   }
   return { assignments, emptyPrimaries, primaryTerms, explanations };
+}
+
+function allocationDiskClusterInfo(
+  context: RequestContext,
+  indices: IndexMetadata[],
+  allocations: ShardAllocationPlan,
+): Record<string, unknown> {
+  const nodes = clusterDataNodes(context.cluster);
+  const nodeDetails = Object.fromEntries(nodes.flatMap((node) => {
+    const details = diskNodeInfo(node);
+    return details ? [[node.id, details]] : [];
+  }));
+  const shardSizes: Record<string, number> = {};
+  const shardPaths: Record<string, string> = {};
+  for (const metadata of indices) {
+    const shards = allocations.get(metadata.name);
+    if (!shards) continue;
+    for (const [shard, copies] of shards) {
+      const size = context.engine.shardStats(metadata.name, shard).storeBytes;
+      for (const copy of copies) {
+        const copyLabel = copy.primary ? "p" : `r${copy.copy}`;
+        const key = `${metadata.name}[${shard}][${copyLabel}]`;
+        shardSizes[key] = size;
+        const path = copy.node?.metrics?.dataPath;
+        if (path) shardPaths[key] = path;
+      }
+    }
+  }
+  return {
+    nodes: nodeDetails,
+    shard_sizes: shardSizes,
+    shard_paths: shardPaths,
+    reserved_sizes: [],
+  };
 }
 
 function allocationExplainResponse(
@@ -3633,11 +4400,12 @@ function allocationExplainResponse(
     throw badRequest("allocation explain [current_node] must be a non-empty string");
   }
   const includeYesDecisions = booleanParameter(url, "include_yes_decisions", false);
-  booleanParameter(url, "include_disk_info", false);
+  const includeDiskInfo = booleanParameter(url, "include_disk_info", false);
 
   const indices = context.engine.listIndices(indexValue);
   if (indexValue && indices.length === 0) throw notFound("index_not_found_exception", `no such index [${indexValue}]`);
   const nodes = eligibleDataNodes(context.engine, context.cluster);
+  const awarenessNodes = clusterDataNodes(context.cluster);
   const allocations = shardAllocationPlan(context.engine, context.cluster, indices, nodes);
   let candidates = [...allocations.entries()].flatMap(([indexName, shards]) =>
     [...shards.entries()].flatMap(([shardId, copies]) => copies.map((copy) => ({ indexName, shardId, copy }))));
@@ -3665,6 +4433,106 @@ function allocationExplainResponse(
   const { indexName, shardId, copy } = selected;
   if (copy.state === "UNASSIGNED") {
     const reason = copy.unassignedReason ?? "NODE_LEFT";
+    const metadata = context.engine.getIndex(indexName);
+    const shardCopies = allocations.get(indexName)?.get(shardId) ?? [];
+    const clusterSettings = effectiveClusterSettings(context.engine);
+    const currentAssignments = context.engine.getShardAllocationAssignments();
+    const shardSizeBytes = context.engine.shardStats(indexName, shardId).storeBytes;
+    const nodeAllocationDecisions = nodes.map((candidate, position) => {
+      const filterDecisions = allocationFilterDecisions(metadata, candidate, clusterSettings);
+      const tierDecisions = allocationTierDecisions(metadata, candidate, awarenessNodes);
+      const enableDecision = allocationEnableDecision(metadata, copy.primary, reason, clusterSettings);
+      const shardLimitDecision = allocationShardLimitDecision(metadata, candidate, currentAssignments, clusterSettings);
+      const diskDecision = allocationDiskDecision(metadata, candidate, clusterSettings, "allocate", shardSizeBytes, copy.primary, reason);
+      const awarenessDecisions = allocationAwarenessDecisions(metadata, candidate, shardCopies, awarenessNodes, clusterSettings);
+      const sameHostDecision = allocationSameShardHostDecision(metadata, candidate, shardCopies, clusterSettings);
+      const hasOtherCopy = shardCopies.some((other) => other !== copy
+        && other.state === "STARTED" && other.node?.id === candidate.id);
+      const decisions = [
+        ...filterDecisions,
+        ...tierDecisions,
+        enableDecision,
+        shardLimitDecision,
+        diskDecision,
+        ...awarenessDecisions,
+        {
+          decider: "same_shard",
+          decision: hasOtherCopy ? "NO" : "YES",
+          explanation: hasOtherCopy
+            ? "a copy of this shard is already allocated to this node"
+            : "this node does not already hold a copy of this shard",
+        },
+        sameHostDecision,
+      ];
+      const accepted = decisions.every((decision) => decision.decision === "YES");
+      return {
+        node_id: candidate.id,
+        node_name: candidate.name,
+        transport_address: candidate.transportAddress,
+        roles: candidate.roles,
+        node_attributes: candidate.attributes ?? {},
+        node_decision: accepted ? "yes" : "no",
+        weight_ranking: position + 1,
+        deciders: decisions.filter((decision) => includeYesDecisions || decision.decision !== "YES"),
+      };
+    });
+    const hasEligibleNode = nodeAllocationDecisions.some((decision) => decision.node_decision === "yes");
+    const hasNodePassingFilters = nodes.some((candidate) => allocationFilterDecisions(metadata, candidate, clusterSettings)
+      .every((decision) => decision.decision === "YES"));
+    const blockedByFilter = !hasNodePassingFilters;
+    const hasNodePassingTier = nodes.some((candidate) => allocationFilterDecisions(metadata, candidate, clusterSettings)
+      .every((decision) => decision.decision === "YES")
+      && allocationTierDecisions(metadata, candidate, awarenessNodes)
+        .every((decision) => decision.decision === "YES"));
+    const blockedByTier = hasNodePassingFilters && !hasNodePassingTier;
+    const hasNodePassingEnable = nodes.some((candidate) =>
+      allocationFilterDecisions(metadata, candidate, clusterSettings).every((decision) => decision.decision === "YES")
+      && allocationTierDecisions(metadata, candidate, awarenessNodes).every((decision) => decision.decision === "YES")
+      && allocationEnableDecision(metadata, copy.primary, reason, clusterSettings).decision === "YES");
+    const blockedByAllocationEnable = hasNodePassingTier && !hasNodePassingEnable;
+    const hasNodePassingShardLimit = nodes.some((candidate) =>
+      allocationFilterDecisions(metadata, candidate, clusterSettings).every((decision) => decision.decision === "YES")
+      && allocationTierDecisions(metadata, candidate, awarenessNodes).every((decision) => decision.decision === "YES")
+      && allocationEnableDecision(metadata, copy.primary, reason, clusterSettings).decision === "YES"
+      && allocationShardLimitDecision(metadata, candidate, currentAssignments, clusterSettings).decision === "YES");
+    const blockedByShardLimit = hasNodePassingEnable && !hasNodePassingShardLimit;
+    const hasNodePassingDisk = nodes.some((candidate) =>
+      allocationFilterDecisions(metadata, candidate, clusterSettings).every((decision) => decision.decision === "YES")
+      && allocationTierDecisions(metadata, candidate, awarenessNodes).every((decision) => decision.decision === "YES")
+      && allocationEnableDecision(metadata, copy.primary, reason, clusterSettings).decision === "YES"
+      && allocationShardLimitDecision(metadata, candidate, currentAssignments, clusterSettings).decision === "YES"
+      && allocationDiskDecision(metadata, candidate, clusterSettings, "allocate", shardSizeBytes, copy.primary, reason).decision === "YES"
+      );
+    const blockedByDisk = hasNodePassingShardLimit && !hasNodePassingDisk;
+    const hasNodePassingAwareness = nodes.some((candidate) =>
+      allocationFilterDecisions(metadata, candidate, clusterSettings).every((decision) => decision.decision === "YES")
+      && allocationTierDecisions(metadata, candidate, awarenessNodes).every((decision) => decision.decision === "YES")
+      && allocationEnableDecision(metadata, copy.primary, reason, clusterSettings).decision === "YES"
+      && allocationShardLimitDecision(metadata, candidate, currentAssignments, clusterSettings).decision === "YES"
+      && allocationDiskDecision(metadata, candidate, clusterSettings, "allocate", shardSizeBytes, copy.primary, reason).decision === "YES"
+      && allocationAwarenessDecisions(metadata, candidate, shardCopies, awarenessNodes, clusterSettings)
+        .every((decision) => decision.decision === "YES"));
+    const blockedByAwareness = hasNodePassingDisk && !hasNodePassingAwareness;
+    const hasNodePassingSameShard = nodes.some((candidate) =>
+      allocationFilterDecisions(metadata, candidate, clusterSettings).every((decision) => decision.decision === "YES")
+      && allocationTierDecisions(metadata, candidate, awarenessNodes).every((decision) => decision.decision === "YES")
+      && allocationEnableDecision(metadata, copy.primary, reason, clusterSettings).decision === "YES"
+      && allocationShardLimitDecision(metadata, candidate, currentAssignments, clusterSettings).decision === "YES"
+      && allocationDiskDecision(metadata, candidate, clusterSettings, "allocate", shardSizeBytes, copy.primary, reason).decision === "YES"
+      && allocationAwarenessDecisions(metadata, candidate, shardCopies, awarenessNodes, clusterSettings)
+        .every((decision) => decision.decision === "YES")
+      && !shardCopies.some((other) => other !== copy && other.state === "STARTED" && other.node?.id === candidate.id));
+    const hasNodePassingSameHost = nodes.some((candidate) =>
+      allocationFilterDecisions(metadata, candidate, clusterSettings).every((decision) => decision.decision === "YES")
+      && allocationTierDecisions(metadata, candidate, awarenessNodes).every((decision) => decision.decision === "YES")
+      && allocationEnableDecision(metadata, copy.primary, reason, clusterSettings).decision === "YES"
+      && allocationShardLimitDecision(metadata, candidate, currentAssignments, clusterSettings).decision === "YES"
+      && allocationDiskDecision(metadata, candidate, clusterSettings, "allocate", shardSizeBytes, copy.primary, reason).decision === "YES"
+      && allocationAwarenessDecisions(metadata, candidate, shardCopies, awarenessNodes, clusterSettings)
+        .every((decision) => decision.decision === "YES")
+      && !shardCopies.some((other) => other !== copy && other.state === "STARTED" && other.node?.id === candidate.id)
+      && allocationSameShardHostDecision(metadata, candidate, shardCopies, clusterSettings).decision === "YES");
+    const blockedBySameHost = hasNodePassingSameShard && !hasNodePassingSameHost;
     return {
       index: indexName,
       shard: shardId,
@@ -3672,31 +4540,56 @@ function allocationExplainResponse(
       current_state: "unassigned",
       unassigned_info: {
         reason,
-        at: context.engine.getIndex(indexName).createdAt,
+        at: metadata.createdAt,
         last_allocation_status: "no",
       },
-      can_allocate: "no",
+      can_allocate: hasEligibleNode ? "yes" : "no",
       allocate_explanation: nodes.length === 0
         ? "This shard is unassigned because no eligible data nodes are available."
-        : "This shard copy cannot be assigned because every data node already holds a copy of this shard.",
-      node_allocation_decisions: nodes.map((node, position) => ({
-        node_id: node.id,
-        node_name: node.name,
-        transport_address: node.transportAddress,
-        roles: node.roles,
-        node_attributes: {},
-        node_decision: "no",
-        weight_ranking: position + 1,
-        deciders: [{
-          decider: "same_shard",
-          decision: "NO",
-          explanation: "a copy of this shard is already allocated to this node",
-        }],
-      })),
+        : blockedByFilter
+          ? "This shard is unassigned because no data node satisfies all allocation filters."
+          : blockedByTier
+            ? "This shard is unassigned because no data node belongs to a preferred tier."
+          : blockedByAllocationEnable
+            ? "This shard is unassigned because shard allocation is disabled by the cluster or index allocation setting."
+            : blockedByShardLimit
+              ? "This shard is unassigned because every eligible data node has reached a shard-per-node limit."
+              : blockedByDisk
+                ? "This shard is unassigned because no data node has enough free disk space for the configured watermarks."
+              : blockedByAwareness
+                ? "This shard is unassigned because no data node satisfies shard allocation awareness."
+                : blockedBySameHost
+                  ? "This shard is unassigned because every eligible data node shares a host with another copy of the shard."
+              : "This shard copy cannot be assigned because every data node already holds a copy of this shard.",
+      node_allocation_decisions: nodeAllocationDecisions,
+      ...(includeDiskInfo ? { cluster_info: allocationDiskClusterInfo(context, indices, allocations) } : {}),
     };
   }
 
   const node = copy.node!;
+  const metadata = context.engine.getIndex(indexName);
+  const clusterSettings = effectiveClusterSettings(context.engine);
+  const clusterIndices = context.engine.listIndices();
+  const clusterAllocations = indexValue === undefined
+    ? allocations
+    : shardAllocationPlan(context.engine, context.cluster, clusterIndices);
+  const canRebalanceClusterDecisions = [
+    allocationClusterRebalanceDecision(clusterIndices, clusterSettings),
+    allocationAllowRebalanceDecision(clusterSettings, allocationActivityConditions(clusterAllocations)),
+  ];
+  const canRebalanceCluster = canRebalanceClusterDecisions.every((decision) => decision.decision === "YES");
+  const rebalanceDecision = allocationRebalanceDecision(metadata, copy.primary, clusterSettings);
+  const shardCopies = allocations.get(indexName)?.get(shardId) ?? [];
+  const currentAssignments = context.engine.getShardAllocationAssignments();
+  const shardSizeBytes = context.engine.shardStats(indexName, shardId).storeBytes;
+  const remainDecisions = [
+    ...allocationFilterDecisions(metadata, node, clusterSettings),
+    ...allocationTierDecisions(metadata, node, awarenessNodes),
+    allocationShardLimitDecision(metadata, node, currentAssignments, clusterSettings, "remain"),
+    allocationDiskDecision(metadata, node, clusterSettings, "remain", shardSizeBytes, copy.primary),
+    ...allocationAwarenessDecisions(metadata, node, shardCopies, awarenessNodes, clusterSettings, node),
+  ];
+  const canRemain = remainDecisions.every((decision) => decision.decision === "YES");
   return {
     index: indexName,
     shard: shardId,
@@ -3707,19 +4600,35 @@ function allocationExplainResponse(
       name: node.name,
       transport_address: node.transportAddress,
       roles: node.roles,
-      attributes: {},
+      attributes: node.attributes ?? {},
     },
-    can_remain_on_current_node: "yes",
-    ...(includeYesDecisions ? {
-      can_remain_decisions: [{
-        decider: "same_shard",
-        decision: "YES",
-        explanation: "this node currently holds this shard copy",
-      }],
+    can_remain_on_current_node: canRemain ? "yes" : "no",
+    ...(includeYesDecisions || !canRemain ? {
+      can_remain_decisions: [
+        ...remainDecisions.filter((decision) => includeYesDecisions || decision.decision === "NO"),
+        ...(includeYesDecisions ? [{
+          decider: "same_shard",
+          decision: "YES",
+          explanation: "this node currently holds this shard copy",
+        }] : []),
+      ],
     } : {}),
-    can_rebalance_cluster: "no",
-    can_rebalance_to_other_node: "no",
-    rebalance_explanation: "The current allocation plan keeps this shard copy on its assigned node.",
+    can_rebalance_cluster: canRebalanceCluster ? "yes" : "no",
+    ...((includeYesDecisions || !canRebalanceCluster) ? {
+      can_rebalance_cluster_decisions: canRebalanceClusterDecisions
+        .filter((decision) => includeYesDecisions || decision.decision === "NO"),
+    } : {}),
+    can_rebalance_to_other_node: canRemain ? "no" : "yes",
+    rebalance_explanation: canRemain
+      ? !canRebalanceCluster
+        ? canRebalanceClusterDecisions.find((decision) => decision.decision === "NO")?.explanation
+          ?? "Cluster settings currently defer shard rebalancing."
+        : rebalanceDecision.decision === "NO"
+          ? rebalanceDecision.explanation
+          : "The current allocation plan keeps this shard copy on its assigned node."
+      : remainDecisions.find((decision) => decision.decision === "NO")?.explanation
+        ?? "This shard copy should move because its current node does not satisfy an allocation condition.",
+    ...(includeDiskInfo ? { cluster_info: allocationDiskClusterInfo(context, indices, allocations) } : {}),
   };
 }
 
@@ -3786,17 +4695,24 @@ async function writeDocumentOnPrimary(
   operation: "_doc" | "_update" | "_create",
   body: unknown,
   queryParameters: URLSearchParams = new URLSearchParams(),
+  semanticTextInferenceFields?: Record<string, SemanticTextInferenceField>,
 ): Promise<unknown> {
   await reconcileClusterShardAllocations(context);
   if (routing !== undefined) queryParameters.set("routing", routing);
   const query = queryParameters.size > 0 ? `?${queryParameters}` : "";
   const node = primaryNodeForDocumentWrite(context, indexName, id, routing);
   if (!node) throw new ApiError(503, "unavailable_shards_exception", `no primary shard is available for [${indexName}][${id}]`);
+  const requestBody = semanticTextInferenceFields === undefined ? body : {
+    [INTERNAL_SEMANTIC_TEXT_REINDEX_FIELD]: {
+      source: body,
+      semanticTextInferenceFields,
+    },
+  };
   return requestPrimaryDocumentWrite(
     node,
     method,
     `/${encodeURIComponent(indexName)}/${operation}/${encodeURIComponent(id)}${query}`,
-    body,
+    requestBody,
     context.maxRequestBytes,
     context.engine.getSecurityInternalToken(),
   );
@@ -4045,7 +4961,7 @@ function searchShardsResponse(
     ...nodeInfoResponse(node),
     ephemeral_id: node.id,
     external_id: node.name,
-    attributes: {},
+    attributes: node.attributes ?? {},
   }]));
   return { nodes, shards, indices: response.indices ?? {} };
 }
@@ -4115,7 +5031,8 @@ function indexSettingsResponse(
 ): Record<string, unknown> {
   const patterns = settingPattern?.split(",").map((pattern) => pattern.trim()).filter(Boolean);
   return Object.fromEntries(Object.entries(engine.getSettings(indexPattern)).map(([index, entry]) => {
-    const settings = asObject(asObject(entry)?.settings) ?? {};
+    const settingsContainer = asObject(asObject(entry)?.settings) ?? {};
+    const settings = asObject(settingsContainer.index) ?? settingsContainer;
     const flattened = flattenIndexSettings(settings);
     const selected = Object.fromEntries(Object.entries(flattened).filter(([name]) =>
       !patterns?.length || patterns.some((pattern) => globMatch(pattern, name))));
@@ -4497,6 +5414,127 @@ function sqlFieldsInMappings(mappings: Record<string, unknown>): Map<string, str
   return fields;
 }
 
+function sqlCaseConditionType(condition: SqlCaseCondition, fields: Map<string, string>): void {
+  if (condition.kind === "logical") {
+    sqlCaseConditionType(condition.left, fields);
+    sqlCaseConditionType(condition.right, fields);
+    return;
+  }
+  if (condition.kind === "not") {
+    sqlCaseConditionType(condition.condition, fields);
+    return;
+  }
+  if (condition.kind === "truthy") {
+    const type = sqlExpressionType(condition.expression, fields);
+    if (type !== "boolean" && type !== "null") throw badRequest("SQL CASE conditions must have a boolean type");
+    return;
+  }
+  if (condition.kind === "comparison") {
+    sqlExpressionType(condition.left, fields);
+    sqlExpressionType(condition.right, fields);
+    return;
+  }
+  if (condition.kind === "null") {
+    sqlExpressionType(condition.expression, fields);
+    return;
+  }
+  if (condition.kind === "in") {
+    sqlExpressionType(condition.expression, fields);
+    for (const value of condition.values) sqlExpressionType(value, fields);
+    return;
+  }
+  if (condition.kind === "like") {
+    sqlExpressionType(condition.expression, fields);
+    sqlExpressionType(condition.pattern, fields);
+    return;
+  }
+  sqlExpressionType(condition.expression, fields);
+  sqlExpressionType(condition.lower, fields);
+  sqlExpressionType(condition.upper, fields);
+}
+
+function sqlCompatibleResultType(types: string[], name: string): string {
+  const nonNullTypes = types.filter((type) => type !== "null");
+  if (nonNullTypes.length === 0) return "null";
+  const numericTypes = new Set(["integer", "long", "unsigned_long", "double"]);
+  const firstType = nonNullTypes[0]!;
+  const incompatibleType = nonNullTypes.find((type) => type !== firstType
+    && !(numericTypes.has(firstType) && numericTypes.has(type)));
+  if (incompatibleType) {
+    throw badRequest(`SQL ${name} result type [${incompatibleType}] is incompatible with [${firstType}]`);
+  }
+  if (nonNullTypes.some((type) => type === "double" || type === "unsigned_long")) return "double";
+  if (nonNullTypes.some((type) => type === "long")) return "long";
+  return firstType;
+}
+
+function sqlSameArgumentType(types: string[], name: string): string {
+  const nonNullTypes = types.filter((type) => type !== "null");
+  if (nonNullTypes.length === 0) return "null";
+  const firstType = nonNullTypes[0]!;
+  const incompatibleType = nonNullTypes.find((type) => type !== firstType);
+  if (incompatibleType) {
+    throw badRequest(`SQL ${name} arguments must have matching types [${firstType}] and [${incompatibleType}]`);
+  }
+  return firstType;
+}
+
+const SQL_NUMERIC_TYPES = new Set(["integer", "long", "unsigned_long", "double"]);
+const SQL_STRING_TYPES = new Set(["keyword", "text", "match_only_text"]);
+const SQL_DATE_TIME_TYPES = new Set(["date", "date_nanos", "datetime", "timestamp", "time"]);
+const SQL_DATE_EXTRACTOR_FUNCTIONS = new Set([
+  "YEAR", "MONTH", "MONTH_OF_YEAR", "DAY", "DAY_OF_MONTH", "DOM", "DAY_OF_WEEK", "DAYOFWEEK", "DOW", "DAY_OF_YEAR", "DOY",
+  "HOUR", "HOUR_OF_DAY", "MINUTE", "MINUTE_OF_DAY", "MINUTE_OF_HOUR", "SECOND", "SECOND_OF_MINUTE", "QUARTER", "WEEK",
+  "WEEK_OF_YEAR", "WEEKDAY", "ISO_DAY_OF_WEEK", "ISODAYOFWEEK", "ISODOW", "IDOW", "ISO_WEEK_OF_YEAR", "ISOWEEKOFYEAR",
+  "ISOWEEK", "IWOY", "IW", "DAY_NAME", "DAYNAME", "MONTH_NAME", "MONTHNAME",
+]);
+const SQL_MATH_FUNCTIONS = new Set([
+  "ABS", "ACOS", "ASIN", "ATAN", "ATAN2", "CBRT", "CEIL", "CEILING", "COS", "COSH", "COT", "DEGREES",
+  "EXP", "EXPM1", "FLOOR", "LOG", "LOG10", "MOD", "POWER", "RADIANS", "RAND", "RANDOM", "ROUND",
+  "SIGN", "SIGNUM", "SIN", "SINH", "SQRT", "TAN", "TRUNC", "TRUNCATE",
+]);
+const SQL_STRING_ARGUMENTS: Record<string, number[]> = {
+  ASCII: [0], BIT_LENGTH: [0], CHAR_LENGTH: [0], CONCAT: [0, 1], INSERT: [0, 3], LCASE: [0], LEFT: [0], LENGTH: [0],
+  LOCATE: [0, 1], LOWER: [0], LTRIM: [0], OCTET_LENGTH: [0], POSITION: [0, 1], REPEAT: [0], REPLACE: [0, 1, 2],
+  RIGHT: [0], RTRIM: [0], STARTS_WITH: [0, 1], SUBSTR: [0], SUBSTRING: [0], TRIM: [0], UCASE: [0], UPPER: [0],
+};
+const SQL_NUMERIC_ARGUMENTS: Record<string, number[]> = {
+  CHAR: [0], INSERT: [1, 2], LEFT: [1], LOCATE: [2], REPEAT: [1], RIGHT: [1], SPACE: [0], SUBSTR: [1, 2], SUBSTRING: [1, 2],
+};
+
+function sqlRequireFunctionArgumentType(types: string[], name: string, position: number, expected: "string" | "numeric"): void {
+  const type = types[position];
+  if (type === undefined || type === "null") return;
+  const acceptedTypes = expected === "string" ? SQL_STRING_TYPES : SQL_NUMERIC_TYPES;
+  if (!acceptedTypes.has(type)) {
+    throw badRequest(`SQL function [${name}] requires a ${expected} argument at position [${position + 1}], found [${type}]`);
+  }
+}
+
+function sqlRequireDateTimeArgumentType(types: string[], name: string, position: number): void {
+  const type = types[position];
+  if (type === undefined || type === "null" || SQL_STRING_TYPES.has(type) || SQL_DATE_TIME_TYPES.has(type)) return;
+  throw badRequest(`SQL function [${name}] requires a date/time argument at position [${position + 1}], found [${type}]`);
+}
+
+function sqlIsIntervalType(type: string): boolean {
+  return sqlIntervalTypeParts(type) !== null;
+}
+
+function sqlDateTimeExpressionType(expression: SqlExpression, type: string): string | undefined {
+  if (SQL_DATE_TIME_TYPES.has(type)) return type === "timestamp" || type === "date_nanos" ? "datetime" : type;
+  if (expression.kind !== "literal" || typeof expression.value !== "string") return undefined;
+  if (/^\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?$/iu.test(expression.value)) return "time";
+  if (/^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?)?(?:Z|[+-]\d{2}:?\d{2})?$/iu.test(expression.value)) {
+    return /[T ]/u.test(expression.value) ? "datetime" : "date";
+  }
+  return undefined;
+}
+
+function sqlIsDateTimeExpression(expression: SqlExpression, type: string): boolean {
+  return sqlDateTimeExpressionType(expression, type) !== undefined;
+}
+
 function sqlExpressionType(expression: SqlExpression, fields: Map<string, string>): string {
   if (expression.kind === "literal") {
     if (typeof expression.value === "string") return "keyword";
@@ -4504,6 +5542,7 @@ function sqlExpressionType(expression: SqlExpression, fields: Map<string, string
     if (expression.value === null) return "null";
     return typeof expression.value === "number" && !Number.isSafeInteger(expression.value) ? "double" : "long";
   }
+  if (expression.kind === "interval") return expression.value.type;
   if (expression.kind === "field") {
     const type = fields.get(expression.field);
     if (!type) throw badRequest(`SQL field [${expression.field}] is not mapped`);
@@ -4525,20 +5564,134 @@ function sqlExpressionType(expression: SqlExpression, fields: Map<string, string
     if (expression.operator === "||") return "keyword";
     const left = sqlExpressionType(expression.left, fields);
     const right = sqlExpressionType(expression.right, fields);
+    const leftInterval = sqlIsIntervalType(left);
+    const rightInterval = sqlIsIntervalType(right);
+    const leftDateType = sqlDateTimeExpressionType(expression.left, left);
+    const rightDateType = sqlDateTimeExpressionType(expression.right, right);
+    const leftDate = leftDateType !== undefined;
+    const rightDate = rightDateType !== undefined;
+    if (leftInterval || rightInterval) {
+      if ((expression.operator === "+" || expression.operator === "-") && leftInterval && rightInterval) {
+        return sqlMergeIntervalTypes(left, right);
+      }
+      if (expression.operator === "+" && leftInterval && rightDate) return rightDateType === "time" ? "time" : "datetime";
+      if ((expression.operator === "+" || expression.operator === "-") && rightInterval && leftDate) {
+        const interval = sqlIntervalTypeParts(right)!;
+        if (leftDateType === "time" && interval.family === "year_month") {
+          throw badRequest("SQL cannot apply a year-month interval to a time value");
+        }
+        return leftDateType === "time" ? "time" : "datetime";
+      }
+      if ((expression.operator === "*" || expression.operator === "/")
+        && (leftInterval && SQL_NUMERIC_TYPES.has(right) || rightInterval && SQL_NUMERIC_TYPES.has(left))) {
+        return leftInterval ? left : right;
+      }
+      throw badRequest(`SQL operator [${expression.operator}] cannot be applied to [${left}] and [${right}]`);
+    }
+    if (expression.operator === "-" && leftDate && rightDate) return "interval_day_to_second";
+    if (leftDate || rightDate) {
+      throw badRequest(`SQL operator [${expression.operator}] cannot be applied to [${left}] and [${right}]`);
+    }
     return expression.operator === "/" || left === "double" || right === "double" ? "double" : "long";
   }
-  const first = expression.args[0];
-  const firstType = first ? sqlExpressionType(first, fields) : "double";
-  if (["CONCAT", "LOWER", "LCASE", "UPPER", "UCASE", "SUBSTRING", "SUBSTR", "TRIM"].includes(expression.name)) return "keyword";
-  if (["LENGTH", "CHAR_LENGTH", "CEIL", "CEILING", "FLOOR"].includes(expression.name)) return "long";
+  if (expression.kind === "case") {
+    if (expression.input) sqlExpressionType(expression.input, fields);
+    for (const arm of expression.arms) {
+      if (arm.when.kind === "condition") sqlCaseConditionType(arm.when.condition, fields);
+      else {
+        if (!expression.input) throw badRequest("SQL CASE expression WHEN clauses require an input expression");
+        sqlExpressionType(arm.when.expression, fields);
+      }
+    }
+    const resultTypes = [
+      ...expression.arms.map((arm) => sqlExpressionType(arm.then, fields)),
+      ...(expression.otherwise ? [sqlExpressionType(expression.otherwise, fields)] : []),
+    ];
+    return sqlCompatibleResultType(resultTypes, "CASE");
+  }
+  if (expression.kind === "iif") {
+    sqlCaseConditionType(expression.condition, fields);
+    return sqlCompatibleResultType([
+      sqlExpressionType(expression.whenTrue, fields),
+      ...(expression.whenFalse ? [sqlExpressionType(expression.whenFalse, fields)] : ["null"]),
+    ], "IIF");
+  }
+  if (expression.name === "E" || expression.name === "PI") return "double";
+  const argumentTypes = expression.args.map((argument) => sqlExpressionType(argument, fields));
+  const firstType = argumentTypes[0] ?? "double";
+  if (["CURRENT_DATE", "CURDATE", "TODAY"].includes(expression.name)) return "date";
+  if (["CURRENT_TIME", "CURTIME"].includes(expression.name)) {
+    if (argumentTypes.length > 0) sqlRequireFunctionArgumentType(argumentTypes, expression.name, 0, "numeric");
+    return "time";
+  }
+  if (["CURRENT_TIMESTAMP", "NOW"].includes(expression.name)) {
+    if (argumentTypes.length > 0) sqlRequireFunctionArgumentType(argumentTypes, expression.name, 0, "numeric");
+    return "datetime";
+  }
+  if (["DATE_ADD", "DATEADD", "TIMESTAMP_ADD", "TIMESTAMPADD"].includes(expression.name)) {
+    sqlRequireFunctionArgumentType(argumentTypes, expression.name, 0, "string");
+    sqlRequireFunctionArgumentType(argumentTypes, expression.name, 1, "numeric");
+    sqlRequireDateTimeArgumentType(argumentTypes, expression.name, 2);
+    return "datetime";
+  }
+  if (["DATE_DIFF", "DATEDIFF", "TIMESTAMP_DIFF", "TIMESTAMPDIFF"].includes(expression.name)) {
+    sqlRequireFunctionArgumentType(argumentTypes, expression.name, 0, "string");
+    sqlRequireDateTimeArgumentType(argumentTypes, expression.name, 1);
+    sqlRequireDateTimeArgumentType(argumentTypes, expression.name, 2);
+    return "integer";
+  }
+  if (["DATE_PART", "DATEPART"].includes(expression.name)) {
+    sqlRequireFunctionArgumentType(argumentTypes, expression.name, 0, "string");
+    sqlRequireDateTimeArgumentType(argumentTypes, expression.name, 1);
+    return "integer";
+  }
+  if (["DATE_TRUNC", "DATETRUNC"].includes(expression.name)) {
+    sqlRequireFunctionArgumentType(argumentTypes, expression.name, 0, "string");
+    if (sqlIsIntervalType(argumentTypes[1] ?? "")) return argumentTypes[1]!;
+    sqlRequireDateTimeArgumentType(argumentTypes, expression.name, 1);
+    return "datetime";
+  }
+  if (["DATE_FORMAT", "DATETIME_FORMAT"].includes(expression.name)) {
+    sqlRequireDateTimeArgumentType(argumentTypes, expression.name, 0);
+    sqlRequireFunctionArgumentType(argumentTypes, expression.name, 1, "string");
+    return "keyword";
+  }
+  if (["DATE_PARSE", "DATETIME_PARSE", "TIME_PARSE"].includes(expression.name)) {
+    sqlRequireFunctionArgumentType(argumentTypes, expression.name, 0, "string");
+    sqlRequireFunctionArgumentType(argumentTypes, expression.name, 1, "string");
+    return expression.name === "DATE_PARSE" ? "date" : expression.name === "TIME_PARSE" ? "time" : "datetime";
+  }
+  if (SQL_DATE_EXTRACTOR_FUNCTIONS.has(expression.name)) {
+    sqlRequireDateTimeArgumentType(argumentTypes, expression.name, 0);
+    return ["DAY_NAME", "DAYNAME", "MONTH_NAME", "MONTHNAME"].includes(expression.name) ? "keyword" : "integer";
+  }
+  for (const position of SQL_STRING_ARGUMENTS[expression.name] ?? []) {
+    sqlRequireFunctionArgumentType(argumentTypes, expression.name, position, "string");
+  }
+  for (const position of SQL_NUMERIC_ARGUMENTS[expression.name] ?? []) {
+    sqlRequireFunctionArgumentType(argumentTypes, expression.name, position, "numeric");
+  }
+  if (["CHAR", "CONCAT", "INSERT", "LEFT", "LCASE", "LOWER", "LTRIM", "REPEAT", "REPLACE", "RIGHT", "RTRIM", "SPACE", "SUBSTR", "SUBSTRING", "TRIM", "UCASE", "UPPER"].includes(expression.name)) return "keyword";
+  if (["ASCII", "BIT_LENGTH", "CHAR_LENGTH", "LENGTH", "LOCATE", "OCTET_LENGTH", "POSITION"].includes(expression.name)) return "long";
+  if (expression.name === "STARTS_WITH") return "boolean";
   if (expression.name === "COALESCE") {
-    const argumentTypes = expression.args.map((argument) => sqlExpressionType(argument, fields));
-    return argumentTypes.find((type) => type !== "null") ?? "null";
+    return sqlCompatibleResultType(argumentTypes, expression.name);
   }
-  if ((expression.name === "IFNULL" || expression.name === "NULLIF") && firstType === "null") {
-    return expression.args[1] ? sqlExpressionType(expression.args[1], fields) : firstType;
+  if (["GREATEST", "LEAST"].includes(expression.name)) {
+    return sqlSameArgumentType(argumentTypes, expression.name);
   }
-  if (expression.name === "ABS" || expression.name === "ROUND" || expression.name === "IFNULL" || expression.name === "NULLIF") return firstType;
+  if (["IFNULL", "ISNULL", "NULLIF", "NVL"].includes(expression.name)) {
+    return sqlCompatibleResultType(argumentTypes, expression.name);
+  }
+  if (SQL_MATH_FUNCTIONS.has(expression.name)) {
+    const incompatibleType = argumentTypes.find((type) => type !== "null" && !SQL_NUMERIC_TYPES.has(type));
+    if (incompatibleType) {
+      throw badRequest(`SQL function [${expression.name}] requires numeric arguments, found [${incompatibleType}]`);
+    }
+    if (["CEIL", "CEILING", "FLOOR", "SIGN", "SIGNUM"].includes(expression.name)) return "long";
+    if (["ABS", "ROUND", "TRUNC", "TRUNCATE"].includes(expression.name)) return argumentTypes[0] ?? "double";
+    return "double";
+  }
   return "double";
 }
 
@@ -4599,13 +5752,18 @@ function sqlRawFieldValue(hit: SearchResult["hits"]["hits"][number], field: stri
   return values[0] ?? null;
 }
 
-function sqlCell(hit: SearchResult["hits"]["hits"][number], column: SqlColumn, lenient: boolean): unknown {
+function sqlCell(
+  hit: SearchResult["hits"]["hits"][number],
+  column: SqlColumn,
+  lenient: boolean,
+  evaluationContext: SqlEvaluationContext,
+): unknown {
   const projection = column.projection;
   if (projection.kind === "field") return sqlRawFieldValue(hit, projection.field ?? "", lenient);
   if (projection.kind !== "expression" || !projection.expression) return null;
   const fields: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   for (const field of sqlProjectionFields(projection, false)) fields[field] = sqlRawFieldValue(hit, field, lenient);
-  return evaluateSqlExpression(projection.expression, fields);
+  return evaluateSqlExpression(projection.expression, fields, {}, evaluationContext);
 }
 
 function sqlHasComputedSort(plan: SqlPlan, columns: SqlColumn[]): boolean {
@@ -4619,8 +5777,753 @@ function sqlRecordValue(values: Record<string, unknown>, field: string): unknown
   return matchingName === undefined ? undefined : values[matchingName];
 }
 
-function evaluateSqlExpression(expression: SqlExpression, fields: Record<string, unknown>, aggregateValues: Record<string, unknown> = {}): unknown {
+function evaluateSqlCaseCondition(
+  condition: SqlCaseCondition,
+  fields: Record<string, unknown>,
+  aggregateValues: Record<string, unknown>,
+  evaluationContext: SqlEvaluationContext,
+): boolean | null {
+  if (condition.kind === "logical") {
+    const left = evaluateSqlCaseCondition(condition.left, fields, aggregateValues, evaluationContext);
+    const right = evaluateSqlCaseCondition(condition.right, fields, aggregateValues, evaluationContext);
+    if (condition.operator === "AND") {
+      if (left === false || right === false) return false;
+      return left === null || right === null ? null : true;
+    }
+    if (left === true || right === true) return true;
+    return left === null || right === null ? null : false;
+  }
+  if (condition.kind === "not") {
+    const value = evaluateSqlCaseCondition(condition.condition, fields, aggregateValues, evaluationContext);
+    return value === null ? null : !value;
+  }
+  if (condition.kind === "truthy") {
+    const value = evaluateSqlExpression(condition.expression, fields, aggregateValues, evaluationContext);
+    if (value === null || value === undefined) return null;
+    if (typeof value !== "boolean") throw badRequest("SQL CASE conditions must have a boolean value");
+    return value;
+  }
+  if (condition.kind === "comparison") {
+    const left = evaluateSqlExpression(condition.left, fields, aggregateValues, evaluationContext);
+    const right = evaluateSqlExpression(condition.right, fields, aggregateValues, evaluationContext);
+    if (left === null || left === undefined || right === null || right === undefined) return null;
+    const comparison = compareSqlValues(left, right);
+    if (condition.operator === "=") return comparison === 0;
+    if (condition.operator === "!=" || condition.operator === "<>") return comparison !== 0;
+    if (condition.operator === ">") return comparison > 0;
+    if (condition.operator === ">=") return comparison >= 0;
+    if (condition.operator === "<") return comparison < 0;
+    return comparison <= 0;
+  }
+  if (condition.kind === "null") {
+    const value = evaluateSqlExpression(condition.expression, fields, aggregateValues, evaluationContext);
+    return (value === null || value === undefined) !== condition.not;
+  }
+  if (condition.kind === "in") {
+    const value = evaluateSqlExpression(condition.expression, fields, aggregateValues, evaluationContext);
+    if (value === null || value === undefined) return null;
+    let containsNull = false;
+    for (const candidateExpression of condition.values) {
+      const candidate = evaluateSqlExpression(candidateExpression, fields, aggregateValues, evaluationContext);
+      if (candidate === null || candidate === undefined) containsNull = true;
+      else if (compareSqlValues(value, candidate) === 0) return !condition.not;
+    }
+    return containsNull ? null : condition.not;
+  }
+  if (condition.kind === "like") {
+    const value = evaluateSqlExpression(condition.expression, fields, aggregateValues, evaluationContext);
+    const pattern = evaluateSqlExpression(condition.pattern, fields, aggregateValues, evaluationContext);
+    if (value === null || value === undefined || pattern === null || pattern === undefined) return null;
+    if (typeof pattern !== "string") throw badRequest("SQL CASE LIKE requires a string pattern");
+    const matched = sqlLikeExpression(pattern).test(String(value));
+    return condition.not ? !matched : matched;
+  }
+  const value = evaluateSqlExpression(condition.expression, fields, aggregateValues, evaluationContext);
+  const lower = evaluateSqlExpression(condition.lower, fields, aggregateValues, evaluationContext);
+  const upper = evaluateSqlExpression(condition.upper, fields, aggregateValues, evaluationContext);
+  if (value === null || value === undefined || lower === null || lower === undefined || upper === null || upper === undefined) return null;
+  const matched = compareSqlValues(value, lower) >= 0 && compareSqlValues(value, upper) <= 0;
+  return condition.not ? !matched : matched;
+}
+
+function sqlJavaRandomDouble(seed: number): number {
+  if (!Number.isFinite(seed)) throw badRequest("SQL function [RANDOM] requires a finite numeric seed");
+  const mask = (1n << 48n) - 1n;
+  const multiplier = 0x5deece66dn;
+  let state = (BigInt(Math.trunc(seed)) ^ multiplier) & mask;
+  const next = (bits: number): number => {
+    state = (state * multiplier + 0xbn) & mask;
+    return Number(state >> BigInt(48 - bits));
+  };
+  return (next(26) * 134217728 + next(27)) / 9007199254740992;
+}
+
+const SQL_MAX_STRING_BYTES = 1024 * 1024;
+
+function sqlStringResult(name: string, value: string): string {
+  if (Buffer.byteLength(value, "utf8") > SQL_MAX_STRING_BYTES) {
+    throw badRequest(`SQL function [${name}] result cannot exceed 1 MB`);
+  }
+  return value;
+}
+
+function sqlOutputValue(value: unknown): unknown {
+  return isSqlRuntimeInterval(value) ? sqlIntervalText(value) : value;
+}
+
+function sqlIsDateTimeValue(value: unknown): value is string | Date {
+  if (value instanceof Date) return Number.isFinite(value.getTime());
+  if (typeof value !== "string") return false;
+  return /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?)?(?:Z|[+-]\d{2}:?\d{2})?$/iu.test(value)
+    || /^\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?$/iu.test(value);
+}
+
+function sqlStringPosition(pattern: string, source: string, startPosition = 1): number {
+  const sourceCharacters = [...source];
+  const startCharacter = Math.max(0, Math.trunc(startPosition) - 1);
+  const startOffset = sourceCharacters.slice(0, startCharacter).join("").length;
+  const foundOffset = source.indexOf(pattern, startOffset);
+  return foundOffset < 0 ? 0 : [...source.slice(0, foundOffset)].length + 1;
+}
+
+const SQL_INTERVAL_DAY_NANOS = 86_400_000_000_000n;
+const SQL_INTERVAL_HOUR_NANOS = 3_600_000_000_000n;
+const SQL_INTERVAL_MINUTE_NANOS = 60_000_000_000n;
+const SQL_INTERVAL_SECOND_NANOS = 1_000_000_000n;
+const sqlDateTimeFormatters = new Map<string, Intl.DateTimeFormat>();
+const sqlIntervalMarker = Symbol("sqlInterval");
+
+type SqlRuntimeInterval = SqlIntervalValue & { [sqlIntervalMarker]: true };
+
+interface SqlIntervalTypeParts {
+  family: "year_month" | "day_time";
+  start: string;
+  end: string;
+}
+
+function sqlRuntimeInterval(value: SqlIntervalValue): SqlRuntimeInterval {
+  return { ...value, [sqlIntervalMarker]: true };
+}
+
+function isSqlRuntimeInterval(value: unknown): value is SqlRuntimeInterval {
+  return value !== null && typeof value === "object"
+    && (value as Partial<SqlRuntimeInterval>)[sqlIntervalMarker] === true;
+}
+
+function sqlIntervalTypeParts(type: string): SqlIntervalTypeParts | null {
+  if (!type.startsWith("interval_")) return null;
+  const range = type.slice("interval_".length).split("_to_");
+  if (range.length < 1 || range.length > 2) return null;
+  const start = range[0]!;
+  const end = range[1] ?? start;
+  const yearMonth = ["year", "month"].includes(start) && ["year", "month"].includes(end);
+  const dayTime = ["day", "hour", "minute", "second"].includes(start) && ["day", "hour", "minute", "second"].includes(end);
+  return yearMonth ? { family: "year_month", start, end } : dayTime ? { family: "day_time", start, end } : null;
+}
+
+function sqlMergeIntervalTypes(leftType: string, rightType: string): string {
+  const left = sqlIntervalTypeParts(leftType);
+  const right = sqlIntervalTypeParts(rightType);
+  if (!left || !right || left.family !== right.family) {
+    throw badRequest(`SQL interval values [${leftType}] and [${rightType}] cannot be combined`);
+  }
+  if (leftType === rightType) return leftType;
+  const ranks = left.family === "year_month"
+    ? { year: 0, month: 1 }
+    : { day: 0, hour: 1, minute: 2, second: 3 };
+  const start = ranks[left.start as keyof typeof ranks]! <= ranks[right.start as keyof typeof ranks]!
+    ? left.start : right.start;
+  if (left.family === "year_month") return "interval_year_to_month";
+  const end = "second";
+  return `interval_${start}${start === end ? "" : `_to_${end}`}`;
+}
+
+function sqlIntervalFromValues(type: string, months: number, nanoseconds: bigint): SqlRuntimeInterval {
+  const safeMonths = months;
+  if (!Number.isSafeInteger(safeMonths)) throw badRequest("SQL interval month count is outside the supported range");
+  if (!sqlIntervalTypeParts(type)) throw badRequest(`SQL interval type [${type}] is invalid`);
+  return sqlRuntimeInterval({ type, months: safeMonths, nanoseconds });
+}
+
+function sqlIntervalCombined(left: SqlRuntimeInterval, right: SqlRuntimeInterval, sign: 1 | -1): SqlRuntimeInterval {
+  const type = sqlMergeIntervalTypes(left.type, right.type);
+  const shape = sqlIntervalTypeParts(type)!;
+  const months = shape.family === "year_month" ? left.months + sign * right.months : 0;
+  const nanoseconds = shape.family === "day_time" ? left.nanoseconds + BigInt(sign) * right.nanoseconds : 0n;
+  return sqlIntervalFromValues(type, months, nanoseconds);
+}
+
+function sqlNumberRational(value: number): { numerator: bigint; denominator: bigint } {
+  if (!Number.isFinite(value)) throw badRequest("SQL interval scaling requires a finite number");
+  const match = /^([+-]?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/iu.exec(String(value));
+  if (!match) throw badRequest("SQL interval scaling value is invalid");
+  const fraction = match[3] ?? "";
+  const exponent = Number(match[4] ?? 0);
+  const sign = match[1] === "-" ? -1n : 1n;
+  let numerator = BigInt(`${match[2]}${fraction}`) * sign;
+  const decimalPlaces = fraction.length - exponent;
+  if (decimalPlaces > 0) return { numerator, denominator: 10n ** BigInt(decimalPlaces) };
+  if (decimalPlaces < 0) numerator *= 10n ** BigInt(-decimalPlaces);
+  return { numerator, denominator: 1n };
+}
+
+function sqlScaleInterval(interval: SqlRuntimeInterval, factor: number, divide: boolean): SqlRuntimeInterval {
+  const { numerator, denominator } = sqlNumberRational(factor);
+  if (divide && numerator === 0n) throw badRequest("SQL division by zero");
+  const shape = sqlIntervalTypeParts(interval.type)!;
+  const resultType = shape.family === "year_month" ? "interval_year_to_month" : "interval_day_to_second";
+  const scaled = (value: bigint): bigint => divide
+    ? value * denominator / numerator
+    : value * numerator / denominator;
+  if (shape.family === "year_month") {
+    const months = scaled(BigInt(interval.months));
+    const numericMonths = Number(months);
+    if (!Number.isSafeInteger(numericMonths)) throw badRequest("SQL interval month count is outside the supported range");
+    return sqlIntervalFromValues(resultType, numericMonths, 0n);
+  }
+  return sqlIntervalFromValues(resultType, 0, scaled(interval.nanoseconds));
+}
+
+function sqlIntervalNegate(interval: SqlRuntimeInterval): SqlRuntimeInterval {
+  return sqlIntervalFromValues(interval.type, -interval.months, -interval.nanoseconds);
+}
+
+function sqlIntervalText(interval: SqlRuntimeInterval): string {
+  const shape = sqlIntervalTypeParts(interval.type)!;
+  const value = shape.family === "year_month" ? BigInt(interval.months) : interval.nanoseconds;
+  const sign = value < 0n ? "-" : "+";
+  let magnitude = value < 0n ? -value : value;
+  if (shape.family === "year_month") {
+    if (shape.start === "year" && shape.end === "month") return `${sign}${magnitude / 12n}-${magnitude % 12n}`;
+    if (shape.start === "year") return `${sign}${magnitude / 12n}`;
+    return `${sign}${magnitude}`;
+  }
+  if (shape.start === "day") {
+    const days = magnitude / SQL_INTERVAL_DAY_NANOS;
+    magnitude %= SQL_INTERVAL_DAY_NANOS;
+    if (shape.end === "day") return `${sign}${days}`;
+    const hours = magnitude / SQL_INTERVAL_HOUR_NANOS;
+    magnitude %= SQL_INTERVAL_HOUR_NANOS;
+    const hourText = String(hours).padStart(2, "0");
+    if (shape.end === "hour") return `${sign}${days} ${hourText}`;
+    const minutes = magnitude / SQL_INTERVAL_MINUTE_NANOS;
+    magnitude %= SQL_INTERVAL_MINUTE_NANOS;
+    const minuteText = String(minutes).padStart(2, "0");
+    if (shape.end === "minute") return `${sign}${days} ${hourText}:${minuteText}`;
+    return `${sign}${days} ${hourText}:${minuteText}:${sqlIntervalSecondsText(magnitude)}`;
+  }
+  if (shape.start === "hour") {
+    const hours = magnitude / SQL_INTERVAL_HOUR_NANOS;
+    magnitude %= SQL_INTERVAL_HOUR_NANOS;
+    if (shape.end === "hour") return `${sign}${hours}`;
+    const minutes = magnitude / SQL_INTERVAL_MINUTE_NANOS;
+    magnitude %= SQL_INTERVAL_MINUTE_NANOS;
+    const minuteText = String(minutes).padStart(2, "0");
+    if (shape.end === "minute") return `${sign}${hours}:${minuteText}`;
+    return `${sign}${hours}:${minuteText}:${sqlIntervalSecondsText(magnitude)}`;
+  }
+  if (shape.start === "minute") {
+    const minutes = magnitude / SQL_INTERVAL_MINUTE_NANOS;
+    magnitude %= SQL_INTERVAL_MINUTE_NANOS;
+    if (shape.end === "minute") return `${sign}${minutes}`;
+    return `${sign}${minutes}:${sqlIntervalSecondsText(magnitude)}`;
+  }
+  return `${sign}${sqlIntervalSecondsText(magnitude)}`;
+}
+
+function sqlIntervalSecondsText(nanoseconds: bigint): string {
+  const whole = nanoseconds / SQL_INTERVAL_SECOND_NANOS;
+  const fraction = (nanoseconds % SQL_INTERVAL_SECOND_NANOS).toString().padStart(9, "0").replace(/0+$/u, "");
+  return `${String(whole).padStart(2, "0")}${fraction ? `.${fraction}` : ""}`;
+}
+
+interface SqlDateTimeParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+  millisecond: number;
+  weekday: number;
+}
+
+function sqlFixedTimeZoneOffset(timeZone: string): number | undefined {
+  if (/^Z$/i.test(timeZone)) return 0;
+  const match = /^([+-])(\d{2}):?(\d{2})$/.exec(timeZone);
+  if (!match) return undefined;
+  const hours = Number(match[2]);
+  const minutes = Number(match[3]);
+  if (hours > 18 || minutes > 59 || hours === 18 && minutes !== 0) {
+    throw badRequest(`SQL [time_zone] has an invalid UTC offset [${timeZone}]`);
+  }
+  return (match[1] === "+" ? 1 : -1) * (hours * 60 + minutes) * 60_000;
+}
+
+function validateSqlTimeZone(value: unknown): string {
+  if (value === undefined || value === null || value === "") return "UTC";
+  if (typeof value !== "string") throw badRequest("SQL [time_zone] must be a string");
+  const fixedOffset = sqlFixedTimeZoneOffset(value);
+  if (fixedOffset !== undefined) return value;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: value });
+  } catch {
+    throw badRequest(`SQL [time_zone] is invalid [${value}]`);
+  }
+  return value;
+}
+
+function sqlDateTimeParts(date: Date, timeZone: string): SqlDateTimeParts {
+  const fixedOffset = sqlFixedTimeZoneOffset(timeZone);
+  const displayedDate = fixedOffset === undefined ? date : new Date(date.getTime() + fixedOffset);
+  const formatterTimeZone = fixedOffset === undefined ? timeZone : "UTC";
+  let formatter = sqlDateTimeFormatters.get(formatterTimeZone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone: formatterTimeZone,
+      year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+    });
+    sqlDateTimeFormatters.set(formatterTimeZone, formatter);
+  }
+  const values = Object.fromEntries(formatter.formatToParts(displayedDate).map((part) => [part.type, part.value]));
+  return {
+    year: Number(values.year),
+    month: Number(values.month),
+    day: Number(values.day),
+    hour: Number(values.hour),
+    minute: Number(values.minute),
+    second: Number(values.second),
+    millisecond: displayedDate.getUTCMilliseconds(),
+    weekday: new Date(Date.UTC(Number(values.year), Number(values.month) - 1, Number(values.day))).getUTCDay(),
+  };
+}
+
+function sqlLocalizedDate(
+  date: Date,
+  timeZone: string,
+  options: Intl.DateTimeFormatOptions,
+): string {
+  const fixedOffset = sqlFixedTimeZoneOffset(timeZone);
+  const displayedDate = fixedOffset === undefined ? date : new Date(date.getTime() + fixedOffset);
+  return new Intl.DateTimeFormat("en-US", {
+    ...options,
+    timeZone: fixedOffset === undefined ? timeZone : "UTC",
+  }).format(displayedDate);
+}
+
+function sqlLocalDateAsUtc(date: Date, timeZone: string): Date {
+  const parts = sqlDateTimeParts(date, timeZone);
+  return new Date(Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second, parts.millisecond));
+}
+
+function sqlTimeZoneOffsetMinutes(date: Date, timeZone: string): number {
+  const fixedOffset = sqlFixedTimeZoneOffset(timeZone);
+  if (fixedOffset !== undefined) return fixedOffset / 60_000;
+  const parts = sqlDateTimeParts(date, timeZone);
+  const local = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+  return Math.trunc((local - Math.floor(date.getTime() / 1_000) * 1_000) / 60_000);
+}
+
+function sqlDateValue(value: unknown, timeZone: string): Date | null {
+  if (typeof value === "string" && /^\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?$/.test(value)) {
+    return parseJavaDate(`1970-01-01T${value}`, "strict_date_optional_time", { time_zone: timeZone, api_name: "SQL" });
+  }
+  return dateValue(value, timeZone);
+}
+
+function sqlDateText(date: Date, timeZone: string): string {
+  return formatJavaDate(date, "yyyy-MM-dd", "SQL", timeZone);
+}
+
+function sqlDateTimeText(date: Date, timeZone: string): string {
+  return formatJavaDate(date, "yyyy-MM-dd'T'HH:mm:ss.SSSXXX", "SQL", timeZone);
+}
+
+function sqlApplyInterval(
+  value: unknown,
+  interval: SqlRuntimeInterval,
+  sign: 1 | -1,
+  evaluationContext: SqlEvaluationContext,
+): string | null {
+  if (value === null || value === undefined) return null;
+  const timeOnly = typeof value === "string"
+    && /^\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?$/u.test(value);
+  const shape = sqlIntervalTypeParts(interval.type)!;
+  if (timeOnly && shape.family === "year_month") throw badRequest("SQL cannot add a year-month interval to a time value");
+  const date = sqlDateValue(value, evaluationContext.timeZone);
+  if (!date) return null;
+  if (shape.family === "year_month") {
+    const months = interval.months * sign;
+    if (!Number.isSafeInteger(months)) throw badRequest("SQL interval month count is outside the supported range");
+    const local = sqlLocalDateAsUtc(date, evaluationContext.timeZone);
+    const day = local.getUTCDate();
+    local.setUTCDate(1);
+    local.setUTCMonth(local.getUTCMonth() + months);
+    const lastDay = new Date(Date.UTC(local.getUTCFullYear(), local.getUTCMonth() + 1, 0)).getUTCDate();
+    local.setUTCDate(Math.min(day, lastDay));
+    const result = new Date(zonedLocalDateTimeToEpoch(local, evaluationContext.timeZone));
+    return Number.isNaN(result.getTime()) ? null : sqlDateTimeText(result, evaluationContext.timeZone);
+  }
+  const delta = interval.nanoseconds * BigInt(sign);
+  const local = sqlLocalDateAsUtc(date, evaluationContext.timeZone);
+  if (timeOnly) {
+    const dayNanoseconds = SQL_INTERVAL_DAY_NANOS;
+    const timeNanoseconds = BigInt(local.getUTCHours()) * SQL_INTERVAL_HOUR_NANOS
+      + BigInt(local.getUTCMinutes()) * SQL_INTERVAL_MINUTE_NANOS
+      + BigInt(local.getUTCSeconds()) * SQL_INTERVAL_SECOND_NANOS
+      + BigInt(local.getUTCMilliseconds()) * 1_000_000n;
+    const wrapped = ((timeNanoseconds + delta) % dayNanoseconds + dayNanoseconds) % dayNanoseconds;
+    local.setUTCHours(0, 0, 0, 0);
+    local.setTime(local.getTime() + Number(wrapped / 1_000_000n));
+    const result = new Date(zonedLocalDateTimeToEpoch(local, evaluationContext.timeZone));
+    return Number.isNaN(result.getTime()) ? null : sqlTimeText(result, evaluationContext.timeZone);
+  }
+  const dayCount = delta / SQL_INTERVAL_DAY_NANOS;
+  const remainingNanoseconds = delta % SQL_INTERVAL_DAY_NANOS;
+  const days = Number(dayCount);
+  if (!Number.isSafeInteger(days)) throw badRequest("SQL interval day count is outside the supported range");
+  local.setUTCDate(local.getUTCDate() + days);
+  const calendarEpoch = zonedLocalDateTimeToEpoch(local, evaluationContext.timeZone);
+  const milliseconds = Number(remainingNanoseconds / 1_000_000n);
+  const result = new Date(calendarEpoch + milliseconds);
+  return Number.isNaN(result.getTime()) ? null : sqlDateTimeText(result, evaluationContext.timeZone);
+}
+
+function sqlTruncateInterval(unitValue: unknown, interval: SqlRuntimeInterval): SqlRuntimeInterval {
+  const unit = sqlDateUnit(unitValue, "DATE_TRUNC");
+  const shape = sqlIntervalTypeParts(interval.type)!;
+  if (shape.family === "year_month") {
+    const years = Math.trunc(Math.abs(interval.months) / 12) * Math.sign(interval.months);
+    const monthMagnitude = Math.abs(interval.months);
+    let months: number;
+    if (unit === "millennium") months = Math.trunc(Math.abs(years) / 1_000) * 1_000 * 12 * Math.sign(years);
+    else if (unit === "century") months = Math.trunc(Math.abs(years) / 100) * 100 * 12 * Math.sign(years);
+    else if (unit === "decade") months = Math.trunc(Math.abs(years) / 10) * 10 * 12 * Math.sign(years);
+    else if (unit === "year") months = years * 12;
+    else if (unit === "quarter") months = Math.trunc(monthMagnitude / 3) * 3 * Math.sign(interval.months);
+    else if (unit === "month") months = interval.months;
+    else throw badRequest(`SQL DATE_TRUNC unit [${String(unitValue)}] is invalid for [${interval.type}]`);
+    return sqlIntervalFromValues(interval.type, months, 0n);
+  }
+  const scales: Record<string, bigint> = {
+    day: SQL_INTERVAL_DAY_NANOS,
+    hour: SQL_INTERVAL_HOUR_NANOS,
+    minute: SQL_INTERVAL_MINUTE_NANOS,
+    second: SQL_INTERVAL_SECOND_NANOS,
+    millisecond: 1_000_000n,
+    microsecond: 1_000n,
+    nanosecond: 1n,
+  };
+  if (unit === "week" || scales[unit] === undefined) {
+    throw badRequest(`SQL DATE_TRUNC unit [${String(unitValue)}] is invalid for [${interval.type}]`);
+  }
+  const scale = scales[unit]!;
+  const sign = interval.nanoseconds < 0n ? -1n : 1n;
+  const magnitude = interval.nanoseconds < 0n ? -interval.nanoseconds : interval.nanoseconds;
+  return sqlIntervalFromValues(interval.type, 0, sign * (magnitude / scale) * scale);
+}
+
+function sqlTimeText(date: Date, timeZone: string, precision = 3): string {
+  const normalizedPrecision = Math.max(0, Math.min(6, Math.trunc(precision)));
+  const formatted = formatJavaDate(date, `HH:mm:ss${normalizedPrecision > 0 ? `.${"S".repeat(normalizedPrecision)}` : ""}XXX`, "SQL", timeZone);
+  return formatted;
+}
+
+function sqlDateUnit(unitValue: unknown, functionName: string): string {
+  if (typeof unitValue !== "string") throw badRequest(`SQL function [${functionName}] requires a string date/time unit`);
+  const key = unitValue.toLowerCase();
+  const aliases: Record<string, string> = {
+    millennium: "millennium", millennia: "millennium", century: "century", centuries: "century", decade: "decade", decades: "decade",
+    year: "year", years: "year", yy: "year", yyyy: "year",
+    quarter: "quarter", quarters: "quarter", qq: "quarter", q: "quarter",
+    year_of_era: "year", quarter_of_year: "quarter", month_of_year: "month",
+    month: "month", months: "month", mm: "month", m: "month",
+    dayofyear: "dayofyear", day_of_year: "dayofyear", dy: "dayofyear", y: "dayofyear",
+    day_of_month: "day", day: "day", days: "day", dd: "day", d: "day",
+    day_of_week: "weekday", dayofweek: "weekday", dow: "weekday",
+    week: "week", weeks: "week", wk: "week", ww: "week", weekday: "weekday", weekdays: "weekday", dw: "weekday",
+    week_of_year: "week", hour_of_day: "hour", hour: "hour", hours: "hour", hh: "hour",
+    minute_of_hour: "minute", minute: "minute", minutes: "minute", mi: "minute", n: "minute",
+    minute_of_day: "minute_of_day", second_of_minute: "second", second: "second", seconds: "second", ss: "second", s: "second",
+    iso_day_of_week: "iso_weekday", isodayofweek: "iso_weekday", isodow: "iso_weekday", idow: "iso_weekday",
+    iso_week_of_year: "iso_week", isoweekofyear: "iso_week", isoweek: "iso_week", iwoy: "iso_week", iw: "iso_week",
+    millisecond: "millisecond", milliseconds: "millisecond", ms: "millisecond",
+    microsecond: "microsecond", microseconds: "microsecond", mcs: "microsecond",
+    nanosecond: "nanosecond", nanoseconds: "nanosecond", ns: "nanosecond",
+    tzoffset: "tzoffset", tz: "tzoffset",
+  };
+  const normalized = aliases[key];
+  if (!normalized) throw badRequest(`SQL function [${functionName}] received an unsupported date/time unit [${unitValue}]`);
+  return normalized;
+}
+
+function sqlCalendarWeekOfYear(date: Date, mondayFirst: boolean): number {
+  const local = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+  const firstDay = new Date(Date.UTC(local.getUTCFullYear(), 0, 1));
+  if (mondayFirst) {
+    local.setUTCDate(local.getUTCDate() - (local.getUTCDay() + 6) % 7);
+    firstDay.setUTCDate(firstDay.getUTCDate() - (firstDay.getUTCDay() + 6) % 7);
+  } else {
+    local.setUTCDate(local.getUTCDate() - local.getUTCDay());
+    firstDay.setUTCDate(firstDay.getUTCDate() - firstDay.getUTCDay());
+  }
+  return Math.floor((local.getTime() - firstDay.getTime()) / (7 * 86_400_000)) + 1;
+}
+
+function sqlIsoWeekOfYear(date: Date): number {
+  const local = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+  local.setUTCDate(local.getUTCDate() + 3 - (local.getUTCDay() + 6) % 7);
+  const firstThursday = new Date(Date.UTC(local.getUTCFullYear(), 0, 4));
+  firstThursday.setUTCDate(firstThursday.getUTCDate() + 3 - (firstThursday.getUTCDay() + 6) % 7);
+  return 1 + Math.round((local.getTime() - firstThursday.getTime()) / (7 * 86_400_000));
+}
+
+function sqlDatePart(unitValue: unknown, value: unknown, evaluationContext: SqlEvaluationContext): number | null {
+  if (unitValue === null || unitValue === undefined || value === null || value === undefined) return null;
+  const unit = sqlDateUnit(unitValue, "DATE_PART");
+  const date = sqlDateValue(value, evaluationContext.timeZone);
+  if (!date) return null;
+  const parts = sqlDateTimeParts(date, evaluationContext.timeZone);
+  const local = sqlLocalDateAsUtc(date, evaluationContext.timeZone);
+  switch (unit) {
+    case "year": return parts.year;
+    case "quarter": return Math.floor((parts.month - 1) / 3) + 1;
+    case "month": return parts.month;
+    case "day": return parts.day;
+    case "dayofyear": return Math.floor((Date.UTC(parts.year, parts.month - 1, parts.day) - Date.UTC(parts.year, 0, 1)) / 86_400_000) + 1;
+    case "weekday": return parts.weekday + 1;
+    case "iso_weekday": return (parts.weekday + 6) % 7 + 1;
+    case "minute_of_day": return parts.hour * 60 + parts.minute;
+    case "week": return sqlCalendarWeekOfYear(local, false);
+    case "iso_week": return sqlIsoWeekOfYear(local);
+    case "hour": return parts.hour;
+    case "minute": return parts.minute;
+    case "second": return parts.second;
+    case "millisecond": return parts.millisecond;
+    case "microsecond": return parts.millisecond * 1_000;
+    case "nanosecond": return parts.millisecond * 1_000_000;
+    case "tzoffset": return sqlTimeZoneOffsetMinutes(date, evaluationContext.timeZone);
+    default: throw badRequest(`SQL DATE_PART does not support unit [${String(unitValue)}]`);
+  }
+}
+
+function sqlDateAdd(unitValue: unknown, amountValue: unknown, value: unknown, evaluationContext: SqlEvaluationContext): string | null {
+  if ([unitValue, amountValue, value].some((entry) => entry === null || entry === undefined)) return null;
+  const unit = sqlDateUnit(unitValue, "DATE_ADD");
+  if (["millennium", "century", "decade", "tzoffset"].includes(unit)) {
+    throw badRequest(`SQL DATE_ADD does not support unit [${String(unitValue)}]`);
+  }
+  if (typeof amountValue !== "number" || !Number.isFinite(amountValue)) {
+    throw badRequest("SQL DATE_ADD requires a finite numeric amount");
+  }
+  const date = sqlDateValue(value, evaluationContext.timeZone);
+  if (!date) return null;
+  const amount = Math.trunc(amountValue);
+  const local = sqlLocalDateAsUtc(date, evaluationContext.timeZone);
+  if (["year", "quarter", "month"].includes(unit)) {
+    const months = amount * (unit === "year" ? 12 : unit === "quarter" ? 3 : 1);
+    if (!Number.isSafeInteger(months)) throw badRequest("SQL DATE_ADD amount is outside the supported range");
+    const day = local.getUTCDate();
+    local.setUTCDate(1);
+    local.setUTCMonth(local.getUTCMonth() + months);
+    const lastDay = new Date(Date.UTC(local.getUTCFullYear(), local.getUTCMonth() + 1, 0)).getUTCDate();
+    local.setUTCDate(Math.min(day, lastDay));
+  } else if (unit === "dayofyear" || unit === "weekday") {
+    local.setUTCDate(local.getUTCDate() + amount);
+  } else {
+    const multipliers: Record<string, number> = {
+      week: 7 * 86_400_000, day: 86_400_000, hour: 3_600_000, minute: 60_000, second: 1_000,
+      millisecond: 1, microsecond: 0.001, nanosecond: 0.000001,
+    };
+    const delta = amount * multipliers[unit]!;
+    if (!Number.isSafeInteger(Math.trunc(delta))) throw badRequest("SQL DATE_ADD amount is outside the supported range");
+    local.setTime(local.getTime() + Math.trunc(delta));
+  }
+  const result = new Date(zonedLocalDateTimeToEpoch(local, evaluationContext.timeZone));
+  return Number.isNaN(result.getTime()) ? null : sqlDateTimeText(result, evaluationContext.timeZone);
+}
+
+function sqlDateDiff(unitValue: unknown, startValue: unknown, endValue: unknown, evaluationContext: SqlEvaluationContext): number | null {
+  if ([unitValue, startValue, endValue].some((entry) => entry === null || entry === undefined)) return null;
+  const unit = sqlDateUnit(unitValue, "DATE_DIFF");
+  if (["millennium", "century", "decade", "tzoffset"].includes(unit)) {
+    throw badRequest(`SQL DATE_DIFF does not support unit [${String(unitValue)}]`);
+  }
+  const startDate = sqlDateValue(startValue, evaluationContext.timeZone);
+  const endDate = sqlDateValue(endValue, evaluationContext.timeZone);
+  if (!startDate || !endDate) return null;
+  const start = sqlLocalDateAsUtc(startDate, evaluationContext.timeZone);
+  const end = sqlLocalDateAsUtc(endDate, evaluationContext.timeZone);
+  if (unit === "year") return end.getUTCFullYear() - start.getUTCFullYear();
+  if (unit === "quarter") {
+    const startQuarter = start.getUTCFullYear() * 4 + Math.floor(start.getUTCMonth() / 3);
+    const endQuarter = end.getUTCFullYear() * 4 + Math.floor(end.getUTCMonth() / 3);
+    return endQuarter - startQuarter;
+  }
+  if (unit === "month") return (end.getUTCFullYear() - start.getUTCFullYear()) * 12 + end.getUTCMonth() - start.getUTCMonth();
+  if (unit === "week") {
+    start.setUTCHours(0, 0, 0, 0);
+    end.setUTCHours(0, 0, 0, 0);
+    start.setUTCDate(start.getUTCDate() - start.getUTCDay());
+    end.setUTCDate(end.getUTCDate() - end.getUTCDay());
+    return Math.trunc((end.getTime() - start.getTime()) / (7 * 86_400_000));
+  }
+  if (["day", "dayofyear", "weekday"].includes(unit)) {
+    start.setUTCHours(0, 0, 0, 0);
+    end.setUTCHours(0, 0, 0, 0);
+    return Math.trunc((end.getTime() - start.getTime()) / 86_400_000);
+  }
+  if (unit === "hour") {
+    start.setUTCMinutes(0, 0, 0);
+    end.setUTCMinutes(0, 0, 0);
+    return Math.trunc((end.getTime() - start.getTime()) / 3_600_000);
+  }
+  if (unit === "minute") {
+    start.setUTCSeconds(0, 0);
+    end.setUTCSeconds(0, 0);
+    return Math.trunc((end.getTime() - start.getTime()) / 60_000);
+  }
+  if (unit === "second") {
+    start.setUTCMilliseconds(0);
+    end.setUTCMilliseconds(0);
+    return Math.trunc((end.getTime() - start.getTime()) / 1_000);
+  }
+  const divisors: Record<string, number> = {
+    millisecond: 1, microsecond: 0.001, nanosecond: 0.000001,
+  };
+  return Math.trunc((end.getTime() - start.getTime()) / divisors[unit]!);
+}
+
+function sqlDateTrunc(unitValue: unknown, value: unknown, evaluationContext: SqlEvaluationContext): string | SqlRuntimeInterval | null {
+  if (unitValue === null || unitValue === undefined || value === null || value === undefined) return null;
+  if (isSqlRuntimeInterval(value)) return sqlTruncateInterval(unitValue, value);
+  const unit = sqlDateUnit(unitValue, "DATE_TRUNC");
+  const date = sqlDateValue(value, evaluationContext.timeZone);
+  if (!date) return null;
+  const local = sqlLocalDateAsUtc(date, evaluationContext.timeZone);
+  if (unit === "millennium") local.setUTCFullYear(Math.floor((local.getUTCFullYear() - 1) / 1_000) * 1_000 + 1, 0, 1);
+  else if (unit === "century") local.setUTCFullYear(Math.floor((local.getUTCFullYear() - 1) / 100) * 100 + 1, 0, 1);
+  else if (unit === "decade") local.setUTCFullYear(Math.floor(local.getUTCFullYear() / 10) * 10, 0, 1);
+  else if (unit === "year") local.setUTCMonth(0, 1);
+  else if (unit === "quarter") local.setUTCMonth(Math.floor(local.getUTCMonth() / 3) * 3, 1);
+  else if (unit === "month") local.setUTCDate(1);
+  else if (unit === "week") local.setUTCDate(local.getUTCDate() - (local.getUTCDay() + 6) % 7);
+  if (["millennium", "century", "decade", "year", "quarter", "month", "week", "day"].includes(unit)) local.setUTCHours(0, 0, 0, 0);
+  else if (unit === "hour") local.setUTCMinutes(0, 0, 0);
+  else if (unit === "minute") local.setUTCSeconds(0, 0);
+  else if (unit === "second") local.setUTCMilliseconds(0);
+  else if (!["millisecond", "microsecond", "nanosecond"].includes(unit)) {
+    throw badRequest(`SQL DATE_TRUNC does not support unit [${String(unitValue)}]`);
+  }
+  const result = new Date(zonedLocalDateTimeToEpoch(local, evaluationContext.timeZone));
+  return Number.isNaN(result.getTime()) ? null : sqlDateTimeText(result, evaluationContext.timeZone);
+}
+
+function sqlDateExtractor(name: string, value: unknown, evaluationContext: SqlEvaluationContext): number | string | null {
+  if (value === null || value === undefined) return null;
+  const date = sqlDateValue(value, evaluationContext.timeZone);
+  if (!date) return null;
+  const parts = sqlDateTimeParts(date, evaluationContext.timeZone);
+  const local = sqlLocalDateAsUtc(date, evaluationContext.timeZone);
+  const dayOfYear = Math.floor((Date.UTC(parts.year, parts.month - 1, parts.day) - Date.UTC(parts.year, 0, 1)) / 86_400_000) + 1;
+  switch (name) {
+    case "YEAR": return parts.year;
+    case "MONTH":
+    case "MONTH_OF_YEAR": return parts.month;
+    case "DAY":
+    case "DAY_OF_MONTH":
+    case "DOM": return parts.day;
+    case "DAY_OF_WEEK":
+    case "DAYOFWEEK":
+    case "DOW": return parts.weekday + 1;
+    case "DAY_OF_YEAR":
+    case "DOY": return dayOfYear;
+    case "HOUR":
+    case "HOUR_OF_DAY": return parts.hour;
+    case "MINUTE":
+    case "MINUTE_OF_HOUR": return parts.minute;
+    case "MINUTE_OF_DAY": return parts.hour * 60 + parts.minute;
+    case "SECOND":
+    case "SECOND_OF_MINUTE": return parts.second;
+    case "QUARTER": return Math.floor((parts.month - 1) / 3) + 1;
+    case "WEEK":
+    case "WEEK_OF_YEAR": return sqlCalendarWeekOfYear(local, false);
+    case "WEEKDAY": return (parts.weekday + 6) % 7;
+    case "ISO_DAY_OF_WEEK":
+    case "ISODAYOFWEEK":
+    case "ISODOW":
+    case "IDOW": return (parts.weekday + 6) % 7 + 1;
+    case "ISO_WEEK_OF_YEAR":
+    case "ISOWEEKOFYEAR":
+    case "ISOWEEK":
+    case "IWOY":
+    case "IW": return sqlIsoWeekOfYear(local);
+    case "DAY_NAME":
+    case "DAYNAME": return sqlLocalizedDate(date, evaluationContext.timeZone, { weekday: "long" });
+    case "MONTH_NAME":
+    case "MONTHNAME": return sqlLocalizedDate(date, evaluationContext.timeZone, { month: "long" });
+    default: return null;
+  }
+}
+
+function sqlParseDate(value: unknown, patternValue: unknown, functionName: "DATE_PARSE" | "DATETIME_PARSE" | "TIME_PARSE", evaluationContext: SqlEvaluationContext): string | null {
+  if (value === null || value === undefined || patternValue === null || patternValue === undefined) return null;
+  const valueText = String(value);
+  const pattern = String(patternValue);
+  if (!valueText || !pattern) return null;
+  const unquotedPattern = pattern.replace(/'(?:''|[^'])*'/gu, "");
+  const hasDate = /[yuMLdD]/u.test(unquotedPattern);
+  const hasTime = /[HhKkmsS]/u.test(unquotedPattern);
+  if (functionName === "DATE_PARSE" && !hasDate) throw badRequest("SQL DATE_PARSE pattern must contain date fields");
+  if (functionName === "DATETIME_PARSE" && (!hasDate || !hasTime)) {
+    throw badRequest("SQL DATETIME_PARSE pattern must contain both date and time fields");
+  }
+  if (functionName === "TIME_PARSE" && (!hasTime || hasDate)) throw badRequest("SQL TIME_PARSE pattern must contain time fields and no date fields");
+  const date = parseJavaDate(valueText, pattern, { time_zone: evaluationContext.timeZone, api_name: "SQL" });
+  if (!date) return null;
+  if (functionName === "TIME_PARSE") return sqlTimeText(date, evaluationContext.timeZone);
+  return sqlDateTimeText(date, evaluationContext.timeZone);
+}
+
+function sqlDateFormat(value: unknown, patternValue: unknown, functionName: "DATE_FORMAT" | "DATETIME_FORMAT", evaluationContext: SqlEvaluationContext): string | null {
+  if (value === null || value === undefined || patternValue === null || patternValue === undefined || patternValue === "") return null;
+  const date = sqlDateValue(value, evaluationContext.timeZone);
+  if (!date) return null;
+  const pattern = String(patternValue);
+  if (functionName === "DATETIME_FORMAT") {
+    return sqlStringResult(functionName, formatJavaDate(date, pattern, "SQL", evaluationContext.timeZone));
+  }
+  const parts = sqlDateTimeParts(date, evaluationContext.timeZone);
+  const local = sqlLocalDateAsUtc(date, evaluationContext.timeZone);
+  const dayOfYear = Math.floor((Date.UTC(parts.year, parts.month - 1, parts.day) - Date.UTC(parts.year, 0, 1)) / 86_400_000) + 1;
+  const weekdayLong = sqlLocalizedDate(date, evaluationContext.timeZone, { weekday: "long" });
+  const weekdayShort = sqlLocalizedDate(date, evaluationContext.timeZone, { weekday: "short" });
+  const monthLong = sqlLocalizedDate(date, evaluationContext.timeZone, { month: "long" });
+  const monthShort = sqlLocalizedDate(date, evaluationContext.timeZone, { month: "short" });
+  const pad = (number: number, width = 2): string => String(number).padStart(width, "0");
+  const hours12 = parts.hour % 12 || 12;
+  const isoWeek = sqlIsoWeekOfYear(local);
+  const sundayWeek = sqlCalendarWeekOfYear(local, false) - 1;
+  const replacements: Record<string, string> = {
+    a: weekdayShort, b: monthShort, c: String(parts.month), D: `${parts.day}${parts.day % 10 === 1 && parts.day !== 11 ? "st" : parts.day % 10 === 2 && parts.day !== 12 ? "nd" : parts.day % 10 === 3 && parts.day !== 13 ? "rd" : "th"}`,
+    d: pad(parts.day), e: String(parts.day), f: pad(parts.millisecond * 1_000, 6), H: pad(parts.hour), h: pad(hours12), I: pad(hours12),
+    i: pad(parts.minute), j: pad(dayOfYear, 3), k: String(parts.hour), l: String(hours12), M: monthLong, m: pad(parts.month),
+    p: parts.hour < 12 ? "AM" : "PM", r: `${pad(hours12)}:${pad(parts.minute)}:${pad(parts.second)} ${parts.hour < 12 ? "AM" : "PM"}`,
+    S: pad(parts.second), s: pad(parts.second), T: `${pad(parts.hour)}:${pad(parts.minute)}:${pad(parts.second)}`,
+    U: pad(sundayWeek), u: pad(sqlCalendarWeekOfYear(local, true) - 1), V: pad(isoWeek), v: pad(isoWeek), W: weekdayLong,
+    w: String(parts.weekday), X: String(local.getUTCFullYear()), x: String(local.getUTCFullYear()), Y: String(parts.year), y: pad(parts.year % 100), "%": "%",
+  };
+  return sqlStringResult(functionName, pattern.replace(/%([a-zA-Z%])/gu, (_match, specifier: string) => replacements[specifier] ?? `%${specifier}`));
+}
+
+function evaluateSqlExpression(
+  expression: SqlExpression,
+  fields: Record<string, unknown>,
+  aggregateValues: Record<string, unknown>,
+  evaluationContext: SqlEvaluationContext,
+): unknown {
   if (expression.kind === "literal") return expression.value;
+  if (expression.kind === "interval") return sqlRuntimeInterval(expression.value);
   if (expression.kind === "field") return sqlRecordValue(fields, expression.field) ?? null;
   if (expression.kind === "aggregate") {
     const projection: SqlProjection = {
@@ -4634,16 +6537,40 @@ function evaluateSqlExpression(expression: SqlExpression, fields: Record<string,
     return sqlRecordValue(aggregateValues, projection.name) ?? null;
   }
   if (expression.kind === "unary") {
-    const value = evaluateSqlExpression(expression.expression, fields, aggregateValues);
+    const value = evaluateSqlExpression(expression.expression, fields, aggregateValues, evaluationContext);
     if (value === null || value === undefined) return null;
+    if (isSqlRuntimeInterval(value)) return expression.operator === "-" ? sqlIntervalNegate(value) : value;
     if (typeof value !== "number") throw badRequest("SQL unary arithmetic requires a numeric value");
     return expression.operator === "-" ? -value : value;
   }
   if (expression.kind === "binary") {
-    const left = evaluateSqlExpression(expression.left, fields, aggregateValues);
-    const right = evaluateSqlExpression(expression.right, fields, aggregateValues);
+    const left = evaluateSqlExpression(expression.left, fields, aggregateValues, evaluationContext);
+    const right = evaluateSqlExpression(expression.right, fields, aggregateValues, evaluationContext);
     if (left === null || left === undefined || right === null || right === undefined) return null;
     if (expression.operator === "||") return `${left}${right}`;
+    const leftInterval = isSqlRuntimeInterval(left);
+    const rightInterval = isSqlRuntimeInterval(right);
+    if (leftInterval || rightInterval) {
+      if (leftInterval && rightInterval && (expression.operator === "+" || expression.operator === "-")) {
+        return sqlIntervalCombined(left, right, expression.operator === "+" ? 1 : -1);
+      }
+      if (leftInterval && sqlIsDateTimeValue(right) && expression.operator === "+") {
+        return sqlApplyInterval(right, left, 1, evaluationContext);
+      }
+      if (rightInterval && sqlIsDateTimeValue(left) && (expression.operator === "+" || expression.operator === "-")) {
+        return sqlApplyInterval(left, right, expression.operator === "+" ? 1 : -1, evaluationContext);
+      }
+      if (leftInterval && typeof right === "number" && expression.operator === "*") return sqlScaleInterval(left, right, false);
+      if (rightInterval && typeof left === "number" && expression.operator === "*") return sqlScaleInterval(right, left, false);
+      if (leftInterval && typeof right === "number" && expression.operator === "/") return sqlScaleInterval(left, right, true);
+      throw badRequest(`SQL operator [${expression.operator}] cannot be applied to interval values`);
+    }
+    if (expression.operator === "-" && sqlIsDateTimeValue(left) && sqlIsDateTimeValue(right)) {
+      const start = sqlDateValue(right, evaluationContext.timeZone);
+      const end = sqlDateValue(left, evaluationContext.timeZone);
+      if (!start || !end) return null;
+      return sqlIntervalFromValues("interval_day_to_second", 0, BigInt(end.getTime() - start.getTime()) * 1_000_000n);
+    }
     if (typeof left !== "number" || typeof right !== "number") throw badRequest("SQL arithmetic requires numeric values");
     if ((expression.operator === "/" || expression.operator === "%") && right === 0) throw badRequest("SQL division by zero");
     if (expression.operator === "+") return left + right;
@@ -4652,7 +6579,26 @@ function evaluateSqlExpression(expression: SqlExpression, fields: Record<string,
     if (expression.operator === "/") return left / right;
     return left % right;
   }
-  const values = expression.args.map((argument) => evaluateSqlExpression(argument, fields, aggregateValues));
+  if (expression.kind === "case") {
+    const input = expression.input === undefined ? undefined : evaluateSqlExpression(expression.input, fields, aggregateValues, evaluationContext);
+    for (const arm of expression.arms) {
+      let matched = false;
+      if (arm.when.kind === "condition") {
+        matched = evaluateSqlCaseCondition(arm.when.condition, fields, aggregateValues, evaluationContext) === true;
+      } else if (input !== undefined && input !== null) {
+        const expected = evaluateSqlExpression(arm.when.expression, fields, aggregateValues, evaluationContext);
+        matched = expected !== null && expected !== undefined && compareSqlValues(input, expected) === 0;
+      }
+      if (matched) return evaluateSqlExpression(arm.then, fields, aggregateValues, evaluationContext);
+    }
+    return expression.otherwise === undefined ? null : evaluateSqlExpression(expression.otherwise, fields, aggregateValues, evaluationContext);
+  }
+  if (expression.kind === "iif") {
+    return evaluateSqlCaseCondition(expression.condition, fields, aggregateValues, evaluationContext) === true
+      ? evaluateSqlExpression(expression.whenTrue, fields, aggregateValues, evaluationContext)
+      : expression.whenFalse === undefined ? null : evaluateSqlExpression(expression.whenFalse, fields, aggregateValues, evaluationContext);
+  }
+  const values = expression.args.map((argument) => evaluateSqlExpression(argument, fields, aggregateValues, evaluationContext));
   const value = values[0];
   const number = (input: unknown): number => {
     if (typeof input !== "number") throw badRequest(`SQL function [${expression.name}] requires numeric values`);
@@ -4660,10 +6606,214 @@ function evaluateSqlExpression(expression: SqlExpression, fields: Record<string,
   };
   const string = (input: unknown): string => typeof input === "string" ? input : String(input);
   switch (expression.name) {
+    case "TODAY":
+    case "CURDATE":
+    case "CURRENT_DATE": return sqlDateText(new Date(evaluationContext.queryNow), evaluationContext.timeZone);
+    case "CURRENT_TIME":
+    case "CURTIME": {
+      const precision = values[0] === undefined || values[0] === null ? 3 : number(values[0]);
+      if (!Number.isInteger(precision) || precision < 0 || precision > 6) {
+        throw badRequest(`SQL function [${expression.name}] precision must be an integer between 0 and 6`);
+      }
+      const date = new Date(evaluationContext.queryNow);
+      const retainedMilliseconds = precision >= 3 ? date.getUTCMilliseconds() : Math.floor(date.getUTCMilliseconds() / (10 ** (3 - precision))) * (10 ** (3 - precision));
+      date.setUTCMilliseconds(retainedMilliseconds);
+      return sqlTimeText(date, evaluationContext.timeZone, precision);
+    }
+    case "CURRENT_TIMESTAMP":
+    case "NOW": {
+      const precision = values[0] === undefined || values[0] === null ? 3 : number(values[0]);
+      if (!Number.isInteger(precision) || precision < 0 || precision > 6) {
+        throw badRequest(`SQL function [${expression.name}] precision must be an integer between 0 and 6`);
+      }
+      const date = new Date(evaluationContext.queryNow);
+      const retainedMilliseconds = precision >= 3 ? date.getUTCMilliseconds() : Math.floor(date.getUTCMilliseconds() / (10 ** (3 - precision))) * (10 ** (3 - precision));
+      date.setUTCMilliseconds(retainedMilliseconds);
+      return formatJavaDate(date, `yyyy-MM-dd'T'HH:mm:ss${precision > 0 ? `.${"S".repeat(precision)}` : ""}XXX`, "SQL", evaluationContext.timeZone);
+    }
+    case "DATE_ADD":
+    case "DATEADD":
+    case "TIMESTAMP_ADD":
+    case "TIMESTAMPADD": return sqlDateAdd(values[0], values[1], values[2], evaluationContext);
+    case "DATE_DIFF":
+    case "DATEDIFF":
+    case "TIMESTAMP_DIFF":
+    case "TIMESTAMPDIFF": return sqlDateDiff(values[0], values[1], values[2], evaluationContext);
+    case "DATE_PART":
+    case "DATEPART": return sqlDatePart(values[0], values[1], evaluationContext);
+    case "DATE_TRUNC":
+    case "DATETRUNC": return sqlDateTrunc(values[0], values[1], evaluationContext);
+    case "DATETIME_FORMAT":
+    case "DATE_FORMAT": return sqlDateFormat(values[0], values[1], expression.name, evaluationContext);
+    case "DATE_PARSE":
+    case "DATETIME_PARSE":
+    case "TIME_PARSE": return sqlParseDate(values[0], values[1], expression.name, evaluationContext);
+    case "YEAR":
+    case "MONTH":
+    case "MONTH_OF_YEAR":
+    case "DAY":
+    case "DAY_OF_MONTH":
+    case "DOM":
+    case "DAY_OF_WEEK":
+    case "DAYOFWEEK":
+    case "DOW":
+    case "DAY_OF_YEAR":
+    case "DOY":
+    case "HOUR":
+    case "HOUR_OF_DAY":
+    case "MINUTE":
+    case "MINUTE_OF_DAY":
+    case "MINUTE_OF_HOUR":
+    case "SECOND":
+    case "SECOND_OF_MINUTE":
+    case "QUARTER":
+    case "WEEK":
+    case "WEEK_OF_YEAR":
+    case "WEEKDAY":
+    case "ISO_DAY_OF_WEEK":
+    case "ISODAYOFWEEK":
+    case "ISODOW":
+    case "IDOW":
+    case "ISO_WEEK_OF_YEAR":
+    case "ISOWEEKOFYEAR":
+    case "ISOWEEK":
+    case "IWOY":
+    case "IW":
+    case "DAY_NAME":
+    case "DAYNAME":
+    case "MONTH_NAME":
+    case "MONTHNAME": return sqlDateExtractor(expression.name, value, evaluationContext);
+    case "ASCII": {
+      if (value === null || value === undefined) return null;
+      return [...string(value)][0]?.codePointAt(0) ?? 0;
+    }
+    case "BIT_LENGTH": return value === null || value === undefined ? null : Buffer.byteLength(string(value), "utf8") * 8;
+    case "CHAR": {
+      if (value === null || value === undefined) return null;
+      const code = Math.trunc(number(value));
+      return code < 0 || code > 255 ? null : String.fromCharCode(code);
+    }
+    case "INSERT": {
+      if (values.some((candidate) => candidate === null || candidate === undefined)) return null;
+      const source = [...string(value)];
+      const start = Math.max(0, Math.trunc(number(values[1])) - 1);
+      const length = Math.max(0, Math.trunc(number(values[2])));
+      const replacement = string(values[3]);
+      return sqlStringResult(expression.name, `${source.slice(0, start).join("")}${replacement}${source.slice(start + length).join("")}`);
+    }
+    case "LEFT": {
+      if (value === null || value === undefined || values[1] === null || values[1] === undefined) return null;
+      return [...string(value)].slice(0, Math.max(0, Math.trunc(number(values[1])))).join("");
+    }
+    case "LOCATE": {
+      if (value === null || value === undefined || values[1] === null || values[1] === undefined) return null;
+      const start = values[2] === null || values[2] === undefined ? 1 : number(values[2]);
+      return sqlStringPosition(string(value), string(values[1]), Math.max(1, start));
+    }
+    case "LTRIM": return value === null || value === undefined ? null : string(value).replace(/^ +/u, "");
+    case "OCTET_LENGTH": return value === null || value === undefined ? null : Buffer.byteLength(string(value), "utf8");
+    case "POSITION": {
+      if (value === null || value === undefined || values[1] === null || values[1] === undefined) return null;
+      return sqlStringPosition(string(value), string(values[1]));
+    }
+    case "REPEAT": {
+      if (value === null || value === undefined || values[1] === null || values[1] === undefined) return null;
+      const source = string(value);
+      const count = Math.trunc(number(values[1]));
+      if (count <= 0) return null;
+      if (source.length === 0) return "";
+      if (Buffer.byteLength(source, "utf8") * count > SQL_MAX_STRING_BYTES) {
+        throw badRequest(`SQL function [${expression.name}] result cannot exceed 1 MB`);
+      }
+      return source.repeat(count);
+    }
+    case "REPLACE": {
+      if (values.some((candidate) => candidate === null || candidate === undefined)) return null;
+      const source = string(value);
+      const pattern = string(values[1]);
+      const replacement = string(values[2]);
+      let occurrences = 0;
+      if (pattern.length === 0) occurrences = [...source].length + 1;
+      else {
+        for (let offset = 0; (offset = source.indexOf(pattern, offset)) >= 0; offset += pattern.length) occurrences += 1;
+      }
+      const resultBytes = Buffer.byteLength(source, "utf8") - occurrences * Buffer.byteLength(pattern, "utf8")
+        + occurrences * Buffer.byteLength(replacement, "utf8");
+      if (resultBytes > SQL_MAX_STRING_BYTES) throw badRequest(`SQL function [${expression.name}] result cannot exceed 1 MB`);
+      return pattern.length === 0 ? ["", ...source, ""].join(replacement) : source.split(pattern).join(replacement);
+    }
+    case "RIGHT": {
+      if (value === null || value === undefined || values[1] === null || values[1] === undefined) return null;
+      const source = [...string(value)];
+      const count = Math.max(0, Math.trunc(number(values[1])));
+      return source.slice(Math.max(0, source.length - count)).join("");
+    }
+    case "RTRIM": return value === null || value === undefined ? null : string(value).replace(/ +$/u, "");
+    case "SPACE": {
+      if (value === null || value === undefined) return null;
+      const count = Math.trunc(number(value));
+      if (count < 0) return null;
+      if (count > SQL_MAX_STRING_BYTES) throw badRequest(`SQL function [${expression.name}] result cannot exceed 1 MB`);
+      return " ".repeat(count);
+    }
+    case "STARTS_WITH": {
+      if (value === null || value === undefined || values[1] === null || values[1] === undefined) return null;
+      return string(value).startsWith(string(values[1]));
+    }
+    case "E": return Math.E;
+    case "PI": return Math.PI;
+    case "RAND":
+    case "RANDOM": return value === null || value === undefined ? null : sqlJavaRandomDouble(number(value));
+    case "ACOS": return value === null || value === undefined ? null : Math.acos(number(value));
+    case "ASIN": return value === null || value === undefined ? null : Math.asin(number(value));
+    case "ATAN": return value === null || value === undefined ? null : Math.atan(number(value));
+    case "ATAN2": return value === null || value === undefined || values[1] === null || values[1] === undefined
+      ? null : Math.atan2(number(value), number(values[1]));
+    case "CBRT": return value === null || value === undefined ? null : Math.cbrt(number(value));
+    case "COS": return value === null || value === undefined ? null : Math.cos(number(value));
+    case "COSH": return value === null || value === undefined ? null : Math.cosh(number(value));
+    case "COT": return value === null || value === undefined ? null : 1 / Math.tan(number(value));
+    case "DEGREES": return value === null || value === undefined ? null : number(value) * (180 / Math.PI);
+    case "EXP": return value === null || value === undefined ? null : Math.exp(number(value));
+    case "EXPM1": return value === null || value === undefined ? null : Math.expm1(number(value));
+    case "LOG": return value === null || value === undefined ? null : Math.log(number(value));
+    case "LOG10": return value === null || value === undefined ? null : Math.log10(number(value));
+    case "RADIANS": return value === null || value === undefined ? null : number(value) * (Math.PI / 180);
+    case "SIGN":
+    case "SIGNUM": {
+      if (value === null || value === undefined) return null;
+      const input = number(value);
+      return Number.isNaN(input) ? Number.NaN : input < 0 ? -1 : input > 0 ? 1 : 0;
+    }
+    case "SIN": return value === null || value === undefined ? null : Math.sin(number(value));
+    case "SINH": return value === null || value === undefined ? null : Math.sinh(number(value));
+    case "TAN": return value === null || value === undefined ? null : Math.tan(number(value));
+    case "TRUNC":
+    case "TRUNCATE": {
+      if (value === null || value === undefined || values.length > 1 && (values[1] === null || values[1] === undefined)) return null;
+      const input = number(value);
+      const digits = values[1] === undefined ? 0 : Math.trunc(number(values[1]));
+      if (digits > 308) return input;
+      if (digits < -308) return 0;
+      const scale = 10 ** Math.abs(digits);
+      return digits >= 0 ? Math.trunc(input * scale) / scale : Math.trunc(input / scale) * scale;
+    }
     case "COALESCE": return values.find((candidate) => candidate !== null && candidate !== undefined) ?? null;
     case "IFNULL": return value === null || value === undefined ? values[1] ?? null : value;
+    case "ISNULL":
+    case "NVL": return value === null || value === undefined ? values[1] ?? null : value;
     case "NULLIF": return value === null || value === undefined || value === values[1] ? null : value;
-    case "CONCAT": return values.map((candidate) => candidate === null || candidate === undefined ? "" : string(candidate)).join("");
+    case "GREATEST":
+    case "LEAST": {
+      const candidates = values.filter((candidate) => candidate !== null && candidate !== undefined);
+      if (candidates.length === 0) return null;
+      return candidates.reduce((best, candidate) => {
+        const comparison = compareSqlValues(candidate, best);
+        return expression.name === "GREATEST" ? comparison > 0 ? candidate : best : comparison < 0 ? candidate : best;
+      });
+    }
+    case "CONCAT": return sqlStringResult(expression.name,
+      values.map((candidate) => candidate === null || candidate === undefined ? "" : string(candidate)).join(""));
     case "ABS": return value === null || value === undefined ? null : Math.abs(number(value));
     case "CEIL":
     case "CEILING": return value === null || value === undefined ? null : Math.ceil(number(value));
@@ -4680,10 +6830,11 @@ function evaluateSqlExpression(expression: SqlExpression, fields: Record<string,
     case "UCASE": return value === null || value === undefined ? null : string(value).toUpperCase();
     case "LENGTH": return value === null || value === undefined ? null : [...string(value).replace(/ +$/u, "")].length;
     case "CHAR_LENGTH": return value === null || value === undefined ? null : [...string(value)].length;
-    case "TRIM": return value === null || value === undefined ? null : string(value).trim();
+    case "TRIM": return value === null || value === undefined ? null : string(value).replace(/^ +| +$/gu, "");
     case "SUBSTRING":
     case "SUBSTR": {
-      if (value === null || value === undefined || values[1] === null || values[1] === undefined) return null;
+      if (value === null || value === undefined || values[1] === null || values[1] === undefined
+        || values.length > 2 && values[2] === null) return null;
       const source = [...string(value)];
       const start = Math.max(0, Math.trunc(number(values[1])));
       const length = values[2] === undefined || values[2] === null ? undefined : Math.max(0, Math.trunc(number(values[2])));
@@ -4703,6 +6854,7 @@ function sqlRowsFromResult(
   plan: SqlPlan,
   columns: SqlColumn[],
   lenient: boolean,
+  evaluationContext: SqlEvaluationContext,
 ): unknown[][] {
   const groupFields = plan.groupBy.length > 0
     ? plan.groupBy
@@ -4734,8 +6886,8 @@ function sqlRowsFromResult(
         const reference = sqlAggregateReference(projection)!;
         return sqlRecordValue(aggregateValues, reference) ?? null;
       }
-      return projection.expression ? evaluateSqlExpression(projection.expression, groupedFields, aggregateValues) : null;
-    });
+      return projection.expression ? evaluateSqlExpression(projection.expression, groupedFields, aggregateValues, evaluationContext) : null;
+    }).map(sqlOutputValue);
   };
   const passesHaving = (row: unknown[], groupValues: unknown[], aggregationValues: Record<string, unknown>, bucket?: Record<string, unknown>): boolean => {
     if (!plan.having) return true;
@@ -4823,7 +6975,9 @@ function sqlRowsFromResult(
     rows.push(projectAggregateRow([], asObject(result.aggregations) ?? {}));
     return finishRows();
   }
-  rows.push(...result.hits.hits.map((hit) => columns.map((column) => sqlCell(hit, column, lenient))));
+  rows.push(...result.hits.hits.map((hit) => columns
+    .map((column) => sqlCell(hit, column, lenient, evaluationContext))
+    .map(sqlOutputValue)));
   return finishRows();
 }
 
@@ -4994,6 +7148,19 @@ function assertSqlSearchAccess(
   if (ownerUsername !== undefined && principal && principalIdentity(principal) === ownerUsername) return;
   if (allowCancelTask && principal && principalHasClusterPrivilege(principal, "cancel_task")) return;
   throw securityException("user is not authorized to access this saved search", 403);
+}
+
+function assertEqlSearchAccess(
+  context: RequestContext,
+  principal: AuthenticatedPrincipal | undefined,
+  ownerUsername: string | undefined,
+  id: string,
+  allowCancelTask = false,
+): void {
+  if (!context.securityEnabled || principal?.authenticationType === "internal") return;
+  if (ownerUsername !== undefined && principal && principalIdentity(principal) === ownerUsername) return;
+  if (allowCancelTask && principal && principalHasClusterPrivilege(principal, "cancel_task")) return;
+  throw notFound("resource_not_found_exception", `EQL search [${id}] not found`);
 }
 
 async function waitForSqlAsyncSearch(search: SqlAsyncContext, timeoutMilliseconds: number): Promise<void> {
@@ -5230,6 +7397,7 @@ async function readSqlDistributedPage(
       cursorContext.plan,
       cursorContext.columns,
       cursorContext.fieldMultiValueLeniency,
+      cursorContext.evaluationContext,
     );
     cursorContext.rowsReturned += rows.length;
     const hasMore = distributed.shards.some((shard) => shard.position < shard.hits.length || shard.active);
@@ -5291,6 +7459,7 @@ async function handleSqlQuery(
   url: URL,
   principal: AuthenticatedPrincipal | undefined,
 ): Promise<void> {
+  const queryNow = Date.now();
   await pruneSqlAsyncSearches(context);
   await pruneSqlCursors(context);
   const body = asObject(await readJson(request, context.maxRequestBytes)) ?? {};
@@ -5341,7 +7510,13 @@ async function handleSqlQuery(
     const remaining = cursorContext.maxRows - cursorContext.rowsReturned;
     const hits = rawPage.hits.hits.slice(0, Math.max(0, remaining));
     const page: SearchResult = { ...rawPage, hits: { ...rawPage.hits, hits } };
-    const rows = sqlRowsFromResult(page, cursorContext.plan, cursorContext.columns, cursorContext.fieldMultiValueLeniency);
+    const rows = sqlRowsFromResult(
+      page,
+      cursorContext.plan,
+      cursorContext.columns,
+      cursorContext.fieldMultiValueLeniency,
+      cursorContext.evaluationContext,
+    );
     cursorContext.rowsReturned += rows.length;
     const finished = rows.length === 0
       || rawPage.hits.hits.length < cursorContext.fetchSize
@@ -5357,6 +7532,10 @@ async function handleSqlQuery(
 
   const queryString = body.query ?? url.searchParams.get("query");
   if (typeof queryString !== "string" || queryString.length === 0) throw badRequest("SQL request requires a [query]");
+  const evaluationContext: SqlEvaluationContext = {
+    queryNow,
+    timeZone: validateSqlTimeZone(body.time_zone ?? body.timezone ?? url.searchParams.get("time_zone") ?? url.searchParams.get("timezone")),
+  };
   const fetchSize = body.fetch_size === undefined ? 1_000 : Number(body.fetch_size);
   if (!Number.isSafeInteger(fetchSize) || fetchSize < 1 || fetchSize > 10_000) {
     throw badRequest("SQL [fetch_size] must be an integer between 1 and 10000");
@@ -5382,7 +7561,7 @@ async function handleSqlQuery(
     if (isAggregate) {
       const result = await executeSearchWithShardFallback(context, plan.index, searchBody as unknown as SearchRequest);
       return {
-        rows: sqlRowsFromResult(result, plan, columns, fieldMultiValueLeniency),
+        rows: sqlRowsFromResult(result, plan, columns, fieldMultiValueLeniency, evaluationContext),
         isPartial: result._shards.failed > 0,
       };
     }
@@ -5400,7 +7579,7 @@ async function handleSqlQuery(
       if (computedSort) {
         const hits = await collectSqlDistributedHits(context, distributed);
         const result = sqlDistributedPageResult(distributed, hits);
-        const allRows = sqlRowsFromResult(result, plan, columns, fieldMultiValueLeniency);
+        const allRows = sqlRowsFromResult(result, plan, columns, fieldMultiValueLeniency, evaluationContext);
         const rows = allRows.slice(0, fetchSize);
         const remainingRows = allRows.slice(fetchSize);
         let cursor: string | undefined;
@@ -5414,6 +7593,7 @@ async function handleSqlQuery(
             rowsReturned: rows.length,
             maxRows: allRows.length,
             fieldMultiValueLeniency,
+            evaluationContext,
             remainingRows,
             expiresAt: Date.now() + pageTimeoutMilliseconds,
           });
@@ -5429,6 +7609,7 @@ async function handleSqlQuery(
         rowsReturned: 0,
         maxRows: plan.limit ?? Number.POSITIVE_INFINITY,
         fieldMultiValueLeniency,
+        evaluationContext,
         distributed,
         expiresAt: Date.now() + pageTimeoutMilliseconds,
       };
@@ -5458,7 +7639,7 @@ async function handleSqlQuery(
         }
         result = { ...initialResult, hits: { ...initialResult.hits, hits } };
       }
-      const allRows = sqlRowsFromResult(result, plan, columns, fieldMultiValueLeniency);
+      const allRows = sqlRowsFromResult(result, plan, columns, fieldMultiValueLeniency, evaluationContext);
       let rows = allRows;
       const rowLimit = plan.limit ?? Number.POSITIVE_INFINITY;
       let hasNextPage: boolean;
@@ -5477,6 +7658,7 @@ async function handleSqlQuery(
             rowsReturned: rows.length,
             maxRows: allRows.length,
             fieldMultiValueLeniency,
+            evaluationContext,
             remainingRows,
             expiresAt: Date.now() + pageTimeoutMilliseconds,
           });
@@ -5496,6 +7678,7 @@ async function handleSqlQuery(
           rowsReturned: rows.length,
           maxRows: rowLimit,
           fieldMultiValueLeniency,
+          evaluationContext,
           expiresAt: Date.now() + pageTimeoutMilliseconds,
         });
         cursor = result._scroll_id;
@@ -5920,6 +8103,31 @@ function eqlDurationMilliseconds(value: unknown, defaultValue: number): number {
   return Number(match[1]) * factor;
 }
 
+function eqlTimeValueString(milliseconds: number): string {
+  if (milliseconds < 0) return String(milliseconds);
+  if (milliseconds === 0) return "0s";
+  const units = [
+    [86_400_000, "d"],
+    [3_600_000, "h"],
+    [60_000, "m"],
+    [1_000, "s"],
+    [1, "ms"],
+  ] as const;
+  const [factor, suffix] = units.find(([unit]) => milliseconds >= unit)!;
+  const value = milliseconds / factor;
+  const truncated = Math.trunc(value * 10) / 10;
+  return `${truncated}${suffix}`;
+}
+
+function eqlKeepAliveMilliseconds(value: unknown, defaultValue: number): number {
+  const milliseconds = eqlDurationMilliseconds(value, defaultValue);
+  if (milliseconds < 60_000) {
+    throw new ApiError(400, "action_request_validation_exception",
+      `Validation Failed: 1: [keep_alive] must be greater than 1 minute, got:${eqlTimeValueString(milliseconds)};`);
+  }
+  return milliseconds;
+}
+
 function eqlExpirationTime(now: number, keepAlive: number): number {
   return keepAlive < 0 ? Number.MAX_SAFE_INTEGER : now + keepAlive;
 }
@@ -5935,11 +8143,257 @@ function eqlBooleanOption(name: string, body: Record<string, unknown>, url: URL,
 
 function pruneEqlAsyncSearches(context: RequestContext, now = Date.now()): void {
   for (const [id, search] of context.eqlAsyncSearches) {
-    if (search.expiresAt !== Number.MAX_SAFE_INTEGER && search.expiresAt <= now) context.eqlAsyncSearches.delete(id);
+    if (search.expiresAt !== Number.MAX_SAFE_INTEGER && search.expiresAt <= now) {
+      search.deleted = true;
+      cancelEqlSearch(search);
+      context.eqlAsyncSearches.delete(id);
+      if (search.retainResult) void deletePersistedEqlAsyncResult(context, id, search).catch(() => undefined);
+    }
+  }
+}
+
+const EQL_ASYNC_RESULTS_INDEX = ".async-search";
+
+async function ensureEqlAsyncResultsIndex(context: RequestContext): Promise<void> {
+  if (context.engine.hasWriteTarget(EQL_ASYNC_RESULTS_INDEX)) return;
+  try {
+    await context.engine.createIndex(EQL_ASYNC_RESULTS_INDEX, {
+      settings: {
+        "index.hidden": true,
+        "index.number_of_shards": 1,
+        "index.number_of_replicas": 1,
+      },
+      mappings: {
+        properties: {
+          kind: { type: "keyword" },
+          owner_username: { type: "keyword" },
+          owner_node_id: { type: "keyword" },
+          document_id: { type: "keyword" },
+          public_id: { type: "keyword" },
+          task_numeric_id: { type: "long" },
+          completed: { type: "boolean" },
+          is_partial: { type: "boolean" },
+          is_running: { type: "boolean" },
+          start_time_in_millis: { type: "long" },
+          expiration_time_in_millis: { type: "long" },
+          keep_alive_millis: { type: "long" },
+          completion_time_in_millis: { type: "long" },
+          completion_status: { type: "integer" },
+          indices: { enabled: false },
+          result: { enabled: false },
+          error: { enabled: false },
+        },
+      },
+    });
+  } catch (error) {
+    if (!context.engine.hasWriteTarget(EQL_ASYNC_RESULTS_INDEX)) throw error;
+  }
+}
+
+async function readPersistedEqlAsyncRecord(
+  context: RequestContext,
+  id: string,
+): Promise<Record<string, unknown> | undefined> {
+  try {
+    const executionId = decodeEqlAsyncExecutionId(id);
+    if (!executionId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(id)) {
+      throw badRequest(`invalid id: [${id}]`);
+    }
+    const documentId = executionId?.documentId ?? id;
+    const document = await getDocumentFromAssignedShardCopies(context, EQL_ASYNC_RESULTS_INDEX, documentId, undefined, false, undefined, true);
+    const source = asObject(document._source);
+    if (!source || source.kind !== "eql" || (source.public_id !== undefined && source.public_id !== id)) return undefined;
+    return source;
+  } catch (error) {
+    if (error instanceof ApiError && error.statusCode === 404) return undefined;
+    throw error;
+  }
+}
+
+function eqlAsyncDocumentId(id: string, record?: Record<string, unknown>): string {
+  if (typeof record?.document_id === "string") return record.document_id;
+  return decodeEqlAsyncExecutionId(id)?.documentId ?? id;
+}
+
+async function requestEqlAsyncTaskOnOwner(
+  context: RequestContext,
+  id: string,
+  record: Record<string, unknown>,
+  action: "get" | "status" | "delete",
+  requestBody: Record<string, unknown> = {},
+): Promise<Record<string, unknown>> {
+  const executionId = decodeEqlAsyncExecutionId(id);
+  const ownerNodeId = typeof record.owner_node_id === "string" ? record.owner_node_id : executionId?.nodeId;
+  const ownerNode = ownerNodeId ? context.cluster.nodeById(ownerNodeId) : undefined;
+  if (!ownerNode || ownerNode.id === context.cluster.localNode.id) {
+    throw notFound("resource_not_found_exception", `EQL search [${id}] not found`);
+  }
+  const waitMilliseconds = typeof requestBody.wait_for_completion_timeout_millis === "number"
+    ? requestBody.wait_for_completion_timeout_millis
+    : 0;
+  const timeoutMilliseconds = action === "get"
+    ? waitMilliseconds < 0 ? 0 : Math.max(30_000, waitMilliseconds + 30_000)
+    : 30_000;
+  try {
+    return await requestNodeJson(
+      ownerNode,
+      `/_internal/eql/search/${encodeURIComponent(id)}`,
+      context.engine.getSecurityInternalToken(),
+      timeoutMilliseconds,
+      "POST",
+      { action, ...requestBody },
+      Math.max(4 * 1024 * 1024, context.maxRequestBytes + 1024 * 1024),
+    );
+  } catch (error) {
+    if (error instanceof NodeRequestError) throw apiErrorFromNodeRequest(error);
+    throw error;
+  }
+}
+
+function eqlAsyncStatusFromPersistedResult(id: string, result: Record<string, unknown>): Record<string, unknown> {
+  return {
+    id,
+    is_partial: result.is_partial === true,
+    is_running: result.is_running === true,
+    start_time_in_millis: result.start_time_in_millis,
+    expiration_time_in_millis: result.expiration_time_in_millis,
+    ...(result.completion_status === undefined ? {} : { completion_status: result.completion_status }),
+  };
+}
+
+function eqlAsyncResponseFromPersistedResult(id: string, result: Record<string, unknown>): Record<string, unknown> {
+  return {
+    ...(asObject(result.result) ?? emptyEqlResult()),
+    ...eqlAsyncStatusFromPersistedResult(id, result),
+    ...(asObject(result.error) === undefined ? {} : { error: result.error }),
+  };
+}
+
+function persistEqlAsyncResult(context: RequestContext, search: EqlAsyncContext): Promise<void> {
+  const persistence = search.persistence.then(async () => {
+    if (search.deleted) return;
+    await ensureEqlAsyncResultsIndex(context);
+    const previous = await readPersistedEqlAsyncRecord(context, search.id);
+    const previousExpiration = Number(previous?.expiration_time_in_millis);
+    if (Number.isFinite(previousExpiration)) search.expiresAt = Math.max(search.expiresAt, previousExpiration);
+    const record = {
+      kind: "eql",
+      owner_node_id: search.ownerNodeId,
+      document_id: search.documentId,
+      public_id: search.id,
+      task_numeric_id: search.taskNumericId,
+      ...(search.ownerUsername === undefined ? {} : { owner_username: search.ownerUsername }),
+      completed: !search.isRunning,
+      is_partial: search.isRunning,
+      is_running: search.isRunning,
+      start_time_in_millis: search.startTime,
+      expiration_time_in_millis: search.expiresAt,
+      keep_alive_millis: search.keepAlive,
+      ...(search.completionTime === undefined ? {} : { completion_time_in_millis: search.completionTime }),
+      ...(search.completionStatus === undefined ? {} : { completion_status: search.completionStatus }),
+      indices: search.indices,
+      ...(search.result === undefined ? {} : { result: search.result }),
+      ...(search.error === undefined ? {} : { error: search.error }),
+    };
+    await writeDocumentOnPrimary(context, EQL_ASYNC_RESULTS_INDEX, search.documentId, undefined, "PUT", "_doc", record);
+  });
+  search.persistence = persistence.catch(() => undefined);
+  return persistence;
+}
+
+async function deletePersistedEqlAsyncResult(
+  context: RequestContext,
+  id: string,
+  search?: EqlAsyncContext,
+): Promise<void> {
+  if (search) {
+    search.deleted = true;
+    await search.persistence;
+  }
+  const existing = await readPersistedEqlAsyncRecord(context, id);
+  if (!existing) return;
+  if (!search && existing.completed !== true) {
+    try {
+      await requestEqlAsyncTaskOnOwner(context, id, existing, "delete");
+    } catch (error) {
+      if (!(error instanceof ApiError && error.statusCode === 404)) throw error;
+    }
+  }
+  try {
+    await writeDocumentOnPrimary(context, EQL_ASYNC_RESULTS_INDEX, eqlAsyncDocumentId(id, existing), undefined, "DELETE", "_doc", undefined);
+  } catch (error) {
+    if (!(error instanceof ApiError && error.statusCode === 404)) throw error;
+  }
+}
+
+interface EqlAsyncExecutionIdParts {
+  documentId: string;
+  nodeId: string;
+  taskNumericId: number;
+}
+
+function writeAsyncExecutionString(value: string): Buffer {
+  const bytes = Buffer.from(value, "utf8");
+  let length = bytes.length;
+  const prefix: number[] = [];
+  while ((length & ~0x7f) !== 0) {
+    prefix.push((length & 0x7f) | 0x80);
+    length >>>= 7;
+  }
+  prefix.push(length);
+  return Buffer.concat([Buffer.from(prefix), bytes]);
+}
+
+function encodeEqlAsyncExecutionId(documentId: string, nodeId: string, taskNumericId: number): string {
+  const bytes = Buffer.concat([
+    writeAsyncExecutionString(documentId),
+    writeAsyncExecutionString(`${nodeId}:${taskNumericId}`),
+  ]);
+  return bytes.toString("base64").replaceAll("+", "-").replaceAll("/", "_");
+}
+
+function decodeEqlAsyncExecutionId(id: string): EqlAsyncExecutionIdParts | undefined {
+  if (!/^[A-Za-z0-9_-]+={0,2}$/u.test(id)) return undefined;
+  try {
+    const bytes = Buffer.from(id, "base64url");
+    let offset = 0;
+    const readVInt = (): number => {
+      let value = 0;
+      let shift = 0;
+      for (let count = 0; count < 5; count += 1) {
+        if (offset >= bytes.length) throw new Error("truncated variable integer");
+        const byte = bytes[offset++]!;
+        value |= (byte & 0x7f) << shift;
+        if ((byte & 0x80) === 0) return value;
+        shift += 7;
+      }
+      throw new Error("variable integer is too large");
+    };
+    const readString = (): string => {
+      const length = readVInt();
+      if (length <= 0 || offset + length > bytes.length) throw new Error("invalid string length");
+      const value = bytes.subarray(offset, offset + length).toString("utf8");
+      offset += length;
+      return value;
+    };
+    const documentId = readString();
+    const taskId = readString();
+    if (offset !== bytes.length) return undefined;
+    const separator = taskId.lastIndexOf(":");
+    if (separator <= 0) return undefined;
+    const nodeId = taskId.slice(0, separator);
+    const taskNumericId = Number(taskId.slice(separator + 1));
+    if (!Number.isSafeInteger(taskNumericId) || taskNumericId < 0) return undefined;
+    if (encodeEqlAsyncExecutionId(documentId, nodeId, taskNumericId) !== id) return undefined;
+    return { documentId, nodeId, taskNumericId };
+  } catch {
+    return undefined;
   }
 }
 
 function taskNumericId(id: string): number {
+  const asyncId = decodeEqlAsyncExecutionId(id);
+  if (asyncId) return asyncId.taskNumericId;
   return Number.parseInt(id.replaceAll("-", "").slice(0, 12), 16);
 }
 
@@ -5957,6 +8411,7 @@ function cancelEsqlQuery(query: EsqlAsyncContext): boolean {
 function cancelEqlSearch(search: EqlAsyncContext): boolean {
   if (!search.isRunning) return false;
   search.isStopped = true;
+  search.abortController.abort();
   search.isRunning = false;
   search.error = { type: "task_cancelled_exception", reason: "EQL search was cancelled" };
   search.completionStatus = 400;
@@ -6422,6 +8877,7 @@ async function runReindexTask(context: RequestContext, task: ReindexTaskContext)
           task.opType === "create" ? "_create" : "_doc",
           document._source,
           queryParameters,
+          document.semanticTextInferenceFields,
         ));
         if (result?.result === "created") task.progress.created += 1;
         else task.progress.updated += 1;
@@ -6546,7 +9002,7 @@ function reindexRethrottleResponse(
         host: node.host,
         ip: node.ip,
         roles: node.roles,
-        attributes: {},
+        attributes: node.attributes ?? {},
         tasks: { [task.taskId]: taskResponse },
       },
     },
@@ -6739,7 +9195,7 @@ function taskListResponse(tasks: TaskSnapshot[], groupBy: "nodes" | "parents" | 
       host: task.node.host,
       ip: task.node.ip,
       roles: task.node.roles,
-      attributes: {},
+      attributes: task.node.attributes ?? {},
       tasks: {},
     };
     (group.tasks as Record<string, unknown>)[task.taskId] = taskInfo(task, now, detailed);
@@ -6802,20 +9258,110 @@ async function dispatchEqlRequest(
   if (parts[0] === "_eql") {
     if (parts[1] === "search" && parts[2] === "status" && parts[3] && parts.length === 4 && method === "GET") {
       const search = context.eqlAsyncSearches.get(parts[3]);
-      if (!search) throw notFound("resource_not_found_exception", `EQL search [${parts[3]}] not found`);
-      assertSqlSearchAccess(context, principal, search.ownerUsername);
-      sendJson(response, 200, eqlAsyncStatus(search));
+      if (search && !(search.retainResult && !search.isRunning)) {
+        assertEqlSearchAccess(context, principal, search.ownerUsername, parts[3]);
+        sendJson(response, 200, eqlAsyncStatus(search));
+        return true;
+      }
+      if (search) await search.persistence;
+      const persisted = await readPersistedEqlAsyncRecord(context, parts[3]);
+      if (!persisted) {
+        context.eqlAsyncSearches.delete(parts[3]);
+        throw notFound("resource_not_found_exception", `EQL search [${parts[3]}] not found`);
+      }
+      const expiresAt = Number(persisted.expiration_time_in_millis);
+      if (expiresAt !== Number.MAX_SAFE_INTEGER && expiresAt <= Date.now()) {
+        await deletePersistedEqlAsyncResult(context, parts[3]);
+        throw notFound("resource_not_found_exception", `EQL search [${parts[3]}] not found`);
+      }
+      assertEqlSearchAccess(context, principal,
+        typeof persisted.owner_username === "string" ? persisted.owner_username : undefined,
+        parts[3]);
+      if (persisted.completed !== true) {
+        sendJson(response, 200, await requestEqlAsyncTaskOnOwner(context, parts[3], persisted, "status"));
+      } else {
+        sendJson(response, 200, eqlAsyncStatusFromPersistedResult(parts[3], persisted));
+      }
       return true;
     }
     if (parts[1] === "search" && parts[2] && parts.length === 3) {
       const search = context.eqlAsyncSearches.get(parts[2]);
-      if (!search) throw notFound("resource_not_found_exception", `EQL search [${parts[2]}] not found`);
-      assertSqlSearchAccess(context, principal, search.ownerUsername);
       if (method === "DELETE") {
-        sendJson(response, 200, { acknowledged: context.eqlAsyncSearches.delete(parts[2]) });
+        if (search) {
+          assertEqlSearchAccess(context, principal, search.ownerUsername, parts[2], true);
+          search.deleted = true;
+          cancelEqlSearch(search);
+          context.eqlAsyncSearches.delete(parts[2]);
+          await deletePersistedEqlAsyncResult(context, parts[2], search);
+        } else {
+          const persisted = await readPersistedEqlAsyncRecord(context, parts[2]);
+          if (!persisted) throw notFound("resource_not_found_exception", `EQL search [${parts[2]}] not found`);
+          const expiresAt = Number(persisted.expiration_time_in_millis);
+          if (expiresAt !== Number.MAX_SAFE_INTEGER && expiresAt <= Date.now()) {
+            await deletePersistedEqlAsyncResult(context, parts[2]);
+            throw notFound("resource_not_found_exception", `EQL search [${parts[2]}] not found`);
+          }
+          assertEqlSearchAccess(context, principal,
+            typeof persisted.owner_username === "string" ? persisted.owner_username : undefined,
+            parts[2], true);
+          await deletePersistedEqlAsyncResult(context, parts[2]);
+        }
+        sendJson(response, 200, { acknowledged: true });
         return true;
       }
       if (method === "GET") {
+        if (!search || (search.retainResult && !search.isRunning)) {
+          if (search) await search.persistence;
+          const persisted = await readPersistedEqlAsyncRecord(context, parts[2]);
+          if (!persisted) {
+            context.eqlAsyncSearches.delete(parts[2]);
+            throw notFound("resource_not_found_exception", `EQL search [${parts[2]}] not found`);
+          }
+          const expiresAt = Number(persisted.expiration_time_in_millis);
+          if (expiresAt !== Number.MAX_SAFE_INTEGER && expiresAt <= Date.now()) {
+            await deletePersistedEqlAsyncResult(context, parts[2]);
+            throw notFound("resource_not_found_exception", `EQL search [${parts[2]}] not found`);
+          }
+          assertEqlSearchAccess(context, principal,
+            typeof persisted.owner_username === "string" ? persisted.owner_username : undefined,
+            parts[2]);
+          const keepAlive = typeof persisted.keep_alive_millis === "number"
+            ? persisted.keep_alive_millis
+            : 5 * 24 * 60 * 60 * 1_000;
+          const nextKeepAlive = url.searchParams.has("keep_alive")
+            ? eqlDurationMilliseconds(url.searchParams.get("keep_alive"), keepAlive)
+            : keepAlive;
+          const waitMilliseconds = eqlDurationMilliseconds(url.searchParams.get("wait_for_completion_timeout"), -1);
+          const updated = {
+            ...persisted,
+            keep_alive_millis: nextKeepAlive,
+            expiration_time_in_millis: eqlExpirationTime(Date.now(), nextKeepAlive),
+          };
+          if (search) {
+            search.keepAlive = nextKeepAlive;
+            search.expiresAt = Number(updated.expiration_time_in_millis);
+          }
+          await writeDocumentOnPrimary(
+            context,
+            EQL_ASYNC_RESULTS_INDEX,
+            eqlAsyncDocumentId(parts[2], persisted),
+            undefined,
+            "PUT",
+            "_doc",
+            updated,
+          );
+          if (persisted.completed !== true) {
+            const routed = await requestEqlAsyncTaskOnOwner(context, parts[2], updated, "get", {
+              wait_for_completion_timeout_millis: waitMilliseconds,
+              keep_alive_millis: nextKeepAlive,
+            });
+            sendJson(response, 200, routed);
+          } else {
+            sendJson(response, 200, eqlAsyncResponseFromPersistedResult(parts[2], updated));
+          }
+          return true;
+        }
+        assertEqlSearchAccess(context, principal, search.ownerUsername, parts[2]);
         const keepAliveValue = url.searchParams.get("keep_alive");
         if (keepAliveValue !== null) search.keepAlive = eqlDurationMilliseconds(keepAliveValue, search.keepAlive);
         search.expiresAt = eqlExpirationTime(Date.now(), search.keepAlive);
@@ -6829,6 +9375,7 @@ async function dispatchEqlRequest(
           ]);
           if (timer !== undefined) clearTimeout(timer);
         }
+        if (!search.isRunning && search.retainResult) await persistEqlAsyncResult(context, search);
         sendJson(response, 200, eqlAsyncResponse(search));
         return true;
       }
@@ -6843,7 +9390,7 @@ async function dispatchEqlRequest(
   const size = body.size === undefined ? 10 : Number(body.size);
   if (!Number.isSafeInteger(size) || size < 0 || size > 10_000) throw badRequest("EQL [size] must be between 0 and 10000");
   const fetchSize = body.fetch_size === undefined ? 1_000 : Number(body.fetch_size);
-  if (!Number.isSafeInteger(fetchSize) || fetchSize < 1 || fetchSize > 10_000) throw badRequest("EQL [fetch_size] must be between 1 and 10000");
+  if (!Number.isSafeInteger(fetchSize) || fetchSize < 2 || fetchSize > 10_000) throw badRequest("EQL [fetch_size] must be between 2 and 10000");
   const maxSamplesPerKey = body.max_samples_per_key === undefined ? 1 : Number(body.max_samples_per_key);
   if (!Number.isSafeInteger(maxSamplesPerKey) || maxSamplesPerKey < 1 || maxSamplesPerKey > 100) {
     throw badRequest("EQL [max_samples_per_key] must be between 1 and 100");
@@ -6857,11 +9404,13 @@ async function dispatchEqlRequest(
   const caseSensitive = eqlBooleanOption("case_sensitive", body, url, false);
   const keepOnCompletion = eqlBooleanOption("keep_on_completion", body, url, false);
   const allowNoIndices = eqlBooleanOption("allow_no_indices", body, url, true);
+  const indexOptions = resolveRequestIndexOptions(url, false, { ignoreUnavailable: true });
+  indexOptions.allowNoIndices = allowNoIndices;
   const allowPartialSearchResults = eqlBooleanOption("allow_partial_search_results", body, url, true);
   const allowPartialSequenceResults = eqlBooleanOption("allow_partial_sequence_results", body, url, false);
   const resultPosition = body.result_position ?? "tail";
   if (resultPosition !== "head" && resultPosition !== "tail") throw badRequest("EQL [result_position] must be [head] or [tail]");
-  const keepAlive = eqlDurationMilliseconds(body.keep_alive ?? url.searchParams.get("keep_alive"), 5 * 24 * 60 * 60 * 1_000);
+  const keepAlive = eqlKeepAliveMilliseconds(body.keep_alive ?? url.searchParams.get("keep_alive"), 5 * 24 * 60 * 60 * 1_000);
   const waitMilliseconds = eqlDurationMilliseconds(body.wait_for_completion_timeout ?? url.searchParams.get("wait_for_completion_timeout"), -1);
   const options: EqlSearchOptions = {
     query,
@@ -6871,6 +9420,7 @@ async function dispatchEqlRequest(
     case_sensitive: caseSensitive,
     result_position: resultPosition,
     allow_no_indices: allowNoIndices,
+    index_options: indexOptions,
     allow_partial_search_results: allowPartialSearchResults,
     allow_partial_sequence_results: allowPartialSequenceResults,
     ...(typeof body.event_category_field === "string" ? { event_category_field: body.event_category_field } : {}),
@@ -6883,11 +9433,18 @@ async function dispatchEqlRequest(
   const startTime = Date.now();
   let complete = (): void => {};
   const completion = new Promise<void>((resolve) => { complete = resolve; });
+  const documentId = randomUUID();
+  const ownerNodeId = context.cluster.localNode.id;
+  const numericTaskId = taskNumericId(documentId);
   const search: EqlAsyncContext = {
-    id: randomUUID(),
+    id: encodeEqlAsyncExecutionId(documentId, ownerNodeId, numericTaskId),
+    documentId,
+    ownerNodeId,
+    taskNumericId: numericTaskId,
     ...(principal ? { ownerUsername: principalIdentity(principal) } : {}),
     indices: parts[0]!,
     options,
+    abortController: new AbortController(),
     isRunning: true,
     isStopped: false,
     startTime,
@@ -6895,22 +9452,43 @@ async function dispatchEqlRequest(
     keepAlive,
     completion,
     complete,
+    retainResult: keepOnCompletion,
+    persistence: Promise.resolve(),
+    deleted: false,
   };
   context.eqlAsyncSearches.set(search.id, search);
   setImmediate(async () => {
     if (search.isStopped) return;
     try {
-      search.result = await executeEqlWithShardFanOut(context, search.indices, search.options);
-      search.completionStatus = 200;
+      const result = await executeEqlWithShardFanOut(context, search.indices, search.options, search.abortController.signal);
+      if (!search.isStopped) {
+        search.result = result;
+        search.completionStatus = 200;
+      }
     } catch (error) {
-      search.error = error instanceof ApiError
-        ? { type: error.type, reason: error.message }
-        : { type: "internal_server_error", reason: error instanceof Error ? error.message : String(error) };
-      search.completionStatus = error instanceof ApiError ? error.statusCode : 500;
+      if (!search.isStopped) {
+        search.error = error instanceof ApiError
+          ? { type: error.type, reason: error.message }
+          : { type: "internal_server_error", reason: error instanceof Error ? error.message : String(error) };
+        search.completionStatus = error instanceof ApiError ? error.statusCode : 500;
+      }
     } finally {
-      search.isRunning = false;
-      search.completionTime = Date.now();
-      search.expiresAt = eqlExpirationTime(search.completionTime, keepAlive);
+      if (!search.isStopped) {
+        search.isRunning = false;
+        search.completionTime = Date.now();
+        search.expiresAt = eqlExpirationTime(search.completionTime, search.keepAlive);
+      }
+      if (search.retainResult && !search.deleted) {
+        try {
+          await persistEqlAsyncResult(context, search);
+        } catch (error) {
+          search.error = error instanceof ApiError
+            ? { type: error.type, reason: error.message }
+            : { type: "internal_server_error", reason: error instanceof Error ? error.message : String(error) };
+          search.completionStatus = error instanceof ApiError ? error.statusCode : 500;
+          delete search.result;
+        }
+      }
       search.complete();
     }
   });
@@ -6928,6 +9506,7 @@ async function dispatchEqlRequest(
   }
   if (search.error && (!search.isRunning || timedOut)) {
     context.eqlAsyncSearches.delete(search.id);
+    if (search.retainResult) await deletePersistedEqlAsyncResult(context, search.id, search);
     sendJson(response, search.completionStatus ?? 500, { error: search.error, status: search.completionStatus ?? 500 });
     return true;
   }
@@ -6936,8 +9515,9 @@ async function dispatchEqlRequest(
     sendJson(response, 200, search.result ?? emptyEqlResult());
     return true;
   }
-  if (!search.isRunning && !timedOut) sendJson(response, 200, eqlAsyncResponse(search));
-  else sendJson(response, 200, eqlAsyncResponse(search));
+  search.retainResult = true;
+  await persistEqlAsyncResult(context, search);
+  sendJson(response, 200, eqlAsyncResponse(search));
   return true;
 }
 
@@ -6981,7 +9561,28 @@ async function submitEsqlQuery(
     ...(timeZone === undefined ? {} : { timeZone }),
     ...(typeof body.include_frozen === "boolean" ? { includeFrozen: body.include_frozen } : {}),
     allowPartialResults,
+    rerankEnabled: context.engine.getEffectiveClusterSetting("esql.command.rerank.enabled") !== false,
+    rerankLimit: Number(context.engine.getEffectiveClusterSetting("esql.command.rerank.limit") ?? 1_000),
+    executeRerank: (inferenceId: string, query: string, input: string[], timeoutMs: number) =>
+      executeEsqlRerank(context.engine, inferenceId, query, input, timeoutMs),
+    completionEnabled: context.engine.getEffectiveClusterSetting("esql.command.completion.enabled") !== false,
+    completionLimit: Number(context.engine.getEffectiveClusterSetting("esql.command.completion.limit") ?? 100),
+    executeCompletion: (inferenceId: string, input: string, timeoutMs: number) =>
+      executeEsqlCompletion(context.engine, inferenceId, input, timeoutMs),
+    executeTextEmbedding: (inferenceId: string, input: string, timeoutMs: number) =>
+      executeEsqlTextEmbedding(context.engine, inferenceId, input, timeoutMs),
+    executeSemanticTextInference: async (inferenceId: string, input: string, timeoutMs: number) =>
+      (await executeSemanticTextInference(context.engine, inferenceId, [input], "search", timeoutMs))[0]!,
+    semanticTextDefaultInferenceId: DEFAULT_SEMANTIC_TEXT_INFERENCE_ID,
     maxFillNullFields: Number(context.engine.getEffectiveClusterSetting("esql.query.max_fillnull_fields") ?? 1_000),
+    maxBranchCountPerMerge: Number(context.engine.getEffectiveClusterSetting("esql.query.max_branch_count_per_merge") ?? 8),
+    metricsInfoMaxTimeRange: context.engine.getEffectiveClusterSetting("esql.query.metrics_info_max_time_range") ?? "1d",
+    buildInfo: {
+      version: ELASTICSEARCH_VERSION_INFO.number,
+      date: new Date(0).toISOString(),
+      hash: "typescript-source",
+    },
+    loadPrometheusPoints: (indexSelector: string, filter?: unknown) => readPrometheusPoints(context.engine, indexSelector, filter),
     loadDataset: async (name: string, maxRows: number) => {
       const resources = context.engine.getEsqlDatasetForExecution(name);
       if (!resources) return undefined;
@@ -7327,6 +9928,7 @@ async function handleBulk(
   const bytes = await readBody(request, context.maxRequestBytes);
   const lines = bytes.toString("utf8").split("\n").filter((line) => line.length > 0);
   const items: Array<Record<string, unknown>> = [];
+  const vectorRefreshIndices = new Set<string>();
   let errors = false;
   let position = 0;
   const startedAt = performance.now();
@@ -7415,12 +10017,17 @@ async function handleBulk(
           ...(metadata.routing === undefined ? {} : { routing: String(metadata.routing) }),
           ...(pipeline === null || pipeline === undefined ? {} : { pipeline: String(pipeline) }),
         });
-        items.push(bulkItem(action, writeResponse(context, result, url.searchParams.get("refresh"))));
+        items.push(bulkItem(action, writeResponse(context, result, url.searchParams.get("refresh"), routing)));
+        vectorRefreshIndices.add(indexName);
       } else if (action === "delete") {
         if (!id) throw badRequest("bulk delete action requires an _id");
         const result = await context.engine.deleteDocument(indexName, id,
           metadata.routing === undefined ? undefined : String(metadata.routing), conditionalOptions);
-        items.push(bulkItem("delete", { ...result, _shards: context.engine.writeShardStats(result._index, context.cluster.dataNodeCount) }));
+        items.push(bulkItem("delete", {
+          ...result,
+          _shards: writeShardStatsForDocument(context, result._index, result._id, routing),
+        }));
+        vectorRefreshIndices.add(indexName);
       } else if (action === "update") {
         if (!id) throw badRequest("bulk update action requires an _id");
         const update = updateBody ?? {};
@@ -7438,7 +10045,8 @@ async function handleBulk(
           result = await context.engine.updateDocument(indexName, id,
             partial, metadata.routing === undefined ? undefined : String(metadata.routing), conditionalOptions);
         }
-        items.push(bulkItem("update", writeResponse(context, result, url.searchParams.get("refresh"))));
+        items.push(bulkItem("update", writeResponse(context, result, url.searchParams.get("refresh"), routing)));
+        vectorRefreshIndices.add(indexName);
       } else {
         throw badRequest(`unsupported bulk action [${action}]`);
       }
@@ -7447,6 +10055,9 @@ async function handleBulk(
       const { status, ...details } = bulkError(error);
       items.push({ [action]: { _index: indexName, ...(id ? { _id: id } : {}), status, error: details } });
     }
+  }
+  if (url.searchParams.get("refresh") === "wait_for" || url.searchParams.get("refresh") === "true") {
+    for (const indexName of vectorRefreshIndices) await context.engine.refresh(indexName);
   }
   sendJson(response, 200, { took: Math.max(0, Math.floor(performance.now() - startedAt)), errors, items });
 }
@@ -7465,6 +10076,7 @@ async function handleMultiGet(
       ? body.ids.map((id) => ({ _id: id }))
       : [];
   const defaultRouting = url.searchParams.get("routing") ?? undefined;
+  const defaultSourceSelector = sourceSelectorFromUrl(url);
   const docs: unknown[] = new Array(requested.length);
   let next = 0;
   const worker = async (): Promise<void> => {
@@ -7480,7 +10092,10 @@ async function handleMultiGet(
       }
       try {
         const routing = item.routing === undefined ? defaultRouting : String(item.routing);
-        const result = await getDocumentFromAssignedShardCopies(context, index, id, routing, true);
+        const sourceSelector = Object.hasOwn(item, "_source")
+          ? normalizeDocumentSourceSelector(item._source)
+          : defaultSourceSelector;
+        const result = await getDocumentFromAssignedShardCopies(context, index, id, routing, true, sourceSelector);
         docs[position] = {
           _index: result._index,
           _id: result._id,
@@ -7488,7 +10103,7 @@ async function handleMultiGet(
           _seq_no: result._seq_no,
           _primary_term: result._primary_term,
           found: true,
-          _source: redactWatcherHistoryDocument(result._index, result._source),
+          ...(sourceSelector === false ? {} : { _source: redactWatcherHistoryDocument(result._index, result._source) }),
         };
       } catch (error) {
         if (error instanceof ApiError && error.statusCode === 404) docs[position] = { _index: index, _id: id, found: false };
@@ -10640,7 +13255,7 @@ function dataTransformStats(transform: ReturnType<ElasticsearchEngine["getDataTr
       name: context.cluster.localNode.name,
       ephemeral_id: context.cluster.localNode.id,
       transport_address: context.cluster.localNode.transportAddress,
-      attributes: {},
+      attributes: context.cluster.localNode.attributes ?? {},
     },
     stats: {
       ...transform.stats,
@@ -12577,7 +15192,7 @@ async function dispatchMachineLearningRequest(
       const heapMaxBytes = Math.max(0, Math.floor(metrics?.heapMaxBytes ?? 0));
       const mlLimitBytes = Math.floor(totalBytes * 0.3);
       return [node.id, {
-        attributes: {},
+        attributes: node.attributes ?? {},
         jvm: {
           heap_max: mlByteSize(heapMaxBytes),
           heap_max_in_bytes: heapMaxBytes,
@@ -12673,7 +15288,7 @@ async function dispatchMachineLearningRequest(
         ephemeral_id: context.cluster.localNode.id,
         id: context.cluster.localNode.id,
         transport_address: context.cluster.localNode.transportAddress,
-        attributes: {},
+        attributes: context.cluster.localNode.attributes ?? {},
       },
       state: datafeed.state,
       timing_stats: {
@@ -13309,7 +15924,7 @@ async function dispatchMachineLearningRequest(
               id: context.cluster.localNode.id,
               transport_address: context.cluster.localNode.transportAddress,
               external_id: context.cluster.localNode.id,
-              attributes: {},
+              attributes: context.cluster.localNode.attributes ?? {},
               roles: context.cluster.localNode.roles,
               version: ELASTICSEARCH_VERSION_INFO.number,
               min_index_version: 0,
@@ -14354,18 +16969,67 @@ function containsObjectKey(value: unknown, expected: string): boolean {
 function supportsShardSearch(request: SearchRequest): boolean {
   const supported = new Set([
     "query", "routing", "from", "size", "sort", "_source", "highlight", "fields", "docvalue_fields",
-    "track_total_hits", "allow_partial_search_results", "timeout", "knn", "aggs", "aggregations", "search_after",
+    "track_total_hits", "allow_partial_search_results", "timeout", "knn", "aggs", "aggregations", "search_after", "retriever",
   ]);
   if (Object.keys(request).some((key) => !supported.has(key))) return false;
+  const retriever = asObject(request.retriever);
+  if (request.retriever !== undefined) {
+    if (!retriever || Object.keys(retriever).length !== 1) return false;
+    const [name] = Object.keys(retriever);
+    if (!new Set(["standard", "knn", "rule", "rescorer"]).has(name!)) return false;
+    const definition = asObject(retriever[name!]);
+    if (!definition) return false;
+    if (name === "standard" && definition.search_after !== undefined) return false;
+  }
   if (request.search_after !== undefined
     && (!Array.isArray(request.search_after) || Number(request.from ?? 0) !== 0)) return false;
   const aggregationDefinitions = request.aggs ?? request.aggregations;
   if (aggregationDefinitions !== undefined) {
     const definitions = asObject(aggregationDefinitions);
     if (!definitions || !supportsAggregationShardReduction(definitions)
-      || request.knn !== undefined || containsObjectKey(request.query, "knn")) return false;
+      || request.knn !== undefined || retriever?.knn !== undefined || containsObjectKey(request.query, "knn")) return false;
   }
   return !containsObjectKey(request.sort, "_shard_doc");
+}
+
+function sortForShardFanOut(request: SearchRequest): unknown {
+  if (request.sort !== undefined) return request.sort;
+  const retriever = asObject(request.retriever);
+  const standard = asObject(retriever?.standard);
+  if (standard?.sort !== undefined) return standard.sort;
+  const rule = asObject(retriever?.rule);
+  const ruleChild = asObject(rule?.retriever);
+  const ruleStandard = asObject(ruleChild?.standard);
+  return ruleStandard?.sort;
+}
+
+function storedScriptsForAggregationDefinitions(
+  engine: ElasticsearchEngine,
+  definitions: Record<string, unknown>,
+): ReadonlyMap<string, NonNullable<ReturnType<ElasticsearchEngine["getStoredScriptDefinition"]>>> {
+  const ids = new Set<string>();
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      value.forEach(visit);
+      return;
+    }
+    const object = asObject(value);
+    if (!object) return;
+    for (const [key, child] of Object.entries(object)) {
+      if (key === "script") {
+        const script = asObject(child);
+        if (typeof script?.id === "string") ids.add(script.id);
+      }
+      visit(child);
+    }
+  };
+  visit(definitions);
+  const scripts = new Map<string, NonNullable<ReturnType<ElasticsearchEngine["getStoredScriptDefinition"]>>>();
+  for (const id of ids) {
+    const script = engine.getStoredScriptDefinition(id);
+    if (script) scripts.set(id, script);
+  }
+  return scripts;
 }
 
 function searchIndexSetting(settings: Record<string, unknown>, name: string): unknown {
@@ -14397,8 +17061,12 @@ async function getDocumentFromAssignedShardCopies(
   id: string,
   routing?: string,
   shardCopiesReady = false,
+  sourceSelector?: SearchRequest["_source"],
+  internalRead = false,
 ): Promise<DocumentResult> {
-  if (context.engine.hasRestrictedIndexReads(indexName)) return context.engine.getDocument(indexName, id, routing);
+  if (!internalRead && context.engine.hasRestrictedIndexReads(indexName)) {
+    return context.engine.getDocument(indexName, id, routing, sourceSelector);
+  }
   if (!shardCopiesReady) {
     await reconcileClusterShardAllocations(context);
     await reconcileLocalShardCopiesForRequest(context);
@@ -14421,7 +17089,7 @@ async function getDocumentFromAssignedShardCopies(
       try {
         let body: Record<string, unknown>;
         if (node.id === context.cluster.localNode.id) {
-          const document = await context.engine.getShardDocument(target.index, target.shardId, id);
+          const document = await context.engine.getShardDocument(target.index, target.shardId, id, sourceSelector);
           body = { found: document !== undefined, ...(document === undefined ? {} : { document }) };
         } else {
           body = await requestNodeJson(
@@ -14430,7 +17098,7 @@ async function getDocumentFromAssignedShardCopies(
             internalToken,
             30_000,
             "POST",
-            { id },
+            { id, ...(sourceSelector === undefined ? {} : { source_selector: sourceSelector }) },
             maxDocumentResponseBytes,
           );
         }
@@ -14513,11 +17181,19 @@ async function searchWithShardFanOut(
   context: RequestContext,
   patterns: string | undefined,
   request: SearchRequest,
+  indexOptions: ResolveIndexOptions = {},
 ): Promise<SearchResult | undefined> {
+  const retriever = asObject(request.retriever);
+  if (asObject(retriever?.diversify)) {
+    const childRequest = context.engine.prepareDiversifyChildSearch(request);
+    const candidates = await searchWithShardFanOut(context, patterns, childRequest, indexOptions);
+    if (!candidates) return undefined;
+    return context.engine.completeDiversifySearch(patterns, request, candidates, indexOptions);
+  }
   if (!supportsShardSearch(request)) return undefined;
-  if (moreLikeThisReferenceIndices(request).size || geoShapeReferenceIndices(request).length) return undefined;
-  const indices = context.engine.resolveAuthorizedIndices(patterns);
-  if (context.engine.hasRestrictedIndexReads(patterns)) return undefined;
+  if (moreLikeThisReferenceIndices(request).size || termsLookupReferenceIndices(request).size || geoShapeReferenceIndices(request).length) return undefined;
+  const indices = context.engine.resolveAuthorizedIndices(patterns, indexOptions);
+  if (context.engine.hasRestrictedIndexReads(patterns, indexOptions)) return undefined;
   await reconcileLocalShardCopiesForRequest(context);
   const startedAt = Date.now();
   if (indices.length === 0) return undefined;
@@ -14525,6 +17201,7 @@ async function searchWithShardFanOut(
 
   const fromValue = Number(request.from ?? 0);
   const sizeValue = Number(request.size ?? 10);
+  const sort = sortForShardFanOut(request);
   if (!Number.isSafeInteger(fromValue) || fromValue < 0) throw badRequest("[from] must be a non-negative integer");
   if (!Number.isSafeInteger(sizeValue) || sizeValue < 0) throw badRequest("[size] must be a non-negative integer");
   const resultWindow = indices.reduce((minimum, metadata) => {
@@ -14614,7 +17291,7 @@ async function searchWithShardFanOut(
   }
 
   const merged = successful.flatMap(({ index, shard, result }) => result.hits.hits.map((hit) => ({ hit, index, shard })));
-  merged.sort((left, right) => compareSearchSortValues(left.hit.sort ?? [], right.hit.sort ?? [], request.sort)
+  merged.sort((left, right) => compareSearchSortValues(left.hit.sort ?? [], right.hit.sort ?? [], sort)
     || left.index.localeCompare(right.index)
     || left.shard - right.shard
     || left.hit._id.localeCompare(right.hit._id));
@@ -14657,6 +17334,7 @@ async function searchWithShardFanOut(
     result.aggregations = reduceAggregations(
       aggregationDefinitions,
       successful.map(({ result: shardResult }) => shardResult.aggregations),
+      { storedScripts: storedScriptsForAggregationDefinitions(context.engine, aggregationDefinitions) },
     );
   }
   return result;
@@ -14697,31 +17375,42 @@ function eqlShardFailure(
   };
 }
 
+function throwIfEqlSearchCancelled(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new ApiError(400, "task_cancelled_exception", "EQL search was cancelled");
+}
+
 async function executeEqlWithShardFanOut(
   context: RequestContext,
   patterns: string,
   options: EqlSearchOptions,
+  signal?: AbortSignal,
 ): Promise<EqlSearchResult> {
+  throwIfEqlSearchCancelled(signal);
+  const indexOptions = eqlIndexOptions(options);
   const searchRequest = prepareEqlSearchRequest(context.engine, patterns, options);
-  if (moreLikeThisReferenceIndices(searchRequest).size || geoShapeReferenceIndices(searchRequest).length) {
+  if (moreLikeThisReferenceIndices(searchRequest).size || termsLookupReferenceIndices(searchRequest).size || geoShapeReferenceIndices(searchRequest).length) {
+    throwIfEqlSearchCancelled(signal);
     return executeEql(context.engine, patterns, options);
   }
   const fetchStartedAt = Date.now();
   let indices: IndexMetadata[];
   try {
-    indices = context.engine.resolveAuthorizedIndices(patterns);
+    indices = context.engine.resolveAuthorizedIndices(patterns, indexOptions);
   } catch (error) {
-    if (options.allow_no_indices !== false && error instanceof ApiError
+    if (indexOptions.ignoreUnavailable === true && options.allow_no_indices !== false && error instanceof ApiError
       && error.statusCode === 404 && error.type === "index_not_found_exception") {
       return executeEql(context.engine, patterns, options, { hits: [], is_partial: false });
     }
     throw error;
   }
-  if (context.engine.hasRestrictedIndexReads(patterns)) return executeEql(context.engine, patterns, options);
+  if (context.engine.hasRestrictedIndexReads(patterns, indexOptions)) return executeEql(context.engine, patterns, options);
   if (indices.length === 0) return executeEql(context.engine, patterns, options, { hits: [], is_partial: false });
+  const closedIndex = indices.find((metadata) => metadata.state === "closed");
+  if (closedIndex) throw new ApiError(400, "index_closed_exception", `index [${closedIndex.name}] is closed`);
   for (const metadata of indices) context.engine.assertIndexMetadataReadable(metadata.name);
 
   await reconcileLocalShardCopiesForRequest(context);
+  throwIfEqlSearchCancelled(signal);
   const allocationPlan = shardAllocationPlan(context.engine, context.cluster, indices);
   const targets: EqlShardTarget[] = [];
   for (const metadata of indices) {
@@ -14762,6 +17451,7 @@ async function executeEqlWithShardFanOut(
     let lastNode: string | undefined;
     let lastPrimary = true;
     for (const copy of copies) {
+      throwIfEqlSearchCancelled(signal);
       const node = copy.node!;
       lastNode = node.id;
       lastPrimary = copy.primary;
@@ -14776,9 +17466,11 @@ async function executeEqlWithShardFanOut(
             "POST",
             { request: searchRequest },
             maxSearchResponseBytes,
+            signal,
           ) as unknown as SearchResult;
         const scrollId = result._scroll_id;
         if (scrollId !== undefined) activeScrolls.push({ node, id: scrollId });
+        throwIfEqlSearchCancelled(signal);
         if (result.hits.hits.length < result.hits.total.value && !scrollId) {
           throw new ApiError(503, "search_context_missing_exception", "shard search did not return a scroll context");
         }
@@ -14792,6 +17484,7 @@ async function executeEqlWithShardFanOut(
           active: scrollId !== undefined && result.hits.hits.length < result.hits.total.value,
         };
       } catch (error) {
+        if (signal?.aborted) throwIfEqlSearchCancelled(signal);
         if (error instanceof ApiError && error.statusCode < 500) throw error;
         if (error instanceof NodeRequestError && error.statusCode < 500) throw apiErrorFromNodeRequest(error);
         lastError = error;
@@ -14801,6 +17494,7 @@ async function executeEqlWithShardFanOut(
   };
   const worker = async (): Promise<void> => {
     while (true) {
+      if (signal?.aborted) return;
       const position = nextTarget++;
       if (position >= targets.length) return;
       try {
@@ -14811,6 +17505,10 @@ async function executeEqlWithShardFanOut(
     }
   };
   await Promise.all(Array.from({ length: Math.min(16, targets.length) }, () => worker()));
+  if (signal?.aborted) {
+    await clearScrolls();
+    throwIfEqlSearchCancelled(signal);
+  }
   if (fatalErrors.length > 0) {
     await clearScrolls();
     throw fatalErrors[0];
@@ -14834,6 +17532,7 @@ async function executeEqlWithShardFanOut(
     const canReturnSequences = !sequenceQuery || allowPartialSequences || !hasFailedInitialShard;
 
     while (canReturnSequences && pageStates.some((state) => state.active)) {
+      throwIfEqlSearchCancelled(signal);
       const activeStates = pageStates.filter((state) => state.active);
       await Promise.all(activeStates.map(async (state) => {
         let page: SearchResult;
@@ -14848,8 +17547,10 @@ async function executeEqlWithShardFanOut(
               "POST",
               { scroll_id: state.scrollId, keep_alive: "1m" },
               maxSearchResponseBytes,
+              signal,
             ) as unknown as SearchResult;
         } catch (error) {
+          if (signal?.aborted) throwIfEqlSearchCancelled(signal);
           state.active = false;
           failures.push(eqlShardFailure(state.target, state.node.id, state.primary, error));
           return;
@@ -14861,6 +17562,7 @@ async function executeEqlWithShardFanOut(
       }));
     }
 
+    throwIfEqlSearchCancelled(signal);
     if (failures.length > 0 && !allowPartialSearch) {
       throw new ApiError(503, "search_phase_execution_exception", "one or more shards failed and partial search results are disabled");
     }
@@ -14884,8 +17586,383 @@ async function executeSearchWithShardFallback(
   context: RequestContext,
   patterns: string | undefined,
   request: SearchRequest,
+  indexOptions: ResolveIndexOptions = {},
 ): Promise<SearchResult> {
-  return await searchWithShardFanOut(context, patterns, request) ?? context.engine.search(patterns, request);
+  request = await prepareSemanticTextSearch(context, patterns, request, {}, indexOptions);
+  return await searchWithShardFanOut(context, patterns, request, indexOptions)
+    ?? context.engine.search(patterns, request, indexOptions);
+}
+
+function semanticTextMapping(metadata: IndexMetadata, field: string): Record<string, unknown> | undefined {
+  let current = asObject(metadata.mappings) ?? {};
+  for (const segment of field.split(".")) {
+    const child = asObject(asObject(current.properties)?.[segment]);
+    if (!child) return undefined;
+    current = child;
+  }
+  return current.type === "semantic_text" ? current : undefined;
+}
+
+function semanticFieldMapping(metadata: IndexMetadata, field: string): Record<string, unknown> | undefined {
+  let current = asObject(metadata.mappings) ?? {};
+  for (const segment of field.split(".")) {
+    const child = asObject(asObject(current.properties)?.[segment]);
+    if (!child) return undefined;
+    current = child;
+  }
+  return current.type === "semantic" ? current : undefined;
+}
+
+function sparseVectorFieldMapping(metadata: IndexMetadata, field: string): Record<string, unknown> | undefined {
+  let current = asObject(metadata.mappings) ?? {};
+  for (const segment of field.split(".")) {
+    const child = asObject(asObject(current.properties)?.[segment]);
+    if (!child) return undefined;
+    current = child;
+  }
+  return current.type === "sparse_vector" ? current : undefined;
+}
+
+function rankFeaturesFieldMapping(metadata: IndexMetadata, field: string): Record<string, unknown> | undefined {
+  let current = asObject(metadata.mappings) ?? {};
+  for (const segment of field.split(".")) {
+    const child = asObject(asObject(current.properties)?.[segment]);
+    if (!child) return undefined;
+    current = child;
+  }
+  return current.type === "rank_features" ? current : undefined;
+}
+
+async function prepareSemanticTextSearch(
+  context: RequestContext,
+  patterns: string | undefined,
+  request: SearchRequest,
+  options: { rewriteSemanticTextMatch?: boolean } = {},
+  indexOptions: ResolveIndexOptions = {},
+): Promise<SearchRequest> {
+  const indices = context.engine.listIndices(patterns ?? "*", indexOptions);
+  const embeddingCache = new Map<string, Promise<SemanticTextVector>>();
+  const automaticPrefilterKnnQueries = new WeakSet<object>();
+  const queryClauses = (value: unknown): unknown[] => Array.isArray(value)
+    ? value
+    : value === undefined ? [] : [value];
+  const semanticKnnBodies = (value: unknown): Array<Record<string, unknown>> => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const seen = new WeakSet<object>();
+    const visit = (candidate: unknown): void => {
+      if (Array.isArray(candidate)) {
+        candidate.forEach(visit);
+        return;
+      }
+      const object = asObject(candidate);
+      if (!object || seen.has(object)) return;
+      seen.add(object);
+      const knn = asObject(object.knn);
+      if (knn && automaticPrefilterKnnQueries.has(knn)) bodies.push(knn);
+      for (const [key, entry] of Object.entries(object)) {
+        if (key !== "knn" || !knn || !automaticPrefilterKnnQueries.has(knn)) visit(entry);
+      }
+    };
+    visit(value);
+    return bodies;
+  };
+  const endpointForField = (field: string): string | undefined => {
+    const mappings = indices.flatMap((metadata) => {
+      const mapping = semanticTextMapping(metadata, field) ?? semanticFieldMapping(metadata, field);
+      if (!mapping) return [];
+      const isSemanticText = mapping.type === "semantic_text";
+      const indexDefault = isSemanticText
+        ? searchIndexSetting(metadata.settings, "index.semantic_text.default_inference_id")
+        : undefined;
+      const inferenceId = mapping.search_inference_id ?? mapping.inference_id
+        ?? indexDefault ?? (isSemanticText ? DEFAULT_SEMANTIC_TEXT_INFERENCE_ID : undefined);
+      return [{ index: metadata.name, inferenceId, mappingType: String(mapping.type) }];
+    });
+    if (mappings.length === 0) return undefined;
+    const unresolved = mappings.find(({ inferenceId }) => typeof inferenceId !== "string" || inferenceId.length === 0);
+    if (unresolved) {
+      throw badRequest(`semantic field [${field}] requires [inference_id], and semantic_text fields require [inference_id] or [index.semantic_text.default_inference_id]`);
+    }
+    const ids = new Set(mappings.map(({ inferenceId }) => String(inferenceId)));
+    if (ids.size !== 1) {
+      throw badRequest(`semantic field [${field}] must use a compatible inference endpoint across all selected indices`);
+    }
+    for (const mapping of mappings) {
+      const inferenceEndpoint = context.engine.getInferenceEndpoint(String(mapping.inferenceId));
+      const compatible = mapping.mappingType === "semantic"
+        ? inferenceEndpoint.task_type === "embedding"
+        : new Set(["embedding", "text_embedding", "sparse_embedding"]).has(inferenceEndpoint.task_type);
+      if (!compatible) {
+        const required = mapping.mappingType === "semantic" ? "embedding" : "embedding, text_embedding, or sparse_embedding";
+        throw badRequest(`${mapping.mappingType} field [${field}] requires an [${required}] inference endpoint`);
+      }
+    }
+    return String(mappings[0]!.inferenceId);
+  };
+  const embed = (inferenceId: string, text: string): Promise<SemanticTextVector> => {
+    return embedInput(inferenceId, text);
+  };
+  const embedInput = (inferenceId: string, input: unknown): Promise<SemanticTextVector> => {
+    const key = `${inferenceId}\u0000${JSON.stringify(input)}`;
+    let pending = embeddingCache.get(key);
+    if (!pending) {
+      const endpoint = context.engine.getInferenceEndpoint(inferenceId);
+      if (endpoint.task_type === "embedding") {
+        const content = typeof input === "string"
+          ? { type: "text", format: "text", value: input }
+          : input;
+        pending = executeSemanticEmbeddingInference(
+          context.engine,
+          inferenceId,
+          [{ content }],
+          "search",
+          30_000,
+        ).then((vectors) => vectors[0]!);
+      } else {
+        if (typeof input !== "string") {
+          throw badRequest(`inference endpoint [${inferenceId}] requires string query input`);
+        }
+        pending = executeSemanticTextInference(context.engine, inferenceId, [input], "search", 30_000).then((vectors) => vectors[0]!);
+      }
+      embeddingCache.set(key, pending);
+    }
+    return pending;
+  };
+  const embeddingFromVectorBuilder = async (
+    inferenceId: string,
+    field: string,
+    builder: Record<string, unknown> | undefined,
+  ): Promise<SemanticTextVector | undefined> => {
+    const textEmbedding = asObject(builder?.text_embedding);
+    if (textEmbedding) {
+      if (typeof textEmbedding.model_text !== "string") {
+        throw badRequest(`semantic kNN query for [${field}] requires [query_vector_builder.text_embedding.model_text]`);
+      }
+      if (context.engine.getInferenceEndpoint(inferenceId).task_type === "embedding") {
+        throw badRequest(`semantic kNN query for [${field}] requires the [embedding] query vector builder`);
+      }
+      return embed(inferenceId, textEmbedding.model_text);
+    }
+    const embedding = asObject(builder?.embedding);
+    if (embedding) {
+      if (embedding.input === undefined) {
+        throw badRequest(`semantic kNN query for [${field}] requires [query_vector_builder.embedding.input]`);
+      }
+      if (context.engine.getInferenceEndpoint(inferenceId).task_type !== "embedding") {
+        throw badRequest(`semantic kNN query for [${field}] requires an [embedding] inference endpoint`);
+      }
+      return embedInput(inferenceId, embedding.input);
+    }
+    return undefined;
+  };
+  const requestedK = Math.max(1, Math.min(10_000, Math.floor(Number(request.size ?? 10))));
+  const rewrite = async (value: unknown): Promise<unknown> => {
+    if (Array.isArray(value)) return Promise.all(value.map(rewrite));
+    const object = asObject(value);
+    if (!object) return value;
+    const semanticQuery = asObject(object.semantic);
+    if (semanticQuery) {
+      const allowed = new Set(["field", "query", "boost", "_name"]);
+      const unsupported = Object.keys(semanticQuery).find((name) => !allowed.has(name));
+      if (unsupported) throw badRequest(`semantic query does not support [${unsupported}]`);
+      const field = typeof semanticQuery.field === "string" ? semanticQuery.field : "";
+      const query = semanticQuery.query;
+      if (!field) throw badRequest("semantic query requires a non-empty [field]");
+      if (typeof query !== "string") throw badRequest("semantic query requires a string [query]");
+      const inferenceId = endpointForField(field);
+      if (!inferenceId) throw badRequest(`field [${field}] must be mapped as [semantic] or [semantic_text] for a semantic query`);
+      const endpoint = context.engine.getInferenceEndpoint(inferenceId);
+      if (!new Set(["embedding", "text_embedding", "sparse_embedding"]).has(endpoint.task_type)) {
+        throw badRequest(`semantic query for [${field}] requires an [embedding], [text_embedding], or [sparse_embedding] inference endpoint`);
+      }
+      const queryVector = await embed(inferenceId, query);
+      return {
+        knn: {
+          field,
+          query_vector: queryVector,
+          k: requestedK,
+          num_candidates: Math.min(10_000, Math.max(requestedK, Math.ceil(requestedK * 1.5))),
+          ...(semanticQuery.boost === undefined ? {} : { boost: semanticQuery.boost }),
+          ...(semanticQuery._name === undefined ? {} : { _name: semanticQuery._name }),
+        },
+      };
+    }
+    const boolQuery = asObject(object.bool);
+    if (boolQuery) {
+      const rewrittenBool = asObject(await rewrite(boolQuery));
+      if (!rewrittenBool) throw badRequest("bool query must be an object");
+      const must = queryClauses(rewrittenBool.must);
+      const filter = queryClauses(rewrittenBool.filter);
+      const should = queryClauses(rewrittenBool.should);
+      const mustNot = queryClauses(rewrittenBool.must_not);
+      for (const clause of [...must, ...filter, ...should]) {
+        for (const knn of semanticKnnBodies(clause)) {
+          const prefilters = [
+            ...queryClauses(knn.filter),
+            ...must.filter((sibling) => !semanticKnnBodies(sibling).includes(knn)),
+            ...filter.filter((sibling) => !semanticKnnBodies(sibling).includes(knn)),
+            ...(() => {
+              const exclusions = mustNot.filter((sibling) => !semanticKnnBodies(sibling).includes(knn));
+              return exclusions.length === 0 ? [] : [{ bool: { must_not: exclusions } }];
+            })(),
+          ];
+          if (prefilters.length > 0) {
+            knn.filter = prefilters.length === 1 ? prefilters[0] : { bool: { must: prefilters } };
+          }
+        }
+      }
+      return { ...object, bool: rewrittenBool };
+    }
+    const textExpansion = asObject(object.text_expansion);
+    if (textExpansion) {
+      const entries = Object.entries(textExpansion);
+      if (entries.length !== 1) throw badRequest("text_expansion query requires exactly one field");
+      const [field, rawOptions] = entries[0]!;
+      const textOptions = asObject(rawOptions);
+      if (!textOptions) throw badRequest(`text_expansion query for [${field}] must be an object`);
+      const allowed = new Set(["model_id", "model_text", "pruning_config", "boost", "_name"]);
+      const unsupported = Object.keys(textOptions).find((name) => !allowed.has(name));
+      if (unsupported) throw badRequest(`text_expansion query does not support [${unsupported}]`);
+      const modelId = textOptions.model_id;
+      const modelText = textOptions.model_text;
+      if (typeof modelId !== "string" || modelId.length === 0) throw badRequest("text_expansion query requires a non-empty [model_id]");
+      if (typeof modelText !== "string") throw badRequest("text_expansion query requires a string [model_text]");
+      const hasCompatibleField = indices.some((metadata) =>
+        sparseVectorFieldMapping(metadata, field) !== undefined || rankFeaturesFieldMapping(metadata, field) !== undefined);
+      if (!hasCompatibleField) {
+        throw badRequest(`field [${field}] must be mapped as [sparse_vector] or [rank_features] for a text_expansion query`);
+      }
+      const configuredSparseInferenceIds = new Set(context.engine.getInferenceEndpoints("sparse_embedding").map((endpoint) => endpoint.inference_id));
+      const inferenceId = modelId === ".elser_model_2" && configuredSparseInferenceIds.has(DEFAULT_SEMANTIC_TEXT_INFERENCE_ID)
+        ? DEFAULT_SEMANTIC_TEXT_INFERENCE_ID
+        : modelId;
+      const endpoint = context.engine.getInferenceEndpoint(inferenceId);
+      if (endpoint.task_type !== "sparse_embedding") {
+        throw badRequest(`text_expansion query requires a [sparse_embedding] inference endpoint, found [${endpoint.task_type}]`);
+      }
+      const queryVector = await embed(inferenceId, modelText);
+      if (Array.isArray(queryVector)) throw badRequest(`text_expansion query for [${field}] requires sparse token weights`);
+      const weightedOptions: Record<string, unknown> = { tokens: queryVector };
+      for (const key of ["pruning_config", "boost", "_name"] as const) {
+        if (textOptions[key] !== undefined) weightedOptions[key] = textOptions[key];
+      }
+      const rewritten: Record<string, unknown> = { ...object };
+      delete rewritten.text_expansion;
+      return { ...rewritten, weighted_tokens: { [field]: weightedOptions } };
+    }
+    const sparseQuery = asObject(object.sparse_vector);
+    if (sparseQuery) {
+      const field = typeof sparseQuery.field === "string" ? sparseQuery.field : "";
+      const queryText = sparseQuery.query;
+      const explicitInferenceId = sparseQuery.inference_id;
+      if (explicitInferenceId !== undefined && (typeof explicitInferenceId !== "string" || explicitInferenceId.length === 0)) {
+        throw badRequest("sparse_vector [inference_id] must be a non-empty string");
+      }
+      if (sparseQuery.query_vector !== undefined && (queryText !== undefined || explicitInferenceId !== undefined)) {
+        throw badRequest("sparse_vector accepts either [query_vector] or [query] with [inference_id], not both");
+      }
+      if (queryText !== undefined || explicitInferenceId !== undefined) {
+        if (typeof queryText !== "string") throw badRequest("sparse_vector query with [inference_id] requires a string [query]");
+        if (!field) throw badRequest("sparse_vector query requires a non-empty [field]");
+        const hasCompatibleField = indices.some((metadata) =>
+          semanticTextMapping(metadata, field) !== undefined || sparseVectorFieldMapping(metadata, field) !== undefined);
+        if (!hasCompatibleField) throw badRequest("field [" + field + "] must be mapped as [sparse_vector] or [semantic_text] for a sparse_vector query");
+        const mappedInferenceId = endpointForField(field);
+        const inferenceId = typeof explicitInferenceId === "string" ? explicitInferenceId : mappedInferenceId;
+        if (!inferenceId) throw badRequest("sparse_vector query for [" + field + "] requires an [inference_id]");
+        if (mappedInferenceId && mappedInferenceId !== inferenceId) {
+          throw badRequest("sparse_vector query for semantic_text field [" + field + "] must use inference endpoint [" + mappedInferenceId + "]");
+        }
+        const endpoint = context.engine.getInferenceEndpoint(inferenceId);
+        if (endpoint.task_type !== "sparse_embedding") {
+          throw badRequest("sparse_vector query requires a [sparse_embedding] inference endpoint, found [" + endpoint.task_type + "]");
+        }
+        const queryVector = await embed(inferenceId, queryText);
+        if (Array.isArray(queryVector)) throw badRequest("sparse_vector query for [" + field + "] requires sparse token weights");
+        const rewritten: Record<string, unknown> = { ...sparseQuery, query_vector: queryVector };
+        delete rewritten.query;
+        delete rewritten.inference_id;
+        return { ...object, sparse_vector: rewritten };
+      }
+    }
+    const match = asObject(object.match);
+    if (match && options.rewriteSemanticTextMatch !== false) {
+      for (const [field, rawOptions] of Object.entries(match)) {
+        const inferenceId = endpointForField(field);
+        if (!inferenceId) continue;
+        const options = asObject(rawOptions);
+        const text = options ? options.query : rawOptions;
+        if (typeof text !== "string") throw badRequest(`semantic_text match query for [${field}] requires a string [query]`);
+        const queryVector = await embed(inferenceId, text);
+        const knn: Record<string, unknown> = {
+          field,
+          query_vector: queryVector,
+          k: requestedK,
+          num_candidates: Math.min(10_000, Math.max(requestedK, Math.ceil(requestedK * 1.5))),
+          ...(options?.boost === undefined ? {} : { boost: options.boost }),
+        };
+        if (Array.isArray(queryVector)) automaticPrefilterKnnQueries.add(knn);
+        return { knn };
+      }
+    }
+    const result: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(object)) {
+      if (key === "knn") {
+        const options = asObject(entry);
+        const field = typeof options?.field === "string" ? options.field : "";
+        const inferenceId = field ? endpointForField(field) : undefined;
+        const builder = asObject(options?.query_vector_builder);
+        const queryVector = inferenceId ? await embeddingFromVectorBuilder(inferenceId, field, builder) : undefined;
+        if (inferenceId && queryVector !== undefined) {
+          const rewritten: Record<string, unknown> = { ...options!, query_vector: queryVector };
+          delete rewritten.query_vector_builder;
+          result[key] = rewritten;
+          continue;
+        }
+      }
+      if (key === "diversify") {
+        const options = asObject(entry);
+        const field = typeof options?.field === "string" ? options.field : "";
+        const inferenceId = field ? endpointForField(field) : undefined;
+        const builder = asObject(options?.query_vector_builder);
+        const queryVector = inferenceId ? await embeddingFromVectorBuilder(inferenceId, field, builder) : undefined;
+        if (inferenceId && queryVector !== undefined) {
+          if (options?.query_vector !== undefined) {
+            throw badRequest("[diversify] can have one of [query_vector] or [query_vector_builder], but not both");
+          }
+          const rewritten: Record<string, unknown> = { ...options!, query_vector: queryVector };
+          delete rewritten.query_vector_builder;
+          result[key] = rewritten;
+          continue;
+        }
+      }
+      result[key] = await rewrite(entry);
+    }
+    return result;
+  };
+
+  const prepared: SearchRequest = {
+    ...request,
+    ...(request.query === undefined ? {} : { query: await rewrite(request.query) }),
+    ...(request.retriever === undefined ? {} : { retriever: await rewrite(request.retriever) }),
+  };
+  if (request.knn !== undefined) {
+    const entries = Array.isArray(request.knn) ? request.knn : [request.knn];
+    const rewritten = await Promise.all(entries.map(async (entry) => {
+      const options = asObject(entry);
+      const field = typeof options?.field === "string" ? options.field : "";
+      const inferenceId = field ? endpointForField(field) : undefined;
+      const builder = asObject(options?.query_vector_builder);
+      if (!inferenceId) return entry;
+      const queryVector = await embeddingFromVectorBuilder(inferenceId, field, builder);
+      if (queryVector === undefined) return entry;
+      const result: Record<string, unknown> = { ...options!, query_vector: queryVector };
+      delete result.query_vector_builder;
+      return result;
+    }));
+    prepared.knn = Array.isArray(request.knn) ? rewritten : rewritten[0];
+  }
+  return prepared;
 }
 
 async function dispatchInternalShardActions(
@@ -14901,6 +17978,50 @@ async function dispatchInternalShardActions(
   if (!expectedToken || typeof requestToken !== "string" || requestToken !== expectedToken) {
     throw securityException("internal shard action authentication is required");
   }
+  if (parts[1] === "eql" && parts[2] === "search" && parts.length === 4 && method === "POST") {
+    const id = parts[3]!;
+    const body = asObject(await readJson(request, context.maxRequestBytes));
+    if (!body) throw badRequest("internal EQL async action must be an object");
+    const action = body?.action;
+    if (action !== "get" && action !== "status" && action !== "delete") {
+      throw badRequest("internal EQL async action must be [get], [status], or [delete]");
+    }
+    const search = context.eqlAsyncSearches.get(id);
+    if (!search) throw notFound("resource_not_found_exception", `EQL search [${id}] not found`);
+    if (action === "status") {
+      sendJson(response, 200, eqlAsyncStatus(search));
+      return;
+    }
+    if (action === "delete") {
+      search.deleted = true;
+      cancelEqlSearch(search);
+      context.eqlAsyncSearches.delete(id);
+      await search.persistence;
+      sendJson(response, 200, { acknowledged: true });
+      return;
+    }
+    if (typeof body.keep_alive_millis === "number" && Number.isFinite(body.keep_alive_millis)) {
+      search.keepAlive = body.keep_alive_millis;
+    }
+    search.expiresAt = eqlExpirationTime(Date.now(), search.keepAlive);
+    const waitMilliseconds = body.wait_for_completion_timeout_millis === undefined
+      ? -1
+      : Number(body.wait_for_completion_timeout_millis);
+    if (!Number.isSafeInteger(waitMilliseconds)) throw badRequest("internal EQL wait timeout must be a safe integer");
+    if (waitMilliseconds < 0) {
+      await search.completion;
+    } else if (waitMilliseconds > 0 && search.isRunning) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        search.completion,
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, waitMilliseconds); }),
+      ]);
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    if (!search.isRunning && search.retainResult && !search.deleted) await persistEqlAsyncResult(context, search);
+    sendJson(response, 200, eqlAsyncResponse(search));
+    return;
+  }
   if (parts[1] === "document" && parts[2] === "shard" && parts.length === 5 && method === "POST") {
     const index = parts[3]!;
     const shard = Number(parts[4]);
@@ -14908,7 +18029,7 @@ async function dispatchInternalShardActions(
     if (!Number.isSafeInteger(shard) || typeof body?.id !== "string") {
       throw badRequest("internal shard document request is invalid");
     }
-    const document = await context.engine.getShardDocument(index, shard, body.id);
+    const document = await context.engine.getShardDocument(index, shard, body.id, normalizeDocumentSourceSelector(body.source_selector));
     sendJson(response, 200, { found: document !== undefined, ...(document === undefined ? {} : { document }) });
     return;
   }
@@ -15141,6 +18262,22 @@ async function dispatch(
   })) return;
 
   if (await dispatchConnectorRequest(context, request, response, method, url, parts)) return;
+
+  if (await dispatchOtlpRequest(
+    context.engine,
+    request,
+    response,
+    method,
+    parts,
+    principal,
+    context.securityEnabled,
+    context.maxRequestBytes,
+    (index, privilege) => {
+      if (principal && !principalHasIndexPrivilege(principal, index, privilege)) {
+        throw securityException(`action requires index privilege [${privilege}] for index [${index}]`, 403);
+      }
+    },
+  )) return;
 
   if (await dispatchPrometheusRequest(
     context.engine,
@@ -17514,7 +20651,15 @@ async function dispatch(
     if (!sourceIndex || !destinationIndex) throw badRequest("reindex requires source.index and dest.index");
     const opType = destination.op_type === "create" ? "create" : "index";
     const waitForCompletion = queryBooleanParameter(url, "wait_for_completion", true);
-    const documents = context.engine.documentsMatchingQuery(sourceIndex, source.query ?? { match_all: {} });
+    const sourceSelector = source._source === undefined
+      ? undefined
+      : normalizeDocumentSourceSelector(source._source);
+    const documents = context.engine.documentsMatchingQuery(
+      sourceIndex,
+      source.query ?? { match_all: {} },
+      undefined,
+      sourceSelector,
+    );
     if (documents.length > 0 && !context.engine.documentWriteShard(destinationIndex, documents[0]!._id, documents[0]!._routing) && !context.engine.isDataStream(destinationIndex)) {
       await context.engine.createIndex(destinationIndex);
     }
@@ -17706,8 +20851,23 @@ async function dispatch(
   }
   if ((first === "_forcemerge" || second === "_forcemerge") && method === "POST") {
     const indexPattern = first === "_forcemerge" ? undefined : first;
-    const count = context.engine.shardCount(indexPattern);
-    sendJson(response, 200, { _shards: { total: count, successful: count, failed: 0 } });
+    const requestedSegments = url.searchParams.get("max_num_segments");
+    const maxNumSegments = requestedSegments === null ? -1 : Number(requestedSegments);
+    const onlyExpungeDeletes = queryBooleanParameter(url, "only_expunge_deletes", false);
+    if (!Number.isSafeInteger(maxNumSegments) || maxNumSegments < -1 || maxNumSegments === 0) {
+      throw badRequest("[max_num_segments] must be [-1] or a positive integer");
+    }
+    if (onlyExpungeDeletes && maxNumSegments !== -1) {
+      throw badRequest("cannot set [only_expunge_deletes] and [max_num_segments] at the same time");
+    }
+    const result = await context.engine.forceMerge(
+      indexPattern,
+      maxNumSegments,
+      url.searchParams.get("flush") !== "false",
+      url.searchParams.get("allow_no_indices") !== "false",
+      onlyExpungeDeletes,
+    );
+    sendJson(response, 200, { _shards: result });
     return;
   }
   if ((first === "_cache" && second === "clear") || (second === "_cache" && third === "clear")) {
@@ -17828,18 +20988,29 @@ async function dispatch(
   }
   if ((first === "_segments" || second === "_segments") && method === "GET") {
     const indexPattern = first === "_segments" ? undefined : first;
-    const indices = context.engine.listIndices(indexPattern);
-    const segmentStats = Object.fromEntries(indices.map((metadata) => [metadata.name, {
-      shards: Object.fromEntries(Array.from({ length: context.engine.shardCount(metadata.name) }, (_, id) => [String(id), [{
+    const indexNames = resolveFieldUsageIndexNames(context, indexPattern ?? "*", url);
+    const indices = indexNames.length === 0 ? [] : context.engine.listIndices(indexNames.join(","));
+    const includeVectorFormats = queryBooleanParameter(url, "vector_formats", false);
+    const indexSegmentStats: Record<string, { shards: Record<string, unknown> }> = {};
+    let totalShards = 0;
+    for (const metadata of indices) {
+      const shards: Record<string, unknown> = {};
+      const shardCount = context.engine.shardCount(metadata.name);
+      for (let id = 0; id < shardCount; id += 1) {
+        const shardSegmentStats = context.engine.getIndexSegments(metadata.name, id, includeVectorFormats);
+        shards[String(id)] = [{
           routing: { state: "STARTED", primary: true, node: "local" },
-          num_committed_segments: 1,
-          num_search_segments: 1,
-          segments: {},
-        }]])),
-    }]));
+          num_committed_segments: shardSegmentStats.committedCount,
+          num_search_segments: shardSegmentStats.searchCount,
+          segments: shardSegmentStats.segments,
+        }];
+        totalShards += 1;
+      }
+      indexSegmentStats[metadata.name] = { shards };
+    }
     sendJson(response, 200, {
-      _shards: { total: context.engine.shardCount(indexPattern), successful: context.engine.shardCount(indexPattern), failed: 0 },
-      indices: segmentStats,
+      _shards: { total: totalShards, successful: totalShards, failed: 0 },
+      indices: indexSegmentStats,
     });
     return;
   }
@@ -17943,7 +21114,9 @@ async function dispatch(
       if (third !== undefined) throw notFound("no_handler_found_exception", `no handler found for ${method} ${url.pathname}`);
       const settings = asObject(await readJson(request, context.maxRequestBytes)) ?? {};
       const target = indexPattern ?? "*";
-      await context.engine.putSettings(target, settings);
+      await context.engine.putSettings(target, settings, {
+        preserveExisting: booleanParameter(url, "preserve_existing", false),
+      });
       sendJson(response, 200, {
         acknowledged: true,
         shards_acknowledged: true,
@@ -18004,51 +21177,11 @@ async function dispatch(
     return;
   }
   if (parts[0] === "_resolve" && parts[1] === "cluster" && parts.length >= 2 && parts.length <= 3 && method === "GET") {
-    sendJson(response, 200, resolveClusterResponse(context, parts[2], url));
+    sendJson(response, 200, await resolveClusterResponse(context, parts[2], url));
     return;
   }
   if (parts[0] === "_resolve" && parts[1] === "index" && parts[2] && (method === "GET" || method === "POST")) {
-    const allStreams = context.engine.getDataStreams();
-    const streamsByName = new Map(allStreams.map((stream) => [stream.name, stream]));
-    const streamByBackingIndex = new Map(allStreams.flatMap((stream) => stream.indices.map((index) => [index, stream] as const)));
-    const patterns = parts[2].split(",").map((pattern) => pattern.trim()).filter(Boolean);
-    const indices = context.engine.listIndices().filter((metadata) => patterns.some((pattern) => wildcardMatch(pattern, metadata.name))).map((metadata) => {
-      const parentStream = streamByBackingIndex.get(metadata.name);
-      const attributes: string[] = [metadata.state];
-      if (parentStream?.hidden) attributes.push("hidden");
-      return {
-        name: metadata.name,
-        ...(Object.keys(metadata.aliases).length > 0 ? { aliases: Object.keys(metadata.aliases).sort() } : {}),
-        attributes: attributes.sort(),
-        ...(parentStream ? { data_stream: parentStream.name } : {}),
-      };
-    });
-    const aliasTargets = new Map<string, Set<string>>();
-    for (const [targetName, value] of Object.entries(context.engine.getAliases(parts[2]))) {
-      const aliasDefinitions = asObject(asObject(value)?.aliases);
-      if (!aliasDefinitions) continue;
-      const stream = streamsByName.get(targetName);
-      const targetIndices = stream?.indices ?? [targetName];
-      for (const alias of Object.keys(aliasDefinitions)) {
-        const resolved = aliasTargets.get(alias) ?? new Set<string>();
-        for (const index of targetIndices) resolved.add(index);
-        aliasTargets.set(alias, resolved);
-      }
-    }
-    const aliases = [...aliasTargets].sort(([left], [right]) => left.localeCompare(right)).map(([name, targets]) => ({
-      name,
-      indices: [...targets].sort(),
-    }));
-    const dataStreams = context.engine.getDataStreams(parts[2], { allowNoMatch: true, includeAliases: false }).map((stream) => ({
-      name: stream.name,
-      timestamp_field: stream.timestampField,
-      backing_indices: stream.indices,
-    }));
-    sendJson(response, 200, {
-      indices,
-      aliases,
-      data_streams: dataStreams,
-    });
+    sendJson(response, 200, await resolveIndexResponse(context, parts[2], url));
     return;
   }
 
@@ -18183,7 +21316,12 @@ async function dispatch(
     const rendered = context.engine.renderSearchTemplate(body);
     const searchRequest = parseSearchRequest(rendered.template_output, url);
     authorizeGeoShapeReferences(context, principal, searchRequest);
-    sendJson(response, 200, redactWatcherHistorySearch(await executeSearchWithShardFallback(context, first === "_search" ? undefined : first, searchRequest)));
+    sendJson(response, 200, redactWatcherHistorySearch(await executeSearchWithShardFallback(
+      context,
+      first === "_search" ? undefined : first,
+      searchRequest,
+      resolveRequestIndexOptions(url, true),
+    )));
     return;
   }
 
@@ -18285,7 +21423,12 @@ async function dispatch(
     }
     authorizeGeoShapeReferences(context, principal, searchRequest);
     const searchPattern = first === "_search" ? undefined : first;
-    const result = redactWatcherHistorySearch(await executeSearchWithShardFallback(context, searchPattern, searchRequest));
+    const result = redactWatcherHistorySearch(await executeSearchWithShardFallback(
+      context,
+      searchPattern,
+      searchRequest,
+      resolveRequestIndexOptions(url, true),
+    ));
     sendJson(response, 200, result);
     return;
   }
@@ -18295,18 +21438,20 @@ async function dispatch(
       : asObject(await readJson(request, context.maxRequestBytes)) ?? {};
     const indexPattern = first === "_count" ? undefined : first;
     const routing = url.searchParams.get("routing") ?? undefined;
-    const result = await searchWithShardFanOut(context, indexPattern, {
+    const indexOptions = resolveRequestIndexOptions(url, true);
+    const searchRequest = await prepareSemanticTextSearch(context, indexPattern, {
       query: body.query ?? { match_all: {} },
       size: 0,
       track_total_hits: true,
       ...(routing === undefined ? {} : { routing }),
-    });
+    }, { rewriteSemanticTextMatch: false }, indexOptions);
+    const result = await searchWithShardFanOut(context, indexPattern, searchRequest, indexOptions);
     if (result) {
       sendJson(response, 200, { count: result.hits.total.value, _shards: result._shards });
       return;
     }
-    const count = context.engine.count(indexPattern, body.query ?? { match_all: {} }, routing);
-    const shardCount = context.engine.shardCount(indexPattern);
+    const count = context.engine.count(indexPattern, searchRequest.query ?? { match_all: {} }, routing, indexOptions);
+    const shardCount = context.engine.shardCount(indexPattern, indexOptions);
     sendJson(response, 200, { count, _shards: { total: shardCount, successful: shardCount, skipped: 0, failed: 0 } });
     return;
   }
@@ -18332,7 +21477,15 @@ async function dispatch(
   }
   if (first && second === "_doc" && (method === "GET" || method === "HEAD") && third) {
     try {
-      const result = await getDocumentFromAssignedShardCopies(context, first, third, url.searchParams.get("routing") ?? undefined);
+      const sourceSelector = method === "GET" ? sourceSelectorFromUrl(url) : undefined;
+      const result = await getDocumentFromAssignedShardCopies(
+        context,
+        first,
+        third,
+        url.searchParams.get("routing") ?? undefined,
+        false,
+        sourceSelector,
+      );
       if (method === "HEAD") {
         response.statusCode = 200;
         response.setHeader("x-elastic-product", "Elasticsearch");
@@ -18345,7 +21498,7 @@ async function dispatch(
           _seq_no: result._seq_no,
           _primary_term: result._primary_term,
           found: true,
-          _source: redactWatcherHistoryDocument(result._index, result._source),
+          ...(sourceSelector === false ? {} : { _source: redactWatcherHistoryDocument(result._index, result._source) }),
         });
       }
     } catch (error) {
@@ -18358,27 +21511,51 @@ async function dispatch(
     return;
   }
   if (first && second === "_source" && method === "GET" && third) {
-    const result = await getDocumentFromAssignedShardCopies(context, first, third, url.searchParams.get("routing") ?? undefined);
+    const result = await getDocumentFromAssignedShardCopies(
+      context,
+      first,
+      third,
+      url.searchParams.get("routing") ?? undefined,
+      false,
+      sourceSelectorFromUrl(url),
+    );
     sendJson(response, 200, redactWatcherHistoryDocument(result._index, result._source));
     return;
   }
   if (first && (second === "_doc" || second === "_create") && (method === "PUT" || method === "POST")) {
     const id = third;
     if (second === "_create" && !id) throw badRequest("document ID is required for a create operation");
-    const source = await readJson(request, context.maxRequestBytes);
-    const result = await context.engine.indexDocument(first, id, source, {
+    const body = await readJson(request, context.maxRequestBytes);
+    const internalPayload = internalSemanticTextReindexPayload(context, request, body);
+    const result = await context.engine.indexDocument(first, id, internalPayload.source, {
       ...writeOptionsFromQuery(url),
       opType: second === "_create" || url.searchParams.get("op_type") === "create" ? "create" : "index",
       ...(url.searchParams.has("routing") ? { routing: url.searchParams.get("routing")! } : {}),
       ...(url.searchParams.has("pipeline") ? { pipeline: url.searchParams.get("pipeline")! } : {}),
+      ...(internalPayload.semanticTextInferenceFields === undefined
+        ? {}
+        : { semanticTextInferenceFields: internalPayload.semanticTextInferenceFields }),
     });
-    sendJson(response, result.result === "created" ? 201 : 200, writeResponse(context, result, url.searchParams.get("refresh")));
+    const refresh = url.searchParams.get("refresh");
+    await refreshAfterWrite(context, result._index, refresh);
+    sendJson(response, result.result === "created" ? 201 : 200, writeResponse(
+      context,
+      result,
+      refresh,
+      url.searchParams.get("routing") ?? undefined,
+    ));
     return;
   }
   if (first && second === "_doc" && method === "DELETE" && third) {
     const result = await context.engine.deleteDocument(first, third,
       url.searchParams.get("routing") ?? undefined, writeOptionsFromQuery(url));
-    sendJson(response, 200, { ...result, _shards: context.engine.writeShardStats(result._index, context.cluster.dataNodeCount) });
+    const refresh = url.searchParams.get("refresh");
+    await refreshAfterWrite(context, result._index, refresh);
+    sendJson(response, 200, {
+      ...result,
+      _shards: writeShardStatsForDocument(context, result._index, result._id, url.searchParams.get("routing") ?? undefined),
+      ...(refresh === "wait_for" || refresh === "true" ? { forced_refresh: true } : {}),
+    });
     return;
   }
   if (first && second === "_update" && method === "POST" && third) {
@@ -18389,10 +21566,12 @@ async function dispatch(
       const script = resolvePainlessUpdateScript(context.engine, body.script);
       const result = await context.engine.updateDocumentWithScript(first, third, script.source, script.params,
         routing, writeOptionsFromQuery(url), !queryBooleanParameter(url, "_update_by_query", false));
+      const refresh = url.searchParams.get("refresh");
+      await refreshAfterWrite(context, result._index, refresh);
       sendJson(response, 200, {
         ...result,
-        _shards: context.engine.writeShardStats(result._index, context.cluster.dataNodeCount),
-        ...(url.searchParams.get("refresh") === "wait_for" || url.searchParams.get("refresh") === "true" ? { forced_refresh: true } : {}),
+        _shards: writeShardStatsForDocument(context, result._index, result._id, routing),
+        ...(refresh === "wait_for" || refresh === "true" ? { forced_refresh: true } : {}),
       });
       return;
     }
@@ -18408,13 +21587,18 @@ async function dispatch(
         ...(url.searchParams.has("routing") ? { routing: url.searchParams.get("routing")! } : {}),
       });
     }
-    sendJson(response, 200, writeResponse(context, result, url.searchParams.get("refresh")));
+    const refresh = url.searchParams.get("refresh");
+    await refreshAfterWrite(context, result._index, refresh);
+    sendJson(response, 200, writeResponse(context, result, refresh, routing));
     return;
   }
   if ((first === "_refresh" || (first && second === "_refresh")) && (method === "POST" || method === "GET")) {
-    const indices = context.engine.listIndices(first === "_refresh" ? undefined : first);
+    const result = await context.engine.refresh(
+      first === "_refresh" ? undefined : first,
+      url.searchParams.get("allow_no_indices") !== "false",
+    );
     sendJson(response, 200, {
-      _shards: { total: indices.length, successful: indices.length, failed: 0 },
+      _shards: result,
     });
     return;
   }
@@ -18426,6 +21610,8 @@ async function dispatch(
 export async function createElasticsearchServer(options: ElasticsearchServerOptions = {}): Promise<ElasticsearchHttpServer> {
   const dataPath = options.dataPath ?? "./data";
   const configPath = resolve(options.configPath ?? process.env.ES_PATH_CONF ?? "config");
+  const clusterFaultDetectionSettings = await loadClusterFaultDetectionSettings(configPath);
+  const nodeAttributes = await loadNodeAttributes(configPath);
   const esqlExternalAllowedEndpointHosts = options.esqlExternalAllowedEndpointHosts === undefined
     ? await loadEsqlExternalAllowedEndpointHosts(configPath)
     : validateAllowedEndpointHosts(options.esqlExternalAllowedEndpointHosts);
@@ -18486,6 +21672,11 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
     options.inferenceEncryptionKey ?? process.env.ELASTICSEARCH_TS_INFERENCE_ENCRYPTION_KEY,
     configPath,
   );
+  engine.setSemanticTextEmbeddingExecutor((inferenceId, inputs, inputType, timeoutMs) =>
+    executeSemanticTextInference(engine, inferenceId, inputs, inputType, timeoutMs));
+  engine.setSemanticFieldEmbeddingExecutor((inferenceId, inputs, inputType, timeoutMs) =>
+    executeSemanticEmbeddingInference(engine, inferenceId, inputs, inputType, timeoutMs));
+  const ccrRestoreSources = new CcrRestoreSourceService();
   const cluster = await ClusterMembership.open({
     dataPath,
     clusterName: options.clusterName ?? "elasticsearch-ts",
@@ -18503,11 +21694,133 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
       transportTls: { key: transportTls.key!, cert: transportTls.cert!, ca: transportTls.ca! },
     } : {}),
     ...(options.discoverySeedHosts ? { discoverySeedHosts: options.discoverySeedHosts } : {}),
+    faultDetectionSettings: clusterFaultDetectionSettings,
+    nodeAttributes,
     nativeTransportMetadataProvider: () => engine.listIndices().map((metadata) => ({
       metadata,
       primaryTerms: engine.getGlobalCheckpoints(metadata.name)
         .map((_, shardId) => engine.getShardPrimaryTerm(metadata.name, shardId)),
     })),
+    nativeTransportActionHandler: async (action, payload, transportVersion, localTransportNode) => {
+      if (action === RESOLVE_INDEX_ACTION) {
+        const resolvedRequest = decodeResolveIndexRequestPayload(payload, transportVersion);
+        const resolvedResponse = resolveLocalIndices(engine, resolvedRequest.names, resolvedRequest.options);
+        return encodeResolveIndexResponsePayload(resolvedResponse, transportVersion);
+      }
+      if (action === INDICES_STATS_ACTION) {
+        const requestedIndex = decodeIndicesStatsIndexRequestPayload(payload, transportVersion);
+        const metadata = engine.getIndex(requestedIndex);
+        const indexName = metadata.name;
+        const indexUuid = metadata.uuid ?? indexName;
+        const checkpoints = engine.getGlobalCheckpoints(indexName);
+        const retentionLeases = engine.getRetentionLeaseStats(indexName);
+        return encodeLeaderShardStatsResponsePayload({
+          indexName,
+          indexUuid,
+          nodeId: cluster.localNode.id,
+          shards: checkpoints.map((checkpoint, shardId) => {
+            const leaseStats = retentionLeases[shardId];
+            return {
+              shardId,
+              historyUuid: `${indexUuid}-${shardId}`,
+              maxSeqNo: checkpoint,
+              localCheckpoint: checkpoint,
+              globalCheckpoint: checkpoint,
+              primaryTerm: engine.getShardPrimaryTerm(indexName, shardId),
+              retentionLeaseVersion: leaseStats?.version ?? 0,
+              retentionLeases: leaseStats?.leases ?? [],
+            };
+          }),
+        });
+      }
+      if (action === CCR_RETENTION_LEASE_ADD_ACTION
+        || action === CCR_RETENTION_LEASE_RENEW_ACTION
+        || action === CCR_RETENTION_LEASE_REMOVE_ACTION) {
+        const request = decodeCcrRetentionLeaseActionRequest(action, payload);
+        const metadata = engine.getIndex(request.indexName);
+        if ((metadata.uuid ?? metadata.name) !== request.indexUuid) {
+          throw conflict("index_uuid_mismatch_exception", `index [${request.indexName}] has UUID [${metadata.uuid ?? metadata.name}]`);
+        }
+        if (action === CCR_RETENTION_LEASE_ADD_ACTION) {
+          await engine.addCcrRetentionLease(
+            request.indexName,
+            request.shardId,
+            request.id,
+            request.retainingSequenceNumber!,
+            request.source!,
+          );
+        } else if (action === CCR_RETENTION_LEASE_RENEW_ACTION) {
+          await engine.renewCcrRetentionLease(
+            request.indexName,
+            request.shardId,
+            request.id,
+            request.retainingSequenceNumber!,
+            request.source!,
+          );
+        } else {
+          await engine.removeCcrRetentionLease(request.indexName, request.shardId, request.id);
+        }
+        return Buffer.alloc(0);
+      }
+      if (action === CCR_SHARD_CHANGES_ACTION) {
+        const request = decodeCcrShardChangesRequestPayload(payload);
+        const metadata = engine.getIndex(request.indexName);
+        if ((metadata.uuid ?? metadata.name) !== request.indexUuid) {
+          throw conflict("index_uuid_mismatch_exception", `index [${request.indexName}] has UUID [${metadata.uuid ?? metadata.name}]`);
+        }
+        const startedAt = Date.now();
+        const deadline = startedAt + (request.pollTimeoutMs ?? 60_000);
+        let shardChanges = engine.getCcrShardChanges(request);
+        while (request.fromSeqNo > shardChanges.globalCheckpoint && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, Math.min(50, deadline - Date.now())));
+          shardChanges = engine.getCcrShardChanges(request);
+        }
+        return encodeCcrShardChangesResponsePayload({
+          ...shardChanges,
+          tookInMillis: Date.now() - startedAt,
+        });
+      }
+      if (action === CCR_RESTORE_SESSION_ACTION) {
+        const request = decodeCcrRestoreSessionRequest(payload);
+        const metadata = engine.getIndex(request.shard.indexName);
+        const indexUuid = metadata.uuid ?? metadata.name;
+        if (indexUuid !== request.shard.indexUuid) {
+          throw conflict("index_uuid_mismatch_exception", `index [${request.shard.indexName}] has UUID [${indexUuid}]`);
+        }
+        if (metadata.state !== "open") {
+          throw conflict("index_closed_exception", `index [${request.shard.indexName}] is closed`);
+        }
+        const commit = await engine.getCcrShardSourceCommit(request.shard.indexName, request.shard.shardId);
+        const session = await ccrRestoreSources.openSession(
+          request.sessionUuid,
+          request.shard,
+          commit,
+          localTransportNode,
+          metadata.mappingVersion ?? 1,
+        );
+        return encodeCcrRestoreSessionResponsePayload(session);
+      }
+      if (action === CCR_RESTORE_FILE_CHUNK_ACTION) {
+        const request = decodeCcrRestoreFileChunkRequest(payload);
+        const metadata = engine.getIndex(request.shard.indexName);
+        if ((metadata.uuid ?? metadata.name) !== request.shard.indexUuid) {
+          throw conflict("index_uuid_mismatch_exception", `index [${request.shard.indexName}] has a different UUID`);
+        }
+        const chunk = await ccrRestoreSources.readFileChunk(
+          request.sessionUuid,
+          request.fileName,
+          request.size,
+          request.shard,
+        );
+        return encodeCcrRestoreFileChunkResponsePayload(chunk);
+      }
+      if (action === CCR_CLEAR_RESTORE_SESSION_ACTION) {
+        const request = decodeCcrClearRestoreSessionRequest(payload);
+        ccrRestoreSources.closeSession(request.sessionUuid, request.shard);
+        return Buffer.alloc(0);
+      }
+      return undefined;
+    },
   });
   cluster.setReplicationLog({
     position: () => engine.eventLogPosition,
@@ -19020,6 +22333,7 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
     clearInterval(ilmRunnerTimer);
     clearInterval(dataStreamLifecycleRunnerTimer);
     clearInterval(slmRunnerTimer);
+    ccrRestoreSources.close();
     cleanup ??= Promise.all([context.ccrFollowers.close(), context.remoteClusters.close()])
       .then(async () => {
         await cluster.close();

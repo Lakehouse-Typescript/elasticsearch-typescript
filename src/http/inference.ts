@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { badRequest, conflict, notFound } from "../core/errors.js";
+import { ApiError, badRequest, conflict, notFound } from "../core/errors.js";
 import {
   ELASTIC_INFERENCE_TASK_TYPES,
   executeElasticInference,
@@ -88,7 +88,7 @@ import {
   wrapOpenAiCompletionStream,
 } from "../core/inference-service.js";
 import type { ElasticsearchEngine } from "../core/engine.js";
-import type { InferenceEndpointRecord, InferenceRegionPolicy } from "../core/types.js";
+import type { InferenceEndpointRecord, InferenceRegionPolicy, SemanticTextVector } from "../core/types.js";
 
 const TASK_TYPES = new Set([
   "sparse_embedding", "text_embedding", "rerank", "completion", "chat_completion", "embedding",
@@ -1113,6 +1113,270 @@ function inferenceTimeout(url: URL, taskType: string, defaultTimeoutMs?: number)
   return Math.min(2_147_483_647, Number(match[1]) * scales[match[2]!]!);
 }
 
+interface InferenceEndpointExecutionResult {
+  body: Record<string, unknown>;
+  headers?: Record<string, string>;
+}
+
+async function executeInferenceEndpoint(
+  engine: ElasticsearchEngine,
+  endpoint: InferenceEndpointRecord,
+  request: Record<string, unknown>,
+  timeoutMs: number,
+): Promise<InferenceEndpointExecutionResult> {
+  if (endpoint.service === "elser") {
+    return { body: await executeElserInference(endpoint, request, timeoutMs) };
+  }
+  if (endpoint.service === "elastic") {
+    return { body: await executeElasticInference(endpoint, request, timeoutMs, engine.getInferenceRegionPolicy()) };
+  }
+  if (endpoint.service === "amazon_sagemaker") {
+    const result = await executeAmazonSageMakerInference(endpoint, request, timeoutMs);
+    return { body: result.body, headers: result.headers };
+  }
+  const body = endpoint.service === "custom"
+    ? await executeCustomInference(endpoint, request, timeoutMs)
+    : endpoint.service === "alibabacloud-ai-search"
+      ? await executeAlibabaCloudInference(endpoint, request, timeoutMs)
+    : endpoint.service === "googleaistudio"
+      ? await executeGoogleAiStudioInference(endpoint, request, timeoutMs)
+    : endpoint.service === "googlevertexai"
+      ? await executeGoogleVertexAiInference(endpoint, request, timeoutMs)
+    : endpoint.service === "watsonxai"
+      ? await executeWatsonxInference(endpoint, request, timeoutMs)
+    : endpoint.service === "azureaistudio"
+      ? await executeAzureAiStudioInference(endpoint, request, timeoutMs)
+    : endpoint.service === "cohere"
+      ? await executeCohereInference(endpoint, request, timeoutMs)
+    : endpoint.service === "anthropic"
+      ? await executeAnthropicInference(endpoint, request, timeoutMs)
+    : endpoint.service === "amazonbedrock"
+      ? await executeAmazonBedrockInference(endpoint, request, timeoutMs)
+    : OPENAI_COMPATIBLE_TASK_TYPES[endpoint.service] !== undefined || endpoint.service === "openai"
+      ? await executeOpenAiInference(endpoint, request, timeoutMs)
+      : (() => { throw badRequest(`inference service [${endpoint.service}] is not supported`); })();
+  return { body };
+}
+
+export async function executeEsqlTextEmbedding(
+  engine: ElasticsearchEngine,
+  inferenceId: string,
+  input: string,
+  timeoutMs: number,
+): Promise<number[]> {
+  return (await executeSemanticTextEmbeddings(engine, inferenceId, [input], "search", timeoutMs))[0]!;
+}
+
+export async function executeSemanticTextEmbeddings(
+  engine: ElasticsearchEngine,
+  inferenceId: string,
+  inputs: string[],
+  inputType: "ingest" | "search",
+  timeoutMs: number,
+): Promise<number[][]> {
+  const registered = engine.getInferenceEndpoints("text_embedding").some(({ inference_id }) => inference_id === inferenceId);
+  if (!registered) throw notFound("resource_not_found_exception", `inference endpoint [${inferenceId}] not found`);
+  const endpoint = engine.getInferenceEndpointForExecution(inferenceId, "text_embedding");
+  const { body } = await executeInferenceEndpoint(engine, endpoint, { input: inputs, input_type: inputType }, timeoutMs);
+  const response = Array.isArray(body.text_embedding) ? body.text_embedding
+    : Array.isArray(body.text_embedding_bytes) ? body.text_embedding_bytes
+      : Array.isArray(body.text_embedding_bits) ? body.text_embedding_bits : [];
+  if (response.length !== inputs.length) {
+    throw new ApiError(502, "inference_exception", "text_embedding inference service returned an unexpected number of dense vectors");
+  }
+  return response.map((item) => {
+    const embedding = object(item)?.embedding;
+    if (!Array.isArray(embedding) || embedding.length === 0
+      || embedding.some((value) => typeof value !== "number" || !Number.isFinite(value))) {
+      throw new ApiError(502, "inference_exception", "text_embedding inference service returned no dense vector");
+    }
+    return embedding as number[];
+  });
+}
+
+export async function executeSemanticTextInference(
+  engine: ElasticsearchEngine,
+  inferenceId: string,
+  inputs: string[],
+  inputType: "ingest" | "search",
+  timeoutMs: number,
+): Promise<SemanticTextVector[]> {
+  const endpoint = engine.getInferenceEndpoint(inferenceId);
+  if (endpoint.task_type === "embedding") {
+    return executeSemanticEmbeddingInference(
+      engine,
+      inferenceId,
+      inputs.map((value) => ({ content: { type: "text", format: "text", value } })),
+      inputType,
+      timeoutMs,
+    );
+  }
+  if (endpoint.task_type === "text_embedding") {
+    return executeSemanticTextEmbeddings(engine, inferenceId, inputs, inputType, timeoutMs);
+  }
+  if (endpoint.task_type !== "sparse_embedding") {
+    throw badRequest(`semantic_text inference endpoint [${inferenceId}] requires [embedding], [text_embedding], or [sparse_embedding]`);
+  }
+  const executableEndpoint = engine.getInferenceEndpointForExecution(inferenceId, "sparse_embedding");
+  const { body } = await executeInferenceEndpoint(engine, executableEndpoint, { input: inputs, input_type: inputType }, timeoutMs);
+  const response = Array.isArray(body.sparse_embedding) ? body.sparse_embedding : [];
+  if (response.length !== inputs.length) {
+    throw new ApiError(502, "inference_exception", "sparse_embedding inference service returned an unexpected number of vectors");
+  }
+  return response.map((item) => {
+    const embedding = object(item)?.embedding;
+    const sparse = object(embedding);
+    if (!sparse || Object.keys(sparse).length === 0
+      || Object.values(sparse).some((weight) => typeof weight !== "number" || !Number.isFinite(weight))) {
+      throw new ApiError(502, "inference_exception", "sparse_embedding inference service returned an invalid sparse vector");
+    }
+    return sparse as Record<string, number>;
+  });
+}
+
+export async function executeSemanticEmbeddingInference(
+  engine: ElasticsearchEngine,
+  inferenceId: string,
+  inputs: unknown[],
+  inputType: "ingest" | "search",
+  timeoutMs: number,
+): Promise<number[][]> {
+  const endpoint = engine.getInferenceEndpoint(inferenceId);
+  if (endpoint.task_type !== "embedding") {
+    throw badRequest(`semantic inference endpoint [${inferenceId}] requires the [embedding] task type`);
+  }
+  const executableEndpoint = engine.getInferenceEndpointForExecution(inferenceId, "embedding");
+  const { body } = await executeInferenceEndpoint(
+    engine,
+    executableEndpoint,
+    { input: inputs, input_type: inputType },
+    timeoutMs,
+  );
+  const response = Array.isArray(body.embeddings) ? body.embeddings : [];
+  if (response.length !== inputs.length) {
+    throw new ApiError(502, "inference_exception", "embedding inference service returned an unexpected number of dense vectors");
+  }
+  return response.map((item) => {
+    const embedding = object(item)?.embedding;
+    if (!Array.isArray(embedding) || embedding.length === 0
+      || embedding.some((value) => typeof value !== "number" || !Number.isFinite(value))) {
+      throw new ApiError(502, "inference_exception", "embedding inference service returned an invalid dense vector");
+    }
+    return embedding as number[];
+  });
+}
+
+export async function executeEsqlRerank(
+  engine: ElasticsearchEngine,
+  inferenceId: string,
+  query: string,
+  input: string[],
+  timeoutMs: number,
+): Promise<{ rerank: Array<{ index: number; relevance_score: number }> }> {
+  const registered = engine.getInferenceEndpoints("rerank").some(({ inference_id }) => inference_id === inferenceId);
+  const defaultModels: Record<string, string> = {
+    ".rerank-v1-elasticsearch": ".rerank-v1",
+    ".jina-reranker-v3": "jina-reranker-v3",
+  };
+  const endpoint = registered
+    ? engine.getInferenceEndpointForExecution(inferenceId, "rerank")
+    : defaultModels[inferenceId]
+      ? {
+        inference_id: inferenceId,
+        task_type: "rerank",
+        service: "elastic",
+        service_settings: { model_id: defaultModels[inferenceId]! },
+        encrypted_service_settings: "",
+        created_at: 0,
+      }
+      : undefined;
+  if (!endpoint) throw notFound("resource_not_found_exception", `inference endpoint [${inferenceId}] not found`);
+
+  const request = { query, input };
+  let result: Record<string, unknown>;
+  if (endpoint.service === "elastic") {
+    result = await executeElasticInference(endpoint, request, timeoutMs, engine.getInferenceRegionPolicy());
+  } else if (endpoint.service === "amazon_sagemaker") {
+    result = (await executeAmazonSageMakerInference(endpoint, request, timeoutMs)).body;
+  } else if (endpoint.service === "custom") {
+    result = await executeCustomInference(endpoint, request, timeoutMs);
+  } else if (endpoint.service === "alibabacloud-ai-search") {
+    result = await executeAlibabaCloudInference(endpoint, request, timeoutMs);
+  } else if (endpoint.service === "googlevertexai") {
+    result = await executeGoogleVertexAiInference(endpoint, request, timeoutMs);
+  } else if (endpoint.service === "watsonxai") {
+    result = await executeWatsonxInference(endpoint, request, timeoutMs);
+  } else if (endpoint.service === "azureaistudio") {
+    result = await executeAzureAiStudioInference(endpoint, request, timeoutMs);
+  } else if (endpoint.service === "cohere") {
+    result = await executeCohereInference(endpoint, request, timeoutMs);
+  } else if (OPENAI_COMPATIBLE_TASK_TYPES[endpoint.service] !== undefined || endpoint.service === "openai") {
+    result = await executeOpenAiInference(endpoint, request, timeoutMs);
+  } else {
+    throw badRequest(`inference service [${endpoint.service}] does not support the [rerank] task`);
+  }
+  if (!Array.isArray(result.rerank)) {
+    throw new ApiError(502, "inference_exception", "rerank inference service returned no reranking results");
+  }
+  return {
+    rerank: result.rerank.map((rawResult) => {
+      const item = object(rawResult);
+      if (!item || !Number.isSafeInteger(item.index) || (item.index as number) < 0
+        || typeof item.relevance_score !== "number" || !Number.isFinite(item.relevance_score)) {
+        throw new ApiError(502, "inference_exception", "rerank inference service returned invalid reranking results");
+      }
+      return { index: item.index as number, relevance_score: item.relevance_score };
+    }),
+  };
+}
+
+export async function executeEsqlCompletion(
+  engine: ElasticsearchEngine,
+  inferenceId: string,
+  input: string,
+  timeoutMs: number,
+): Promise<string> {
+  const registered = engine.getInferenceEndpoints("completion").some(({ inference_id }) => inference_id === inferenceId);
+  if (!registered) throw notFound("resource_not_found_exception", `inference endpoint [${inferenceId}] not found`);
+  const endpoint = engine.getInferenceEndpointForExecution(inferenceId, "completion");
+  const request = { input };
+  let result: Record<string, unknown>;
+  if (endpoint.service === "elastic") {
+    result = await executeElasticInference(endpoint, request, timeoutMs, engine.getInferenceRegionPolicy());
+  } else if (endpoint.service === "amazon_sagemaker") {
+    result = (await executeAmazonSageMakerInference(endpoint, request, timeoutMs)).body;
+  } else if (endpoint.service === "custom") {
+    result = await executeCustomInference(endpoint, request, timeoutMs);
+  } else if (endpoint.service === "alibabacloud-ai-search") {
+    result = await executeAlibabaCloudInference(endpoint, request, timeoutMs);
+  } else if (endpoint.service === "googleaistudio") {
+    result = await executeGoogleAiStudioInference(endpoint, request, timeoutMs);
+  } else if (endpoint.service === "googlevertexai") {
+    result = await executeGoogleVertexAiInference(endpoint, request, timeoutMs);
+  } else if (endpoint.service === "watsonxai") {
+    result = await executeWatsonxInference(endpoint, request, timeoutMs);
+  } else if (endpoint.service === "azureaistudio") {
+    result = await executeAzureAiStudioInference(endpoint, request, timeoutMs);
+  } else if (endpoint.service === "cohere") {
+    result = await executeCohereInference(endpoint, request, timeoutMs);
+  } else if (endpoint.service === "anthropic") {
+    result = await executeAnthropicInference(endpoint, request, timeoutMs);
+  } else if (endpoint.service === "amazonbedrock") {
+    result = await executeAmazonBedrockInference(endpoint, request, timeoutMs);
+  } else if (OPENAI_COMPATIBLE_TASK_TYPES[endpoint.service] !== undefined || endpoint.service === "openai") {
+    result = await executeOpenAiInference(endpoint, request, timeoutMs);
+  } else {
+    throw badRequest(`inference service [${endpoint.service}] does not support the [completion] task`);
+  }
+  const completions = Array.isArray(result.completion)
+    ? result.completion.map(object).filter((item): item is Record<string, unknown> => item !== undefined)
+    : [];
+  if (completions.length === 0 || typeof completions[0]!.result !== "string") {
+    throw new ApiError(502, "inference_exception", "completion inference service returned no completion text");
+  }
+  return completions[0]!.result as string;
+}
+
 export async function dispatchInferenceRequest(
   engine: ElasticsearchEngine,
   request: IncomingMessage,
@@ -1840,44 +2104,9 @@ export async function dispatchInferenceRequest(
     const endpoint = engine.getInferenceEndpointForExecution(endpointPath.inferenceId, endpointPath.taskType);
     const timeoutMs = inferenceTimeout(url, endpoint.task_type,
       endpoint.task_type === "document_extraction" ? 120_000 : undefined);
-    if (endpoint.service === "elser") {
-      const result = await executeElserInference(endpoint, body, timeoutMs);
-      sendJson(response, 200, result);
-      return true;
-    }
-    if (endpoint.service === "elastic") {
-      const result = await executeElasticInference(endpoint, body, timeoutMs, engine.getInferenceRegionPolicy());
-      sendJson(response, 200, result);
-      return true;
-    }
-    if (endpoint.service === "amazon_sagemaker") {
-      const result = await executeAmazonSageMakerInference(endpoint, body, timeoutMs);
-      for (const [name, value] of Object.entries(result.headers)) response.setHeader(name, value);
-      sendJson(response, 200, result.body);
-      return true;
-    }
-    const result = endpoint.service === "custom"
-      ? await executeCustomInference(endpoint, body, timeoutMs)
-      : endpoint.service === "alibabacloud-ai-search"
-        ? await executeAlibabaCloudInference(endpoint, body, timeoutMs)
-      : endpoint.service === "googleaistudio"
-        ? await executeGoogleAiStudioInference(endpoint, body, timeoutMs)
-      : endpoint.service === "googlevertexai"
-        ? await executeGoogleVertexAiInference(endpoint, body, timeoutMs)
-      : endpoint.service === "watsonxai"
-        ? await executeWatsonxInference(endpoint, body, timeoutMs)
-      : endpoint.service === "azureaistudio"
-        ? await executeAzureAiStudioInference(endpoint, body, timeoutMs)
-      : endpoint.service === "cohere"
-        ? await executeCohereInference(endpoint, body, timeoutMs)
-      : endpoint.service === "anthropic"
-        ? await executeAnthropicInference(endpoint, body, timeoutMs)
-      : endpoint.service === "amazonbedrock"
-        ? await executeAmazonBedrockInference(endpoint, body, timeoutMs)
-      : OPENAI_COMPATIBLE_TASK_TYPES[endpoint.service] !== undefined || endpoint.service === "openai"
-        ? await executeOpenAiInference(endpoint, body, timeoutMs)
-        : (() => { throw badRequest(`inference service [${endpoint.service}] is not supported`); })();
-    sendJson(response, 200, result);
+    const result = await executeInferenceEndpoint(engine, endpoint, body, timeoutMs);
+    for (const [name, value] of Object.entries(result.headers ?? {})) response.setHeader(name, value);
+    sendJson(response, 200, result.body);
     return true;
   }
 
