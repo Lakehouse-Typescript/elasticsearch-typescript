@@ -1,7 +1,7 @@
 import type { CcrRestoredShardCommit } from "./ccr-restore-store.js";
 import { readLuceneFieldInfos } from "./lucene-field-info.js";
 import { readLuceneLiveDocs } from "./lucene-live-docs.js";
-import { readLuceneNumericDocValues } from "./lucene-numeric-doc-values.js";
+import { readLuceneNumericDocValues, readLuceneSortedSetDocValues } from "./lucene-numeric-doc-values.js";
 import { LuceneSegmentDirectory } from "./lucene-segment-directory.js";
 import { readLuceneRestoredSegmentInfos } from "./lucene-segment-info.js";
 import { readLuceneStoredFieldsChunkIndex } from "./lucene-stored-fields-index.js";
@@ -25,6 +25,7 @@ interface DocumentCandidate {
   seqNo: number;
   primaryTerm: number;
   tombstone: boolean;
+  docValues: Record<string, string[]>;
 }
 
 function setting(settings: Record<string, unknown>, name: string): unknown {
@@ -44,6 +45,25 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 function enabled(value: unknown): boolean {
   return value === true || value === "true";
+}
+
+function keywordDocValueFields(mappings: Record<string, unknown>): Set<string> {
+  const fields = new Set<string>();
+  const visit = (mapping: Record<string, unknown>, path: string): void => {
+    if (path && mapping.type === "keyword" && mapping.doc_values !== false) fields.add(path);
+    const properties = record(mapping.properties) ?? {};
+    for (const [name, value] of Object.entries(properties)) {
+      const child = record(value);
+      if (child) visit(child, path ? `${path}.${name}` : name);
+    }
+    const multiFields = record(mapping.fields) ?? {};
+    for (const [name, value] of Object.entries(multiFields)) {
+      const child = record(value);
+      if (child) visit(child, path ? `${path}.${name}` : name);
+    }
+  };
+  visit(mappings, "");
+  return fields;
 }
 
 export function assertLuceneCcrRestoreSupported(metadata: IndexMetadata): void {
@@ -168,6 +188,7 @@ function candidateFromStoredDocument(
   fields: LuceneStoredDocumentFields,
   segmentName: string,
   numericValues: Map<string, Map<number, bigint>>,
+  sortedSetValues: Map<string, Map<number, string[]>>,
 ): DocumentCandidate | undefined {
   const tombstoneValue = numericValues.get("_tombstone")?.get(fields.docId);
   const tombstone = tombstoneValue !== undefined && tombstoneValue !== 0n;
@@ -188,6 +209,10 @@ function candidateFromStoredDocument(
   const seqNo = requiredNumeric(numericValues, "_seq_no", fields.docId, 0);
   const primaryTerm = requiredNumeric(numericValues, "_primary_term", fields.docId, 1);
   const version = requiredNumeric(numericValues, "_version", fields.docId, 1);
+  const docValues = Object.fromEntries([...sortedSetValues].flatMap(([name, valuesByDocument]) => {
+    const values = valuesByDocument.get(fields.docId);
+    return values === undefined ? [] : [[name, values]];
+  }));
   return {
     id,
     segmentName,
@@ -197,6 +222,7 @@ function candidateFromStoredDocument(
     seqNo,
     primaryTerm,
     tombstone,
+    docValues,
   };
 }
 
@@ -231,6 +257,12 @@ export async function readLuceneCommittedDocuments(
         readLuceneStoredFieldsChunkIndex(directory, segment),
       ]);
       const numericValues = await readLuceneNumericDocValues(directory, segment, fieldInfos);
+      const sortedSetValues = await readLuceneSortedSetDocValues(
+        directory,
+        segment,
+        fieldInfos,
+        keywordDocValueFields(metadata.mappings),
+      );
       const storedFieldsFile = await directory.openFile(`${segment.name}.fdt`);
       for (let chunkNumber = 0; chunkNumber < chunkIndex.chunkCount; chunkNumber += 1) {
         const documents = await readLuceneStoredFieldsChunk(storedFieldsFile, chunkIndex, chunkNumber, fieldInfos);
@@ -244,7 +276,7 @@ export async function readLuceneCommittedDocuments(
             }
             primaryTerm = Math.max(primaryTerm, Number(documentPrimaryTerm));
           }
-          const candidate = candidateFromStoredDocument(fields, segment.name, numericValues);
+          const candidate = candidateFromStoredDocument(fields, segment.name, numericValues, sortedSetValues);
           if (!candidate) continue;
           const current = candidates.get(candidate.id);
           if (!current || preferCandidate(current, candidate)) candidates.set(candidate.id, candidate);
@@ -273,6 +305,7 @@ export async function readLuceneCommittedDocuments(
       version: candidate.version,
       seqNo: candidate.seqNo,
       primaryTerm: candidate.primaryTerm,
+      docValues: candidate.docValues,
       indexedAt: commit.createdAt,
       ...(candidate.routing === undefined ? {} : { routing: candidate.routing }),
     });

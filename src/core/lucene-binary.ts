@@ -59,6 +59,13 @@ export class LuceneFileInput {
 
   readInt32(): number {
     this.#ensure(4);
+    const value = this.#bytes.readInt32LE(this.#position);
+    this.#position += 4;
+    return value;
+  }
+
+  readInt32BE(): number {
+    this.#ensure(4);
     const value = this.#bytes.readInt32BE(this.#position);
     this.#position += 4;
     return value;
@@ -71,7 +78,21 @@ export class LuceneFileInput {
     return value;
   }
 
+  readUInt32LE(): number {
+    this.#ensure(4);
+    const value = this.#bytes.readUInt32LE(this.#position);
+    this.#position += 4;
+    return value;
+  }
+
   readInt64(): bigint {
+    this.#ensure(8);
+    const value = this.#bytes.readBigInt64LE(this.#position);
+    this.#position += 8;
+    return value;
+  }
+
+  readInt64BE(): bigint {
     this.#ensure(8);
     const value = this.#bytes.readBigInt64BE(this.#position);
     this.#position += 8;
@@ -152,7 +173,7 @@ export class LuceneFileInput {
   readIndexHeader(): LuceneIndexHeader {
     if (this.readUInt32() !== CODEC_MAGIC) throw this.#invalid("codec header magic does not match");
     const codec = this.readString();
-    const version = this.readInt32();
+    const version = this.readInt32BE();
     const id = this.readBytes(16);
     const suffix = this.#readStringBytes();
     return { codec, version, id: Buffer.from(id), suffix, position: this.#position };

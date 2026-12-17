@@ -48,7 +48,7 @@ function readStoredFieldsInts(input: LuceneFileInput, count: number, fileName: s
     for (; index < count - (STORED_FIELDS_INT_BLOCK_SIZE - 1); index += STORED_FIELDS_INT_BLOCK_SIZE) {
       const packed = input.readBytes(128);
       for (let lane = 0; lane < 16; lane += 1) {
-        const block = packed.readBigUInt64BE(lane * 8);
+        const block = packed.readBigUInt64LE(lane * 8);
         for (let slot = 0; slot < 8; slot += 1) {
           values[index + lane + slot * 16] = Number((block >> BigInt(56 - slot * 8)) & 0xffn);
         }
@@ -62,13 +62,13 @@ function readStoredFieldsInts(input: LuceneFileInput, count: number, fileName: s
     for (; index < count - (STORED_FIELDS_INT_BLOCK_SIZE - 1); index += STORED_FIELDS_INT_BLOCK_SIZE) {
       const packed = input.readBytes(256);
       for (let lane = 0; lane < 32; lane += 1) {
-        const block = packed.readBigUInt64BE(lane * 8);
+        const block = packed.readBigUInt64LE(lane * 8);
         for (let slot = 0; slot < 4; slot += 1) {
           values[index + lane + slot * 32] = Number((block >> BigInt(48 - slot * 16)) & 0xffffn);
         }
       }
     }
-    for (; index < count; index += 1) values[index] = input.readBytes(2).readUInt16BE(0);
+    for (; index < count; index += 1) values[index] = input.readBytes(2).readUInt16LE(0);
     return values;
   }
   if (bitsPerValue === 32) {
@@ -76,12 +76,12 @@ function readStoredFieldsInts(input: LuceneFileInput, count: number, fileName: s
     for (; index < count - (STORED_FIELDS_INT_BLOCK_SIZE - 1); index += STORED_FIELDS_INT_BLOCK_SIZE) {
       const packed = input.readBytes(512);
       for (let lane = 0; lane < 64; lane += 1) {
-        const block = packed.readBigUInt64BE(lane * 8);
+        const block = packed.readBigUInt64LE(lane * 8);
         values[index + lane] = Number((block >> 32n) & 0xffff_ffffn);
         values[index + lane + 64] = Number(block & 0xffff_ffffn);
       }
     }
-    for (; index < count; index += 1) values[index] = input.readUInt32();
+    for (; index < count; index += 1) values[index] = input.readUInt32LE();
     return values;
   }
   throw new Error(`Lucene stored-fields file [${fileName}] uses unsupported integer packing [${bitsPerValue}]`);
@@ -104,7 +104,7 @@ function readCompressedBlockLengths(input: LuceneFileInput, originalLength: numb
   return lengths;
 }
 
-function decompressLz4Block(
+export function decompressLz4Block(
   compressed: Buffer<ArrayBufferLike>,
   originalLength: number,
   dictionary: Buffer<ArrayBufferLike> = Buffer.alloc(0),
@@ -146,7 +146,7 @@ function decompressLz4Block(
     if (outputOffset === outputEnd) break;
 
     if (sourceOffset + 2 > compressed.length) throw new Error("Lucene LZ4 block ended inside a match offset");
-    const matchOffset = compressed.readUInt16BE(sourceOffset);
+    const matchOffset = compressed.readUInt16LE(sourceOffset);
     sourceOffset += 2;
     if (matchOffset === 0 || matchOffset > outputOffset) throw new Error(`Lucene LZ4 block has invalid match offset [${matchOffset}]`);
     const matchLength = readExtendedLength(token & 0x0f) + 4;
@@ -173,18 +173,18 @@ function decompressLz4WithDictionary(input: LuceneFileInput, originalLength: num
   const compressedLengths = readCompressedBlockLengths(input, originalLength, dictionaryLength, blockLength);
   const dictionary = decompressLz4Block(input.readBytes(compressedLengths[0]!), dictionaryLength);
   const output = Buffer.allocUnsafe(originalLength);
-  let outputOffset = 0;
+  dictionary.copy(output, 0);
+  let outputOffset = dictionaryLength;
   for (let index = 1; index < compressedLengths.length; index += 1) {
-    const blockBytes = Math.min(blockLength, originalLength - dictionaryLength - outputOffset);
+    const blockBytes = Math.min(blockLength, originalLength - outputOffset);
     const compressed = input.readBytes(compressedLengths[index]!);
     const block = decompressLz4Block(compressed, blockBytes, dictionary);
     block.copy(output, outputOffset);
     outputOffset += blockBytes;
   }
-  if (outputOffset !== originalLength - dictionaryLength) {
+  if (outputOffset !== originalLength) {
     throw new Error("Lucene LZ4 stored-fields blocks do not fill their chunk");
   }
-  dictionary.copy(output, 0);
   return output;
 }
 
@@ -215,18 +215,18 @@ function decompressDeflateWithDictionary(input: LuceneFileInput, originalLength:
   const compressedLengths = readCompressedBlockLengths(input, originalLength, dictionaryLength, blockLength);
   const dictionary = inflateRawBlock(input.readBytes(compressedLengths[0]!), dictionaryLength);
   const output = Buffer.allocUnsafe(originalLength);
-  let outputOffset = 0;
+  dictionary.copy(output, 0);
+  let outputOffset = dictionaryLength;
   for (let index = 1; index < compressedLengths.length; index += 1) {
-    const blockBytes = Math.min(blockLength, originalLength - dictionaryLength - outputOffset);
+    const blockBytes = Math.min(blockLength, originalLength - outputOffset);
     const compressed = input.readBytes(compressedLengths[index]!);
     const block = inflateRawBlock(compressed, blockBytes, dictionary);
     block.copy(output, outputOffset);
     outputOffset += blockBytes;
   }
-  if (outputOffset !== originalLength - dictionaryLength) {
+  if (outputOffset !== originalLength) {
     throw new Error("Lucene Deflate stored-fields blocks do not fill their chunk");
   }
-  dictionary.copy(output, 0);
   return output;
 }
 

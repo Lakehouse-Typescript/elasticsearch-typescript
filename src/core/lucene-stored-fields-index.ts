@@ -38,7 +38,7 @@ class DirectMonotonicValues {
     const offsetInBlock = index % 2 ** this.#blockShift;
     const block = this.#blocks[blockIndex];
     if (!block) throw new Error(`Lucene monotonic index [${index}] has no metadata block`);
-    const expected = BigInt(Math.trunc(block.average * offsetInBlock));
+    const expected = BigInt(Math.trunc(Math.fround(block.average * offsetInBlock)));
     const delta = readPackedValue(this.#data, block.offset, block.bitsPerValue, offsetInBlock);
     const value = block.minimum + expected + delta;
     const result = Number(value);
@@ -78,8 +78,7 @@ function readDirectMonotonicMetadata(
   fileName: string,
   valueCount: number,
   blockShift: number,
-  data: Buffer,
-): DirectMonotonicValues {
+): DirectMonotonicBlock[] {
   if (!Number.isSafeInteger(valueCount) || valueCount < 1 || valueCount > MAX_MONOTONIC_VALUES
     || !Number.isSafeInteger(blockShift) || blockShift < 2 || blockShift > 22) {
     throw new Error(`Lucene stored-fields index [${fileName}] has invalid monotonic dimensions`);
@@ -91,18 +90,18 @@ function readDirectMonotonicMetadata(
   for (let index = 0; index < blockCount; index += 1) {
     const minimum = input.readInt64();
     const averageBytes = input.readBytes(4);
-    const average = averageBytes.readFloatBE(0);
+    const average = averageBytes.readFloatLE(0);
     const rawOffset = input.readInt64();
     const bitsPerValue = input.readByte();
     const offset = Number(rawOffset);
     if (!Number.isFinite(average) || !Number.isSafeInteger(offset) || offset < 0 || offset < previousOffset
-      || !DIRECT_WRITER_BITS_PER_VALUE.has(bitsPerValue)) {
+      || (bitsPerValue !== 0 && !DIRECT_WRITER_BITS_PER_VALUE.has(bitsPerValue))) {
       throw new Error(`Lucene stored-fields index [${fileName}] has invalid monotonic block metadata`);
     }
     previousOffset = offset;
     blocks.push({ minimum, average, offset, bitsPerValue });
   }
-  return new DirectMonotonicValues(data, valueCount, blockShift, blocks);
+  return blocks;
 }
 
 function assertLuceneHeader(
@@ -238,6 +237,7 @@ export async function readLuceneStoredFieldsChunkIndex(
 
   const indexFooterStart = indexBytes.length - FOOTER_LENGTH;
   const indexDataStart = indexHeader.position;
+  const docBaseBlocks = readDirectMonotonicMetadata(metaInput, metaName, valueCount, blockShift);
   const docsEndPointer = safeOffset(metaInput.readInt64(), "doc IDs end pointer");
   const startPointersStart = docsEndPointer;
   const docsRegionStart = docsStartPointer - indexDataStart;
@@ -246,9 +246,8 @@ export async function readLuceneStoredFieldsChunkIndex(
     || docsEndPointer > indexFooterStart) {
     throw new Error(`Lucene stored-fields index [${indexName}] has invalid document-ID bounds`);
   }
-  const docsData = indexBytes.subarray(docsStartPointer, docsEndPointer);
-  const docBases = readDirectMonotonicMetadata(metaInput, metaName, valueCount, blockShift, docsData);
 
+  const startPointerBlocks = readDirectMonotonicMetadata(metaInput, metaName, valueCount, blockShift);
   const startPointersEnd = safeOffset(metaInput.readInt64(), "file pointers end pointer");
   const maxPointer = safeOffset(metaInput.readInt64(), "stored-fields data end pointer");
   const pointerRegionStart = startPointersStart - indexDataStart;
@@ -256,17 +255,28 @@ export async function readLuceneStoredFieldsChunkIndex(
   if (pointerRegionStart < docsRegionEnd || pointerRegionEnd < pointerRegionStart || startPointersEnd > indexFooterStart) {
     throw new Error(`Lucene stored-fields index [${indexName}] has invalid file-pointer bounds`);
   }
-  const startPointerData = indexBytes.subarray(startPointersStart, startPointersEnd);
-  const startPointers = readDirectMonotonicMetadata(metaInput, metaName, valueCount, blockShift, startPointerData);
 
+  const chunkCount = safeOffset(metaInput.readVLong(), "chunk count");
   const dirtyChunkCount = safeOffset(metaInput.readVLong(), "dirty chunk count");
   const dirtyDocCount = safeOffset(metaInput.readVLong(), "dirty document count");
   if (metaInput.remaining !== 0) throw new Error(`Lucene stored-fields metadata [${metaName}] contains trailing data`);
-  if (dirtyChunkCount > valueCount - 1 || dirtyDocCount > maxDoc
+  if (chunkCount !== valueCount - 1 || dirtyChunkCount > chunkCount || dirtyDocCount > maxDoc
     || ((dirtyChunkCount === 0) !== (dirtyDocCount === 0)) || dirtyDocCount < dirtyChunkCount) {
     throw new Error(`Lucene stored-fields metadata [${metaName}] has invalid dirty-chunk counts`);
   }
 
+  const docBases = new DirectMonotonicValues(
+    indexBytes.subarray(docsStartPointer, docsEndPointer),
+    valueCount,
+    blockShift,
+    docBaseBlocks,
+  );
+  const startPointers = new DirectMonotonicValues(
+    indexBytes.subarray(startPointersStart, startPointersEnd),
+    valueCount,
+    blockShift,
+    startPointerBlocks,
+  );
   const index = new LuceneStoredFieldsChunkIndex(dataHeader.codec, chunkSize, maxDoc, docBases, startPointers);
   if (docBases.get(0) !== 0 || docBases.get(valueCount - 1) !== maxDoc
     || startPointers.get(0) !== dataHeader.position || startPointers.get(valueCount - 1) !== maxPointer

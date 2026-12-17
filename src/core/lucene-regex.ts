@@ -572,15 +572,19 @@ export function compileLuceneRegex(
 
 const queryRegexCache = new Map<string, ReturnType<typeof compileLuceneRegex>>();
 
-export function compileQueryLuceneRegex(pattern: string): ReturnType<typeof compileLuceneRegex> {
-  const key = JSON.stringify(["query", pattern]);
+export function compileQueryLuceneRegex(
+  pattern: string,
+  flags: ReadonlySet<string> = new Set(["ANYSTRING", "COMPLEMENT", "EMPTY", "INTERSECTION", "INTERVAL"]),
+  maximumStates = 10_000,
+): ReturnType<typeof compileLuceneRegex> {
+  const key = JSON.stringify(["query", pattern, [...flags].sort(), maximumStates]);
   const cached = queryRegexCache.get(key);
   if (cached) {
     queryRegexCache.delete(key);
     queryRegexCache.set(key, cached);
     return cached;
   }
-  const compiled = compileLuceneRegex(pattern, new Set(["ANYSTRING", "COMPLEMENT", "EMPTY", "INTERSECTION", "INTERVAL"]), 1_000);
+  const compiled = compileLuceneRegex(pattern, flags, maximumStates, 1_000);
   if (queryRegexCache.size >= 64) queryRegexCache.delete(queryRegexCache.keys().next().value!);
   queryRegexCache.set(key, compiled);
   return compiled;
