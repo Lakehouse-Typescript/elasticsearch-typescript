@@ -11,6 +11,7 @@ test("background Disk-BBQ merges run concurrently across independent shards", as
   const dataPath = await mkdtemp(join(tmpdir(), "elasticsearch-ts-vector-merge-pool-"));
   const engine = await ElasticsearchEngine.open(dataPath, "vector-merge-pool", undefined, join(dataPath, "config"));
   const indexNames = Array.from({ length: 4 }, (_, position) => `vector-shard-${position}`);
+  const expectedConcurrency = Math.min(indexNames.length, vectorMergeWorkerLimit(availableParallelism()));
   const originalPostMessage = Worker.prototype.postMessage;
   const activeWorkers = new Set();
   const startedShardPrefixes = new Set();
@@ -28,7 +29,7 @@ test("background Disk-BBQ merges run concurrently across independent shards", as
       maximumConcurrentMerges = Math.max(maximumConcurrentMerges, activeWorkers.size);
       this.once("message", () => activeWorkers.delete(this));
       pendingWorkerMessages.push({ worker: this, args });
-      if (startedShardPrefixes.size === indexNames.length) {
+      if (pendingWorkerMessages.length >= expectedConcurrency || startedShardPrefixes.size === indexNames.length) {
         for (const pending of pendingWorkerMessages.splice(0)) {
           originalPostMessage.apply(pending.worker, pending.args);
         }
@@ -77,7 +78,6 @@ test("background Disk-BBQ merges run concurrently across independent shards", as
     }
     assert.equal(startedShardPrefixes.size, indexNames.length);
     assert.equal(activeWorkers.size, 0);
-    const expectedConcurrency = Math.min(indexNames.length, vectorMergeWorkerLimit(availableParallelism()));
     assert.ok(maximumConcurrentMerges >= expectedConcurrency,
       `expected up to [${expectedConcurrency}] concurrent merges, observed [${maximumConcurrentMerges}] in [${JSON.stringify(workerStarts)}]`);
 
