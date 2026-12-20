@@ -23,6 +23,7 @@ export interface EqlSearchOptions {
   index_options?: ResolveIndexOptions;
   allow_partial_search_results?: boolean;
   allow_partial_sequence_results?: boolean;
+  ccs_minimize_roundtrips?: boolean;
 }
 
 export interface EqlShardFailure {
@@ -57,7 +58,7 @@ export interface EqlSearchResult {
   took: number;
   is_partial: boolean;
   is_running: boolean;
-  timed_out: false;
+  timed_out: boolean;
   hits: {
     total: { value: number; relation: "eq" | "gte" };
     events?: EqlEventHit[];
@@ -84,7 +85,7 @@ interface ParsedEqlQuery {
   event?: EventClause;
   clauses: EventClause[];
   by: string[];
-  maxspan?: number;
+  maxspan?: bigint;
   until?: EventClause;
   pipes: EqlPipe[];
 }
@@ -454,11 +455,23 @@ function matchingBracket(value: string, open: number): number {
   throw badRequest("EQL query contains an unterminated event clause");
 }
 
-function parseDuration(value: string): number {
-  const match = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)$/.exec(value.trim());
+function parseDuration(value: string): bigint {
+  const match = /^(\d+(?:\.\d+)?)(nanos|micros|ms|s|m|h|d)$/.exec(value.trim());
   if (!match) throw badRequest(`EQL maxspan has an invalid duration [${value}]`);
-  const factor = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 }[match[2] as "ms" | "s" | "m" | "h" | "d"];
-  return Number(match[1]) * factor;
+  const factor = {
+    nanos: 1n,
+    micros: 1_000n,
+    ms: 1_000_000n,
+    s: 1_000_000_000n,
+    m: 60_000_000_000n,
+    h: 3_600_000_000_000n,
+    d: 86_400_000_000_000n,
+  }[match[2] as "nanos" | "micros" | "ms" | "s" | "m" | "h" | "d"];
+  const [whole, fraction = ""] = match[1]!.split(".");
+  const denominator = 10n ** BigInt(fraction.length);
+  const scaled = BigInt(`${whole}${fraction}`) * factor;
+  const rounded = scaled / denominator;
+  return scaled % denominator * 2n >= denominator ? rounded + 1n : rounded;
 }
 
 function parseEventClause(value: string): EventClause {
@@ -477,7 +490,7 @@ function parseEventClause(value: string): EventClause {
   return clause;
 }
 
-function parsePrefixModifiers(value: string): { by: string[]; maxspan?: number } {
+function parsePrefixModifiers(value: string): { by: string[]; maxspan?: bigint } {
   const maxspanMatch = /\bwith\s+maxspan\s*=\s*([^\s]+)/i.exec(value);
   const byMatch = /\bby\s+([\s\S]*?)(?=\s+with\s+|$)/i.exec(value);
   return {
@@ -591,18 +604,24 @@ function parseEqlQuery(query: string): ParsedEqlQuery {
   if (!trimmed) throw badRequest("EQL query must be a non-empty string");
   const parts = splitEqlPipes(trimmed);
   const queryText = parts.shift()!;
-  const pipes = parts.map((part) => {
-    const match = /^(head|tail)\s+(\d+)$/i.exec(part);
-    if (!match) throw badRequest("EQL supports [head] and [tail] pipes with an integer size");
-    const size = Number(match[2]);
-    if (!Number.isSafeInteger(size) || size < 0 || size > 100_000) throw badRequest("EQL pipe size must be between 0 and 100000");
-    return { kind: match[1]!.toLowerCase() as "head" | "tail", size };
-  });
   const composite = /^(sequence|sample)\b/i.exec(queryText);
   const parsed = composite
     ? parseCompositeQuery(queryText, composite[1]!.toLowerCase() as "sequence" | "sample")
     : { kind: "event" as const, event: parseEventClause(queryText), clauses: [], by: [] };
-  if (parsed.kind === "sample" && pipes.length > 0) throw badRequest("EQL pipes are not supported for sample queries");
+  if (parsed.kind === "sample" && parts.length > 0) throw badRequest("Samples do not support pipes yet");
+  const pipes = parts.map((part) => {
+    const match = /^(head|tail)\s+(\d+)$/i.exec(part);
+    if (!match) {
+      const pipeName = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(part)?.[1] ?? part;
+      if (["count", "filter", "sort", "unique", "unique_count"].includes(pipeName.toLowerCase())) {
+        throw badRequest(`Pipe [${pipeName}] is not supported`);
+      }
+      throw badRequest(`Unrecognized pipe [${pipeName}]`);
+    }
+    const size = Number(match[2]);
+    if (!Number.isSafeInteger(size) || size < 0 || size > 100_000) throw badRequest("EQL pipe size must be between 0 and 100000");
+    return { kind: match[1]!.toLowerCase() as "head" | "tail", size };
+  });
   return { ...parsed, pipes };
 }
 
@@ -913,7 +932,7 @@ function executeSequenceQuery(
   options: EqlSearchOptions,
   started: number,
 ): EqlSearchResult {
-  const maxspanNanos = query.maxspan === undefined ? undefined : BigInt(Math.round(query.maxspan * 1_000_000));
+  const maxspanNanos = query.maxspan;
   const matches = docs.map((document) => query.clauses.map((clause) => matchesClause(document, clause, options)));
   const positive = query.clauses.flatMap((clause, clauseIndex) =>
     clause.missing ? [] : [{ clause, clauseIndex }]);
@@ -1074,7 +1093,7 @@ function executeSampleQuery(
   started: number,
 ): EqlSearchResult {
   const groups = new Map<string, { joinKeys: unknown[]; events: EqlDocument[][] }>();
-  const maxSamples = Math.max(1, Math.min(100, options.max_samples_per_key ?? 1));
+  const maxSamples = Math.min(docs.length, options.max_samples_per_key ?? 1);
   for (const document of docs) {
     for (let position = 0; position < query.clauses.length; position += 1) {
       const clause = query.clauses[position]!;
@@ -1097,8 +1116,7 @@ function executeSampleQuery(
       samples.push({ events: group.events.map((events) => eventHit(events[position]!, options)), join_keys: group.joinKeys });
     }
   }
-  const selected = takeResults(samples, options.size ?? 10, options.result_position ?? "tail");
-  return { ...resultBase(started, samples.length), hits: { total: { value: samples.length, relation: "eq" }, sequences: selected } };
+  return { ...resultBase(started, samples.length), hits: { total: { value: samples.length, relation: "eq" }, sequences: takeResults(samples, options.size ?? 10, options.result_position ?? "tail") } };
 }
 
 export function validateEqlQuery(query: string): void {

@@ -166,6 +166,149 @@ test("SQL evaluates scalar, arithmetic, distinct, and aggregate expressions", as
     assert.equal(grouped.status, 200, JSON.stringify(grouped.body));
     assert.deepEqual(grouped.body.rows, [["red", 4, 10], ["blue", 3, 8]]);
 
+    const statsIndex = await request(baseUrl, "/sql_stats", "PUT", {
+      settings: { number_of_shards: 2, number_of_replicas: 0 },
+      mappings: { properties: { category: { type: "keyword" }, value: { type: "integer" } } },
+    });
+    assert.equal(statsIndex.status, 200, JSON.stringify(statsIndex.body));
+    for (const [id, document] of [
+      ["red-1", { category: "red", value: 1 }],
+      ["red-2", { category: "red", value: 3 }],
+      ["blue-1", { category: "blue", value: 1 }],
+      ["blue-2", { category: "blue", value: 2 }],
+      ["blue-3", { category: "blue", value: 3 }],
+      ["blue-4", { category: "blue", value: 4 }],
+    ]) {
+      const indexed = await request(baseUrl, `/sql_stats/_doc/${id}?refresh=true`, "PUT", document);
+      assert.equal(indexed.status, 201, JSON.stringify(indexed.body));
+    }
+    const statisticalAggregates = await request(baseUrl, "/_sql", "POST", {
+      query: "SELECT category, STDDEV_POP(value) AS pop_stddev, STDDEV_SAMP(value) AS sample_stddev, VAR_POP(value) AS pop_variance, VAR_SAMP(value) AS sample_variance, SUM_OF_SQUARES(value) AS sum_squares FROM sql_stats GROUP BY category ORDER BY pop_stddev",
+    });
+    assert.equal(statisticalAggregates.status, 200, JSON.stringify(statisticalAggregates.body));
+    assert.deepEqual(statisticalAggregates.body.columns.map(({ name, type }) => [name, type]), [
+      ["category", "keyword"], ["pop_stddev", "double"], ["sample_stddev", "double"],
+      ["pop_variance", "double"], ["sample_variance", "double"], ["sum_squares", "double"],
+    ]);
+    const [redStats, blueStats] = statisticalAggregates.body.rows;
+    assert.deepEqual(redStats, ["red", 1, Math.sqrt(2), 1, 2, 10]);
+    assert.ok(Math.abs(blueStats[1] - Math.sqrt(1.25)) < 1e-12);
+    assert.ok(Math.abs(blueStats[2] - Math.sqrt(5 / 3)) < 1e-12);
+    assert.ok(Math.abs(blueStats[3] - 1.25) < 1e-12);
+    assert.ok(Math.abs(blueStats[4] - 5 / 3) < 1e-12);
+    assert.equal(blueStats[5], 30);
+
+    const distributionAggregates = await request(baseUrl, "/_sql", "POST", {
+      query: "SELECT category, KURTOSIS(value) AS kurtosis, SKEWNESS(value) AS skewness, MAD(value) AS mad, PERCENTILE(value, 90 + 5, 'hdr', 3) AS p95, PERCENTILE_RANK(value, 5 / 2, 'tdigest', 100) AS percentile_rank FROM sql_stats GROUP BY category ORDER BY p95 DESC",
+    });
+    assert.equal(distributionAggregates.status, 200, JSON.stringify(distributionAggregates.body));
+    assert.deepEqual(distributionAggregates.body.columns.map(({ name, type }) => [name, type]), [
+      ["category", "keyword"], ["kurtosis", "double"], ["skewness", "double"], ["mad", "double"], ["p95", "double"], ["percentile_rank", "double"],
+    ]);
+    const [blueDistribution, redDistribution] = distributionAggregates.body.rows;
+    assert.equal(blueDistribution[0], "blue");
+    assert.ok(Math.abs(blueDistribution[1] - 1.64) < 1e-12);
+    assert.ok(Math.abs(blueDistribution[2]) < 1e-12);
+    assert.equal(blueDistribution[3], 1);
+    assert.equal(blueDistribution[4], 4.00390625);
+    assert.equal(blueDistribution[5], 50);
+    assert.equal(redDistribution[0], "red");
+    assert.equal(redDistribution[1], 1);
+    assert.ok(Math.abs(redDistribution[2]) < 1e-12);
+    assert.equal(redDistribution[3], 1);
+    assert.equal(redDistribution[4], 3.001953125);
+    assert.equal(redDistribution[5], 62.5);
+
+    const distributionExpressions = await request(baseUrl, "/_sql", "POST", {
+      query: "SELECT MAD(value / 2.0) AS half_mad, PERCENTILE(ABS(value - 2), 50) AS absolute_median, PERCENTILE(CASE WHEN value > 2 THEN value * 2 ELSE value END, 50) AS case_median, PERCENTILE_RANK(ROUND(value / 2.0), 1) AS half_rank FROM sql_stats",
+    });
+    assert.equal(distributionExpressions.status, 200, JSON.stringify(distributionExpressions.body));
+    const [halfMad, absoluteMedian, caseMedian, halfRank] = distributionExpressions.body.rows[0];
+    assert.ok(Math.abs(halfMad - 0.5) < 1e-12, JSON.stringify(distributionExpressions.body));
+    assert.ok(absoluteMedian > 0 && absoluteMedian <= 2, JSON.stringify(distributionExpressions.body));
+    assert.ok(caseMedian >= 1 && caseMedian <= 8, JSON.stringify(distributionExpressions.body));
+    assert.ok(halfRank >= 0 && halfRank <= 100, JSON.stringify(distributionExpressions.body));
+
+    const qualifiedDistributionExpression = await request(baseUrl, "/_sql", "POST", {
+      query: "SELECT PERCENTILE(s.value / 2.0, 50) AS median FROM sql_stats AS s",
+    });
+    assert.equal(qualifiedDistributionExpression.status, 200, JSON.stringify(qualifiedDistributionExpression.body));
+    assert.ok(Math.abs(qualifiedDistributionExpression.body.rows[0][0] - 7 / 6) < 1e-12);
+
+    const nonNumericDistributionExpression = await request(baseUrl, "/_sql", "POST", {
+      query: "SELECT PERCENTILE(category || 'x', 50) FROM sql_stats",
+    });
+    assert.equal(nonNumericDistributionExpression.status, 400);
+
+    const statisticalAggregations = await request(baseUrl, "/sql_stats/_search", "POST", {
+      size: 0,
+      aggs: {
+        matrix: { matrix_stats: { fields: ["value"] } },
+        deviation: { median_absolute_deviation: { field: "value" } },
+        percentiles: { percentiles: { field: "value", percents: [50] } },
+        percentilesHdr: { percentiles: { field: "value", percents: [50], hdr: { number_of_significant_value_digits: 3 } } },
+        percentilesHdrLow: { percentiles: { field: "value", percents: [50], hdr: { number_of_significant_value_digits: 0 } } },
+        percentilesUnkeyed: { percentiles: { field: "value", percents: [50], keyed: false } },
+        ranks: { percentile_ranks: { field: "value", values: [2.5] } },
+        ranksHdrLow: { percentile_ranks: { field: "value", values: [2.5], hdr: { number_of_significant_value_digits: 0 } } },
+        ranksUnkeyed: { percentile_ranks: { field: "value", values: [2.5], keyed: false } },
+      },
+    });
+    assert.equal(statisticalAggregations.status, 200, JSON.stringify(statisticalAggregations.body));
+    const matrixField = statisticalAggregations.body.aggregations.matrix.fields[0];
+    assert.equal(matrixField.name, "value");
+    assert.equal(matrixField.count, 6);
+    assert.ok(Math.abs(matrixField.mean - 14 / 6) < 1e-12);
+    assert.equal(matrixField.correlation.value, 1);
+    assert.equal(statisticalAggregations.body.aggregations.deviation.value, 1);
+    assert.ok(Math.abs(statisticalAggregations.body.aggregations.percentiles.values["50"] - 7 / 3) < 1e-12);
+    assert.equal(statisticalAggregations.body.aggregations.percentilesHdr.values["50"], 2.001953125);
+    assert.equal(statisticalAggregations.body.aggregations.percentilesHdrLow.values["50"], 4);
+    assert.equal(statisticalAggregations.body.aggregations.percentilesUnkeyed.values[0].key, 50);
+    assert.ok(Math.abs(statisticalAggregations.body.aggregations.percentilesUnkeyed.values[0].value - 7 / 3) < 1e-12);
+    assert.ok(Math.abs(statisticalAggregations.body.aggregations.ranks.values["2.5"] - 325 / 6) < 1e-12);
+    assert.ok(Math.abs(statisticalAggregations.body.aggregations.ranksHdrLow.values["2.5"] - 250 / 3) < 1e-12);
+    assert.deepEqual(statisticalAggregations.body.aggregations.ranksUnkeyed.values, [{ key: 2.5, value: 325 / 6 }]);
+
+    const invalidHdrAggregation = await request(baseUrl, "/sql_stats/_search", "POST", {
+      size: 0,
+      aggs: { invalid: { percentiles: { field: "value", percents: [50], hdr: { number_of_significant_value_digits: 6 } } } },
+    });
+    assert.equal(invalidHdrAggregation.status, 400);
+
+    const percentileAboveRange = await request(baseUrl, "/_sql", "POST", {
+      query: "SELECT PERCENTILE(value, 101) FROM sql_stats",
+    });
+    assert.equal(percentileAboveRange.status, 400);
+    const invalidPercentileMethod = await request(baseUrl, "/_sql", "POST", {
+      query: "SELECT PERCENTILE(value, 95, 'other') FROM sql_stats",
+    });
+    assert.equal(invalidPercentileMethod.status, 400);
+    const invalidHdrDigits = await request(baseUrl, "/_sql", "POST", {
+      query: "SELECT PERCENTILE_RANK(value, 2, 'hdr', 6) FROM sql_stats",
+    });
+    assert.equal(invalidHdrDigits.status, 400);
+    const nonNumericDistributionAggregate = await request(baseUrl, "/_sql", "POST", {
+      query: "SELECT KURTOSIS(category) FROM sql_stats",
+    });
+    assert.equal(nonNumericDistributionAggregate.status, 400);
+
+    const statisticalHaving = await request(baseUrl, "/_sql", "POST", {
+      query: "SELECT category, STDDEV_POP(value) AS pop_stddev FROM sql_stats GROUP BY category HAVING pop_stddev > 1 ORDER BY pop_stddev DESC",
+    });
+    assert.equal(statisticalHaving.status, 200, JSON.stringify(statisticalHaving.body));
+    assert.ok(Math.abs(statisticalHaving.body.rows[0][1] - Math.sqrt(1.25)) < 1e-12);
+    assert.deepEqual(statisticalHaving.body.rows.map(([category]) => category), ["blue"]);
+
+    const distinctStatisticalAggregate = await request(baseUrl, "/_sql", "POST", {
+      query: "SELECT STDDEV_POP(DISTINCT value) FROM sql_stats",
+    });
+    assert.equal(distinctStatisticalAggregate.status, 400);
+    const nonNumericStatisticalAggregate = await request(baseUrl, "/_sql", "POST", {
+      query: "SELECT VAR_POP(category) FROM sql_stats",
+    });
+    assert.equal(nonNumericStatisticalAggregate.status, 400);
+
     const qualifiedAlias = await request(baseUrl, "/_sql", "POST", {
       query: "SELECT e.team AS group_name, SUM(e.score) AS total FROM sql_expressions AS e GROUP BY e.team HAVING total > 0 ORDER BY group_name",
     });

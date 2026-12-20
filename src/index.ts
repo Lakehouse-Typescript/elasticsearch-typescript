@@ -18,6 +18,7 @@ export type { ElasticsearchHttpServer, ElasticsearchServerOptions } from "./http
 export type {
   DocumentSource,
   DataStreamMetadata,
+  AutoscalingPolicyDefinition,
   IngestPipelineDefinition,
   IndexDefinition,
   IndexMetadata,

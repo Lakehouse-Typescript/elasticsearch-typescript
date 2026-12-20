@@ -304,6 +304,43 @@ test("generated Lucene 10.5.2 stored-field commits restore populated shards", as
   ]);
 });
 
+test("Lucene stored _source omits rank vectors and CCR restoration rehydrates them", async (t) => {
+  const dataPath = await mkdtemp(join(tmpdir(), "elasticsearch-ts-lucene-rank-vectors-"));
+  t.after(() => rm(dataPath, { recursive: true, force: true }));
+  const source = { title: "stored", vectors: [[0.333333333, 1]] };
+  const rankVectorValues = {
+    vectors: { elementType: "float", dimensions: 2, vectors: [[Math.fround(0.333333333), 1]] },
+  };
+  const commitUserData = {
+    history_uuid: "leader-index-uuid-0",
+    local_checkpoint: "0",
+    max_seq_no: "0",
+    max_unsafe_auto_id_timestamp: "-1",
+  };
+  const generated = writeLuceneStoredDocumentsCommit([{
+    id: "doc-0",
+    source,
+    rankVectorValues,
+    version: 1,
+    seqNo: 0,
+    primaryTerm: 1,
+  }], commitUserData, { properties: { vectors: { type: "rank_vectors", dims: 2 } } });
+  const storedFields = generated.files.find(({ name }) => name === "_0.fdt")?.content;
+  assert.ok(storedFields);
+  assert.ok(storedFields.includes(Buffer.from(JSON.stringify({ title: "stored" }))));
+  assert.ok(!storedFields.includes(Buffer.from(JSON.stringify(source))));
+
+  const restored = await restoreGeneratedSegment(
+    dataPath,
+    "generated-rank-vector-segment-session",
+    generated,
+    commitUserData,
+    { properties: { vectors: { type: "rank_vectors", dims: 2 } } },
+  );
+  assert.deepEqual(restored.documents[0].source, { title: "stored", vectors: rankVectorValues.vectors.vectors });
+  assert.deepEqual(restored.documents[0].rankVectorValues, rankVectorValues);
+});
+
 test("generated Lucene commits include searchable text, keyword, and multi-field postings", async (t) => {
   const dataPath = await mkdtemp(join(tmpdir(), "elasticsearch-ts-generated-postings-"));
   t.after(() => rm(dataPath, { recursive: true, force: true }));
@@ -394,6 +431,29 @@ test("generated mapped keyword fields use Lucene sorted-set DocValues", async (t
     "title.raw": ["Second"],
     only_dv: ["a"],
   });
+});
+
+test("best-compression stored fields write and restore Zstandard chunks", async (t) => {
+  const dataPath = await mkdtemp(join(tmpdir(), "elasticsearch-ts-zstd-stored-fields-"));
+  t.after(() => rm(dataPath, { recursive: true, force: true }));
+  const documents = [
+    { id: "doc-a", source: { message: "repeated text for compression", ordinal: 1 }, version: 1, seqNo: 0, primaryTerm: 1 },
+    { id: "doc-b", source: { message: "repeated text for compression", ordinal: 2 }, version: 1, seqNo: 1, primaryTerm: 1 },
+  ];
+  const commitUserData = {
+    history_uuid: "lucene-zstd-session",
+    local_checkpoint: "1",
+    max_seq_no: "1",
+    max_unsafe_auto_id_timestamp: "-1",
+  };
+  const generated = writeLuceneStoredDocumentsCommit(documents, commitUserData, {}, { "index.codec": "best_compression" });
+  const storedFields = generated.files.find(({ name }) => name === "_0.fdt")?.content;
+  const segmentInfo = generated.files.find(({ name }) => name === "_0.si")?.content;
+  assert.ok(storedFields?.includes(Buffer.from("ZstdStoredFields814")));
+  assert.ok(segmentInfo?.includes(Buffer.from("BEST_COMPRESSION")));
+
+  const restored = await restoreGeneratedSegment(dataPath, "lucene-zstd-session", generated, commitUserData);
+  assert.deepEqual(restored.documents.map(({ id, source }) => ({ id, source })), documents.map(({ id, source }) => ({ id, source })));
 });
 
 test("Lucene sorted-set DocValues decode terms across dictionary blocks", async (t) => {

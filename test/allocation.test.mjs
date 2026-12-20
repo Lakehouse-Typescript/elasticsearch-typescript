@@ -43,13 +43,17 @@ function copiesFor(nodes, assignments) {
   return planShardAllocations([index], nodes, assignments).get("events").get(0);
 }
 
-test("node loss promotes a started replica and reallocates the remaining copy", () => {
+test("node loss promotes a started replica and immediately replaces its copy when delay is disabled", () => {
   const replica = dataNode("node-b");
   const spare = dataNode("node-c");
-  const copies = copiesFor([replica, spare], [
+  const noDelayIndex = {
+    ...index,
+    settings: { ...index.settings, "index.unassigned.node_left.delayed_timeout": "0ms" },
+  };
+  const copies = planShardAllocations([noDelayIndex], [replica, spare], [
     { index: "events", shard: 0, copy: 0, primary: true, state: "STARTED", nodeId: "node-a", allocationId: "lost-primary-copy" },
     { index: "events", shard: 0, copy: 1, primary: false, state: "STARTED", nodeId: replica.id, allocationId: "replica-copy" },
-  ]);
+  ]).get("events").get(0);
 
   assert.deepEqual(copies.map(({ copy, primary, state, node, allocationId }) => ({
     copy,
@@ -63,6 +67,23 @@ test("node loss promotes a started replica and reallocates the remaining copy", 
   ]);
 });
 
+test("node loss delays the replacement replica after promoting a started replica", () => {
+  const replica = dataNode("node-b");
+  const spare = dataNode("node-c");
+  const copies = copiesFor([replica, spare], [
+    { index: "events", shard: 0, copy: 0, primary: true, state: "STARTED", nodeId: "node-a", allocationId: "lost-primary-copy" },
+    { index: "events", shard: 0, copy: 1, primary: false, state: "STARTED", nodeId: replica.id, allocationId: "replica-copy" },
+  ]);
+
+  assert.equal(copies[0].state, "STARTED");
+  assert.equal(copies[0].node?.id, replica.id);
+  assert.equal(copies[0].allocationId, "replica-copy");
+  assert.equal(copies[1].state, "UNASSIGNED");
+  assert.equal(copies[1].unassignedReason, "NODE_LEFT");
+  assert.equal(copies[1].unassignedFromNodeId, "node-a");
+  assert.equal(typeof copies[1].unassignedAt, "number");
+});
+
 test("node loss can promote a replica when the primary is already marked unassigned", () => {
   const replica = dataNode("node-b");
   const spare = dataNode("node-c");
@@ -73,7 +94,9 @@ test("node loss can promote a replica when the primary is already marked unassig
 
   assert.equal(copies[0].node?.id, replica.id);
   assert.equal(copies[0].allocationId, "replica-copy");
-  assert.equal(copies[1].node?.id, spare.id);
+  assert.equal(copies[1].state, "UNASSIGNED");
+  assert.equal(copies[1].unassignedReason, "NODE_LEFT");
+  assert.equal(copies[1].unassignedFromNodeId, undefined);
 });
 
 test("a replica on a departed node is not selected for promotion", () => {

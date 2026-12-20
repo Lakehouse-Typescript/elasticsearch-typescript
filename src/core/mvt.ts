@@ -113,7 +113,9 @@ function projected(point: GeoPoint, tile: MvtTile): ProjectedPoint {
 function projectGeometry(geometry: GeoShapeGeometry, tile: MvtTile): ProjectedGeometry {
   const point = (value: GeoPoint): ProjectedPoint => projected(value, tile);
   switch (geometry.type) {
-    case "Point": return { type: "Point", coordinates: point(geometry.coordinates) };
+    case "Point": return geometry.coordinates
+      ? { type: "Point", coordinates: point(geometry.coordinates) }
+      : { type: "GeometryCollection", geometries: [] };
     case "LineString": return { type: "LineString", coordinates: geometry.coordinates.map(point) };
     case "Polygon": return { type: "Polygon", coordinates: geometry.coordinates.map((ring) => ring.map(point)) };
     case "MultiPoint": return { type: "MultiPoint", coordinates: geometry.coordinates.map(point) };
@@ -280,7 +282,7 @@ export function clipGeometryToTile(geometry: GeoShapeGeometry, tile: MvtTile): G
 
 export function geometryPoints(geometry: GeoShapeGeometry): GeoPoint[] {
   switch (geometry.type) {
-    case "Point": return [geometry.coordinates];
+    case "Point": return geometry.coordinates ? [geometry.coordinates] : [];
     case "LineString": return geometry.coordinates;
     case "Polygon": return geometry.coordinates.flat();
     case "MultiPoint": return geometry.coordinates;
@@ -302,7 +304,7 @@ export function geometryBounds(geometries: GeoShapeGeometry[]): MvtTileBounds | 
 }
 
 export function geometryLabelPosition(geometry: GeoShapeGeometry): GeoPoint | undefined {
-  if (geometry.type === "Point") return geometry.coordinates;
+  if (geometry.type === "Point") return geometry.coordinates ?? undefined;
   if (geometry.type === "MultiPoint") return geometry.coordinates[0];
   if (geometry.type === "GeometryCollection") return geometry.geometries.map(geometryLabelPosition).find((point) => point !== undefined);
   if (geometry.type === "MultiPolygon") {
@@ -594,7 +596,7 @@ function geometryType(geometry: GeoShapeGeometry): 1 | 2 | 3 {
 }
 
 function pointsForGeometry(geometry: GeoShapeGeometry, tile: MvtTile): number[] {
-  const points = geometry.type === "Point" ? [geometry.coordinates]
+  const points = geometry.type === "Point" ? geometry.coordinates ? [geometry.coordinates] : []
     : geometry.type === "MultiPoint" ? geometry.coordinates
       : [];
   if (points.length === 0) return [];

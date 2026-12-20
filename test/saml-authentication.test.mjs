@@ -74,7 +74,7 @@ function signedXml(xml, privateKey, certificate, xpath) {
 function authenticationResponse({
   requestId,
   assertionId,
-  username = "alice",
+  username = "user03",
   sessionIndex = "session-1",
   attributeStatementContent,
   includeNameId = true,
@@ -99,8 +99,8 @@ function authenticationResponse({
     attributeStatementContent ?? [
       `<saml:Attribute Name="uid"><saml:AttributeValue>${escapeXml(username)}</saml:AttributeValue></saml:Attribute>`,
       `<saml:Attribute Name="groups"><saml:AttributeValue>operations,staff</saml:AttributeValue></saml:Attribute>`,
-      `<saml:Attribute Name="displayName"><saml:AttributeValue>Alice Example</saml:AttributeValue></saml:Attribute>`,
-      `<saml:Attribute Name="mail"><saml:AttributeValue>alice@example.test</saml:AttributeValue></saml:Attribute>`,
+      `<saml:Attribute Name="displayName"><saml:AttributeValue>User03 Example</saml:AttributeValue></saml:Attribute>`,
+      `<saml:Attribute Name="mail"><saml:AttributeValue>user03@example.test</saml:AttributeValue></saml:Attribute>`,
     ].join(""),
     `</saml:AttributeStatement>`,
     `</saml:Assertion>`,
@@ -273,13 +273,13 @@ test("SAML prepare, signed response and assertion authentication, session logout
       body: { content, ids: [prepared.body.id], realm: "example" },
     });
     assert.equal(authenticated.status, 200, JSON.stringify(authenticated.body));
-    assert.equal(authenticated.body.username, "alice");
+    assert.equal(authenticated.body.username, "user03");
     assert.equal(authenticated.body.realm, "example");
     assert.equal(authenticated.body.in_response_to, prepared.body.id);
     assert.deepEqual(authenticated.body.authentication.roles, ["saml-reader"]);
     assert.deepEqual(authenticated.body.authentication.authentication_realm, { name: "example", type: "saml" });
     assert.deepEqual(authenticated.body.authentication.metadata["saml(groups)"], ["operations,staff"]);
-    assert.equal(authenticated.body.authentication.metadata.saml_nameid, "alice-nameid");
+    assert.equal(authenticated.body.authentication.metadata.saml_nameid, "user03-nameid");
 
     const metadataDisabledRealm = { ...realms[0], populateUserMetadata: false };
     const metadataDisabledRequest = await prepareSamlAuthentication(metadataDisabledRealm, configPath);
@@ -290,7 +290,7 @@ test("SAML prepare, signed response and assertion authentication, session logout
       [metadataDisabledRequest.id],
     );
     assert.deepEqual(metadataDisabledUser.metadata, {
-      saml_nameid: "alice-nameid",
+      saml_nameid: "user03-nameid",
       saml_nameid_format: "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent",
     });
 
@@ -309,14 +309,14 @@ test("SAML prepare, signed response and assertion authentication, session logout
       disallowEncryptionWithInsecureAlgorithm: true,
     };
     const encryptedPrincipal = await encryptXml(
-      `<saml:Attribute xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" Name="uid"><saml:AttributeValue>alice</saml:AttributeValue></saml:Attribute>`,
+      `<saml:Attribute xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" Name="uid"><saml:AttributeValue>user03</saml:AttributeValue></saml:Attribute>`,
       encryptionOptions,
     );
     const encryptedAttributes = [
       `<saml:EncryptedAttribute>${encryptedPrincipal}</saml:EncryptedAttribute>`,
       `<saml:Attribute Name="groups"><saml:AttributeValue>operations,staff</saml:AttributeValue></saml:Attribute>`,
-      `<saml:Attribute Name="displayName"><saml:AttributeValue>Alice Example</saml:AttributeValue></saml:Attribute>`,
-      `<saml:Attribute Name="mail"><saml:AttributeValue>alice@example.test</saml:AttributeValue></saml:Attribute>`,
+      `<saml:Attribute Name="displayName"><saml:AttributeValue>User03 Example</saml:AttributeValue></saml:Attribute>`,
+      `<saml:Attribute Name="mail"><saml:AttributeValue>user03@example.test</saml:AttributeValue></saml:Attribute>`,
     ].join("");
     const encryptedPrincipalResponse = await jsonRequest(baseUrl, "/_security/saml/authenticate", {
       method: "POST",
@@ -328,7 +328,7 @@ test("SAML prepare, signed response and assertion authentication, session logout
       },
     });
     assert.equal(encryptedPrincipalResponse.status, 200, JSON.stringify(encryptedPrincipalResponse.body));
-    assert.equal(encryptedPrincipalResponse.body.username, "alice");
+    assert.equal(encryptedPrincipalResponse.body.username, "user03");
 
     const failedDecryptRequest = await jsonRequest(baseUrl, "/_security/saml/prepare", {
       method: "POST",
@@ -341,10 +341,10 @@ test("SAML prepare, signed response and assertion authentication, session logout
       encryptionOptions,
     );
     const partiallyEncryptedAttributes = [
-      `<saml:Attribute Name="uid"><saml:AttributeValue>alice</saml:AttributeValue></saml:Attribute>`,
+      `<saml:Attribute Name="uid"><saml:AttributeValue>user03</saml:AttributeValue></saml:Attribute>`,
       `<saml:EncryptedAttribute>${encryptedGroups}</saml:EncryptedAttribute>`,
-      `<saml:Attribute Name="displayName"><saml:AttributeValue>Alice Example</saml:AttributeValue></saml:Attribute>`,
-      `<saml:Attribute Name="mail"><saml:AttributeValue>alice@example.test</saml:AttributeValue></saml:Attribute>`,
+      `<saml:Attribute Name="displayName"><saml:AttributeValue>User03 Example</saml:AttributeValue></saml:Attribute>`,
+      `<saml:Attribute Name="mail"><saml:AttributeValue>user03@example.test</saml:AttributeValue></saml:Attribute>`,
     ].join("");
     const cipherValues = [...encryptedGroups.matchAll(/<((?:[A-Za-z_][\w.-]*:)?CipherValue)>[^<]*<\/\1>/gu)];
     const encryptedContentCipherValue = cipherValues.at(-1);
@@ -362,7 +362,7 @@ test("SAML prepare, signed response and assertion authentication, session logout
       },
     });
     assert.equal(unreadableAttributeResponse.status, 200, JSON.stringify(unreadableAttributeResponse.body));
-    assert.equal(unreadableAttributeResponse.body.username, "alice");
+    assert.equal(unreadableAttributeResponse.body.username, "user03");
     assert.equal(unreadableAttributeResponse.body.authentication.metadata["saml(groups)"], undefined);
 
     const expectedAuthnClassRef = "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport";
@@ -433,7 +433,7 @@ test("SAML prepare, signed response and assertion authentication, session logout
       },
     });
     assert.equal(noNameIdAuthentication.status, 200, JSON.stringify(noNameIdAuthentication.body));
-    assert.equal(noNameIdAuthentication.body.username, "alice");
+    assert.equal(noNameIdAuthentication.body.username, "user03");
     assert.equal(noNameIdAuthentication.body.authentication.metadata.saml_nameid, undefined);
     const noNameIdLogout = await jsonRequest(baseUrl, "/_security/saml/logout", {
       method: "POST",
@@ -454,7 +454,7 @@ test("SAML prepare, signed response and assertion authentication, session logout
       authorization: `Bearer ${authenticated.body.access_token}`,
     });
     assert.equal(authenticateToken.status, 200);
-    assert.equal(authenticateToken.body.username, "alice");
+    assert.equal(authenticateToken.body.username, "user03");
 
     const idpSamlConfig = {
       callbackUrl: spAcs,
@@ -472,8 +472,8 @@ test("SAML prepare, signed response and assertion authentication, session logout
     const unsignedIdpRequest = new SAML({ ...idpSamlConfig, privateKey: undefined, publicCert: undefined });
     const unsignedLogoutRequestUrl = new URL(await unsignedIdpRequest.getLogoutUrlAsync({
       issuer: idpEntityId,
-      nameID: "bob-nameid",
-      sessionIndex: "session-bob",
+      nameID: "user06-nameid",
+      sessionIndex: "session-user06",
     }, "", {}));
     const unsignedLogout = await jsonRequest(baseUrl, "/_security/saml/invalidate", {
       method: "POST",
@@ -503,7 +503,7 @@ test("SAML prepare, signed response and assertion authentication, session logout
     const idpRequest = new SAML(idpSamlConfig);
     const logoutRequestUrl = new URL(await idpRequest.getLogoutUrlAsync({
       issuer: idpEntityId,
-      nameID: "alice-nameid",
+      nameID: "user03-nameid",
       nameIDFormat: "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent",
       sessionIndex: "session-1",
     }, "", {}));
@@ -721,7 +721,7 @@ test("SAML realms load JKS and PKCS#12 credentials and sign selected message typ
 
       const logoutRedirect = new URL(await buildSamlLogoutRedirect(realm, configPath, {
         realmName: "example",
-        nameId: "alice-nameid",
+        nameId: "user03-nameid",
         sessionIndex: "session-1",
       }));
       assert.equal(logoutRedirect.searchParams.has("SigAlg"), true);
@@ -744,7 +744,7 @@ test("SAML realms load JKS and PKCS#12 credentials and sign selected message typ
       });
       const idpLogoutRequest = new URL(await idp.getLogoutUrlAsync({
         issuer: idpEntityId,
-        nameID: "alice-nameid",
+        nameID: "user03-nameid",
         nameIDFormat: "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent",
         sessionIndex: "session-1",
       }, "", {}));

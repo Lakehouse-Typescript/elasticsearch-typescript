@@ -3,13 +3,24 @@ import { chmod, open, truncate } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
 
 export async function appendDurableLine(path: string, line: string): Promise<number> {
+  const [offset] = await appendDurableLines(path, [line]);
+  return offset!;
+}
+
+export async function appendDurableLines(path: string, lines: string[]): Promise<number[]> {
+  if (lines.length === 0) return [];
   const file = await open(path, "a", 0o600);
   try {
     const initialSize = (await file.stat()).size;
     try {
-      await file.writeFile(`${line}\n`, "utf8");
+      await file.writeFile(`${lines.join("\n")}\n`, "utf8");
       await file.sync();
-      return initialSize;
+      let offset = initialSize;
+      return lines.map((line) => {
+        const lineOffset = offset;
+        offset += Buffer.byteLength(line, "utf8") + 1;
+        return lineOffset;
+      });
     } catch (error) {
       try {
         await file.truncate(initialSize);

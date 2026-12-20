@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { statfsSync } from "node:fs";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
-import { arch as osArch, availableParallelism, freemem, loadavg, release, totalmem, type as osType } from "node:os";
+import { arch as osArch, availableParallelism, loadavg, release, totalmem, type as osType } from "node:os";
 import { dirname, join } from "node:path";
 import { createServer as createNetServer, connect as netConnect, type Server as NetServer, type Socket } from "node:net";
 import { createServer as createTlsServer, connect as tlsConnect, type Server as TlsServer, type TLSSocket } from "node:tls";
@@ -24,6 +24,8 @@ import type { ShardAllocationAssignment, ShardPrimaryTermUpdate, StoreEvent } fr
 
 const REQUEST_TIMEOUT_MS = 1_500;
 const MAX_MESSAGE_BYTES = 128 * 1024 * 1024;
+const MAX_EVENT_LOG_BATCH_ENTRIES = 128;
+const MAX_EVENT_LOG_BATCH_BYTES = 4 * 1024 * 1024;
 const SOCKET_TIMEOUT_MS = 30_000;
 
 export interface ClusterNodeInfo {
@@ -63,6 +65,7 @@ export interface ReplicationLogAdapter {
   readCheckpointChunk(position: number, offset: number, length: number): Promise<{ bytes: Buffer; total: number; hash: string } | undefined>;
   installCheckpoint(checkpoint: EventLogCheckpoint): Promise<void>;
   prepare(entry: EventLogEntry): Promise<void>;
+  prepareBatch?(entries: EventLogEntry[]): Promise<void>;
   appendProposed(event: StoreEvent, expectedPosition: number, expectedHash: string): Promise<number>;
   commit(position: number): Promise<void>;
   abort(position: number): Promise<void>;
@@ -256,7 +259,7 @@ interface VoteResponse {
 }
 
 interface ReplicationRequest {
-  type: "replicate-event" | "propose-event" | "read-event" | "read-checkpoint" | "commit-events" | "abort-events"
+  type: "replicate-event" | "propose-event" | "read-event" | "read-events" | "read-checkpoint" | "commit-events" | "abort-events"
     | "stage-inference-key" | "abort-inference-key" | "install-inference-key";
   cluster_name: string;
   cluster_uuid?: string;
@@ -266,6 +269,7 @@ interface ReplicationRequest {
   expected_hash?: string;
   commit_hash?: string;
   entry?: EventLogEntry;
+  batch_size?: number;
   event?: StoreEvent;
   key_generation_id?: string;
   inference_key?: string;
@@ -284,6 +288,7 @@ interface ReplicationResponse {
   entry_hash?: string;
   proposed_sequence?: number;
   entry?: EventLogEntry;
+  entries?: EventLogEntry[];
   key_generation_id?: string;
   inference_key?: string;
   checkpoint_position?: number;
@@ -405,6 +410,22 @@ function isStoreEvent(value: unknown): value is StoreEvent {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const event = value as { type?: unknown; assignments?: unknown; primaryTerms?: unknown };
   const type = event.type;
+  if (type === "put-autoscaling-policy") {
+    const candidate = value as Record<string, unknown>;
+    const policy = candidate.policy !== null && typeof candidate.policy === "object" && !Array.isArray(candidate.policy)
+      ? candidate.policy as Record<string, unknown>
+      : undefined;
+    const deciders = policy?.deciders !== null && typeof policy?.deciders === "object" && !Array.isArray(policy.deciders)
+      ? policy.deciders as Record<string, unknown>
+      : undefined;
+    return typeof candidate.name === "string"
+      && Array.isArray(policy?.roles) && policy.roles.every((role) => typeof role === "string")
+      && deciders !== undefined
+      && Object.values(deciders).every((settings) => settings !== null && typeof settings === "object" && !Array.isArray(settings));
+  }
+  if (type === "delete-autoscaling-policy") {
+    return typeof (value as Record<string, unknown>).name === "string";
+  }
   if (type === "update-shard-allocations") {
     const validAssignments = Array.isArray(event.assignments) && event.assignments.every((assignment): assignment is ShardAllocationAssignment => {
       if (assignment === null || typeof assignment !== "object" || Array.isArray(assignment)) return false;
@@ -417,7 +438,14 @@ function isStoreEvent(value: unknown): value is StoreEvent {
         && (value.state === "STARTED" || value.state === "UNASSIGNED")
         && (value.nodeId === undefined || typeof value.nodeId === "string")
         && (value.allocationId === undefined || typeof value.allocationId === "string")
-        && (value.unassignedReason === undefined || ["INDEX_CREATED", "NODE_LEFT", "REPLICA_ADDED", "REROUTE_CANCELLED"].includes(value.unassignedReason));
+        && (value.unassignedReason === undefined || ["INDEX_CREATED", "NODE_LEFT", "REPLICA_ADDED", "REROUTE_CANCELLED", "ALLOCATION_FAILED", "MANUAL_ALLOCATION"].includes(value.unassignedReason))
+        && (value.unassignedAt === undefined || Number.isSafeInteger(value.unassignedAt) && value.unassignedAt >= 0)
+        && (value.unassignedFromNodeId === undefined || typeof value.unassignedFromNodeId === "string")
+        && (value.failedAttempts === undefined || Number.isSafeInteger(value.failedAttempts) && value.failedAttempts >= 0)
+        && (value.failedNodeIds === undefined || Array.isArray(value.failedNodeIds) && value.failedNodeIds.every((nodeId) => typeof nodeId === "string"))
+        && (value.failureDetails === undefined || typeof value.failureDetails === "string")
+        && (value.lastAllocationStatus === undefined || ["no_attempt", "deciders_no"].includes(value.lastAllocationStatus))
+        && (value.lastAllocatedNodeId === undefined || typeof value.lastAllocatedNodeId === "string");
     });
     const validPrimaryTerms = event.primaryTerms === undefined || Array.isArray(event.primaryTerms)
       && event.primaryTerms.every((update): update is ShardPrimaryTermUpdate => {
@@ -612,7 +640,7 @@ function isStoreEvent(value: unknown): value is StoreEvent {
     "put-ml-trained-model", "delete-ml-trained-model", "put-ml-trained-model-alias", "delete-ml-trained-model-alias",
     "clear-ml-trained-model-cache", "put-ccr-auto-follow-pattern", "delete-ccr-auto-follow-pattern",
     "set-ccr-auto-follow-pattern-active", "create-ccr-follower-index", "put-ccr-follower", "delete-ccr-follower",
-    "delete-inference-region-policy",
+    "delete-inference-region-policy", "put-autoscaling-policy", "delete-autoscaling-policy",
   ]).has(type);
 }
 
@@ -654,7 +682,9 @@ function isReplicationResponse(value: unknown): value is ReplicationResponse {
     && (response.checkpoint_size === undefined || Number.isSafeInteger(response.checkpoint_size) && response.checkpoint_size > 0)
     && (response.checkpoint_offset === undefined || Number.isSafeInteger(response.checkpoint_offset) && response.checkpoint_offset >= 0)
     && (response.checkpoint_data === undefined || typeof response.checkpoint_data === "string" && response.checkpoint_data.length <= 700_000)
-    && (response.entry === undefined || isEventLogEntry(response.entry));
+    && (response.entry === undefined || isEventLogEntry(response.entry))
+    && (response.entries === undefined || Array.isArray(response.entries) && response.entries.length <= MAX_EVENT_LOG_BATCH_ENTRIES
+      && response.entries.every(isEventLogEntry));
 }
 
 function isVoteResponse(value: unknown): value is VoteResponse {
@@ -2034,8 +2064,10 @@ export class ClusterMembership {
     this.#lastCpuUsage = process.cpuUsage();
     this.#lastCpuSampleAt = now;
 
-    const totalMemory = totalmem();
-    const freeMemory = freemem();
+    const systemMemory = totalmem();
+    const constrainedMemory = process.constrainedMemory();
+    const totalMemory = constrainedMemory > 0 ? Math.min(systemMemory, constrainedMemory) : systemMemory;
+    const freeMemory = Math.min(totalMemory, process.availableMemory());
     const loads = loadavg();
     const heap = getHeapStatistics();
     const memory = process.memoryUsage();
@@ -2128,9 +2160,16 @@ export class ClusterMembership {
         && request.sender.roles.includes("master")
         && !this.#votingConfigExclusions.some((exclusion) => this.#matchesExcludedNode(exclusion, request.sender, request.sender.id))
         && !this.#voters.has(request.sender.id)) {
-        nextVoters = new Set(this.#voters);
-        nextVoters.add(request.sender.id);
-        exclusions = this.votingConfigExclusions;
+        const log = this.#replicationLog;
+        const senderLogIsCurrent = request.sender.logPosition === (log?.committedPosition() ?? 0)
+          && request.sender.logHash === (log?.committedHash() ?? EMPTY_EVENT_LOG_HASH)
+          && request.sender.lastLogPosition === (log?.position() ?? 0)
+          && request.sender.lastLogHash === (log?.hash() ?? EMPTY_EVENT_LOG_HASH);
+        if (senderLogIsCurrent) {
+          nextVoters = new Set(this.#voters);
+          nextVoters.add(request.sender.id);
+          exclusions = this.votingConfigExclusions;
+        }
       }
     });
     if (request.cluster_name !== this.clusterName) return this.#membershipResponse(`cluster name mismatch [${request.cluster_name}]`);
@@ -2195,6 +2234,27 @@ export class ClusterMembership {
         return chunk ? response(true, { checkpoint_position: position, checkpoint_hash: chunk.hash }) : response(false);
       }
       return response(entry !== undefined, entry ? { entry } : {});
+    }
+    if (request.type === "read-events") {
+      if (request.sequence < adapter.checkpointPosition()) {
+        const position = adapter.checkpointPosition();
+        const chunk = await adapter.readCheckpointChunk(position, 0, 1);
+        return chunk ? response(true, { checkpoint_position: position, checkpoint_hash: chunk.hash }) : response(false);
+      }
+      const batchSize = Math.max(1, Math.min(MAX_EVENT_LOG_BATCH_ENTRIES, request.batch_size ?? MAX_EVENT_LOG_BATCH_ENTRIES));
+      const end = Math.min(adapter.committedPosition(), request.sequence + batchSize);
+      const entries: EventLogEntry[] = [];
+      let bytes = 0;
+      for (let sequence = request.sequence; sequence < end; sequence += 1) {
+        const entry = adapter.read(sequence);
+        if (!entry) break;
+        const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8");
+        if (entries.length > 0 && bytes + entryBytes > MAX_EVENT_LOG_BATCH_BYTES) break;
+        entries.push(entry);
+        bytes += entryBytes;
+        if (bytes >= MAX_EVENT_LOG_BATCH_BYTES) break;
+      }
+      return response(entries.length > 0, entries.length > 0 ? { entries } : {});
     }
     if (request.type === "read-checkpoint") {
       const offset = request.checkpoint_offset;
@@ -2297,12 +2357,13 @@ export class ClusterMembership {
     while (!this.#closed && adapter.position() < targetPosition) {
       const sequence = adapter.position();
       const request: ReplicationRequest = {
-        type: "read-event",
+        type: "read-events",
         cluster_name: this.clusterName,
         ...(this.clusterUuid ? { cluster_uuid: this.clusterUuid } : {}),
         term: this.#term,
         sender: this.localNode,
         sequence,
+        batch_size: Math.min(MAX_EVENT_LOG_BATCH_ENTRIES, targetPosition - sequence),
       };
       try {
         const response = await sendJsonLine(address, request, SOCKET_TIMEOUT_MS, this.#transportTls);
@@ -2320,13 +2381,18 @@ export class ClusterMembership {
           await adapter.installCheckpoint(checkpoint);
           continue;
         }
-        if (!response.entry || response.entry.sequence !== sequence) return;
-        await adapter.prepare(response.entry);
+        const entries = response.entries;
+        if (!entries?.length || entries.length > request.batch_size! || entries[0]!.sequence !== sequence
+          || entries.some((entry, index) => entry.sequence !== sequence + index)
+          || sequence + entries.length > targetPosition) return;
+        if (adapter.prepareBatch) await adapter.prepareBatch(entries);
+        else for (const entry of entries) await adapter.prepare(entry);
       } catch {
         return;
       }
     }
     if (adapter.committedPosition() >= targetPosition) return;
+    if (adapter.position() < targetPosition) return;
     try {
       await adapter.commit(targetPosition);
     } catch {
@@ -2431,6 +2497,7 @@ export class ClusterMembership {
         if ((request.type === "replicate-event"
           || request.type === "propose-event"
           || request.type === "read-event"
+          || request.type === "read-events"
           || request.type === "read-checkpoint"
           || request.type === "commit-events"
           || request.type === "abort-events"
@@ -2455,6 +2522,9 @@ export class ClusterMembership {
               : request.type === "read-checkpoint"
                 ? Number.isSafeInteger(request.checkpoint_offset) && (request.checkpoint_offset as number) >= 0
               : request.type === "read-event"
+            || (request.type === "read-events"
+              && (request.batch_size === undefined || Number.isSafeInteger(request.batch_size)
+                && (request.batch_size as number) >= 1 && (request.batch_size as number) <= MAX_EVENT_LOG_BATCH_ENTRIES))
             || request.type === "abort-events"
             || (request.type === "commit-events"
               ? typeof request.commit_hash === "string" && /^[a-f0-9]{64}$/.test(request.commit_hash)

@@ -10,6 +10,7 @@ export interface IndexDefinition {
   mappings?: Record<string, unknown>;
   aliases?: Record<string, unknown>;
   lifecycle?: Record<string, unknown>;
+  data_stream_options?: Record<string, unknown>;
 }
 
 export interface IndexTemplateDefinition {
@@ -40,6 +41,8 @@ export interface IngestPipelineDefinition {
   on_failure?: Array<Record<string, unknown>>;
   version?: number;
   _meta?: Record<string, unknown>;
+  created_date_millis?: number;
+  modified_date_millis?: number;
 }
 
 export type GeoIpDatabaseProvider =
@@ -161,6 +164,7 @@ export interface IndexMetadata {
     fixed_interval: string;
     interval_milliseconds: number;
     sampling_method: "aggregate" | "last_value";
+    origin_index_name?: string;
   };
 }
 
@@ -173,6 +177,11 @@ export interface IlmPolicyDefinition {
     _meta?: Record<string, unknown>;
     [key: string]: unknown;
   };
+}
+
+export interface AutoscalingPolicyDefinition {
+  roles: string[];
+  deciders: Record<string, Record<string, unknown>>;
 }
 
 export interface IlmIndexLifecycleState {
@@ -392,6 +401,10 @@ export interface DataStreamMetadata {
   timestampField: string;
   generation: number;
   indices: string[];
+  failureStore?: {
+    generation: number;
+    indices: string[];
+  };
   createdAt: string;
   templateName: string;
   hidden: boolean;
@@ -414,6 +427,8 @@ export interface StoredDocument {
   id: string;
   shardId?: number;
   source: DocumentSource;
+  sourceNumberTokens?: Record<string, string[]>;
+  rankVectorValues?: Record<string, StoredRankVectorValues | null>;
   inferenceFields?: Record<string, SemanticTextInferenceField>;
   docValues?: Record<string, string[]>;
   version: number;
@@ -421,6 +436,12 @@ export interface StoredDocument {
   primaryTerm: number;
   routing?: string;
   indexedAt: string;
+}
+
+export interface StoredRankVectorValues {
+  elementType: "float" | "bfloat16" | "byte" | "bit";
+  dimensions: number;
+  vectors: number[][];
 }
 
 export interface SemanticTextInferenceChunk {
@@ -700,9 +721,10 @@ export interface MlAnomalyModelState {
   count: number;
   mean: number;
   m2: number;
+  firstBucketTimestamp?: number;
   lastBucketTimestamp?: number;
   lastBucketValues?: unknown[];
-  beforeLastBucket?: { count: number; mean: number; m2: number };
+  beforeLastBucket?: { count: number; mean: number; m2: number; firstBucketTimestamp?: number };
 }
 
 export interface MlAnomalyDataStats {
@@ -902,6 +924,7 @@ export interface SnapshotGlobalState {
   legacyIndexTemplates: Record<string, LegacyIndexTemplateDefinition>;
   componentTemplates: Record<string, ComponentTemplateDefinition>;
   ingestPipelines: Record<string, IngestPipelineDefinition>;
+  ingestPipelineSerializedSizes?: Record<string, number>;
   logstashPipelines?: Record<string, LogstashPipelineDefinition>;
   licenseState?: LicenseState;
   storedScripts: Record<string, StoredScriptDefinition>;
@@ -955,7 +978,14 @@ export interface ShardAllocationAssignment {
   state: "STARTED" | "UNASSIGNED";
   nodeId?: string;
   allocationId?: string;
-  unassignedReason?: "INDEX_CREATED" | "NODE_LEFT" | "REPLICA_ADDED" | "REROUTE_CANCELLED";
+  unassignedReason?: "INDEX_CREATED" | "NODE_LEFT" | "REPLICA_ADDED" | "REROUTE_CANCELLED" | "ALLOCATION_FAILED" | "MANUAL_ALLOCATION";
+  unassignedAt?: number;
+  unassignedFromNodeId?: string;
+  failedAttempts?: number;
+  failedNodeIds?: string[];
+  failureDetails?: string;
+  lastAllocationStatus?: "no_attempt" | "deciders_no";
+  lastAllocatedNodeId?: string;
 }
 
 export interface ShardPrimaryTermUpdate {
@@ -1159,12 +1189,12 @@ export type StoreEvent =
   | { type: "delete-legacy-index-template"; name: string }
   | { type: "put-component-template"; name: string; template: ComponentTemplateDefinition }
   | { type: "delete-component-template"; name: string }
-  | { type: "put-data-stream"; dataStream: DataStreamMetadata; backingIndex?: IndexMetadata }
+  | { type: "put-data-stream"; dataStream: DataStreamMetadata; backingIndex?: IndexMetadata; failureStoreIndex?: IndexMetadata }
   | { type: "promote-data-stream"; dataStream: DataStreamMetadata }
   | { type: "migrate-index-alias-to-data-stream"; dataStream: DataStreamMetadata; backingIndices: IndexMetadata[] }
   | { type: "delete-data-stream"; name: string }
   | { type: "rollover-alias"; oldMetadata: IndexMetadata; newMetadata: IndexMetadata }
-  | { type: "put-ingest-pipeline"; name: string; pipeline: IngestPipelineDefinition }
+  | { type: "put-ingest-pipeline"; name: string; pipeline: IngestPipelineDefinition; serializedSize?: number }
   | { type: "delete-ingest-pipeline"; name: string }
   | { type: "put-geoip-database-configuration"; configuration: GeoIpDatabaseConfigurationRecord }
   | { type: "delete-geoip-database-configuration"; id: string }
@@ -1182,6 +1212,8 @@ export type StoreEvent =
   | { type: "delete-enrich-policy"; name: string }
   | { type: "put-ilm-policy"; policy: IlmPolicyDefinition }
   | { type: "delete-ilm-policy"; name: string }
+  | { type: "put-autoscaling-policy"; name: string; policy: AutoscalingPolicyDefinition }
+  | { type: "delete-autoscaling-policy"; name: string }
   | { type: "set-ilm-operation-mode"; operationMode: IlmOperationMode }
   | { type: "put-slm-policy"; policy: SlmPolicyDefinition }
   | { type: "delete-slm-policy"; name: string }
@@ -1337,6 +1369,13 @@ export interface SearchResult {
   timed_out: boolean;
   pit_id?: string;
   _scroll_id?: string;
+  _clusters?: {
+    total: number;
+    successful: number;
+    running: number;
+    partial: number;
+    skipped: number;
+  };
   _shards: {
     total: number;
     successful: number;

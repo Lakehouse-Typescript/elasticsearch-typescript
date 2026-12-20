@@ -13,7 +13,7 @@ import {
 } from "../dist/core/resolve-index-transport.js";
 
 test("Resolve Index request payload uses the Elasticsearch 9.6 wire layout", () => {
-  const expected = Buffer.from("000103666f6f02020701000000", "hex");
+  const expected = Buffer.from("0103666f6f02020701000000", "hex");
   const encoded = encodeResolveIndexRequestPayload(["foo"], {}, 9_610_006);
   assert.deepEqual(encoded, expected);
   assert.deepEqual(decodeResolveIndexRequestPayload(expected, 9_610_006), {
@@ -28,7 +28,7 @@ test("Resolve Index request payload uses the Elasticsearch 9.6 wire layout", () 
     },
   });
 
-  const preCrossProjectMode = Buffer.from("000103666f6f02020701000101", "hex");
+  const preCrossProjectMode = Buffer.from("0103666f6f02020701000101", "hex");
   assert.deepEqual(encodeResolveIndexRequestPayload(["foo"], { modes: ["time_series"] }, 9_190_000), preCrossProjectMode);
   assert.deepEqual(decodeResolveIndexRequestPayload(preCrossProjectMode, 9_190_000).options.modes, ["time_series"]);
 
@@ -71,11 +71,15 @@ async function startServer(dataPath, clusterName) {
   });
 }
 
+async function closeServer(server) {
+  await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+}
+
 test("resolve index handles local index abstractions, exclusions, and wildcard options", async (t) => {
   const dataPath = await mkdtemp(join(tmpdir(), "elasticsearch-ts-resolve-index-"));
   const server = await startServer(dataPath, "resolve-index-local-test");
   t.after(async () => {
-    await server.close();
+    await closeServer(server);
     await rm(dataPath, { recursive: true, force: true });
   });
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -192,7 +196,7 @@ test("resolve index uses the native transport action for remote clusters", async
     return `http://127.0.0.1:${server.address().port}`;
   };
   t.after(async () => {
-    for (const server of servers.reverse()) await server.close();
+    for (const server of servers.reverse()) await closeServer(server);
     await Promise.all(dataPaths.map((dataPath) => rm(dataPath, { recursive: true, force: true })));
   });
 

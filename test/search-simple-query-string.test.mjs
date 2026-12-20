@@ -40,6 +40,7 @@ test("simple_query_string applies Elasticsearch operator flags and expensive-que
 
     assert.deepEqual(queryIds(engine, "red fox", { default_operator: "AND", flags: "WHITESPACE" }), ["1"]);
     assert.deepEqual(queryIds(engine, "red + wolf", { flags: "AND|WHITESPACE" }), ["3"]);
+    assert.deepEqual(queryIds(engine, "red+wolf", { flags: 129 }), ["3"]);
     assert.deepEqual(queryIds(engine, "red|blue", { flags: "OR|WHITESPACE" }), ["1", "2", "3"]);
     assert.deepEqual(queryIds(engine, "red -fox", { default_operator: "AND", flags: "NOT|WHITESPACE" }), ["3"]);
     assert.deepEqual(queryIds(engine, "\"red fox\"", { flags: "PHRASE|WHITESPACE" }), ["1"]);

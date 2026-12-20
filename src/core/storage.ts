@@ -5,8 +5,14 @@ import { dirname } from "node:path";
 import { createInterface } from "node:readline";
 import { StringDecoder } from "node:string_decoder";
 import type { CcrRetentionLeaseRecord, StoredDocument, StoreEvent } from "./types.js";
-import { appendDurableLine } from "./durable-log.js";
+import { appendDurableLine, appendDurableLines } from "./durable-log.js";
 import { AsyncMutex } from "./mutex.js";
+import {
+  restoreStoredDocumentSource,
+  restoreStoreEvent,
+  storedDocumentForPersistence,
+  storeEventForPersistence,
+} from "./rank-vector-storage.js";
 
 export interface EventLogEntry {
   sequence: number;
@@ -55,6 +61,19 @@ function checkpointChecksum(checkpoint: EventLogCheckpoint): string {
 function isCheckpointHeader(value: unknown): value is CheckpointHeader {
   return value !== null && typeof value === "object"
     && (value as { format?: unknown }).format === "event-log-checkpoint-v1";
+}
+
+function restoreCheckpointState(state: unknown): unknown {
+  if (state === null || typeof state !== "object" || Array.isArray(state)
+    || !Array.isArray((state as CheckpointState).shards)) return state;
+  const checkpointState = state as CheckpointState;
+  return {
+    ...checkpointState,
+    shards: checkpointState.shards.map((shard) => ({
+      ...shard,
+      documents: shard.documents.map((document) => restoreStoredDocumentSource(document)),
+    })),
+  };
 }
 
 function parseCheckpoint(header: CheckpointHeader): EventLogCheckpoint {
@@ -128,7 +147,12 @@ export class EventLogCheckpointDecoder {
   finish(): EventLogCheckpoint {
     this.#buffer += this.#decoder.end();
     if (this.#buffer.length || !this.#complete || !this.#checkpoint) throw new Error("Incomplete event log checkpoint");
-    return this.#checkpoint;
+    const state = this.#checkpoint.state as CheckpointState;
+    return {
+      ...this.#checkpoint,
+      events: this.#checkpoint.events.map(restoreStoreEvent),
+      state: restoreCheckpointState(state),
+    };
   }
 }
 
@@ -148,7 +172,7 @@ export const EMPTY_EVENT_LOG_HASH = createHash("sha256").update("elasticsearch-t
 
 function hashEvent(sequence: number, previousHash: string, event: StoreEvent): string {
   return createHash("sha256")
-    .update(`${sequence}\n${previousHash}\n${JSON.stringify(event)}`)
+    .update(`${sequence}\n${previousHash}\n${JSON.stringify(storeEventForPersistence(event))}`)
     .digest("hex");
 }
 
@@ -224,11 +248,11 @@ export class EventLog {
           this.#checkpointBytes = Buffer.byteLength(line, "utf8") + 1;
           return;
         }
-        const event = parsed as StoreEvent;
+        const storedEvent = parsed as StoreEvent;
         const sequence = this.#basePosition + locations.length;
         const previousHash = hashes.at(-1) ?? this.#baseHash;
-        hashes.push(hashEvent(sequence, previousHash, event));
-        if (!replay) events.push(event);
+        hashes.push(hashEvent(sequence, previousHash, storedEvent));
+        if (!replay) events.push(restoreStoreEvent(storedEvent));
         locations.push({ offset, length: Buffer.byteLength(line, "utf8") });
       } catch (error) {
         throw new Error(`Invalid event log entry at line ${lineNumber}`, { cause: error });
@@ -289,7 +313,7 @@ export class EventLog {
       try {
         for await (const line of lines) {
           if (!line) continue;
-          await replay(JSON.parse(line) as StoreEvent);
+          await replay(restoreStoreEvent(JSON.parse(line) as StoreEvent));
           if (++position === this.#committedPosition) break;
         }
       } finally {
@@ -415,10 +439,12 @@ export class EventLog {
       const shards = state.shards.map(({ documents: _documents, ...shard }) => ({ ...shard, documents: [] }));
       await writeLine(`${JSON.stringify({
         format: "event-log-checkpoint-v2", position: checkpoint.position, hash: checkpoint.hash,
-        events: checkpoint.events, state: { shards },
+        events: checkpoint.events.map(storeEventForPersistence), state: { shards },
       })}\n`);
       for (const [index, shard] of state.shards.entries()) {
-        for (const document of shard.documents) await writeLine(`${JSON.stringify({ shard: index, document })}\n`);
+        for (const document of shard.documents) {
+          await writeLine(`${JSON.stringify({ shard: index, document: storedDocumentForPersistence(document) })}\n`);
+        }
       }
       await writeLine(`${JSON.stringify({ checksum: checksum.digest("hex") })}\n`, false);
       if (batch) await file.writeFile(batch, "utf8");
@@ -567,6 +593,41 @@ export class EventLog {
     });
   }
 
+  async appendReplicatedBatch(entries: EventLogEntry[]): Promise<void> {
+    if (entries.length === 0) return;
+    await this.#mutationMutex.runExclusive(async () => {
+      const events: StoreEvent[] = [];
+      const hashes: string[] = [];
+      let sequence = this.position;
+      let previousHash = this.hash;
+      for (const entry of entries) {
+        if (!Number.isSafeInteger(entry.sequence) || entry.sequence < 0) {
+          throw new Error(`replicated event sequence [${entry.sequence}] is invalid`);
+        }
+        if (entry.sequence !== sequence) {
+          throw new Error(`replicated event sequence [${entry.sequence}] does not follow local position [${sequence}]`);
+        }
+        if (entry.previousHash !== previousHash) {
+          throw new Error(`replicated event [${entry.sequence}] does not continue the local event log hash`);
+        }
+        const expectedHash = hashEvent(entry.sequence, entry.previousHash, entry.event);
+        if (entry.hash !== expectedHash) throw new Error(`replicated event [${entry.sequence}] has an invalid hash`);
+        const event = structuredClone(entry.event);
+        events.push(event);
+        hashes.push(entry.hash);
+        sequence += 1;
+        previousHash = entry.hash;
+      }
+      const lines = events.map((event) => JSON.stringify(storeEventForPersistence(event)));
+      const offsets = await appendDurableLines(this.path, lines);
+      for (const [index, event] of events.entries()) {
+        const line = lines[index]!;
+        this.#events.push({ offset: offsets[index]!, length: Buffer.byteLength(line, "utf8"), pending: event });
+        this.#hashes.push(hashes[index]!);
+      }
+    });
+  }
+
   async commitThrough(position: number): Promise<StoreEvent[]> {
     return this.#mutationMutex.runExclusive(async () => {
       if (!Number.isSafeInteger(position) || position < this.#committedPosition || position > this.position) {
@@ -645,7 +706,7 @@ export class EventLog {
       if (hashEvent(sequence, previousHash, event) !== this.hashAt(sequence + 1)) {
         throw new Error(`event [${sequence}] does not match its stored hash`);
       }
-      return event;
+      return restoreStoreEvent(event);
     } finally {
       closeSync(file);
     }
@@ -653,7 +714,7 @@ export class EventLog {
 
   async #write(event: StoreEvent): Promise<EventLocation> {
     await mkdir(dirname(this.path), { recursive: true });
-    const line = JSON.stringify(event);
+    const line = JSON.stringify(storeEventForPersistence(event));
     const offset = await appendDurableLine(this.path, line);
     return { offset, length: Buffer.byteLength(line, "utf8"), pending: event };
   }

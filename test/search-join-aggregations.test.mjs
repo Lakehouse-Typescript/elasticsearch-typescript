@@ -64,13 +64,13 @@ test("nested and reverse_nested aggregations retain hierarchical scope and disti
     await engine.indexDocument("catalog", "book-1", {
       tags: ["shared", "only-one"],
       comments: [
-        { author: "alice", votes: [{ voter: "x" }, { voter: "x" }] },
-        { author: "bob", votes: [{ voter: "x" }] },
+        { author: "user03", votes: [{ voter: "x" }, { voter: "x" }] },
+        { author: "user06", votes: [{ voter: "x" }] },
       ],
     });
     await engine.indexDocument("catalog", "book-2", {
       tags: ["shared"],
-      comments: [{ author: "alice", votes: [] }],
+      comments: [{ author: "user03", votes: [] }],
     });
 
     const result = engine.search("catalog", {
@@ -112,10 +112,10 @@ test("nested and reverse_nested aggregations retain hierarchical scope and disti
     const aggregations = result.aggregations;
     assert.equal(aggregations.comments.doc_count, 3);
     const authors = Object.fromEntries(aggregations.comments.authors.buckets.map((bucket) => [bucket.key, bucket]));
-    assert.equal(authors.alice.doc_count, 2);
-    assert.equal(authors.alice.books.doc_count, 2);
+    assert.equal(authors.user03.doc_count, 2);
+    assert.equal(authors.user03.books.doc_count, 2);
     assert.deepEqual(
-      Object.fromEntries(authors.alice.books.tags.buckets.map((bucket) => [bucket.key, bucket.doc_count])),
+      Object.fromEntries(authors.user03.books.tags.buckets.map((bucket) => [bucket.key, bucket.doc_count])),
       { shared: 2, "only-one": 1 },
     );
     assert.equal(aggregations.votes.doc_count, 3);
@@ -192,7 +192,7 @@ test("nested and reverse_nested aggregations retain hierarchical scope and disti
     assert.equal(response.status, 200, JSON.stringify(responseBody));
     assert.equal(responseBody.aggregations.comments.doc_count, 3);
     const distributedAuthors = Object.fromEntries(responseBody.aggregations.comments.authors.buckets.map((bucket) => [bucket.key, bucket]));
-    assert.equal(distributedAuthors.alice.books.doc_count, 2);
+    assert.equal(distributedAuthors.user03.books.doc_count, 2);
     const distributedX = responseBody.aggregations.votes.voters.buckets.find(({ key }) => key === "x");
     assert.equal(distributedX.doc_count, 3);
     assert.equal(distributedX.comments.doc_count, 2);
@@ -214,9 +214,9 @@ test("children aggregations join parents to routed child documents and reduce bu
     });
     await engine.indexDocument("questions", "q1", { relation: "question", tags: ["shared", "tech"] });
     await engine.indexDocument("questions", "q2", { relation: "question", tags: ["shared"] });
-    await engine.indexDocument("questions", "a1", { relation: { name: "answer", parent: "q1" }, owner: "alice", status: "approved" }, { routing: "q1" });
-    await engine.indexDocument("questions", "a2", { relation: { name: "answer", parent: "q1" }, owner: "bob", status: "pending" }, { routing: "q1" });
-    await engine.indexDocument("questions", "a3", { relation: { name: "answer", parent: "q2" }, owner: "alice", status: "approved" }, { routing: "q2" });
+    await engine.indexDocument("questions", "a1", { relation: { name: "answer", parent: "q1" }, owner: "user03", status: "approved" }, { routing: "q1" });
+    await engine.indexDocument("questions", "a2", { relation: { name: "answer", parent: "q1" }, owner: "user06", status: "pending" }, { routing: "q1" });
+    await engine.indexDocument("questions", "a3", { relation: { name: "answer", parent: "q2" }, owner: "user03", status: "approved" }, { routing: "q2" });
 
     const result = engine.search("questions", {
       query: { term: { relation: "question" } },

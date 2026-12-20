@@ -112,6 +112,10 @@ test("multi_terms builds compound buckets, applies missing values, and reduces m
         },
       },
     }), (error) => error.statusCode === 400 && /min_doc_count.*positive integer/u.test(error.message));
+    await engine.putStoredScript("composite-category-label", {
+      lang: "painless",
+      source: "params.prefix + doc['category'].value",
+    });
 
     await engine.close();
     engine = undefined;
@@ -142,6 +146,15 @@ test("multi_terms builds compound buckets, applies missing values, and reduces m
             },
             aggs: { total_quantity: { sum: { field: "quantity" } } },
           },
+          scriptedLabels: {
+            composite: {
+              size: 10,
+              sources: [{ label: { terms: {
+                script: { id: "composite-category-label", params: { prefix: "cat-" } },
+                value_type: "string",
+              } } }],
+            },
+          },
         },
       }),
     });
@@ -153,6 +166,12 @@ test("multi_terms builds compound buckets, applies missing values, and reduces m
     assert.equal(responseBody.aggregations.pairs.buckets[0].doc_count, 2);
     assert.equal(responseBody.aggregations.pairs.buckets[0].total_quantity.value, 18);
     assert.equal(responseBody.aggregations.pairs.sum_other_doc_count, 6);
+    assert.deepEqual(responseBody.aggregations.scriptedLabels.buckets.map(({ key, doc_count }) => [key.label, doc_count]), [
+      ["cat-dated", 1],
+      ["cat-g", 4],
+      ["cat-missing-group", 1],
+      ["cat-multi-a", 1],
+    ]);
   } finally {
     if (server) await closeServer(server);
     if (engine) await engine.close();

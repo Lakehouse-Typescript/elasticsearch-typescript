@@ -55,14 +55,14 @@ test("ES|QL string functions follow Unicode and UTF-8 string semantics", async (
       "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
     ]]);
 
-    const json = JSON.stringify({ user: { name: "Sydney" }, "user.name": "literal", items: [{ score: 42 }, null] });
+    const json = JSON.stringify({ user: { name: "City16" }, "user.name": "literal", items: [{ score: 42 }, null] });
     const extracted = await query(baseUrl, `ROW json = ${JSON.stringify(json)} | EVAL name = JSON_EXTRACT(json, "$.user.name"), literal_key = JSON_EXTRACT(json, "$['user.name']"), item = JSON_EXTRACT(json, "$.items[0]"), missing = JSON_EXTRACT(json, "$.unknown"), malformed = JSON_EXTRACT("{", "$.key"), empty_path = JSON_EXTRACT(json, "")`);
     assert.equal(extracted.status, 200, JSON.stringify(extracted.body));
-    assert.deepEqual(extracted.body.values, [[json, "Sydney", "literal", '{"score":42}', null, null, null]]);
+    assert.deepEqual(extracted.body.values, [[json, "City16", "literal", '{"score":42}', null, null, null]]);
 
-    const jsonString = await query(baseUrl, 'ROW city = "Sydney", population = 5312163, active = true, numbers = [1, 2], missing = NULL | EVAL json = JSON_STRING("city", city, "population", population, "active", active, "numbers", numbers, "missing", missing)');
+    const jsonString = await query(baseUrl, 'ROW city = "City16", population = 5312163, active = true, numbers = [1, 2], missing = NULL | EVAL json = JSON_STRING("city", city, "population", population, "active", active, "numbers", numbers, "missing", missing)');
     assert.equal(jsonString.status, 200, JSON.stringify(jsonString.body));
-    assert.deepEqual(jsonString.body.values, [["Sydney", 5312163, true, [1, 2], null, '{"city":"Sydney","population":5312163,"active":true,"numbers":[1,2],"missing":null}']]);
+    assert.deepEqual(jsonString.body.values, [["City16", 5312163, true, [1, 2], null, '{"city":"City16","population":5312163,"active":true,"numbers":[1,2],"missing":null}']]);
 
     const hashesAndReplace = await query(baseUrl, 'ROW value = "Hello World 123" | EVAL hash = HASH("sha256", "abc"), sha_alias = HASH("SHA", "abc"), unsupported_hash = HASH("unknown", "abc"), replaced = REPLACE(value, "World [0-9]+", "Universe"), invalid_regex = REPLACE(value, "[", "x")');
     assert.equal(hashesAndReplace.status, 200, JSON.stringify(hashesAndReplace.body));

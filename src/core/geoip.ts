@@ -106,6 +106,53 @@ function defaultProperties(kind: string): string[] {
   return [];
 }
 
+export type GeoIpOutputFieldType = "keyword" | "integer" | "long" | "boolean" | "geo_point";
+
+const booleanProperties = new Set([
+  "country_in_european_union", "registered_country_in_european_union", "hosting_provider", "tor_exit_node",
+  "anonymous_vpn", "anonymous", "public_proxy", "residential_proxy", "hosting", "tor", "proxy", "relay",
+  "vpn", "anycast", "mobile", "satellite",
+]);
+const integerProperties = new Set(["country_confidence", "city_confidence", "postal_confidence", "accuracy_radius"]);
+const databasePropertyOrder = [
+  "ip", "country_confidence", "country_in_european_union", "country_iso_code", "country_name", "continent_code",
+  "continent_name", "region_iso_code", "region_name", "city_confidence", "city_name", "timezone", "location", "asn",
+  "organization_name", "network", "hosting_provider", "tor_exit_node", "anonymous_vpn", "anonymous", "public_proxy",
+  "residential_proxy", "domain", "isp", "isp_organization_name", "mobile_country_code", "mobile_network_code",
+  "connection_type", "user_type", "type", "postal_code", "postal_confidence", "accuracy_radius", "hosting", "tor",
+  "proxy", "relay", "vpn", "service", "registered_country_in_european_union", "registered_country_iso_code",
+  "registered_country_name", "anycast", "mobile", "satellite", "dma_code", "geoname_id", "asn_changed_date", "geo_changed_date",
+];
+
+export function geoIpOutputFields(databaseType: string, requestedProperties?: string[]): Array<{
+  name: string;
+  type: GeoIpOutputFieldType;
+}> {
+  const kind = databaseKind(databaseType);
+  if (kind === "unknown" || kind === "ipinfo_unknown") throw new Error(`unsupported database type [${databaseType}]`);
+  const allowed = supportedProperties(kind);
+  const properties = requestedProperties ?? defaultProperties(kind);
+  const fields = new Map<string, GeoIpOutputFieldType>();
+  for (const requested of properties) {
+    const property = requested.toLowerCase();
+    if (!allowed.includes(property)) {
+      const validProperties = databasePropertyOrder.filter((candidate) => allowed.includes(candidate));
+      throw new Error(`illegal property value [${requested}]. valid values are [${validProperties.map((candidate) => candidate.toUpperCase()).join(", ")}]`);
+    }
+    const type: GeoIpOutputFieldType = property === "location"
+      ? "geo_point"
+      : property === "asn"
+        ? "long"
+        : integerProperties.has(property)
+          ? "integer"
+          : booleanProperties.has(property)
+            ? "boolean"
+            : "keyword";
+    fields.set(property, type);
+  }
+  return [...fields].map(([name, type]) => ({ name, type }));
+}
+
 function maxmindPropertyValues(record: Record<string, unknown>, ip: string): Record<string, unknown> {
   const traits = recordObject(record.traits) ?? {};
   const country = recordObject(record.country) ?? {};

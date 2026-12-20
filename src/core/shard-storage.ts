@@ -4,6 +4,13 @@ import { dirname, join } from "node:path";
 import { primaryShardCount } from "./routing.js";
 import type { IndexMetadata, LuceneSegmentState, StoredDocument, StoreEvent } from "./types.js";
 import { appendDurableLine, readCompleteLogLines } from "./durable-log.js";
+import {
+  isStoredRankVectorValuesMap,
+  restoreStoredDocumentSource,
+  restoreStoreEvent,
+  storedDocumentForPersistence,
+  storeEventForPersistence,
+} from "./rank-vector-storage.js";
 
 export interface ShardSnapshot {
   schemaVersion: 1;
@@ -85,8 +92,34 @@ function assertShardEvent(event: StoreEvent, metadata: IndexMetadata, shardId: n
 }
 
 function applyDocumentEvent(documents: Map<string, StoredDocument>, event: StoreEvent): void {
-  if (event.type === "put-document") documents.set(event.document.id, structuredClone(event.document));
+  if (event.type === "put-document") documents.set(event.document.id, restoreStoredDocumentSource(event.document));
   else if (event.type === "delete-document") documents.delete(event.id);
+}
+
+function restoreShardSnapshotSource(snapshot: ShardSnapshot): ShardSnapshot {
+  return {
+    ...snapshot,
+    documents: snapshot.documents.map((document) => restoreStoredDocumentSource(document)),
+    ...(snapshot.luceneSegments === undefined ? {} : {
+      luceneSegments: snapshot.luceneSegments.map((segment) => ({
+        ...segment,
+        documents: segment.documents.map((document) => restoreStoredDocumentSource(document)),
+      })),
+    }),
+  };
+}
+
+function storedShardSnapshot(snapshot: ShardSnapshot): ShardSnapshot {
+  return {
+    ...snapshot,
+    documents: snapshot.documents.map((document) => storedDocumentForPersistence(document)),
+    ...(snapshot.luceneSegments === undefined ? {} : {
+      luceneSegments: snapshot.luceneSegments.map((segment) => ({
+        ...segment,
+        documents: segment.documents.map((document) => storedDocumentForPersistence(document)),
+      })),
+    }),
+  };
 }
 
 function snapshotChecksum(snapshot: ShardSnapshot): string {
@@ -134,6 +167,7 @@ function isStoredDocument(value: unknown, shardId: number): value is StoredDocum
     && Number.isSafeInteger(document.primaryTerm)
     && (document.primaryTerm ?? 0) > 0
     && typeof document.indexedAt === "string"
+    && (document.rankVectorValues === undefined || isStoredRankVectorValuesMap(document.rankVectorValues))
     && (document.routing === undefined || typeof document.routing === "string");
 }
 
@@ -171,7 +205,7 @@ function parseSnapshot(value: unknown, metadata: IndexMetadata, shardId: number)
     || wrapper.checksum !== snapshotChecksum(snapshot as ShardSnapshot)) {
     throw new Error(`Invalid shard snapshot contents for index [${metadata.name}] shard [${shardId}]`);
   }
-  return snapshot as ShardSnapshot;
+  return restoreShardSnapshotSource(snapshot as ShardSnapshot);
 }
 
 async function syncDirectory(path: string): Promise<void> {
@@ -246,8 +280,8 @@ export class ShardDataStore {
       throw new Error(`shard [${metadata.name}][${shardId}] expected sequence number [${state.lastSequenceNumber + 1}] but received [${sequenceNumber}]`);
     }
     await mkdir(dirname(state.translogPath), { recursive: true });
-    await appendDurableLine(state.translogPath, JSON.stringify(event));
-    await appendDurableLine(state.historyPath, JSON.stringify(event));
+    await appendDurableLine(state.translogPath, JSON.stringify(storeEventForPersistence(event)));
+    await appendDurableLine(state.historyPath, JSON.stringify(storeEventForPersistence(event)));
     state.historyEvents.push(structuredClone(event));
     state.lastSequenceNumber = sequenceNumber;
     applyDocumentEvent(state.documents, event);
@@ -333,7 +367,11 @@ export class ShardDataStore {
         || !snapshot.luceneSegments?.some((segment) => segment.generation === snapshot.activeLuceneSegmentGeneration))) {
       throw new Error(`shard [${metadata.name}][${shardId}] contains an invalid active Lucene segment`);
     }
-    await replaceFileAtomically(state.snapshotPath, JSON.stringify({ snapshot, checksum: snapshotChecksum(snapshot) }) + "\n");
+    const persistedSnapshot = storedShardSnapshot(snapshot);
+    await replaceFileAtomically(
+      state.snapshotPath,
+      JSON.stringify({ snapshot: persistedSnapshot, checksum: snapshotChecksum(persistedSnapshot) }) + "\n",
+    );
     state.snapshotSequenceNumber = nextSequenceNumber;
     state.lastSequenceNumber = nextSequenceNumber - 1;
     state.snapshot = snapshot;
@@ -467,7 +505,7 @@ export class ShardDataStore {
       }
       state.lastSequenceNumber = sequenceNumber;
       applyDocumentEvent(state.documents, event);
-      state.pendingEvents.push(event);
+      state.pendingEvents.push(restoreStoreEvent(event));
     });
     await this.#loadHistory(state, metadata, shardId);
     state.loaded = true;
@@ -512,7 +550,7 @@ export class ShardDataStore {
         throw new Error(`Invalid CCR history sequence [${sequenceNumber}] in [${state.historyPath}]`);
       }
       expectedSequenceNumber += 1;
-      state.historyEvents.push(event);
+      state.historyEvents.push(restoreStoreEvent(event));
     });
     if (foundFile) {
       if (firstLine || expectedSequenceNumber > state.lastSequenceNumber + 1) {
@@ -526,7 +564,7 @@ export class ShardDataStore {
             throw new Error(`CCR history for [${metadata.name}][${shardId}] has a gap before sequence [${sequenceNumber}]`);
           }
           state.historyEvents.push(structuredClone(event));
-          await appendDurableLine(state.historyPath, JSON.stringify(event));
+          await appendDurableLine(state.historyPath, JSON.stringify(storeEventForPersistence(event)));
           expectedSequenceNumber += 1;
         }
       }
@@ -565,7 +603,7 @@ export class ShardDataStore {
       shardId,
       fromSequenceNumber: state.historyFloor,
     })];
-    lines.push(...state.historyEvents.map((event) => JSON.stringify(event)));
+    lines.push(...state.historyEvents.map((event) => JSON.stringify(storeEventForPersistence(event))));
     await replaceFileAtomically(state.historyPath, `${lines.join("\n")}\n`);
     state.historyLoaded = true;
   }

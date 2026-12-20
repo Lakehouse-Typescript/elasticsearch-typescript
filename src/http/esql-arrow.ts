@@ -138,7 +138,10 @@ function arrowType(type: string): ArrowColumnType {
     case "integer":
     case "counter_integer": return { type: new Int32(), convert: (value) => Number(value) };
     case "long":
-    case "counter_long": return { type: new Int64(), convert: (value) => toBigInt(value, type) };
+    case "counter_long":
+    case "geohash":
+    case "geotile":
+    case "geohex": return { type: new Int64(), convert: (value) => toBigInt(value, type) };
     case "unsigned_long": return { type: new Uint64(), convert: (value) => toBigInt(value, type) };
     case "double":
     case "counter_double": return { type: new Float64(), convert: (value) => Number(value) };

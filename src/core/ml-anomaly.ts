@@ -117,21 +117,48 @@ function detectorEntityLabels(detector: Record<string, unknown>, record: Record<
   return labels;
 }
 
+type MlDetectorDirection = "both" | "high" | "low";
+
+function mlDetectorFunction(value: unknown): { name: string; direction: MlDetectorDirection } {
+  const functionName = String(value ?? "").toLowerCase();
+  const directional = /^(high|low)_(.+)$/.exec(functionName);
+  return directional
+    ? { name: directional[2]!, direction: directional[1] as "high" | "low" }
+    : { name: functionName, direction: "both" };
+}
+
 function detectorAggregate(detector: Record<string, unknown>, values: unknown[]): number | undefined {
-  const operation = String(detector.function ?? "").toLowerCase();
+  const { name: operation } = mlDetectorFunction(detector.function);
   if (operation === "count") {
     return values.reduce<number>((count, value) => {
       const numeric = typeof value === "number" ? value : Number(value);
       return count + (Number.isFinite(numeric) ? numeric : 1);
     }, 0);
   }
+  if (operation === "non_zero_count") {
+    return values.reduce<number>((count, value) => {
+      const numeric = typeof value === "number" ? value : Number(value);
+      if (!Number.isFinite(numeric)) return count + 1;
+      return numeric === 0 ? count : count + numeric;
+    }, 0);
+  }
   const numeric = values.map((value) => typeof value === "number" ? value : Number(value)).filter(Number.isFinite);
-  if (operation === "non_zero_count") return numeric.filter((value) => value !== 0).length;
   if (operation === "distinct_count" || operation === "count_distinct") return new Set(values.map(normalizedLabel)).size;
   if (numeric.length === 0) return undefined;
   if (operation === "sum" || operation === "non_null_sum") return numeric.reduce((sum, value) => sum + value, 0);
   if (operation === "mean" || operation === "avg" || operation === "average") {
     return numeric.reduce((sum, value) => sum + value, 0) / numeric.length;
+  }
+  if (operation === "median") {
+    const sorted = [...numeric].sort((left, right) => left - right);
+    const middle = Math.floor(sorted.length / 2);
+    return sorted.length % 2 === 0
+      ? (sorted[middle - 1]! + sorted[middle]!) / 2
+      : sorted[middle]!;
+  }
+  if (operation === "varp") {
+    const mean = numeric.reduce((sum, value) => sum + value, 0) / numeric.length;
+    return numeric.reduce((sum, value) => sum + (value - mean) ** 2, 0) / numeric.length;
   }
   if (operation === "min") return numeric.reduce((minimum, value) => Math.min(minimum, value), numeric[0]!);
   if (operation === "max") return numeric.reduce((maximum, value) => Math.max(maximum, value), numeric[0]!);
@@ -145,15 +172,123 @@ function nextModel(model: MlAnomalyModelState, value: number): MlAnomalyModelSta
   return { count, mean, m2: model.m2 + delta * (value - mean) };
 }
 
-function anomalyScore(value: number, model: MlAnomalyModelState): { score: number; zScore: number; typical: number; deviation: number } {
+function anomalyScore(
+  value: number,
+  model: MlAnomalyModelState,
+  direction: MlDetectorDirection = "both",
+): { score: number; zScore: number; typical: number; deviation: number } {
   if (model.count < 3) return { score: 0, zScore: 0, typical: model.mean, deviation: 0 };
   const variance = model.m2 / Math.max(1, model.count - 1);
   const deviation = Math.sqrt(Math.max(0, variance));
   const difference = value - model.mean;
   const zScore = deviation === 0 ? (difference === 0 ? 0 : Math.sign(difference) * 6) : difference / deviation;
-  const magnitude = Math.abs(zScore);
+  const magnitude = Math.abs(direction === "high" ? Math.max(0, zScore) : direction === "low" ? Math.min(0, zScore) : zScore);
   const score = magnitude < 2 ? 0 : Math.min(100, Math.round((magnitude - 1) * 25));
   return { score, zScore, typical: model.mean, deviation };
+}
+
+function mlMinimumTrainingBuckets(detector: Record<string, unknown>): number {
+  const { name } = mlDetectorFunction(detector.function);
+  return ["count", "sum", "mean", "avg", "average", "min", "max", "median"].includes(name) ? 8 : 4;
+}
+
+function mlTrainingWindowStart(model: MlAnomalyModelState, bucketSpanMilliseconds: number): number | undefined {
+  if (model.firstBucketTimestamp !== undefined) return model.firstBucketTimestamp;
+  if (model.lastBucketTimestamp === undefined || model.count <= 0) return undefined;
+  return model.lastBucketTimestamp - (model.count - 1) * bucketSpanMilliseconds;
+}
+
+function mlTrainingDataIsReady(
+  detector: Record<string, unknown>,
+  model: MlAnomalyModelState,
+  timestamp: number,
+  bucketSpanMilliseconds: number,
+): boolean {
+  const firstBucketTimestamp = mlTrainingWindowStart(model, bucketSpanMilliseconds);
+  return model.count >= mlMinimumTrainingBuckets(detector)
+    && firstBucketTimestamp !== undefined
+    && timestamp - firstBucketTimestamp >= 2 * 60 * 60_000;
+}
+
+function fillMlEmptyBuckets(
+  buckets: Map<string, BucketSeries>,
+  bucketEventCounts: Map<number, number>,
+  detectors: Array<Record<string, unknown>>,
+  modelState: Record<string, MlAnomalyModelState>,
+  bucketSpanMilliseconds: number,
+  stats: MlAnomalyDataStats,
+  previousLatestRecordTimestamp?: number,
+): void {
+  if (bucketEventCounts.size === 0) return;
+  const observedBucketTimestamps = new Set(bucketEventCounts.keys());
+  let earliestBucketTimestamp = Number.POSITIVE_INFINITY;
+  let latestBucketTimestamp = Number.NEGATIVE_INFINITY;
+  for (const timestamp of observedBucketTimestamps) {
+    earliestBucketTimestamp = Math.min(earliestBucketTimestamp, timestamp);
+    latestBucketTimestamp = Math.max(latestBucketTimestamp, timestamp);
+  }
+
+  const firstMissingBucketTimestamp = previousLatestRecordTimestamp === undefined
+    ? earliestBucketTimestamp + bucketSpanMilliseconds
+    : Math.floor(previousLatestRecordTimestamp / bucketSpanMilliseconds) * bucketSpanMilliseconds + bucketSpanMilliseconds;
+  for (let timestamp = firstMissingBucketTimestamp; timestamp < latestBucketTimestamp; timestamp += bucketSpanMilliseconds) {
+    if (observedBucketTimestamps.has(timestamp)) continue;
+    bucketEventCounts.set(timestamp, 0);
+    stats.empty_bucket_count += 1;
+    stats.latest_empty_bucket_timestamp = Math.max(stats.latest_empty_bucket_timestamp ?? Number.NEGATIVE_INFINITY, timestamp);
+  }
+
+  const seriesByModelKey = new Map<string, {
+    detectorIndex: number;
+    detector: Record<string, unknown>;
+    labels: Record<string, string>;
+    firstObservedBucket?: number;
+  }>();
+  for (const series of buckets.values()) {
+    const modelKey = JSON.stringify([series.detectorIndex, series.labels]);
+    const existing = seriesByModelKey.get(modelKey);
+    if (existing) existing.firstObservedBucket = Math.min(existing.firstObservedBucket!, series.bucketTimestamp);
+    else seriesByModelKey.set(modelKey, {
+      detectorIndex: series.detectorIndex,
+      detector: series.detector,
+      labels: series.labels,
+      firstObservedBucket: series.bucketTimestamp,
+    });
+  }
+  for (const [modelKey, model] of Object.entries(modelState)) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(modelKey) as unknown; }
+    catch { continue; }
+    if (!Array.isArray(parsed) || !Number.isSafeInteger(parsed[0]) || !objectRecord(parsed[1])) continue;
+    const detectorIndex = parsed[0] as number;
+    const detector = detectors[detectorIndex];
+    if (!detector) continue;
+    const key = JSON.stringify([detectorIndex, parsed[1]]);
+    if (!seriesByModelKey.has(key)) {
+      seriesByModelKey.set(key, { detectorIndex, detector, labels: parsed[1] as Record<string, string> });
+    }
+  }
+
+  for (const [modelKey, series] of seriesByModelKey) {
+    const { name: operation } = mlDetectorFunction(series.detector.function);
+    if (operation !== "count" && operation !== "sum") continue;
+    const model = modelState[modelKey];
+    const lastBucketTimestamp = model?.lastBucketTimestamp ?? series.firstObservedBucket;
+    if (lastBucketTimestamp === undefined) continue;
+    for (let timestamp = lastBucketTimestamp + bucketSpanMilliseconds; timestamp <= latestBucketTimestamp; timestamp += bucketSpanMilliseconds) {
+      const seriesKey = JSON.stringify([timestamp, series.detectorIndex, series.labels]);
+      if (buckets.has(seriesKey)) continue;
+      buckets.set(seriesKey, {
+        bucketTimestamp: timestamp,
+        detectorIndex: series.detectorIndex,
+        detector: series.detector,
+        labels: series.labels,
+        values: [0],
+        influencerValues: new Map(),
+      });
+      bucketEventCounts.set(timestamp, bucketEventCounts.get(timestamp) ?? 0);
+    }
+  }
 }
 
 function defaultStats(): MlAnomalyDataStats {
@@ -545,7 +680,8 @@ export function processMlAnomalyInput(
     ? Math.min(rawExampleLimit, 100) : 4;
   const buckets = new Map<string, BucketSeries>();
   const bucketEventCounts = new Map<number, number>();
-  let latestSeen = stats.latest_record_timestamp ?? Number.NEGATIVE_INFINITY;
+  const previousLatestRecordTimestamp = stats.latest_record_timestamp;
+  let latestSeen = previousLatestRecordTimestamp ?? Number.NEGATIVE_INFINITY;
   let processedBatchRecords = 0;
   const inputBytes = Buffer.byteLength(JSON.stringify(input), "utf8");
   stats.input_bytes += inputBytes;
@@ -628,13 +764,13 @@ export function processMlAnomalyInput(
 
     for (let detectorIndex = 0; detectorIndex < detectorConfigs.length; detectorIndex += 1) {
       const detector = detectorConfigs[detectorIndex]!;
-      const operation = String(detector.function ?? "").toLowerCase();
+      const { name: operation } = mlDetectorFunction(detector.function);
       const fieldName = typeof detector.field_name === "string" ? detector.field_name : undefined;
       let value: unknown;
-      if (operation === "count") value = summaryCount;
+      if (operation === "count" || operation === "non_zero_count") value = summaryCount;
       else if (fieldName) value = readField(record, fieldName);
       if (value === undefined || value === null) {
-        if (operation !== "count") stats.missing_field_count += 1;
+        if (operation !== "count" && operation !== "non_zero_count") stats.missing_field_count += 1;
         continue;
       }
       const values = Array.isArray(value) ? value : [value];
@@ -661,6 +797,16 @@ export function processMlAnomalyInput(
     }
   }
 
+  fillMlEmptyBuckets(
+    buckets,
+    bucketEventCounts,
+    detectorConfigs,
+    previousModelState,
+    bucketSpanMilliseconds,
+    stats,
+    previousLatestRecordTimestamp,
+  );
+
   const bucketScores = new Map<number, number>();
   const bucketRecords = new Map<number, Array<Record<string, unknown>>>();
   const replacedSeriesByBucket = new Map<number, BucketSeries[]>();
@@ -686,13 +832,6 @@ export function processMlAnomalyInput(
     const replacedSeries = replacedSeriesByBucket.get(series.bucketTimestamp) ?? [];
     replacedSeries.push(series);
     replacedSeriesByBucket.set(series.bucketTimestamp, replacedSeries);
-    const scored = anomalyScore(actual, baseline);
-    modelStateUpdates[modelKey] = {
-      ...nextModel(baseline, actual),
-      lastBucketTimestamp: series.bucketTimestamp,
-      lastBucketValues: bucketValues,
-      beforeLastBucket: { count: baseline.count, mean: baseline.mean, m2: baseline.m2 },
-    };
     replacedRecords.push({
       timestamp: series.bucketTimestamp,
       detectorIndex: series.detectorIndex,
@@ -715,6 +854,24 @@ export function processMlAnomalyInput(
       Number(record.timestamp) !== series.bucketTimestamp
       || Number(record.detector_index) !== series.detectorIndex
       || Object.entries(series.labels).some(([field, value]) => record[field] !== value));
+    const { name: operation, direction } = mlDetectorFunction(series.detector.function);
+    if (operation === "non_zero_count" && actual === 0) continue;
+    const scored = mlTrainingDataIsReady(series.detector, baseline, series.bucketTimestamp, bucketSpanMilliseconds)
+      ? anomalyScore(actual, baseline, direction)
+      : { score: 0, zScore: 0, typical: baseline.mean, deviation: 0 };
+    const firstBucketTimestamp = mlTrainingWindowStart(baseline, bucketSpanMilliseconds) ?? series.bucketTimestamp;
+    modelStateUpdates[modelKey] = {
+      ...nextModel(baseline, actual),
+      firstBucketTimestamp,
+      lastBucketTimestamp: series.bucketTimestamp,
+      lastBucketValues: bucketValues,
+      beforeLastBucket: {
+        count: baseline.count,
+        mean: baseline.mean,
+        m2: baseline.m2,
+        firstBucketTimestamp,
+      },
+    };
     const score = scored.score;
     bucketScores.set(series.bucketTimestamp, Math.max(bucketScores.get(series.bucketTimestamp) ?? 0, score));
     if (score <= 0) continue;
@@ -759,7 +916,7 @@ export function processMlAnomalyInput(
   }
 
   stats.processed_record_count += processedBatchRecords;
-  for (const [bucketTimestamp, eventCount] of bucketEventCounts) {
+  for (const [bucketTimestamp, eventCount] of [...bucketEventCounts.entries()].sort(([left], [right]) => left - right)) {
     const replacedSeries = replacedSeriesByBucket.get(bucketTimestamp) ?? [];
     const bucket: Record<string, unknown> = {
       anomaly_score: bucketScores.get(bucketTimestamp) ?? 0,

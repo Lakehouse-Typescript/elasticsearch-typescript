@@ -1,11 +1,19 @@
 import earcut from "earcut";
+import BufferOp from "jsts/org/locationtech/jts/operation/buffer/BufferOp.js";
+import BufferParameters from "jsts/org/locationtech/jts/operation/buffer/BufferParameters.js";
+import GeometryFactory from "jsts/org/locationtech/jts/geom/GeometryFactory.js";
+import GeoJSONReader from "jsts/org/locationtech/jts/io/GeoJSONReader.js";
+import GeoJSONWriter from "jsts/org/locationtech/jts/io/GeoJSONWriter.js";
+import IsValidOp from "jsts/org/locationtech/jts/operation/valid/IsValidOp.js";
+import OverlayOp from "jsts/org/locationtech/jts/operation/overlay/OverlayOp.js";
+import TopologyPreservingSimplifier from "jsts/org/locationtech/jts/simplify/TopologyPreservingSimplifier.js";
 import type { GeoPoint } from "./geo.js";
 
 export type GeoShapeRelation = "intersects" | "contains" | "within" | "disjoint";
 export type GeoShapeOrientation = "right" | "left";
 
 export type GeoShapeGeometry =
-  | { type: "Point"; coordinates: GeoPoint }
+  | { type: "Point"; coordinates: GeoPoint | null }
   | { type: "LineString"; coordinates: GeoPoint[] }
   | { type: "Polygon"; coordinates: GeoPoint[][] }
   | { type: "MultiPoint"; coordinates: GeoPoint[] }
@@ -15,8 +23,14 @@ export type GeoShapeGeometry =
 
 export interface GeoShapeParseOptions {
   coerce?: boolean;
+  coordinateSystem?: "cartesian" | "geo";
   ignoreZ?: boolean;
   orientation?: unknown;
+}
+
+export interface CartesianPointParseOptions {
+  ignoreMalformed?: boolean;
+  ignoreZ?: boolean;
 }
 
 export interface GeoShapeBounds {
@@ -88,17 +102,21 @@ function normalizedLongitude(value: number): number {
 function parsePosition(value: unknown, options: GeoShapeParseOptions): GeoPoint {
   if (!Array.isArray(value) || value.length < 2 || value.length > 3
     || !value.every((entry) => typeof entry === "number" && Number.isFinite(entry))) {
-    throw new Error("geo_shape coordinates must contain finite longitude and latitude values");
+    throw new Error(options.coordinateSystem === "cartesian"
+      ? "cartesian_shape coordinates must contain finite x and y values"
+      : "geo_shape coordinates must contain finite longitude and latitude values");
   }
   if (value.length === 3 && options.ignoreZ === false) {
-    throw new Error("geo_shape values with a third coordinate are disabled by ignore_z_value");
+    throw new Error(options.coordinateSystem === "cartesian"
+      ? "cartesian_shape values with a third coordinate are disabled by ignore_z_value"
+      : "geo_shape values with a third coordinate are disabled by ignore_z_value");
   }
-  const longitude = normalizedLongitude(value[0] as number);
-  const latitude = value[1] as number;
-  if (latitude < -GEOJSON_LATITUDE_LIMIT || latitude > GEOJSON_LATITUDE_LIMIT) {
+  const x = options.coordinateSystem === "cartesian" ? value[0] as number : normalizedLongitude(value[0] as number);
+  const y = value[1] as number;
+  if (options.coordinateSystem !== "cartesian" && (y < -GEOJSON_LATITUDE_LIMIT || y > GEOJSON_LATITUDE_LIMIT)) {
     throw new Error("geo_shape latitude must be within [-90, 90]");
   }
-  return { lon: longitude, lat: latitude };
+  return { lon: x, lat: y };
 }
 
 function parsePositions(value: unknown, options: GeoShapeParseOptions, minimum: number, label: string): GeoPoint[] {
@@ -141,7 +159,12 @@ function lineGeometry(line: GeoPoint[]): GeoShapeGeometry {
 }
 
 function multiLineGeometry(lines: GeoPoint[][]): GeoShapeGeometry {
-  return { type: "MultiLineString", coordinates: lines.flatMap(splitLineAtDateline) };
+  const coordinates: GeoPoint[][] = [];
+  for (const line of lines) {
+    if (line.length === 0) coordinates.push([]);
+    else coordinates.push(...splitLineAtDateline(line));
+  }
+  return { type: "MultiLineString", coordinates };
 }
 
 function samePosition(left: GeoPoint, right: GeoPoint): boolean {
@@ -150,6 +173,7 @@ function samePosition(left: GeoPoint, right: GeoPoint): boolean {
 }
 
 function parseRing(value: unknown, options: GeoShapeParseOptions): GeoPoint[] {
+  if (Array.isArray(value) && value.length === 0) return [];
   const ring = parsePositions(value, options, 3, "geo_shape polygon ring");
   if (!samePosition(ring[0]!, ring.at(-1)!)) {
     if (!options.coerce) throw new Error("geo_shape polygon rings must be closed");
@@ -178,27 +202,38 @@ function polygonFromEnvelope(coordinates: unknown, options: GeoShapeParseOptions
 }
 
 function parseCoordinateGeometry(type: string, coordinates: unknown, options: GeoShapeParseOptions): GeoShapeGeometry {
+  const cartesian = options.coordinateSystem === "cartesian";
+  const shapeType = cartesian ? "cartesian_shape" : "geo_shape";
   switch (type.toLowerCase()) {
     case "point":
+      if (Array.isArray(coordinates) && coordinates.length === 0) return { type: "Point", coordinates: null };
       return { type: "Point", coordinates: parsePosition(coordinates, options) };
-    case "linestring":
-      return lineGeometry(parsePositions(coordinates, options, 2, "geo_shape LineString"));
+    case "linestring": {
+      if (Array.isArray(coordinates) && coordinates.length === 0) return { type: "LineString", coordinates: [] };
+      const line = parsePositions(coordinates, options, 2, `${shapeType} LineString`);
+      return cartesian ? { type: "LineString", coordinates: line } : lineGeometry(line);
+    }
     case "polygon": {
-      if (!Array.isArray(coordinates) || coordinates.length === 0) throw new Error("geo_shape Polygon requires at least one ring");
+      if (!Array.isArray(coordinates)) throw new Error("geo_shape Polygon coordinates must be an array");
+      if (coordinates.length === 0) return { type: "Polygon", coordinates: [[]] };
       return { type: "Polygon", coordinates: coordinates.map((ring) => parseRing(ring, options)) };
     }
     case "multipoint":
+      if (Array.isArray(coordinates) && coordinates.length === 0) return { type: "MultiPoint", coordinates: [] };
       return { type: "MultiPoint", coordinates: parsePositions(coordinates, options, 1, "geo_shape MultiPoint") };
     case "multilinestring": {
-      if (!Array.isArray(coordinates) || coordinates.length === 0) throw new Error("geo_shape MultiLineString requires at least one line");
-      return multiLineGeometry(coordinates.map((line) => parsePositions(line, options, 2, "geo_shape MultiLineString")));
+      if (Array.isArray(coordinates) && coordinates.length === 0) return { type: "MultiLineString", coordinates: [] };
+      if (!Array.isArray(coordinates) || coordinates.length === 0) throw new Error(`${shapeType} MultiLineString requires at least one line`);
+      const lines = coordinates.map((line) => Array.isArray(line) && line.length === 0
+        ? [] : parsePositions(line, options, 2, `${shapeType} MultiLineString`));
+      return cartesian ? { type: "MultiLineString", coordinates: lines } : multiLineGeometry(lines);
     }
     case "multipolygon": {
-      if (!Array.isArray(coordinates) || coordinates.length === 0) throw new Error("geo_shape MultiPolygon requires at least one polygon");
+      if (!Array.isArray(coordinates)) throw new Error("geo_shape MultiPolygon coordinates must be an array");
       return {
         type: "MultiPolygon",
         coordinates: coordinates.map((polygon) => {
-          if (!Array.isArray(polygon) || polygon.length === 0) throw new Error("geo_shape MultiPolygon requires at least one ring per polygon");
+          if (!Array.isArray(polygon)) throw new Error("geo_shape MultiPolygon polygon coordinates must be an array");
           return polygon.map((ring) => parseRing(ring, options));
         }),
       };
@@ -264,12 +299,26 @@ function parseWktPolygon(value: string, options: GeoShapeParseOptions): GeoShape
   return { type: "Polygon", coordinates: rings };
 }
 
+function emptyWktGeometry(type: string): GeoShapeGeometry {
+  switch (type) {
+    case "POINT": return { type: "Point", coordinates: null };
+    case "LINESTRING": return { type: "LineString", coordinates: [] };
+    case "POLYGON":
+    case "BBOX": return { type: "Polygon", coordinates: [] };
+    case "MULTIPOINT": return { type: "MultiPoint", coordinates: [] };
+    case "MULTILINESTRING": return { type: "MultiLineString", coordinates: [] };
+    case "MULTIPOLYGON": return { type: "MultiPolygon", coordinates: [] };
+    case "GEOMETRYCOLLECTION": return geometryCollection([]);
+    default: throw new Error(`unsupported geo_shape WKT type [${type}]`);
+  }
+}
+
 function parseWkt(value: string, options: GeoShapeParseOptions): GeoShapeGeometry {
   const match = /^\s*([a-z]+)(?:\s+[zm]{1,2})?\s*(.*)$/isu.exec(value);
   if (!match) throw new Error("geo_shape WKT must begin with a geometry type");
   const type = match[1]!.toUpperCase();
   const body = match[2]!.trim();
-  if (body.toUpperCase() === "EMPTY") return geometryCollection([]);
+  if (body.toUpperCase() === "EMPTY") return emptyWktGeometry(type);
 
   if (type === "BBOX") {
     const values = stripParentheses(body, "BBOX").split(",").map(Number);
@@ -277,7 +326,10 @@ function parseWkt(value: string, options: GeoShapeParseOptions): GeoShapeGeometr
     return polygonFromEnvelope([[values[0], values[2]], [values[1], values[3]]], options);
   }
   if (type === "POINT") return { type: "Point", coordinates: parseWktPosition(stripParentheses(body, "POINT"), options) };
-  if (type === "LINESTRING") return lineGeometry(parseWktLine(body, options, "LINESTRING"));
+  if (type === "LINESTRING") {
+    const line = parseWktLine(body, options, "LINESTRING");
+    return options.coordinateSystem === "cartesian" ? { type: "LineString", coordinates: line } : lineGeometry(line);
+  }
   if (type === "POLYGON") return parseWktPolygon(body, options);
   if (type === "MULTIPOINT") {
     const points = splitWktParts(stripParentheses(body, "MULTIPOINT")).map((part) =>
@@ -287,12 +339,13 @@ function parseWkt(value: string, options: GeoShapeParseOptions): GeoShapeGeometr
   }
   if (type === "MULTILINESTRING") {
     const lines = splitWktParts(stripParentheses(body, "MULTILINESTRING"))
-      .map((line) => parseWktLine(line, options, "MULTILINESTRING line"));
+      .map((line) => line.toUpperCase() === "EMPTY" ? [] : parseWktLine(line, options, "MULTILINESTRING line"));
     if (lines.length === 0) throw new Error("geo_shape WKT MULTILINESTRING requires at least one line");
-    return multiLineGeometry(lines);
+    return options.coordinateSystem === "cartesian" ? { type: "MultiLineString", coordinates: lines } : multiLineGeometry(lines);
   }
   if (type === "MULTIPOLYGON") {
     const polygons = splitWktParts(stripParentheses(body, "MULTIPOLYGON")).map((polygon) => {
+      if (polygon.toUpperCase() === "EMPTY") return [];
       const parsed = parseWktPolygon(polygon, options);
       return parsed.type === "Polygon" ? parsed.coordinates : [];
     });
@@ -326,7 +379,7 @@ function polygonNeedsDatelineTranslation(polygon: GeoPoint[][], orientation: Geo
     maxLon = Math.max(maxLon, point.lon);
   }
   const longitudeRange = maxLon - minLon;
-  if (longitudeRange <= 180 || longitudeRange === 360) return false;
+  if (longitudeRange < 180 || longitudeRange === 360) return false;
   const area = signedRingArea(shell);
   if (area === 0) return false;
   const ringIsClockwise = area < 0;
@@ -448,10 +501,358 @@ export function parseGeoShape(value: unknown, options: GeoShapeParseOptions = {}
   return parseGeometry(value, options);
 }
 
+export function geoShapeToGeoJson(geometry: GeoShapeGeometry): Record<string, unknown> {
+  const position = (point: GeoPoint): [number, number] => [point.lon, point.lat];
+  const positions = (points: GeoPoint[]): [number, number][] => points.map(position);
+  switch (geometry.type) {
+    case "Point": return { type: geometry.type, coordinates: geometry.coordinates ? position(geometry.coordinates) : [] };
+    case "LineString": return { type: geometry.type, coordinates: positions(geometry.coordinates) };
+    case "Polygon": return {
+      type: geometry.type,
+      coordinates: geometry.coordinates.length === 0 || geometry.coordinates.every((ring) => ring.length === 0)
+        ? [] : geometry.coordinates.map(positions),
+    };
+    case "MultiPoint": return { type: geometry.type, coordinates: positions(geometry.coordinates) };
+    case "MultiLineString": return { type: geometry.type, coordinates: geometry.coordinates.map(positions) };
+    case "MultiPolygon": return {
+      type: geometry.type,
+      coordinates: geometry.coordinates.map((polygon) => polygon.length === 0 || polygon.every((ring) => ring.length === 0)
+        ? [] : polygon.map(positions)),
+    };
+    case "GeometryCollection": return { type: geometry.type, geometries: geometry.geometries.map(geoShapeToGeoJson) };
+  }
+}
+
+export function geoShapeToWkt(geometry: GeoShapeGeometry): string {
+  const position = (point: GeoPoint): string => `${String(point.lon)} ${String(point.lat)}`;
+  const positions = (points: GeoPoint[]): string => points.map(position).join(", ");
+  const rings = (polygons: GeoPoint[][]): string => polygons.map((ring) => `(${positions(ring)})`).join(", ");
+  switch (geometry.type) {
+    case "Point": return geometry.coordinates ? `POINT (${position(geometry.coordinates)})` : "POINT EMPTY";
+    case "LineString": return geometry.coordinates.length === 0 ? "LINESTRING EMPTY" : `LINESTRING (${positions(geometry.coordinates)})`;
+    case "Polygon": return geometry.coordinates.length === 0 || geometry.coordinates.every((ring) => ring.length === 0)
+      ? "POLYGON EMPTY" : `POLYGON (${rings(geometry.coordinates)})`;
+    case "MultiPoint": return geometry.coordinates.length === 0
+      ? "MULTIPOINT EMPTY" : `MULTIPOINT (${positions(geometry.coordinates)})`;
+    case "MultiLineString": return geometry.coordinates.length === 0
+      ? "MULTILINESTRING EMPTY"
+      : `MULTILINESTRING (${geometry.coordinates.map((line) => line.length === 0 ? "EMPTY" : `(${positions(line)})`).join(", ")})`;
+    case "MultiPolygon": return geometry.coordinates.length === 0
+      ? "MULTIPOLYGON EMPTY"
+      : `MULTIPOLYGON (${geometry.coordinates.map((polygon) => polygon.length === 0 || polygon.every((ring) => ring.length === 0)
+        ? "EMPTY" : `(${rings(polygon)})`).join(", ")})`;
+    case "GeometryCollection": return geometry.geometries.length === 0
+      ? "GEOMETRYCOLLECTION EMPTY" : `GEOMETRYCOLLECTION (${geometry.geometries.map(geoShapeToWkt).join(", ")})`;
+  }
+}
+
+export function parseCartesianShape(value: unknown, options: Omit<GeoShapeParseOptions, "coordinateSystem"> = {}): GeoShapeGeometry {
+  return parseGeometry(value, { ...options, coordinateSystem: "cartesian" });
+}
+
+function cartesianPointsFromGeometry(geometry: GeoShapeGeometry): GeoPoint[] {
+  if (geometry.type === "Point") return geometry.coordinates ? [geometry.coordinates] : [];
+  if (geometry.type === "GeometryCollection") {
+    return geometry.geometries.flatMap((child) => {
+      if (child.type !== "Point" && child.type !== "GeometryCollection") {
+        throw new Error("cartesian_point values must contain only points");
+      }
+      return cartesianPointsFromGeometry(child);
+    });
+  }
+  throw new Error("cartesian_point values must contain only points");
+}
+
+export function parseCartesianPoints(value: unknown, options: CartesianPointParseOptions = {}): GeoPoint[] {
+  if (value === null || value === undefined) return [];
+  if (Array.isArray(value) && !(value.length >= 2 && value.length <= 3 && value.every((entry) => typeof entry === "number"))) {
+    return value.flatMap((entry) => parseCartesianPoints(entry, options));
+  }
+  try {
+    let pointValue = value;
+    if (typeof value === "string") {
+      const pair = /^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)\s*,\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)\s*$/iu.exec(value);
+      if (pair) pointValue = [Number(pair[1]), Number(pair[2])];
+    } else if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+      const object = value as Record<string, unknown>;
+      if (typeof object.x === "number" || typeof object.y === "number") {
+        pointValue = [object.x, object.y, ...(object.z === undefined ? [] : [object.z])];
+      }
+    }
+    return cartesianPointsFromGeometry(parseCartesianShape(pointValue, {
+      ...(options.ignoreZ === undefined ? {} : { ignoreZ: options.ignoreZ }),
+    }));
+  } catch (error) {
+    if (options.ignoreMalformed) return [];
+    throw error;
+  }
+}
+
 export function geoShapeFromPoints(points: GeoPoint[]): GeoShapeGeometry {
   return points.length === 1
     ? { type: "Point", coordinates: points[0]! }
     : { type: "MultiPoint", coordinates: points };
+}
+
+function pointToSegmentDistance(point: GeoPoint, start: GeoPoint, end: GeoPoint): number {
+  const deltaX = end.lon - start.lon;
+  const deltaY = end.lat - start.lat;
+  const lengthSquared = deltaX * deltaX + deltaY * deltaY;
+  if (lengthSquared === 0) return Math.hypot(point.lon - start.lon, point.lat - start.lat);
+  const position = Math.max(0, Math.min(1,
+    ((point.lon - start.lon) * deltaX + (point.lat - start.lat) * deltaY) / lengthSquared));
+  return Math.hypot(point.lon - (start.lon + position * deltaX), point.lat - (start.lat + position * deltaY));
+}
+
+function simplifyCoordinates(coordinates: GeoPoint[], tolerance: number): GeoPoint[] {
+  if (coordinates.length <= 2) return [...coordinates];
+  const keep = new Uint8Array(coordinates.length);
+  keep.fill(1);
+  const ranges: Array<[number, number]> = [[0, coordinates.length - 1]];
+  while (ranges.length > 0) {
+    const [startIndex, endIndex] = ranges.pop()!;
+    if (startIndex + 1 === endIndex) continue;
+    const start = coordinates[startIndex]!;
+    const end = coordinates[endIndex]!;
+    let farthestIndex = startIndex;
+    let farthestDistance = -1;
+    for (let index = startIndex + 1; index < endIndex; index++) {
+      const distance = pointToSegmentDistance(coordinates[index]!, start, end);
+      if (distance > farthestDistance) {
+        farthestDistance = distance;
+        farthestIndex = index;
+      }
+    }
+    if (farthestDistance <= tolerance) {
+      for (let index = startIndex + 1; index < endIndex; index++) keep[index] = 0;
+    } else {
+      ranges.push([startIndex, farthestIndex], [farthestIndex, endIndex]);
+    }
+  }
+  return coordinates.filter((_, index) => keep[index] === 1);
+}
+
+function samePoint(left: GeoPoint, right: GeoPoint): boolean {
+  return left.lon === right.lon && left.lat === right.lat;
+}
+
+function simplifyRing(ring: GeoPoint[], tolerance: number): GeoPoint[] | undefined {
+  let simplified = simplifyCoordinates(ring, tolerance);
+  if (ring.length >= 4 && samePoint(ring[0]!, ring.at(-1)!)) {
+    if (simplified.length >= 4 && samePoint(simplified[0]!, simplified.at(-1)!)) {
+      const start = simplified[0]!;
+      const previous = simplified[simplified.length - 2]!;
+      const next = simplified[1]!;
+      if (pointToSegmentDistance(start, next, previous) <= tolerance) {
+        simplified = simplified.slice(1, -1);
+        if (simplified.length > 0 && !samePoint(simplified[0]!, simplified.at(-1)!)) {
+          simplified.push(simplified[0]!);
+        }
+      }
+    }
+  }
+  if (simplified.length >= 4) return simplified;
+  return undefined;
+}
+
+function simplifyPolygon(polygon: GeoPoint[][], tolerance: number): GeoPoint[][] | undefined {
+  const shell = polygon[0];
+  if (!shell) return undefined;
+  const simplifiedShell = simplifyRing(shell, tolerance);
+  if (!simplifiedShell) return undefined;
+  const holes = polygon.slice(1)
+    .map((ring) => simplifyRing(ring, tolerance))
+    .filter((ring): ring is GeoPoint[] => ring !== undefined);
+  return [simplifiedShell, ...holes];
+}
+
+type GeoShapeArea = Extract<GeoShapeGeometry, { type: "Polygon" | "MultiPolygon" }>;
+
+function geoShapeToJstsJson(geometry: GeoShapeGeometry): Record<string, unknown> {
+  const coordinates = (points: GeoPoint[]): number[][] => points.map((point) => [point.lon, point.lat]);
+  switch (geometry.type) {
+    case "Point": return { type: geometry.type, coordinates: geometry.coordinates ? [geometry.coordinates.lon, geometry.coordinates.lat] : [] };
+    case "LineString":
+    case "MultiPoint": return { type: geometry.type, coordinates: coordinates(geometry.coordinates) };
+    case "Polygon":
+    case "MultiLineString": return { type: geometry.type, coordinates: geometry.coordinates.map(coordinates) };
+    case "MultiPolygon": return { type: geometry.type, coordinates: geometry.coordinates.map((polygon) => polygon.map(coordinates)) };
+    case "GeometryCollection": return { type: geometry.type, geometries: geometry.geometries.map(geoShapeToJstsJson) };
+  }
+}
+
+function geoShapeFromJstsJson(value: Record<string, unknown>): GeoShapeGeometry {
+  const point = (position: unknown): GeoPoint => {
+    if (!Array.isArray(position) || typeof position[0] !== "number" || typeof position[1] !== "number") {
+      throw new Error("JSTS returned an invalid coordinate");
+    }
+    return { lon: position[0], lat: position[1] };
+  };
+  const points = (coordinates: unknown): GeoPoint[] => {
+    if (!Array.isArray(coordinates)) throw new Error("JSTS returned invalid coordinates");
+    return coordinates.map(point);
+  };
+  switch (value.type) {
+    case "Point": return {
+      type: "Point",
+      coordinates: Array.isArray(value.coordinates) && value.coordinates.length === 0 ? null : point(value.coordinates),
+    };
+    case "LineString":
+    case "MultiPoint":
+      return { type: value.type, coordinates: points(value.coordinates) };
+    case "Polygon":
+    case "MultiLineString": {
+      if (!Array.isArray(value.coordinates)) throw new Error("JSTS returned invalid coordinates");
+      return { type: value.type, coordinates: value.coordinates.map(points) };
+    }
+    case "MultiPolygon": {
+      if (!Array.isArray(value.coordinates)) throw new Error("JSTS returned invalid coordinates");
+      return {
+        type: value.type,
+        coordinates: value.coordinates.map((polygon) => {
+          if (!Array.isArray(polygon)) throw new Error("JSTS returned invalid multipolygon coordinates");
+          return polygon.map(points);
+        }),
+      };
+    }
+    case "GeometryCollection": {
+      if (!Array.isArray(value.geometries)) throw new Error("JSTS returned invalid geometries");
+      return { type: value.type, geometries: value.geometries.map((geometry) => {
+        if (geometry === null || typeof geometry !== "object" || Array.isArray(geometry)) {
+          throw new Error("JSTS returned an invalid geometry");
+        }
+        return geoShapeFromJstsJson(geometry as Record<string, unknown>);
+      }) };
+    }
+    default:
+      throw new Error(`JSTS returned an unsupported geometry type [${String(value.type)}]`);
+  }
+}
+
+function repairSimplifiedArea(geometry: GeoShapeArea): GeoShapeArea {
+  const reader = new GeoJSONReader(new GeometryFactory());
+  const writer = new GeoJSONWriter();
+  const jstsGeometry = reader.read(geoShapeToJstsJson(geometry));
+  if (jstsGeometry.getDimension() === 2 && IsValidOp.isValid(jstsGeometry)) return geometry;
+  const repaired = geoShapeFromJstsJson(writer.write(BufferOp.bufferOp(jstsGeometry, 0)) as Record<string, unknown>);
+  if (repaired.type !== "Polygon" && repaired.type !== "MultiPolygon") {
+    throw new Error(`JSTS returned a non-area geometry [${repaired.type}]`);
+  }
+  return repaired;
+}
+
+export function geoShapeIsEmpty(geometry: GeoShapeGeometry): boolean {
+  switch (geometry.type) {
+    case "Polygon": return geometry.coordinates.length === 0 || geometry.coordinates[0]?.length === 0;
+    case "MultiPolygon": return geometry.coordinates.length === 0
+      || geometry.coordinates.every((polygon) => polygon.length === 0 || polygon[0]?.length === 0);
+    case "GeometryCollection": return geometry.geometries.every(geoShapeIsEmpty);
+    case "Point": return geometry.coordinates === null;
+    case "LineString":
+    case "MultiPoint": return geometry.coordinates.length === 0;
+    case "MultiLineString": return geometry.coordinates.every((line) => line.length === 0);
+  }
+}
+
+export function simplifyGeoShape(geometry: GeoShapeGeometry, tolerance: number): GeoShapeGeometry {
+  if (tolerance < 0) throw new RangeError("tolerance must not be negative");
+  switch (geometry.type) {
+    case "Point": return geometry;
+    case "LineString": return { ...geometry, coordinates: simplifyCoordinates(geometry.coordinates, tolerance) };
+    case "MultiPoint": return { ...geometry, coordinates: simplifyCoordinates(geometry.coordinates, tolerance) };
+    case "Polygon": return repairSimplifiedArea({
+      type: "Polygon",
+      coordinates: simplifyPolygon(geometry.coordinates, tolerance) ?? [[]],
+    });
+    case "MultiLineString": return { ...geometry, coordinates: geometry.coordinates.map((line) => simplifyCoordinates(line, tolerance)) };
+    case "MultiPolygon": return repairSimplifiedArea({
+      ...geometry,
+      coordinates: geometry.coordinates
+        .map((polygon) => simplifyPolygon(polygon, tolerance))
+        .filter((polygon): polygon is GeoPoint[][] => polygon !== undefined),
+    });
+    case "GeometryCollection": return {
+      ...geometry,
+      geometries: geometry.geometries
+        .map((child) => simplifyGeoShape(child, tolerance))
+        .filter((child) => !geoShapeIsEmpty(child)),
+    };
+  }
+}
+
+export function simplifyGeoShapePreserveTopology(geometry: GeoShapeGeometry, tolerance: number): GeoShapeGeometry {
+  if (tolerance < 0) throw new RangeError("tolerance must not be negative");
+  const reader = new GeoJSONReader(new GeometryFactory());
+  const writer = new GeoJSONWriter();
+  const jstsGeometry = reader.read(geoShapeToJstsJson(geometry));
+  const simplified = TopologyPreservingSimplifier.simplify(jstsGeometry, tolerance);
+  return geoShapeFromJstsJson(writer.write(simplified) as Record<string, unknown>);
+}
+
+export interface GeoShapeBufferOptions {
+  quad_segs?: number;
+  endcap?: "round" | "flat" | "square";
+  join?: "round" | "mitre" | "bevel";
+  mitre_limit?: number;
+}
+
+export function bufferGeoShape(geometry: GeoShapeGeometry, distance: number, options: GeoShapeBufferOptions = {}): GeoShapeGeometry {
+  if (distance === 0) return geometry;
+  const reader = new GeoJSONReader(new GeometryFactory());
+  const writer = new GeoJSONWriter();
+  const parameters = new BufferParameters();
+  if (options.quad_segs !== undefined) parameters.setQuadrantSegments(options.quad_segs);
+  if (options.endcap !== undefined) {
+    const endCapStyles = {
+      round: BufferParameters.CAP_ROUND,
+      flat: BufferParameters.CAP_FLAT,
+      square: BufferParameters.CAP_SQUARE,
+    };
+    parameters.setEndCapStyle(endCapStyles[options.endcap]);
+  }
+  if (options.join !== undefined) {
+    const joinStyles = {
+      round: BufferParameters.JOIN_ROUND,
+      mitre: BufferParameters.JOIN_MITRE,
+      bevel: BufferParameters.JOIN_BEVEL,
+    };
+    parameters.setJoinStyle(joinStyles[options.join]);
+  }
+  if (options.mitre_limit !== undefined) parameters.setMitreLimit(options.mitre_limit);
+  const jstsGeometry = reader.read(geoShapeToJstsJson(geometry));
+  const buffered = BufferOp.bufferOp(jstsGeometry, distance, parameters);
+  return geoShapeFromJstsJson(writer.write(buffered) as Record<string, unknown>);
+}
+
+export type GeoShapeOverlayOperation = "union" | "intersection" | "difference" | "symDifference";
+
+export function overlayGeoShapes(
+  left: GeoShapeGeometry,
+  right: GeoShapeGeometry,
+  operation: GeoShapeOverlayOperation,
+): GeoShapeGeometry {
+  if (left.type === "Point" && right.type === "Point") {
+    const leftPoint = left.coordinates;
+    const rightPoint = right.coordinates;
+    const same = leftPoint !== null && rightPoint !== null && samePoint(leftPoint, rightPoint);
+    if (operation === "intersection") return same ? left : { type: "Point", coordinates: null };
+    if (operation === "difference") return leftPoint !== null && !same ? left : { type: "Point", coordinates: null };
+    if (operation === "union" || operation === "symDifference") {
+      if (leftPoint === null) return right;
+      if (rightPoint === null || operation === "union" && same) return left;
+      if (operation === "symDifference" && same) return { type: "Point", coordinates: null };
+      return { type: "MultiPoint", coordinates: [leftPoint, rightPoint] };
+    }
+  }
+  const reader = new GeoJSONReader(new GeometryFactory());
+  const writer = new GeoJSONWriter();
+  const leftGeometry = reader.read(geoShapeToJstsJson(left));
+  const rightGeometry = reader.read(geoShapeToJstsJson(right));
+  const result = operation === "union" ? OverlayOp.union(leftGeometry, rightGeometry)
+    : operation === "intersection" ? OverlayOp.intersection(leftGeometry, rightGeometry)
+      : operation === "difference" ? OverlayOp.difference(leftGeometry, rightGeometry)
+        : OverlayOp.symDifference(leftGeometry, rightGeometry);
+  return geoShapeFromJstsJson(writer.write(result) as Record<string, unknown>);
 }
 
 function geometryParts(geometry: GeoShapeGeometry): GeoShapeGeometry[] {
@@ -459,15 +860,15 @@ function geometryParts(geometry: GeoShapeGeometry): GeoShapeGeometry[] {
   return geometry.geometries.flatMap(geometryParts);
 }
 
-function geometryPoints(geometry: GeoShapeGeometry): GeoPoint[] {
+export function geoShapePoints(geometry: GeoShapeGeometry): GeoPoint[] {
   switch (geometry.type) {
-    case "Point": return [geometry.coordinates];
+    case "Point": return geometry.coordinates ? [geometry.coordinates] : [];
     case "LineString": return geometry.coordinates;
     case "Polygon": return geometry.coordinates.flat();
     case "MultiPoint": return geometry.coordinates;
     case "MultiLineString": return geometry.coordinates.flat();
     case "MultiPolygon": return geometry.coordinates.flat(2);
-    case "GeometryCollection": return geometry.geometries.flatMap(geometryPoints);
+    case "GeometryCollection": return geometry.geometries.flatMap(geoShapePoints);
   }
 }
 
@@ -496,7 +897,7 @@ function mergeGeoShapeBounds(bounds: GeoShapeBounds[]): GeoShapeBounds {
 }
 
 export function geoShapeBounds(geometry: GeoShapeGeometry): GeoShapeBounds | undefined {
-  return boundsForPoints(geometryPoints(geometry));
+  return boundsForPoints(geoShapePoints(geometry));
 }
 
 function triangleEdgeKey(left: number, right: number): string {
@@ -576,7 +977,7 @@ function combineGeoShapeIndexData(parts: GeoShapeIndexData[]): GeoShapeIndexData
 
 function geoShapeIndexData(geometry: GeoShapeGeometry): GeoShapeIndexData {
   switch (geometry.type) {
-    case "Point": return boundsAsIndexData(boundsForPoints([geometry.coordinates]));
+    case "Point": return boundsAsIndexData(geometry.coordinates ? boundsForPoints([geometry.coordinates]) : undefined);
     case "LineString": return lineIndexData(geometry.coordinates);
     case "Polygon": return polygonIndexData(geometry.coordinates);
     case "MultiPoint": return combineGeoShapeIndexData(geometry.coordinates.map((point) => boundsAsIndexData(boundsForPoints([point]))));
@@ -788,7 +1189,7 @@ function pointInPolygon(point: GeoPoint, polygon: GeoPoint[][]): boolean {
 
 function containsPoint(geometry: GeoShapeGeometry, point: GeoPoint): boolean {
   switch (geometry.type) {
-    case "Point": return samePosition(geometry.coordinates, point);
+    case "Point": return geometry.coordinates !== null && samePosition(geometry.coordinates, point);
     case "LineString":
       return geometry.coordinates.slice(1).some((end, index) => onSegment(point, geometry.coordinates[index]!, end));
     case "Polygon": return pointInPolygon(point, geometry.coordinates);
@@ -806,8 +1207,8 @@ function geometriesIntersect(left: GeoShapeGeometry, right: GeoShapeGeometry): b
   if (leftSegments.some(([start, end]) => rightSegments.some(([otherStart, otherEnd]) => segmentsIntersect(start, end, otherStart, otherEnd)))) {
     return true;
   }
-  if (geometryPoints(left).some((point) => containsPoint(right, point))) return true;
-  return geometryPoints(right).some((point) => containsPoint(left, point));
+  if (geoShapePoints(left).some((point) => containsPoint(right, point))) return true;
+  return geoShapePoints(right).some((point) => containsPoint(left, point));
 }
 
 function interpolate(start: GeoPoint, end: GeoPoint, ratio: number): GeoPoint {
@@ -853,7 +1254,7 @@ function geometryWithin(inner: GeoShapeGeometry, outer: GeoShapeGeometry): boole
   const innerParts = geometryParts(inner);
   if (innerParts.length === 0) return false;
   for (const part of innerParts) {
-    const points = geometryPoints(part);
+    const points = geoShapePoints(part);
     if (points.length === 0 || points.some((point) => !containsPoint(outer, point))) return false;
     if (geometrySegments(part).some(([start, end]) => !segmentWithinGeometry(start, end, outer))) return false;
     for (const polygon of polygonParts(part)) {

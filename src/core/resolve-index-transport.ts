@@ -174,7 +174,6 @@ export function encodeResolveIndexRequestPayload(
     return ordinal;
   });
   return Buffer.concat([
-    encodeString(""),
     encodeStringArray(names),
     encodeEnumSet(optionOrdinals),
     encodeEnumSet(wildcardOrdinals),
@@ -185,8 +184,6 @@ export function encodeResolveIndexRequestPayload(
 
 export function decodeResolveIndexRequestPayload(payload: Buffer, transportVersion: number): ResolveIndexRequest {
   const reader = new ResolveIndexReader(payload);
-  const parentTaskNodeId = reader.readString();
-  if (parentTaskNodeId.length > 0) reader.readLong();
   const names = reader.readStringArray("names");
   const optionOrdinals = new Set(reader.readEnumSet("indices options"));
   const wildcardOrdinals = new Set(reader.readEnumSet("wildcard states"));

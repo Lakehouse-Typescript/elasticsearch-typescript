@@ -8,6 +8,7 @@ import { readLuceneStoredFieldsChunkIndex } from "./lucene-stored-fields-index.j
 import { readLuceneStoredFieldsChunk, type LuceneStoredDocumentFields } from "./lucene-stored-fields.js";
 import { primaryShardCount, shardForDocument } from "./routing.js";
 import type { DocumentSource, IndexMetadata, StoredDocument } from "./types.js";
+import { isStoredRankVectorValuesMap, restoreStoredDocumentSource } from "./rank-vector-storage.js";
 
 export interface LuceneCommittedDocuments {
   nextSequenceNumber: number;
@@ -26,6 +27,7 @@ interface DocumentCandidate {
   primaryTerm: number;
   tombstone: boolean;
   docValues: Record<string, string[]>;
+  rankVectorValues?: StoredDocument["rankVectorValues"];
 }
 
 function setting(settings: Record<string, unknown>, name: string): unknown {
@@ -206,6 +208,20 @@ function candidateFromStoredDocument(
   if (storedRouting && storedRouting.type !== "string") {
     throw new Error(`Lucene document [${fields.docId}] has an unsupported stored [_routing] value`);
   }
+  const storedRankVectorValues = oneField(fields, "_rank_vector_values");
+  let rankVectorValues: StoredDocument["rankVectorValues"];
+  if (storedRankVectorValues) {
+    if (storedRankVectorValues.type !== "binary" || !Buffer.isBuffer(storedRankVectorValues.value)) {
+      throw new Error(`Lucene document [${fields.docId}] in segment [${segmentName}] has unsupported [_rank_vector_values]`);
+    }
+    try {
+      const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(storedRankVectorValues.value));
+      if (!isStoredRankVectorValuesMap(parsed)) throw new Error("invalid rank-vector values");
+      rankVectorValues = parsed;
+    } catch {
+      throw new Error(`Lucene document [${fields.docId}] in segment [${segmentName}] has invalid [_rank_vector_values]`);
+    }
+  }
   const seqNo = requiredNumeric(numericValues, "_seq_no", fields.docId, 0);
   const primaryTerm = requiredNumeric(numericValues, "_primary_term", fields.docId, 1);
   const version = requiredNumeric(numericValues, "_version", fields.docId, 1);
@@ -223,6 +239,7 @@ function candidateFromStoredDocument(
     primaryTerm,
     tombstone,
     docValues,
+    ...(rankVectorValues === undefined ? {} : { rankVectorValues }),
   };
 }
 
@@ -298,17 +315,18 @@ export async function readLuceneCommittedDocuments(
     if (routedShard !== shardId) {
       throw new Error(`CCR restored document [${candidate.id}] routes to shard [${routedShard}], expected [${shardId}]`);
     }
-    documents.push({
+    documents.push(restoreStoredDocumentSource({
       id: candidate.id,
       shardId,
       source,
+      ...(candidate.rankVectorValues === undefined ? {} : { rankVectorValues: candidate.rankVectorValues }),
       version: candidate.version,
       seqNo: candidate.seqNo,
       primaryTerm: candidate.primaryTerm,
       docValues: candidate.docValues,
       indexedAt: commit.createdAt,
       ...(candidate.routing === undefined ? {} : { routing: candidate.routing }),
-    });
+    }));
   }
   if (primaryShardCount(metadata) <= shardId) throw new Error(`CCR follower index [${metadata.name}] has no shard [${shardId}]`);
   return { nextSequenceNumber, primaryTerm, documents };

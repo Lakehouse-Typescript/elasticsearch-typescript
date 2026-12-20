@@ -1,6 +1,7 @@
 import { badRequest } from "./errors.js";
 import type { ClusterNodeInfo } from "./cluster.js";
 import type { IndexMetadata, ShardAllocationAssignment } from "./types.js";
+import { INDEX_UNASSIGNED_NODE_LEFT_DELAY_SETTING, validateNodeLeftAllocationDelay } from "./allocation-delay.js";
 
 export type AllocationEnableMode = "all" | "primaries" | "new_primaries" | "none";
 export type RebalanceEnableMode = "all" | "primaries" | "replicas" | "none";
@@ -8,7 +9,7 @@ export type AllowRebalanceMode = "always" | "indices_primaries_active" | "indice
 export type ShardLimitDecisionMode = "allocate" | "remain";
 
 export interface AllocationControlDecision {
-  decider: "enable" | "shards_limit";
+  decider: "enable" | "shards_limit" | "max_retry";
   decision: "YES" | "NO";
   explanation: string;
   setting?: string;
@@ -18,6 +19,10 @@ export const CLUSTER_ALLOCATION_ENABLE_SETTING = "cluster.routing.allocation.ena
 export const INDEX_ALLOCATION_ENABLE_SETTING = "index.routing.allocation.enable";
 export const CLUSTER_TOTAL_SHARDS_PER_NODE_SETTING = "cluster.routing.allocation.total_shards_per_node";
 export const INDEX_TOTAL_SHARDS_PER_NODE_SETTING = "index.routing.allocation.total_shards_per_node";
+export const INDEX_PRIORITY_SETTING = "index.priority";
+export const DEFAULT_INDEX_PRIORITY = 1;
+export const INDEX_ALLOCATION_MAX_RETRIES_SETTING = "index.allocation.max_retries";
+export const DEFAULT_INDEX_ALLOCATION_MAX_RETRIES = 5;
 export const CLUSTER_REBALANCE_ENABLE_SETTING = "cluster.routing.rebalance.enable";
 export const INDEX_REBALANCE_ENABLE_SETTING = "index.routing.rebalance.enable";
 export const CLUSTER_ALLOW_REBALANCE_SETTING = "cluster.routing.allocation.allow_rebalance";
@@ -57,6 +62,25 @@ function shardLimit(value: unknown): number {
   if (typeof value === "number" && Number.isSafeInteger(value)) return value;
   if (typeof value === "string" && /^-?\d+$/.test(value)) return Number(value);
   return -1;
+}
+
+function parseIndexPriorityValue(value: unknown): number | undefined {
+  const priority = typeof value === "number" ? value
+    : typeof value === "string" && /^-?\d+$/.test(value.trim()) ? Number(value) : Number.NaN;
+  return Number.isSafeInteger(priority) ? priority : undefined;
+}
+
+export function validateIndexPriorityValue(value: unknown, setting = INDEX_PRIORITY_SETTING): number {
+  const priority = parseIndexPriorityValue(value);
+  if (priority === undefined) throw badRequest(`[${setting}] must be an integer`);
+  return priority;
+}
+
+export function indexRecoveryPriority(metadata: IndexMetadata): number {
+  const value = settingValue(metadata.settings, INDEX_PRIORITY_SETTING);
+  return value === undefined || value === null
+    ? DEFAULT_INDEX_PRIORITY
+    : parseIndexPriorityValue(value) ?? DEFAULT_INDEX_PRIORITY;
 }
 
 function effectiveAllocationMode(metadata: IndexMetadata, clusterSettings: Record<string, unknown>): {
@@ -244,6 +268,41 @@ export function allocationShardLimitDecision(
   };
 }
 
+export function indexAllocationMaxRetries(metadata: IndexMetadata): number {
+  const value = settingValue(metadata.settings, INDEX_ALLOCATION_MAX_RETRIES_SETTING);
+  if (value === undefined) return DEFAULT_INDEX_ALLOCATION_MAX_RETRIES;
+  return validateIndexAllocationMaxRetriesValue(value, INDEX_ALLOCATION_MAX_RETRIES_SETTING);
+}
+
+export function allocationMaxRetryDecision(
+  metadata: IndexMetadata,
+  assignment: Pick<ShardAllocationAssignment, "failedAttempts">,
+): AllocationControlDecision {
+  const failedAttempts = assignment.failedAttempts ?? 0;
+  const maxRetries = indexAllocationMaxRetries(metadata);
+  const blocked = failedAttempts > 0 && failedAttempts >= maxRetries;
+  return {
+    decider: "max_retry",
+    decision: blocked ? "NO" : "YES",
+    setting: INDEX_ALLOCATION_MAX_RETRIES_SETTING,
+    explanation: blocked
+      ? `shard has exceeded the maximum number of retries [${maxRetries}] on failed allocation attempts - manually call [POST /_cluster/reroute?retry_failed] to retry`
+      : failedAttempts > 0
+        ? `shard has failed allocating [${failedAttempts}] times but [${maxRetries}] retries are allowed`
+        : "shard has no previous failures",
+  };
+}
+
+export function resetAllocationFailures(assignment: ShardAllocationAssignment): ShardAllocationAssignment {
+  if ((assignment.failedAttempts ?? 0) <= 0) return { ...assignment };
+  return {
+    ...assignment,
+    unassignedReason: "MANUAL_ALLOCATION",
+    failedAttempts: 0,
+    failedNodeIds: [],
+  };
+}
+
 export function validateAllocationEnableValue(value: unknown, setting: string): void {
   if (typeof value !== "string" || !ALLOCATION_ENABLE_MODES.includes(value.toLowerCase() as AllocationEnableMode)) {
     throw badRequest(`[${setting}] must be one of [all, primaries, new_primaries, none]`);
@@ -273,12 +332,24 @@ export function validateTotalShardsPerNodeValue(value: unknown, setting: string)
   return limit;
 }
 
+export function validateIndexAllocationMaxRetriesValue(value: unknown, setting = INDEX_ALLOCATION_MAX_RETRIES_SETTING): number {
+  const limit = typeof value === "number" ? value
+    : typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value) : Number.NaN;
+  if (!Number.isSafeInteger(limit) || limit < 0) {
+    throw badRequest(`[${setting}] must be an integer greater than or equal to [0]`);
+  }
+  return limit;
+}
+
 export function validateIndexAllocationControlSettings(settings: Record<string, unknown>): void {
   for (const [name, value] of Object.entries(flattenSettings(settings))) {
     const normalized = name.startsWith("index.") ? name : `index.${name}`;
     if (value === null) continue;
     if (normalized === INDEX_ALLOCATION_ENABLE_SETTING) validateAllocationEnableValue(value, normalized);
     if (normalized === INDEX_TOTAL_SHARDS_PER_NODE_SETTING) validateTotalShardsPerNodeValue(value, normalized);
+    if (normalized === INDEX_PRIORITY_SETTING) validateIndexPriorityValue(value, normalized);
+    if (normalized === INDEX_ALLOCATION_MAX_RETRIES_SETTING) validateIndexAllocationMaxRetriesValue(value, normalized);
     if (normalized === INDEX_REBALANCE_ENABLE_SETTING) validateRebalanceEnableValue(value, normalized);
+    if (normalized === INDEX_UNASSIGNED_NODE_LEFT_DELAY_SETTING) validateNodeLeftAllocationDelay(value, normalized);
   }
 }

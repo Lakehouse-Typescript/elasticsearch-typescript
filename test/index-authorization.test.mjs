@@ -76,7 +76,7 @@ test("document, field and alias restrictions apply across reads", async () => {
     })).status, 200);
     for (const [id, tenant] of [["a", "red"], ["b", "blue"]]) {
       assert.equal((await request(`/records/_doc/${id}`, "PUT", {
-        tenant, name: id, profile: { city: "Berlin", secret: `secret-${id}` },
+        tenant, name: id, profile: { city: "City02", secret: `secret-${id}` },
       })).status, 201);
     }
     const roles = {
@@ -100,13 +100,13 @@ test("document, field and alias restrictions apply across reads", async () => {
     }, "limited");
     assert.equal(search.status, 200, JSON.stringify(search.body));
     assert.equal(search.body.hits.total.value, 1);
-    assert.deepEqual(search.body.hits.hits[0]._source, { name: "a", profile: { city: "Berlin" } });
+    assert.deepEqual(search.body.hits.hits[0]._source, { name: "a", profile: { city: "City02" } });
     assert.deepEqual(search.body.aggregations.secrets.buckets, []);
     assert.equal((await request("/records/_count", "POST", { query: { term: { "profile.secret": "secret-a" } } }, "limited")).body.count, 0);
     assert.equal((await request("/records/_count", "GET", undefined, "limited")).body.count, 1);
     assert.equal((await request("/records/_doc/b", "GET", undefined, "limited")).status, 404);
     assert.deepEqual((await request("/records/_doc/a", "GET", undefined, "limited")).body._source,
-      { name: "a", profile: { city: "Berlin" } });
+      { name: "a", profile: { city: "City02" } });
     const terms = await request("/records/_terms_enum", "POST", { field: "profile.secret" }, "limited");
     assert.equal(terms.status, 200);
     assert.deepEqual(terms.body.terms, []);
@@ -115,7 +115,7 @@ test("document, field and alias restrictions apply across reads", async () => {
     assert.equal((await request("/records/_search", "GET", undefined, "alias")).status, 403);
     const union = await request("/records/_search", "GET", undefined, "union");
     assert.equal(union.body.hits.total.value, 2);
-    assert.deepEqual(union.body.hits.hits[0]._source, { name: "a", profile: { city: "Berlin" } });
+    assert.deepEqual(union.body.hits.hits[0]._source, { name: "a", profile: { city: "City02" } });
     assert.equal((await request("/records/_search", "GET", undefined, "invalid")).status, 403);
     const esql = await request("/_query", "POST", { query: "FROM records | KEEP name" }, "limited");
     assert.equal(esql.status, 200, JSON.stringify(esql.body));

@@ -67,6 +67,8 @@ test("a lagging engine installs a checkpoint and continues from its hash", async
   try {
     for (const path of paths) engines.push(await ElasticsearchEngine.open(path, "test", undefined, join(path, "config")));
     const [leader, follower] = engines;
+    const autoscalingPolicy = { roles: ["voting_only"], deciders: { fixed: { storage: "1gb" } } };
+    await leader.putAutoscalingPolicy("checkpoint-capacity", autoscalingPolicy);
     await leader.createIndex("items", { settings: { number_of_shards: 1, number_of_replicas: 0 } });
     await leader.indexDocument("items", "a", { value: "x".repeat(700_000) });
     await leader.compactEventLog();
@@ -84,6 +86,7 @@ test("a lagging engine installs a checkpoint and continues from its hash", async
     await follower.installEventLogCheckpoint(checkpoint);
     assert.equal(follower.committedEventLogHash, leader.committedEventLogHash);
     assert.equal(follower.getDocument("items", "a")._source.value.length, 700_000);
+    assert.deepEqual(follower.getAutoscalingPolicy("checkpoint-capacity"), autoscalingPolicy);
     await leader.indexDocument("items", "a", { value: "updated" });
     await follower.prepareReplicatedEvent(leader.readEventLog(position));
     await follower.commitReplicatedEvents(position + 1);

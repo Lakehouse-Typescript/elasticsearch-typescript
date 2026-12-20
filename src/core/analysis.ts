@@ -50,7 +50,10 @@ interface AnalysisFilter {
   type: string;
 }
 
-function analysisDefinitions(settings: Record<string, unknown> | undefined, section: "analyzer" | "filter"): Record<string, unknown> {
+function analysisDefinitions(
+  settings: Record<string, unknown> | undefined,
+  section: "analyzer" | "filter" | "normalizer" | "char_filter",
+): Record<string, unknown> {
   if (!settings) return {};
   const index = objectValue(settings.index);
   const analysis = objectValue(settings.analysis)
@@ -112,9 +115,20 @@ function stopWords(filter: Record<string, unknown>): Set<string> {
 
 function applyBasicFilter(tokens: string[], filter: AnalysisFilter): string[] {
   if (filter.type === "lowercase") return tokens.map((token) => token.toLocaleLowerCase());
+  if (filter.type === "uppercase") return tokens.map((token) => token.toLocaleUpperCase());
+  if (filter.type === "asciifolding") return tokens.map((token) => token.normalize("NFD").replace(/\p{M}+/gu, ""));
+  if (filter.type === "trim") return tokens.map((token) => token.trim());
+  if (filter.type === "cjk_width") return tokens.map((token) => token.normalize("NFKC"));
   if (filter.type === "stop") {
     const excluded = stopWords(filter.definition);
     return tokens.filter((token) => !excluded.has(token.toLocaleLowerCase()));
+  }
+  if (filter.type === "limit") {
+    const maximum = Number(filter.definition.max_token_count ?? 1);
+    if (!Number.isSafeInteger(maximum) || maximum < 1) {
+      throw badRequest("limit token filter [max_token_count] must be a positive integer");
+    }
+    return tokens.slice(0, maximum);
   }
   if (filter.type === "shingle") {
     const minimum = Number(filter.definition.min_shingle_size ?? 2);
@@ -143,6 +157,118 @@ function applyBasicFilter(tokens: string[], filter: AnalysisFilter): string[] {
     return shingles;
   }
   return tokens;
+}
+
+function mappingCharacterFilter(value: string, definition: Record<string, unknown>): string {
+  if (!Array.isArray(definition.mappings) || !definition.mappings.every((entry) => typeof entry === "string")) {
+    throw badRequest("mapping character filter requires [mappings] to be an array of strings");
+  }
+  const mappings = definition.mappings.map((entry) => {
+    const [source, replacement = ""] = String(entry).split(/\s*=>\s*/u, 2);
+    return [source!, replacement] as const;
+  }).filter(([source]) => source.length > 0).sort((left, right) => right[0].length - left[0].length);
+  let output = "";
+  for (let index = 0; index < value.length;) {
+    const match = mappings.find(([source]) => value.startsWith(source, index));
+    if (match) {
+      output += match[1];
+      index += match[0].length;
+    } else {
+      const codePoint = value.codePointAt(index)!;
+      output += String.fromCodePoint(codePoint);
+      index += codePoint > 0xffff ? 2 : 1;
+    }
+  }
+  return output;
+}
+
+export function normalizeKeywordValue(
+  value: string,
+  normalizer: string | undefined,
+  settings: Record<string, unknown> = {},
+): string {
+  if (normalizer === undefined) return value;
+  if (normalizer === "lowercase") return value.toLocaleLowerCase();
+  const definition = objectValue(analysisDefinitions(settings, "normalizer")[normalizer]);
+  if (!definition) throw badRequest(`normalizer [${normalizer}] not found`);
+
+  let normalized = value;
+  for (const rawFilter of Array.isArray(definition.char_filter) ? definition.char_filter : []) {
+    const name = String(rawFilter);
+    const charFilter = objectValue(analysisDefinitions(settings, "char_filter")[name]);
+    if (!charFilter) throw badRequest(`character filter [${name}] not found`);
+    const type = String(charFilter.type ?? name);
+    if (type === "mapping") normalized = mappingCharacterFilter(normalized, charFilter);
+    else throw badRequest(`character filter [${name}] is not available for keyword normalizers`);
+  }
+
+  const filters = resolveFilters(Array.isArray(definition.filter) ? definition.filter : [], settings);
+  for (const filter of filters) {
+    if (!["lowercase", "uppercase", "asciifolding", "trim", "cjk_width"].includes(filter.type)) {
+      throw badRequest(`token filter [${filter.name}] is not available for keyword normalizers`);
+    }
+    normalized = applyBasicFilter([normalized], filter)[0] ?? normalized;
+  }
+  return normalized;
+}
+
+const esqlCategorizeDateWords = new Set([
+  "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+  "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun",
+  "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+  "Jan", "Feb", "Mar", "Apr", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "GMT", "UTC",
+]);
+
+const esqlCategorizeBuiltInAnalyzers = new Set(["standard", "simple", "whitespace", "keyword", "stop"]);
+
+function firstLineWithLetters(text: string): string {
+  const lines = text.split(/\r?\n/u);
+  return lines.find((line) => /\p{L}/u.test(line)) ?? "";
+}
+
+function esqlCategorizeTokensForTokenizer(text: string, tokenizer: string): string[] {
+  if (tokenizer !== "standard") return tokenizerEntries(text, tokenizer).map((entry) => entry.token);
+  const expression = /[\p{L}\p{N}_]+(?:[.,][\p{L}\p{N}_]+)*|[\p{L}\p{N}_]+/gu;
+  return [...text.matchAll(expression)].map((match) => match[0]);
+}
+
+export function esqlCategorizationTokens(
+  text: string,
+  analyzer: string | undefined,
+  settings: Record<string, unknown> = {},
+): string[] {
+  const defaultAnalyzer = analyzer === undefined;
+  if (defaultAnalyzer) {
+    return esqlCategorizeTokensForTokenizer(firstLineWithLetters(text), "standard")
+      .filter((token) => !esqlCategorizeDateWords.has(token))
+      .slice(0, 100);
+  }
+
+  const definitions = analysisDefinitions(settings, "analyzer");
+  const analyzerDefinition = objectValue(definitions[analyzer]);
+  if (!analyzerDefinition && !esqlCategorizeBuiltInAnalyzers.has(analyzer)) {
+    throw badRequest(`Failed to find global analyzer [${analyzer}]`);
+  }
+
+  const configuration = analyzerConfiguration(analyzer, settings);
+  let tokens = esqlCategorizeTokensForTokenizer(text, configuration.tokenizer);
+  if (!analyzerDefinition && ["standard", "simple", "stop"].includes(analyzer)) {
+    tokens = tokens.map((token) => token.toLocaleLowerCase());
+  }
+
+  const filters = resolveFilters(configuration.filters, settings);
+  for (const filter of filters) {
+    if (filter.type === "limit") {
+      const maximum = Number(filter.definition.max_token_count ?? 1);
+      if (!Number.isSafeInteger(maximum) || maximum < 1) {
+        throw badRequest("limit token filter [max_token_count] must be a positive integer");
+      }
+      tokens = tokens.slice(0, maximum);
+    } else {
+      tokens = applyBasicFilter(tokens, filter);
+    }
+  }
+  return tokens.slice(0, 100);
 }
 
 function tokenizeSynonymTerm(value: string, tokenizer: string, preceding: AnalysisFilter[]): string[] {
@@ -247,9 +373,11 @@ function tokenVariants(
   context: SynonymAnalysisContext = {},
   extraFilters: unknown = [],
   includeSynonyms = true,
+  configuredFiltersOverride?: unknown[],
 ): string[][] {
   const configuration = analyzerConfiguration(analyzer, context.settings);
-  const filters = resolveFilters([...configuration.filters, ...(Array.isArray(extraFilters) ? extraFilters : [])], context.settings);
+  const configuredFilters = configuredFiltersOverride ?? configuration.filters;
+  const filters = resolveFilters([...configuredFilters, ...(Array.isArray(extraFilters) ? extraFilters : [])], context.settings);
   const entries = tokenizerEntries(text, configuration.tokenizer);
   let paths = [entries.map((entry) => entry.token)];
   if (configuration.tokenizer !== "keyword" || filters.some((filter) => filter.type === "lowercase")) {
@@ -318,13 +446,16 @@ export function analyzedTokens(
   filters: unknown,
   settings: Record<string, unknown> = {},
   synonymSets?: ReadonlyMap<string, SynonymRuleDefinition[]>,
+  configuredFiltersOverride?: unknown[],
 ): AnalyzedToken[] {
   const context = { settings, ...(synonymSets ? { synonymSets } : {}) };
-  const base = tokenVariants(text, analyzer, context, filters, false)[0] ?? [];
-  const paths = analyzedTokenVariants(text, analyzer, context, filters);
+  const base = tokenVariants(text, analyzer, context, filters, false, configuredFiltersOverride)[0] ?? [];
+  const paths = configuredFiltersOverride === undefined
+    ? analyzedTokenVariants(text, analyzer, context, filters)
+    : tokenVariants(text, analyzer, context, filters, true, configuredFiltersOverride);
   const configuration = analyzerConfiguration(analyzer, settings);
   const entries = tokenizerEntries(text, configuration.tokenizer);
-  const resolvedFilters = resolveFilters([...configuration.filters, ...(Array.isArray(filters) ? filters : [])], settings);
+  const resolvedFilters = resolveFilters([...(configuredFiltersOverride ?? configuration.filters), ...(Array.isArray(filters) ? filters : [])], settings);
   const shingleFilter = resolvedFilters.find((filter) => filter.type === "shingle");
   const shingleSeparator = shingleFilter?.definition.token_separator === undefined
     ? " "
@@ -391,4 +522,70 @@ export function analyzedTokens(
     });
   });
   return result;
+}
+
+export function analyzedTokenPositionCount(
+  text: string,
+  analyzer: string,
+  settings: Record<string, unknown> = {},
+  enablePositionIncrements = true,
+  synonymSets?: ReadonlyMap<string, SynonymRuleDefinition[]>,
+): number {
+  const configuredFilters = analyzerConfiguration(analyzer, settings).filters;
+  const resolvedFilters = resolveFilters(configuredFilters, settings);
+  if (resolvedFilters.some((filter) => filter.type === "synonym" || filter.type === "synonym_graph" || filter.type === "shingle")) {
+    const countPositionGaps = enablePositionIncrements && resolvedFilters.some((filter) => filter.type === "stop");
+    const effectiveFilters = countPositionGaps
+      ? configuredFilters.filter((_filter, index) => resolvedFilters[index]?.type !== "stop")
+      : configuredFilters;
+    const tokens = analyzedTokens(text, analyzer, [], settings, synonymSets, countPositionGaps ? effectiveFilters : undefined);
+    return new Set(tokens.map((token) => token.position)).size;
+  }
+
+  const tokenizer = analyzerConfiguration(analyzer, settings).tokenizer;
+  let tokens = tokenizerEntries(text, tokenizer).map(({ token }) => ({ token, positionIncrement: 1 }));
+  if (tokenizer !== "keyword" || resolvedFilters.some((filter) => filter.type === "lowercase")) {
+    tokens = tokens.map(({ token, positionIncrement }) => ({ token: token.toLocaleLowerCase(), positionIncrement }));
+  }
+  let trailingPositionIncrement = 0;
+  for (const filter of resolvedFilters) {
+    if (filter.type === "stop") {
+      const excluded = stopWords(filter.definition);
+      let skippedPositionIncrement = 0;
+      const remaining = [] as typeof tokens;
+      for (const token of tokens) {
+        if (excluded.has(token.token.toLocaleLowerCase())) {
+          skippedPositionIncrement += token.positionIncrement;
+          continue;
+        }
+        remaining.push({ token: token.token, positionIncrement: token.positionIncrement + skippedPositionIncrement });
+        skippedPositionIncrement = 0;
+      }
+      tokens = remaining;
+      trailingPositionIncrement += skippedPositionIncrement;
+      continue;
+    }
+    if (filter.type === "limit") {
+      const maximum = Number(filter.definition.max_token_count ?? 1);
+      if (!Number.isSafeInteger(maximum) || maximum < 1) {
+        throw badRequest("limit token filter [max_token_count] must be a positive integer");
+      }
+      if (tokens.length >= maximum) {
+        tokens = tokens.slice(0, maximum);
+        trailingPositionIncrement = 0;
+      }
+      continue;
+    }
+    tokens = tokens.flatMap(({ token, positionIncrement }) => {
+      const filtered = applyBasicFilter([token], filter);
+      if (filtered.length === 0) {
+        trailingPositionIncrement += positionIncrement;
+        return [];
+      }
+      return filtered.map((filteredToken) => ({ token: filteredToken, positionIncrement }));
+    });
+  }
+  return enablePositionIncrements
+    ? tokens.reduce((total, token) => total + token.positionIncrement, trailingPositionIncrement)
+    : tokens.reduce((total, token) => total + Math.min(1, token.positionIncrement), 0);
 }

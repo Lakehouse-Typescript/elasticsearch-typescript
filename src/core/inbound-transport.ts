@@ -52,11 +52,19 @@ export interface InboundTransportIndexMetadata {
   primaryTerms: number[];
 }
 
+export interface InboundTransportRequestContext {
+  requestHeaders: ReadonlyMap<string, string>;
+  responseHeaders: ReadonlyMap<string, string[]>;
+  parentTaskId?: string;
+  signal: AbortSignal;
+}
+
 export type InboundTransportActionHandler = (
   action: string,
   payload: Buffer,
   transportVersion: number,
   localNode: RemoteTransportNode,
+  requestContext: InboundTransportRequestContext,
 ) => Buffer | undefined | Promise<Buffer | undefined>;
 
 const ROLE_ABBREVIATIONS: Record<string, string> = {
@@ -87,30 +95,79 @@ function decodeString(buffer: Buffer, offset: number): { value: string; bytesRea
   return { value: buffer.toString("utf8", start, end), bytesRead: length.bytesRead + length.value };
 }
 
-function decodeActionRequest(packet: ElasticsearchTransportPacket): { action: string; payload: Buffer } {
-  if (packet.variableHeaderLength < 2 || packet.message.length < packet.variableHeaderLength + 1
-    || packet.message[0] !== 0 || packet.message[1] !== 0) {
-    throw new Error("unsupported Elasticsearch transport request headers");
+function decodeStringMap(buffer: Buffer, offset: number): { values: Map<string, string>; bytesRead: number } {
+  const count = decodeTransportVInt(buffer, offset);
+  let cursor = offset + count.bytesRead;
+  const values = new Map<string, string>();
+  for (let index = 0; index < count.value; index += 1) {
+    const key = decodeString(buffer, cursor);
+    cursor += key.bytesRead;
+    const value = decodeString(buffer, cursor);
+    cursor += value.bytesRead;
+    values.set(key.value, value.value);
   }
-  const actionLength = decodeTransportVInt(packet.message, 2);
-  const actionStart = 2 + actionLength.bytesRead;
+  return { values, bytesRead: cursor - offset };
+}
+
+function decodeStringListMap(buffer: Buffer, offset: number): { values: Map<string, string[]>; bytesRead: number } {
+  const count = decodeTransportVInt(buffer, offset);
+  let cursor = offset + count.bytesRead;
+  const values = new Map<string, string[]>();
+  for (let index = 0; index < count.value; index += 1) {
+    const key = decodeString(buffer, cursor);
+    cursor += key.bytesRead;
+    const valueCount = decodeTransportVInt(buffer, cursor);
+    cursor += valueCount.bytesRead;
+    const list: string[] = [];
+    for (let valueIndex = 0; valueIndex < valueCount.value; valueIndex += 1) {
+      const value = decodeString(buffer, cursor);
+      cursor += value.bytesRead;
+      list.push(value.value);
+    }
+    values.set(key.value, list);
+  }
+  return { values, bytesRead: cursor - offset };
+}
+
+export function decodeElasticsearchTransportActionRequest(packet: ElasticsearchTransportPacket): {
+  action: string;
+  payload: Buffer;
+  requestContext: Omit<InboundTransportRequestContext, "signal">;
+} {
+  if (packet.variableHeaderLength > packet.message.length) {
+    throw new Error("Elasticsearch transport variable header exceeds its message");
+  }
+  const requestHeaders = decodeStringMap(packet.message, 0);
+  const responseHeaders = decodeStringListMap(packet.message, requestHeaders.bytesRead);
+  const actionOffset = requestHeaders.bytesRead + responseHeaders.bytesRead;
+  const actionLength = decodeTransportVInt(packet.message, actionOffset);
+  const actionStart = actionOffset + actionLength.bytesRead;
   const actionEnd = actionStart + actionLength.value;
-  if (actionEnd > packet.variableHeaderLength) throw new Error("Elasticsearch transport action name exceeds its variable header");
+  if (actionLength.value === 0 || actionEnd !== packet.variableHeaderLength) {
+    throw new Error("Elasticsearch transport action name does not match its variable header");
+  }
   const action = packet.message.toString("utf8", actionStart, actionEnd);
   let payloadOffset = packet.variableHeaderLength;
-  const hasParentTask = packet.message[payloadOffset++];
-  if (hasParentTask !== 0 && hasParentTask !== 1) {
-    throw new Error("Elasticsearch transport request has an invalid parent task marker");
-  }
-  if (hasParentTask === 1) {
-    const parentNode = decodeString(packet.message, payloadOffset);
-    payloadOffset += parentNode.bytesRead;
+  const parentNode = decodeString(packet.message, payloadOffset);
+  payloadOffset += parentNode.bytesRead;
+  let parentTaskId: string | undefined;
+  if (parentNode.value.length > 0) {
     if (packet.message.length - payloadOffset < 8) {
       throw new Error("Elasticsearch transport request has an incomplete parent task ID");
     }
+    const taskId = packet.message.readBigInt64BE(payloadOffset);
     payloadOffset += 8;
+    parentTaskId = `${parentNode.value}:${taskId}`;
   }
-  return { action, payload: packet.message.subarray(payloadOffset) };
+  return {
+    action,
+    payload: packet.message.subarray(payloadOffset),
+    requestContext: {
+      requestHeaders: requestHeaders.values,
+      responseHeaders: responseHeaders.values,
+      ...(parentTaskId === undefined ? {} : { parentTaskId }),
+    },
+  };
 }
 
 function decodeTcpHandshakePayload(payload: Buffer): { transportVersion: number; releaseVersion: string } {
@@ -216,6 +273,10 @@ function decodeClusterStateRequest(payload: Buffer, transportVersion: number): {
   offset += 1;
   const masterTerm = decodeVLong(payload, offset);
   offset += masterTerm.bytesRead;
+  if (offset >= payload.length || (payload[offset] !== 0 && payload[offset] !== 1)) {
+    throw new Error("invalid cluster-state request local flag");
+  }
+  offset += 1;
   const flags = payload.subarray(offset, offset + 5);
   if (flags.length !== 5 || [...flags].some((flag) => flag !== 0 && flag !== 1)) {
     throw new Error("invalid cluster-state request flags");
@@ -447,12 +508,13 @@ function encodeClusterMetadata(
     encodeString(clusterUuid),
     Buffer.from([clusterUuid.length > 0 ? 1 : 0]),
     encodeLong(BigInt(coordinationTerm)),
-    encodeTransportVInt(0),
-    encodeTransportVInt(0),
-    encodeTransportVInt(0),
-    encodeTransportVInt(0),
-    encodeTransportVInt(0),
-    encodeTransportVInt(0),
+    encodeTransportVInt(0), // last committed voting configuration
+    encodeTransportVInt(0), // last accepted voting configuration
+    encodeTransportVInt(0), // voting configuration exclusions
+    encodeTransportVInt(0), // transient settings
+    encodeTransportVInt(0), // persistent settings
+    Buffer.from([10]), // generic HashMap of consistent-setting hashes
+    encodeTransportVInt(0), // consistent-setting hashes
     encodeTransportVInt(0),
     encodeTransportVInt(0),
     encodeTransportVInt(1),
@@ -568,6 +630,77 @@ function encodeActionResponse(
   return encodeTransportPacket(compressionScheme ? compressTransportPacket(response, compressionScheme) : response);
 }
 
+function encodeOptionalTransportString(value: string | undefined): Buffer {
+  return value === undefined
+    ? Buffer.from([0])
+    : Buffer.concat([Buffer.from([1]), encodeString(value)]);
+}
+
+function encodeRemoteActionException(
+  request: ElasticsearchTransportPacket,
+  action: string,
+  error: unknown,
+  localNode: InboundTransportNodeInfo,
+  compressionScheme?: TransportCompressionScheme,
+): Buffer {
+  const failure = objectRecord(error);
+  const type = typeof failure?.type === "string" ? failure.type : "internal_server_error";
+  const reason = error instanceof Error ? error.message : String(error);
+  const statusCode = typeof failure?.statusCode === "number" ? failure.statusCode : 500;
+  const restStatus = new Map([
+    [400, "BAD_REQUEST"],
+    [401, "UNAUTHORIZED"],
+    [403, "FORBIDDEN"],
+    [404, "NOT_FOUND"],
+    [408, "REQUEST_TIMEOUT"],
+    [409, "CONFLICT"],
+    [410, "GONE"],
+    [413, "PAYLOAD_TOO_LARGE"],
+    [415, "UNSUPPORTED_MEDIA_TYPE"],
+    [422, "UNPROCESSABLE_ENTITY"],
+    [429, "TOO_MANY_REQUESTS"],
+    [500, "INTERNAL_SERVER_ERROR"],
+    [502, "BAD_GATEWAY"],
+    [503, "SERVICE_UNAVAILABLE"],
+    [504, "GATEWAY_TIMEOUT"],
+  ]).get(statusCode) ?? "INTERNAL_SERVER_ERROR";
+  const wrappedCause = Buffer.concat([
+    Buffer.from([1]),
+    encodeTransportVInt(0),
+    encodeTransportVInt(62),
+    encodeOptionalTransportString(`${type}: ${reason}`),
+    Buffer.from([0]),
+    encodeTransportVInt(0),
+    encodeTransportVInt(0),
+    encodeTransportVInt(0),
+    encodeTransportVInt(0),
+    encodeString(type),
+    encodeString(restStatus),
+  ]);
+  const remoteAddress = localNode.ip.includes(":")
+    ? `[${localNode.ip}]:${localNode.port}`
+    : `${localNode.ip}:${localNode.port}`;
+  const exception = Buffer.concat([
+    Buffer.from([1]),
+    encodeTransportVInt(0),
+    encodeTransportVInt(103),
+    encodeOptionalTransportString(`[${localNode.name}][${remoteAddress}][${action}]`),
+    wrappedCause,
+    encodeTransportVInt(0),
+    encodeTransportVInt(0),
+    encodeTransportVInt(0),
+    encodeTransportVInt(0),
+  ]);
+  const response: ElasticsearchTransportPacket = {
+    requestId: request.requestId,
+    status: TRANSPORT_RESPONSE_STATUS | 0x02,
+    transportVersion: request.transportVersion,
+    variableHeaderLength: EMPTY_TRANSPORT_HEADERS.length,
+    message: Buffer.concat([EMPTY_TRANSPORT_HEADERS, exception]),
+  };
+  return encodeTransportPacket(compressionScheme ? compressTransportPacket(response, compressionScheme) : response);
+}
+
 function ipv6AddressBytes(value: string): Buffer {
   const address = value.split("%", 1)[0]!;
   const [leftText = "", rightText] = address.split("::", 2);
@@ -663,9 +796,12 @@ export function handleElasticsearchTransportConnection(
   let negotiatedTransportVersion: number | undefined;
   let closed = false;
   const decoder = new ElasticsearchTransportFrameDecoder();
+  const inFlightActions = new Set<AbortController>();
   const close = (): void => {
     if (closed) return;
     closed = true;
+    for (const controller of inFlightActions) controller.abort();
+    inFlightActions.clear();
     socket.destroy();
   };
   const localTransportNode = toRemoteTransportNode(options.localNode, options.ephemeralId);
@@ -676,11 +812,11 @@ export function handleElasticsearchTransportConnection(
     }
     let packet: ElasticsearchTransportPacket;
     let compressionScheme: TransportCompressionScheme | undefined;
-    let request: { action: string; payload: Buffer };
+    let request: ReturnType<typeof decodeElasticsearchTransportActionRequest>;
     try {
       compressionScheme = transportCompressionScheme(frame);
       packet = (frame.status & 0x04) === 0 ? frame : decompressTransportPacket(frame);
-      request = decodeActionRequest(packet);
+      request = decodeElasticsearchTransportActionRequest(packet);
     } catch {
       close();
       return;
@@ -703,10 +839,12 @@ export function handleElasticsearchTransportConnection(
       return;
     }
     if (packet.status === TRANSPORT_REQUEST_STATUS
-      && negotiatedTransportVersion !== undefined
-      && packet.transportVersion === negotiatedTransportVersion
       && request.action === TRANSPORT_HANDSHAKE_ACTION_NAME
-      && request.payload.length === 0) {
+      && request.payload.length === 0
+      && (negotiatedTransportVersion === undefined
+        ? packet.transportVersion >= 8_190_000 && packet.transportVersion <= TRANSPORT_VERSION_9_6_0
+        : packet.transportVersion === negotiatedTransportVersion)) {
+      negotiatedTransportVersion ??= packet.transportVersion;
       void localTransportNode
         .then((node) => {
           if (!closed && !socket.destroyed) socket.write(encodeTransportHandshakeResponse(packet, options.clusterName, node));
@@ -715,12 +853,18 @@ export function handleElasticsearchTransportConnection(
       return;
     }
     if (packet.status === TRANSPORT_REQUEST_STATUS
+      && negotiatedTransportVersion === undefined
+      && packet.transportVersion >= 8_190_000
+      && packet.transportVersion <= TRANSPORT_VERSION_9_6_0) {
+      negotiatedTransportVersion = packet.transportVersion;
+    }
+    if (packet.status === TRANSPORT_REQUEST_STATUS
       && negotiatedTransportVersion !== undefined
       && packet.transportVersion === negotiatedTransportVersion
       && request.action === REMOTE_CLUSTER_STATE_ACTION) {
       try {
         const stateRequest = decodeClusterStateRequest(request.payload, negotiatedTransportVersion);
-        if (stateRequest.includeRoutingTable || stateRequest.includeBlocks || stateRequest.includeCustoms) {
+        if (stateRequest.includeBlocks || stateRequest.includeCustoms) {
           close();
           return;
         }
@@ -751,16 +895,32 @@ export function handleElasticsearchTransportConnection(
     if ((packet.status & (TRANSPORT_RESPONSE_STATUS | 0x02 | TRANSPORT_HANDSHAKE_REQUEST_STATUS)) === 0
       && negotiatedTransportVersion !== undefined
       && packet.transportVersion === negotiatedTransportVersion) {
+      const controller = new AbortController();
+      inFlightActions.add(controller);
       void localTransportNode
-        .then((node) => options.actionHandler?.(request.action, request.payload, packet.transportVersion, node))
+        .then((node) => options.actionHandler?.(request.action, request.payload, packet.transportVersion, node, {
+          ...request.requestContext,
+          signal: controller.signal,
+        }))
         .then((payload) => {
           if (closed || socket.destroyed) return;
+          if (payload === undefined) {
+            socket.write(encodeRemoteActionException(
+              packet,
+              request.action,
+              new Error(`transport action [${request.action}] is not supported`),
+              options.localNode,
+              compressionScheme,
+            ));
+            return;
+          }
           socket.write(encodeActionResponse(packet, payload, compressionScheme));
         })
-        .catch(() => {
+        .catch((error) => {
           if (closed || socket.destroyed) return;
-          socket.write(encodeActionResponse(packet, undefined, compressionScheme));
-        });
+          socket.write(encodeRemoteActionException(packet, request.action, error, options.localNode, compressionScheme));
+        })
+        .finally(() => inFlightActions.delete(controller));
       return;
     }
     close();
@@ -773,6 +933,7 @@ export function handleElasticsearchTransportConnection(
     }
   };
   socket.once("error", close);
+  socket.once("close", close);
   socket.on("data", onData);
   onData(initialBytes);
 }

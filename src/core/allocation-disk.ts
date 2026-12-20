@@ -240,6 +240,14 @@ export function diskWatermarkFreeBytes(totalBytes: number, settings: Record<stri
   return maxHeadroom < 0 ? freeBytes : Math.min(freeBytes, maxHeadroom);
 }
 
+export function minimumTotalSizeBelowLowWatermark(usedBytes: number, settings: Record<string, unknown> = {}): number {
+  const { watermark, maxHeadroom } = watermarkAndHeadroom(settings, "low");
+  if (watermark.kind === "bytes") return Math.ceil(usedBytes + watermark.value);
+  if (watermark.value >= 1) return Math.ceil(usedBytes);
+  const byPercentage = Math.ceil(usedBytes / watermark.value);
+  return maxHeadroom < 0 ? byPercentage : Math.min(byPercentage, Math.ceil(usedBytes + maxHeadroom));
+}
+
 export function diskThresholdsEnabled(settings: Record<string, unknown> = {}): boolean {
   const value = settingsValues(settings)[DISK_THRESHOLD_ENABLED_SETTING]
     ?? DISK_CLUSTER_SETTING_DEFAULTS[DISK_THRESHOLD_ENABLED_SETTING];

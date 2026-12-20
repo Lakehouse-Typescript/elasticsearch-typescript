@@ -17,6 +17,7 @@ const TRANSPORT_VERSION_9_0_3_PROJECT_METADATA_SETTINGS = 9_066_000;
 const TRANSPORT_VERSION_9_1_0_CLUSTER_STATE_PROJECTS_SETTINGS = 9_108_000;
 const TRANSPORT_VERSION_9_2_0_PROJECT_RESERVED_STATE_MOVE_TO_REGISTRY = 9_147_000;
 const TRANSPORT_VERSION_9_2_4_INDICES_OPTIONS_RESOLUTION_MODE = 9_192_000;
+const INDEX_GRAVEYARD_PROJECT_CUSTOM = "index-graveyard";
 
 export interface RemoteTransportNode {
   id: string;
@@ -46,6 +47,7 @@ export interface RemoteIndexMetadata {
   name: string;
   uuid: string;
   state: "open" | "closed";
+  dataStream?: string;
   createdAt: string;
   settings: Record<string, unknown>;
   mappings: Record<string, unknown>;
@@ -149,7 +151,8 @@ export function encodeRemoteClusterStateRequestPayload(options: {
   ]);
   const requestBody = Buffer.concat([
     encodeTimeValue(30, 3), // 30 second master-node timeout
-    encodeVLong(0n), // master term
+    encodeVLong(0n), // master term.
+    Buffer.from([0]), // resolve the state through the master.
     Buffer.from([
       0, // routing table
       options.includeNodes === false ? 0 : 1,
@@ -201,6 +204,11 @@ class StreamReader {
 
   get remaining(): number {
     return this.#buffer.length - this.#offset;
+  }
+
+  peekByte(): number {
+    this.#ensure(1);
+    return this.#buffer[this.#offset]!;
   }
 
   readByte(): number {
@@ -664,7 +672,7 @@ export function decodeRemoteClusterStateResponse(
 
   readMetadata(reader, packet.transportVersion);
   if (packet.transportVersion >= TRANSPORT_VERSION_9_0_0_MULTI_PROJECT) {
-    skipEmptyMap(reader, "global routing table");
+    skipGlobalRoutingTable(reader);
   } else {
     skipEmptyMap(reader, "routing table");
   }
@@ -748,9 +756,9 @@ export function decodeRemoteIndexMetadataListResponse(
     reader.readString();
     reader.readString();
   }
-  skipEmptyMap(reader, "transient cluster setting");
-  skipEmptyMap(reader, "persistent cluster setting");
-  skipEmptyMap(reader, "consistent-setting hash");
+  skipGenericStringMap(reader, "transient cluster setting");
+  skipGenericStringMap(reader, "persistent cluster setting");
+  skipConsistentSettingHashes(reader);
 
   if (packet.transportVersion < TRANSPORT_VERSION_9_0_0_MULTI_PROJECT) {
     throw new Error("remote index metadata decoder does not support pre-9.0 cluster metadata");
@@ -825,9 +833,9 @@ function readMetadata(reader: StreamReader, transportVersion: number): void {
     reader.readString();
   }
 
-  skipEmptyMap(reader, "transient cluster setting");
-  skipEmptyMap(reader, "persistent cluster setting");
-  skipEmptyMap(reader, "consistent-setting hash");
+  skipGenericStringMap(reader, "transient cluster setting");
+  skipGenericStringMap(reader, "persistent cluster setting");
+  skipConsistentSettingHashes(reader);
 
   if (transportVersion < TRANSPORT_VERSION_9_0_0_MULTI_PROJECT) {
     skipEmptyMap(reader, "mapping metadata");
@@ -847,7 +855,7 @@ function readMetadata(reader: StreamReader, transportVersion: number): void {
     skipEmptyMap(reader, "project mapping metadata");
     skipEmptyCollection(reader, "project index metadata");
     skipEmptyCollection(reader, "project index template");
-    skipEmptyCollection(reader, "project metadata custom");
+    skipProjectMetadataCustoms(reader);
     if (transportVersion < TRANSPORT_VERSION_9_2_0_PROJECT_RESERVED_STATE_MOVE_TO_REGISTRY) {
       skipEmptyCollection(reader, "project reserved state metadata");
     }
@@ -877,7 +885,58 @@ function skipEmptyCollection(reader: StreamReader, label: string): void {
   if (count !== 0) throw new Error(`cluster-state response included unrequested ${label}`);
 }
 
+function skipProjectMetadataCustoms(reader: StreamReader): void {
+  const customCount = reader.readCount("project metadata custom");
+  for (let index = 0; index < customCount; index += 1) {
+    const name = reader.readString();
+    if (name !== INDEX_GRAVEYARD_PROJECT_CUSTOM) {
+      throw new Error("cluster-state response included unrequested project metadata custom");
+    }
+    const tombstoneCount = reader.readCount("index graveyard tombstone");
+    for (let tombstoneIndex = 0; tombstoneIndex < tombstoneCount; tombstoneIndex += 1) {
+      reader.readString(); // index name
+      reader.readString(); // index UUID
+      reader.readLong(); // deletion timestamp
+    }
+  }
+}
+
 function skipEmptyMap(reader: StreamReader, label: string): void {
   const count = reader.readCount(label);
   if (count !== 0) throw new Error(`cluster-state response included unrequested ${label}`);
+}
+
+function skipGlobalRoutingTable(reader: StreamReader): void {
+  const projectCount = reader.readCount("global routing table project");
+  for (let index = 0; index < projectCount; index += 1) {
+    reader.readString(); // project ID
+    skipEmptyMap(reader, "unrequested project routing table");
+  }
+}
+
+function skipGenericStringMap(reader: StreamReader, label: string): void {
+  const count = reader.readCount(label);
+  for (let index = 0; index < count; index += 1) {
+    const key = reader.readString();
+    try {
+      reader.readGenericValue();
+    } catch (error) {
+      throw new Error(`invalid ${label} value for [${key}]`, { cause: error });
+    }
+  }
+}
+
+function skipGenericValueMap(reader: StreamReader, label: string): void {
+  const value = reader.readGenericValue();
+  if (value === null || typeof value !== "object" || Array.isArray(value) || Buffer.isBuffer(value)) {
+    throw new Error(`cluster-state response included an invalid ${label}`);
+  }
+}
+
+function skipConsistentSettingHashes(reader: StreamReader): void {
+  if (reader.peekByte() === 9 || reader.peekByte() === 10) {
+    skipGenericValueMap(reader, "consistent-setting hash");
+  } else {
+    skipGenericStringMap(reader, "consistent-setting hash");
+  }
 }

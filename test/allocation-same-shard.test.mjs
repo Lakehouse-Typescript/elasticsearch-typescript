@@ -91,3 +91,22 @@ test("auto-expand-to-all indices may place shard copies on a shared host", () =>
 
   assert.equal(plan.get(metadata.name).get(0).every((copy) => copy.state === "STARTED"), true);
 });
+
+test("bounded auto-expand replicas track available data nodes", () => {
+  const metadata = index({ "index.auto_expand_replicas": "0-1" });
+  const nodes = [
+    dataNode("node-a", "10.0.0.1"),
+    dataNode("node-b", "10.0.0.2"),
+    dataNode("node-c", "10.0.0.3"),
+  ];
+
+  const oneNode = planShardAllocations([metadata], nodes.slice(0, 1)).get(metadata.name).get(0);
+  const twoNodes = planShardAllocations([metadata], nodes.slice(0, 2)).get(metadata.name).get(0);
+  const threeNodes = planShardAllocations([metadata], nodes).get(metadata.name).get(0);
+
+  assert.deepEqual(oneNode.map((copy) => copy.primary), [true]);
+  assert.deepEqual(twoNodes.map((copy) => copy.primary), [true, false]);
+  assert.deepEqual(threeNodes.map((copy) => copy.primary), [true, false]);
+  assert.equal(twoNodes.every((copy) => copy.state === "STARTED"), true);
+  assert.equal(threeNodes.every((copy) => copy.state === "STARTED"), true);
+});

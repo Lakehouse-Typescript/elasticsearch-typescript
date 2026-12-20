@@ -74,3 +74,32 @@ test("event offsets survive replay and truncation with UTF-8 data", async () => 
     await rm(dataPath, { recursive: true, force: true });
   }
 });
+
+test("event log replication batches validate and append a complete hash chain", async () => {
+  const dataPath = await mkdtemp(join(tmpdir(), "elasticsearch-ts-event-log-batch-"));
+  try {
+    const source = new EventLog(join(dataPath, "source.jsonl"));
+    const replica = new EventLog(join(dataPath, "replica.jsonl"));
+    await Promise.all([source.load(), replica.load()]);
+    await source.append({ type: "marker", value: "one" });
+    await source.append({ type: "marker", value: "two" });
+    await source.append({ type: "marker", value: "three" });
+    const entries = [source.read(0), source.read(1), source.read(2)];
+    assert.ok(entries.every(Boolean));
+
+    await assert.rejects(replica.appendReplicatedBatch([
+      entries[0],
+      { ...entries[1], hash: "0".repeat(64) },
+      entries[2],
+    ]), /invalid hash/);
+    assert.equal(replica.position, 0);
+
+    await replica.appendReplicatedBatch(entries);
+    assert.equal(replica.position, 3);
+    assert.equal(replica.hash, source.hash);
+    await replica.commitThrough(3);
+    assert.deepEqual([0, 1, 2].map((sequence) => replica.read(sequence)?.event.value), ["one", "two", "three"]);
+  } finally {
+    await rm(dataPath, { recursive: true, force: true });
+  }
+});

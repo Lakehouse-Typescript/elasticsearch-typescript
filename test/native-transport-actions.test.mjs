@@ -7,6 +7,7 @@ import { connect } from "node:net";
 import test from "node:test";
 
 import { listenElasticsearchServer } from "../dist/index.js";
+import { decodeElasticsearchTransportActionRequest } from "../dist/core/inbound-transport.js";
 import {
   decodeLeaderShardStatsResponse,
   encodeIndicesStatsRequestPayload,
@@ -38,6 +39,7 @@ import {
   encodeCcrShardChangesRequest,
 } from "../dist/core/ccr-transport.js";
 import {
+  decodeRemoteClusterStateResponse,
   decodeTransportHandshakeDetailsResponse,
 } from "../dist/core/transport-cluster-state.js";
 import {
@@ -48,11 +50,17 @@ import {
   decodeV9HandshakeResponse,
   encodeTransportActionRequest,
   encodeTransportHandshakeActionRequest,
+  encodeTransportVInt,
   encodeV9HandshakeRequest,
   ElasticsearchTransportFrameDecoder,
 } from "../dist/core/transport-wire.js";
 
 const TRANSPORT_VERSION = 9_610_006;
+function encodeTransportString(value) {
+  const bytes = Buffer.from(value, "utf8");
+  return Buffer.concat([encodeTransportVInt(bytes.length), bytes]);
+}
+
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let value = 0; value < table.length; value += 1) {
@@ -109,6 +117,123 @@ function nextPacket(socket, decoder) {
     });
   };
 }
+
+test("inbound native requests decode Elasticsearch thread headers and parent task IDs", () => {
+  const requestHeaders = Buffer.concat([
+    encodeTransportVInt(2),
+    encodeTransportString("trace.id"),
+    encodeTransportString("trace-42"),
+    encodeTransportString("X-Opaque-Id"),
+    encodeTransportString("stock-request"),
+  ]);
+  const responseHeaders = Buffer.concat([
+    encodeTransportVInt(1),
+    encodeTransportString("Warning"),
+    encodeTransportVInt(2),
+    encodeTransportString("warning one"),
+    encodeTransportString("warning two"),
+  ]);
+  const actionName = "indices:data/read/eql";
+  const action = encodeTransportString(actionName);
+  const variableHeader = Buffer.concat([requestHeaders, responseHeaders, action]);
+  const parentTaskId = Buffer.alloc(8);
+  parentTaskId.writeBigInt64BE(42n);
+  const packet = {
+    requestId: 10n,
+    status: 0,
+    transportVersion: TRANSPORT_VERSION,
+    variableHeaderLength: variableHeader.length,
+    message: Buffer.concat([
+      variableHeader,
+      encodeTransportString("stock-node"),
+      parentTaskId,
+      Buffer.from([0xaa, 0xbb]),
+    ]),
+  };
+  const decoded = decodeElasticsearchTransportActionRequest(packet);
+  assert.equal(decoded.action, actionName);
+  assert.deepEqual(decoded.payload, Buffer.from([0xaa, 0xbb]));
+  assert.deepEqual(decoded.requestContext.requestHeaders, new Map([
+    ["trace.id", "trace-42"],
+    ["X-Opaque-Id", "stock-request"],
+  ]));
+  assert.deepEqual(decoded.requestContext.responseHeaders, new Map([
+    ["Warning", ["warning one", "warning two"]],
+  ]));
+  assert.equal(decoded.requestContext.parentTaskId, "stock-node:42");
+});
+
+test("server transport serves known-version handshake and cluster-state requests on fresh sockets", async () => {
+  const dataPath = await mkdtemp(join(tmpdir(), "elasticsearch-ts-known-version-transport-"));
+  let server;
+  let sockets = [];
+  try {
+    server = await listenElasticsearchServer({
+      dataPath,
+      clusterName: "known-version-transport-test",
+      host: "127.0.0.1",
+      port: 0,
+      transportHost: "127.0.0.1",
+      transportPort: 0,
+      securityEnabled: false,
+      httpTls: false,
+      transportTls: false,
+    });
+    const httpAddress = server.address();
+    assert.ok(httpAddress && typeof httpAddress !== "string");
+    const nodesResponse = await fetch(`http://127.0.0.1:${httpAddress.port}/_nodes/_local`);
+    assert.equal(nodesResponse.status, 200);
+    const [nodeId, node] = Object.entries((await nodesResponse.json()).nodes)[0];
+    const separator = node.transport_address.lastIndexOf(":");
+    const host = node.transport_address.slice(0, separator);
+    const port = Number(node.transport_address.slice(separator + 1));
+    const openSocket = async () => {
+      const socket = connect(port, host);
+      sockets.push(socket);
+      await new Promise((resolve, reject) => {
+        socket.once("connect", resolve);
+        socket.once("error", reject);
+      });
+      return { socket, readPacket: nextPacket(socket, new ElasticsearchTransportFrameDecoder()) };
+    };
+
+    const handshakeConnection = await openSocket();
+    handshakeConnection.socket.write(encodeTransportHandshakeActionRequest({
+      requestId: 31n,
+      transportVersion: TRANSPORT_VERSION,
+    }));
+    const handshake = decodeTransportHandshakeDetailsResponse(await handshakeConnection.readPacket(), 31n, TRANSPORT_VERSION);
+    assert.equal(handshake.clusterName, "known-version-transport-test");
+
+    handshakeConnection.socket.destroy();
+    const stateConnection = await openSocket();
+    stateConnection.socket.write(encodeTransportActionRequest({
+      requestId: 32n,
+      transportVersion: TRANSPORT_VERSION,
+      action: "cluster:monitor/state",
+      payload: Buffer.from("3c03000000010000000003000207010000020400", "hex"),
+    }));
+    const state = decodeRemoteClusterStateResponse(await stateConnection.readPacket(), 32n, TRANSPORT_VERSION);
+    assert.equal(state.clusterName, "known-version-transport-test");
+    assert.equal(state.nodes.length, 1);
+    assert.equal(state.nodes[0].id, nodeId);
+
+    const errorConnection = await openSocket();
+    errorConnection.socket.write(encodeTransportActionRequest({
+      requestId: 33n,
+      transportVersion: TRANSPORT_VERSION,
+      action: "indices:unknown/test",
+      payload: Buffer.alloc(0),
+    }));
+    const errorResponse = await errorConnection.readPacket();
+    assert.equal(errorResponse.status, 3);
+    assert.ok(errorResponse.message.length > errorResponse.variableHeaderLength);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    if (server) await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    await rm(dataPath, { recursive: true, force: true });
+  }
+});
 
 test("server transport serves Elasticsearch 9.6 native CCR leader actions", async () => {
   const dataPath = await mkdtemp(join(tmpdir(), "elasticsearch-ts-native-transport-"));

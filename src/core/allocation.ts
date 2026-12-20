@@ -8,11 +8,15 @@ import { allocationDiskDecision } from "./allocation-disk.js";
 import { allocationBalanceWeights } from "./allocation-balancing.js";
 import { allocationRebalanceLimits } from "./allocation-concurrency.js";
 import { allocationSameShardHostDecision } from "./allocation-same-shard.js";
+import { effectiveIndexReplicaCount } from "./index-replicas.js";
+import { delayedAllocationState } from "./allocation-delay.js";
 import {
   allocationAllowRebalanceDecision,
   allocationEnableDecision,
+  allocationMaxRetryDecision,
   allocationRebalanceDecision,
   allocationShardLimitAllowsCounts,
+  indexRecoveryPriority,
 } from "./allocation-controls.js";
 
 export interface ShardCopyAllocation {
@@ -23,7 +27,14 @@ export interface ShardCopyAllocation {
   state: "STARTED" | "UNASSIGNED";
   node?: ClusterNodeInfo;
   allocationId?: string;
-  unassignedReason?: "INDEX_CREATED" | "NODE_LEFT" | "REPLICA_ADDED" | "REROUTE_CANCELLED";
+  unassignedReason?: "INDEX_CREATED" | "NODE_LEFT" | "REPLICA_ADDED" | "REROUTE_CANCELLED" | "ALLOCATION_FAILED" | "MANUAL_ALLOCATION";
+  unassignedAt?: number;
+  unassignedFromNodeId?: string;
+  failedAttempts?: number;
+  failedNodeIds?: string[];
+  failureDetails?: string;
+  lastAllocationStatus?: "no_attempt" | "deciders_no";
+  lastAllocatedNodeId?: string;
 }
 
 export type ShardAllocationPlan = Map<string, Map<number, ShardCopyAllocation[]>>;
@@ -35,11 +46,6 @@ function setting(settings: Record<string, unknown>, name: string): unknown {
     return flat ?? (nestedIndex as Record<string, unknown>)[name];
   }
   return flat;
-}
-
-function replicaCount(metadata: IndexMetadata): number {
-  const value = Number(setting(metadata.settings, "number_of_replicas") ?? 1);
-  return Number.isSafeInteger(value) && value > 0 ? value : 0;
 }
 
 function rotationFor(index: string, shard: number, nodeCount: number): number {
@@ -79,6 +85,14 @@ function assignmentKey(index: string, shard: number, copy: number): string {
 
 function shardKey(index: string, shard: number): string {
   return `${index}\u0000${shard}`;
+}
+
+function compareRecoveryPriority(left: IndexMetadata, right: IndexMetadata): number {
+  const priorityDifference = indexRecoveryPriority(right) - indexRecoveryPriority(left);
+  if (priorityDifference !== 0) return priorityDifference;
+  const creationDateOrder = right.createdAt.localeCompare(left.createdAt);
+  if (creationDateOrder !== 0) return creationDateOrder;
+  return right.name.localeCompare(left.name);
 }
 
 export function allocationActivityConditions(plan: ShardAllocationPlan): {
@@ -249,6 +263,13 @@ export function assignmentsFromPlan(plan: ShardAllocationPlan): ShardAllocationA
           ...(copy.node ? { nodeId: copy.node.id } : {}),
           ...(copy.allocationId ? { allocationId: copy.allocationId } : {}),
           ...(copy.unassignedReason ? { unassignedReason: copy.unassignedReason } : {}),
+          ...(copy.unassignedAt === undefined ? {} : { unassignedAt: copy.unassignedAt }),
+          ...(copy.unassignedFromNodeId === undefined ? {} : { unassignedFromNodeId: copy.unassignedFromNodeId }),
+          ...(copy.failedAttempts === undefined ? {} : { failedAttempts: copy.failedAttempts }),
+          ...(copy.failedNodeIds === undefined ? {} : { failedNodeIds: [...copy.failedNodeIds] }),
+          ...(copy.failureDetails === undefined ? {} : { failureDetails: copy.failureDetails }),
+          ...(copy.lastAllocationStatus === undefined ? {} : { lastAllocationStatus: copy.lastAllocationStatus }),
+          ...(copy.lastAllocatedNodeId === undefined ? {} : { lastAllocatedNodeId: copy.lastAllocatedNodeId }),
         });
       }
     }
@@ -266,6 +287,7 @@ export function planShardAllocations(
   shardSizes: ReadonlyMap<string, number> = new Map(),
   diskRelocationAllowed = true,
   shardWriteLoads: ReadonlyMap<string, number> = new Map(),
+  now = Date.now(),
 ): ShardAllocationPlan {
   const nodes = [...dataNodes].sort((left, right) => left.id.localeCompare(right.id));
   const loads = new Map(nodes.map((node) => [node.id, 0]));
@@ -283,12 +305,13 @@ export function planShardAllocations(
   }
   const nodeById = new Map(nodes.map((node) => [node.id, node]));
 
-  for (const metadata of [...indices].sort((left, right) => left.name.localeCompare(right.name))) {
-    const shards = new Map<number, ShardCopyAllocation[]>();
-    plan.set(metadata.name, shards);
+  const stableIndices = [...indices].sort((left, right) => left.name.localeCompare(right.name));
+  for (const metadata of stableIndices) plan.set(metadata.name, new Map());
+  for (const metadata of [...indices].sort(compareRecoveryPriority)) {
+    const shards = plan.get(metadata.name)!;
     if (metadata.state === "closed") continue;
     const count = primaryShardCount(metadata);
-    const replicas = replicaCount(metadata);
+    const replicas = effectiveIndexReplicaCount(metadata.settings, awarenessNodes.length);
     const eligibleNodes = nodes.filter((node) => allocationFilterDecisions(metadata, node, clusterSettings)
       .every((decision) => decision.decision === "YES")
       && allocationTierDecisions(metadata, node, awarenessNodes).every((decision) => decision.decision === "YES"));
@@ -316,6 +339,12 @@ export function planShardAllocations(
             && nodeById.has(assignment.nodeId))
           .sort((left, right) => left.copy - right.copy)[0]
         : undefined;
+      const replicasAfterPromotion = promotableReplica
+        ? shardAssignments
+          .filter((assignment) => assignment.copy > 0
+            && assignment !== promotableReplica)
+          .sort((left, right) => left.copy - right.copy)
+        : [];
       for (let copy = 0; copy <= replicas; copy += 1) {
         const primary = copy === 0;
         const projectedCopies = new Set(copies.map((existingCopy) => existingCopy.copy));
@@ -329,7 +358,9 @@ export function planShardAllocations(
         ];
         const assignment = copy === 0 && promotableReplica
           ? promotableReplica
-          : assignmentsByCopy.get(assignmentKey(metadata.name, shard, copy));
+          : primaryNodeWasLost && promotableReplica && copy > 0
+            ? replicasAfterPromotion[copy - 1] ?? currentPrimary
+            : assignmentsByCopy.get(assignmentKey(metadata.name, shard, copy));
         if (assignment?.state === "UNASSIGNED" && assignment.unassignedReason === "REROUTE_CANCELLED") {
           copies.push({
             index: metadata.name,
@@ -342,13 +373,54 @@ export function planShardAllocations(
           continue;
         }
 
-        const requestedNode = assignment?.nodeId ? nodeById.get(assignment.nodeId) : undefined;
+        const maxRetryDecision = allocationMaxRetryDecision(metadata, assignment ?? {});
+        if (maxRetryDecision.decision === "NO") {
+          copies.push({
+            index: metadata.name,
+            shard,
+            copy,
+            primary,
+            state: "UNASSIGNED",
+            unassignedReason: "ALLOCATION_FAILED",
+            ...(assignment?.failedAttempts === undefined ? {} : { failedAttempts: assignment.failedAttempts }),
+            ...(assignment?.failedNodeIds === undefined ? {} : { failedNodeIds: [...assignment.failedNodeIds] }),
+            ...(assignment?.failureDetails === undefined ? {} : { failureDetails: assignment.failureDetails }),
+            ...(assignment?.lastAllocationStatus === undefined ? {} : { lastAllocationStatus: assignment.lastAllocationStatus }),
+            ...(assignment?.lastAllocatedNodeId === undefined ? {} : { lastAllocatedNodeId: assignment.lastAllocatedNodeId }),
+          });
+          continue;
+        }
+
+        const requestedNodeId = assignment?.nodeId
+          ?? (assignment?.state === "UNASSIGNED" && assignment.unassignedReason === "NODE_LEFT" ? assignment.unassignedFromNodeId : undefined);
+        const requestedNode = requestedNodeId ? nodeById.get(requestedNodeId) : undefined;
         const allocationReason = assignment?.unassignedReason
           ?? (assignment?.state === "STARTED"
             ? assignment.nodeId && !nodeById.has(assignment.nodeId) ? "NODE_LEFT" : undefined
             : assignment?.nodeId && !nodeById.has(assignment.nodeId)
               ? "NODE_LEFT"
               : primary ? "INDEX_CREATED" : "REPLICA_ADDED");
+        const unassignedAt = assignment?.unassignedAt ?? (allocationReason === "NODE_LEFT" ? now : undefined);
+        const unassignedFromNodeId = assignment?.unassignedFromNodeId
+          ?? (assignment?.state === "STARTED" && assignment.nodeId && !nodeById.has(assignment.nodeId) ? assignment.nodeId : undefined);
+        const delayState = delayedAllocationState(metadata, {
+          primary,
+          ...(allocationReason === undefined ? {} : { unassignedReason: allocationReason }),
+          ...(unassignedAt === undefined ? {} : { unassignedAt }),
+        }, now);
+        if (delayState.delayed && requestedNode === undefined) {
+          copies.push({
+            index: metadata.name,
+            shard,
+            copy,
+            primary,
+            state: "UNASSIGNED",
+            unassignedReason: "NODE_LEFT",
+            ...(unassignedAt === undefined ? {} : { unassignedAt }),
+            ...(unassignedFromNodeId === undefined ? {} : { unassignedFromNodeId }),
+          });
+          continue;
+        }
         const shardSizeBytes = shardSizes.get(shardKey(metadata.name, shard)) ?? 0;
         const allocationEnabled = allocationEnableDecision(metadata, primary, allocationReason, clusterSettings).decision === "YES";
         const capacityEligibleNodes = allocationEnabled ? eligibleNodes.filter((candidate) => allocationShardLimitAllowsCounts(
@@ -431,6 +503,13 @@ export function planShardAllocations(
             primary,
             state: "UNASSIGNED",
             unassignedReason: assignment?.unassignedReason ?? allocationReason ?? (primary ? "INDEX_CREATED" : "REPLICA_ADDED"),
+            ...(allocationReason === "NODE_LEFT" && unassignedAt !== undefined ? { unassignedAt } : {}),
+            ...(allocationReason === "NODE_LEFT" && unassignedFromNodeId !== undefined ? { unassignedFromNodeId } : {}),
+            ...(assignment?.failedAttempts === undefined ? {} : { failedAttempts: assignment.failedAttempts }),
+            ...(assignment?.failedNodeIds === undefined ? {} : { failedNodeIds: [...assignment.failedNodeIds] }),
+            ...(assignment?.failureDetails === undefined ? {} : { failureDetails: assignment.failureDetails }),
+            ...(assignment?.lastAllocationStatus === undefined ? {} : { lastAllocationStatus: assignment.lastAllocationStatus }),
+            ...(assignment?.lastAllocatedNodeId === undefined ? {} : { lastAllocatedNodeId: assignment.lastAllocatedNodeId }),
           });
           continue;
         }
@@ -448,6 +527,8 @@ export function planShardAllocations(
           allocationId: node.id === requestedNode?.id && assignment?.allocationId
             ? assignment.allocationId
             : `${metadata.uuid ?? metadata.createdAt}:${shard}:${node.id}`,
+          ...(assignment?.failedAttempts === undefined ? {} : { failedAttempts: assignment.failedAttempts }),
+          ...(assignment?.unassignedReason === "MANUAL_ALLOCATION" ? { unassignedReason: "MANUAL_ALLOCATION" } : {}),
         });
       }
       shards.set(shard, copies);

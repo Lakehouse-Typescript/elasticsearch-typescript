@@ -7,6 +7,7 @@ export const DEFAULT_DATA_STREAM_LIFECYCLE_ROLLOVER =
 export type DataStreamLifecycleRetentionSource =
   | "data_stream_configuration"
   | "default_global_retention"
+  | "default_failures_retention"
   | "max_global_retention";
 
 export interface EffectiveDataStreamRetention {
@@ -63,6 +64,20 @@ export function effectiveDataStreamRetention(
   return { milliseconds: configured, source: "data_stream_configuration" };
 }
 
+export function effectiveFailureStoreRetention(
+  lifecycle: Record<string, unknown> | undefined,
+  defaultFailuresRetention: unknown,
+  maxRetention: unknown,
+): EffectiveDataStreamRetention {
+  const retention = effectiveDataStreamRetention(lifecycle, defaultFailuresRetention, maxRetention);
+  if (retention.source !== "default_global_retention") return retention;
+  const max = retentionMilliseconds(maxRetention);
+  if (max !== undefined && retention.milliseconds !== undefined && max < retention.milliseconds) {
+    return { milliseconds: max, source: "max_global_retention" };
+  }
+  return { ...retention, source: "default_failures_retention" };
+}
+
 export function formatLifecycleRetention(milliseconds: number): string {
   return milliseconds === 0 ? "0s" : formatIlmDuration(milliseconds);
 }
@@ -77,6 +92,21 @@ export function dataStreamLifecycleResponse(
   if (!lifecycle) return response;
   if (response.enabled !== true) return response;
   const retention = effectiveDataStreamRetention(lifecycle, defaultRetention, maxRetention, isInternal);
+  if (retention.milliseconds !== undefined) {
+    response.effective_retention = formatLifecycleRetention(retention.milliseconds);
+    response.retention_determined_by = retention.source;
+  }
+  return response;
+}
+
+export function failureStoreLifecycleResponse(
+  lifecycle: Record<string, unknown> | undefined,
+  defaultFailuresRetention: unknown,
+  maxRetention: unknown,
+): Record<string, unknown> {
+  const response: Record<string, unknown> = { ...(lifecycle ?? {}), enabled: lifecycle?.enabled ?? true };
+  if (response.enabled !== true) return response;
+  const retention = effectiveFailureStoreRetention(lifecycle, defaultFailuresRetention, maxRetention);
   if (retention.milliseconds !== undefined) {
     response.effective_retention = formatLifecycleRetention(retention.milliseconds);
     response.retention_determined_by = retention.source;

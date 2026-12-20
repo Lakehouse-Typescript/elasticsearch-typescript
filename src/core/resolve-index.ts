@@ -56,7 +56,8 @@ export interface ResolveIndexOptions {
 type ResolutionResource =
   | { kind: "index"; name: string; hidden: boolean; indices: string[] }
   | { kind: "alias"; name: string; hidden: boolean; indices: string[] }
-  | { kind: "data_stream"; name: string; hidden: boolean; indices: string[]; stream: DataStreamMetadata };
+  | { kind: "data_stream"; name: string; hidden: boolean; indices: string[]; stream: DataStreamMetadata }
+  | { kind: "failure_store"; name: string; hidden: boolean; indices: string[]; stream: DataStreamMetadata };
 
 function globMatch(pattern: string, value: string): boolean {
   const expression = pattern === "_all" ? "*" : pattern;
@@ -143,8 +144,10 @@ export function resolveLocalIndices(
   const indexLookup = new Map(allIndices.map((metadata) => [metadata.name, metadata]));
   const streams = engine.getDataStreams();
   const streamByBackingIndex = new Map<string, DataStreamMetadata>();
+  const streamByFailureIndex = new Map<string, DataStreamMetadata>();
   for (const stream of streams) {
     for (const indexName of stream.indices) streamByBackingIndex.set(indexName, stream);
+    for (const indexName of stream.failureStore?.indices ?? []) streamByFailureIndex.set(indexName, stream);
   }
 
   const resources = new Map<string, ResolutionResource>();
@@ -192,6 +195,13 @@ export function resolveLocalIndices(
       indices: [...stream.indices],
       stream,
     });
+    resources.set(`${stream.name}::failures`, {
+      kind: "failure_store",
+      name: `${stream.name}::failures`,
+      hidden: stream.hidden,
+      indices: [...(stream.failureStore?.indices ?? [])],
+      stream,
+    });
   }
 
   const selected = new Map<string, ResolutionResource>();
@@ -208,7 +218,7 @@ export function resolveLocalIndices(
       const matchingIndices = resourceIndexNames(resource, indexLookup);
       if (matchingIndices.length === 0) return false;
       const preserveAbstraction = resource.kind === "alias" ? preserveAliases
-        : resource.kind === "data_stream" ? preserveDataStreams
+        : resource.kind === "data_stream" || resource.kind === "failure_store" ? preserveDataStreams
           : false;
       return !wildcard || resourceMatchesWildcardState(resource, matchingIndices, indexLookup, pattern, preserveAbstraction, resolveOptions);
     });
@@ -219,7 +229,7 @@ export function resolveLocalIndices(
     for (const resource of matches) {
       if (excluded) selected.delete(resource.name);
       else if (wildcard && (resource.kind === "alias" && !preserveAliases
-        || resource.kind === "data_stream" && !preserveDataStreams)) {
+        || (resource.kind === "data_stream" || resource.kind === "failure_store") && !preserveDataStreams)) {
         for (const name of resourceIndexNames(resource, indexLookup)) {
           const metadata = indexLookup.get(name);
           if (!metadata) continue;
@@ -239,7 +249,9 @@ export function resolveLocalIndices(
     if (!metadata || modeFilter.size > 0 && !modeFilter.has(indexMode(metadata))) return;
     resolvedIndices.set(name, {
       metadata,
-      ...(streamByBackingIndex.has(name) ? { parentStream: streamByBackingIndex.get(name)! } : {}),
+      ...(streamByBackingIndex.has(name)
+        ? { parentStream: streamByBackingIndex.get(name)! }
+        : streamByFailureIndex.has(name) ? { parentStream: streamByFailureIndex.get(name)! } : {}),
     });
   };
 
@@ -253,11 +265,13 @@ export function resolveLocalIndices(
         resolvedAliases.set(resource.name, new Set(includedIndices));
         for (const name of includedIndices) includeIndex(name);
       }
-    } else {
+    } else if (resource.kind === "data_stream") {
       if (includedIndices.length > 0) {
         resolvedStreams.set(resource.name, resource.stream);
         for (const name of includedIndices) includeIndex(name);
       }
+    } else {
+      for (const name of includedIndices) includeIndex(name);
     }
   }
 

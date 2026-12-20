@@ -9,7 +9,22 @@ interface Token {
 }
 
 type SqlLiteral = string | number | boolean | null;
-export type SqlAggregateOperation = "COUNT" | "SUM" | "AVG" | "MIN" | "MAX";
+export type SqlAggregateOperation =
+  | "COUNT"
+  | "SUM"
+  | "AVG"
+  | "MIN"
+  | "MAX"
+  | "STDDEV_POP"
+  | "STDDEV_SAMP"
+  | "VAR_POP"
+  | "VAR_SAMP"
+  | "SUM_OF_SQUARES"
+  | "KURTOSIS"
+  | "MAD"
+  | "PERCENTILE"
+  | "PERCENTILE_RANK"
+  | "SKEWNESS";
 type SqlComparisonOperator = "=" | "!=" | "<>" | ">" | ">=" | "<" | "<=";
 
 export interface SqlIntervalValue {
@@ -40,7 +55,7 @@ export type SqlExpression =
   | { kind: "binary"; operator: "+" | "-" | "*" | "/" | "%" | "||"; left: SqlExpression; right: SqlExpression }
   | { kind: "function"; name: string; args: SqlExpression[] }
   | { kind: "iif"; condition: SqlCaseCondition; whenTrue: SqlExpression; whenFalse?: SqlExpression }
-  | { kind: "aggregate"; operation: SqlAggregateOperation; field: string; distinct: boolean }
+  | { kind: "aggregate"; operation: SqlAggregateOperation; field: string; distinct: boolean; inputExpression?: SqlExpression; parameters?: SqlExpression[] }
   | { kind: "case"; input?: SqlExpression; arms: Array<{ when: SqlCaseWhen; then: SqlExpression }>; otherwise?: SqlExpression };
 
 export type SqlPredicate =
@@ -58,13 +73,101 @@ export interface SqlProjection {
   field?: string;
   operation?: SqlAggregateOperation;
   distinct?: boolean;
+  inputExpression?: SqlExpression;
+  parameters?: SqlExpression[];
   expression?: SqlExpression;
 }
 
 export function sqlAggregateReference(projection: SqlProjection): string | undefined {
   if (projection.kind !== "aggregate" || !projection.operation) return undefined;
-  const field = projection.field ?? "*";
-  return `${projection.operation}(${projection.distinct ? "DISTINCT " : ""}${field})`;
+  const field = projection.inputExpression ? sqlExpressionName(projection.inputExpression) : projection.field ?? "*";
+  const parameters = projection.parameters?.map((parameter) => parameter.kind === "literal" && typeof parameter.value === "string"
+    ? `'${parameter.value.replaceAll("'", "''")}'`
+    : sqlExpressionName(parameter)) ?? [];
+  return `${projection.operation}(${projection.distinct ? "DISTINCT " : ""}${field}${parameters.length > 0 ? `, ${parameters.join(", ")}` : ""})`;
+}
+
+function sqlConstantExpressionValue(expression: SqlExpression): SqlLiteral {
+  if (expression.kind === "literal") return expression.value;
+  if (expression.kind === "unary") {
+    const value = sqlConstantExpressionValue(expression.expression);
+    if (value === null) return null;
+    if (typeof value !== "number") throw badRequest("SQL aggregate parameters must be numeric constant expressions");
+    return expression.operator === "-" ? -value : value;
+  }
+  if (expression.kind === "binary") {
+    const left = sqlConstantExpressionValue(expression.left);
+    const right = sqlConstantExpressionValue(expression.right);
+    if (left === null || right === null) return null;
+    if (expression.operator === "||") return `${left}${right}`;
+    if (typeof left !== "number" || typeof right !== "number") {
+      throw badRequest("SQL aggregate parameters must be numeric constant expressions");
+    }
+    switch (expression.operator) {
+      case "+": return left + right;
+      case "-": return left - right;
+      case "*": return left * right;
+      case "/": return left / right;
+      case "%": return left % right;
+    }
+  }
+  if (expression.kind === "function") {
+    const values = expression.args.map(sqlConstantExpressionValue);
+    if (values.some((value) => value === null)) return null;
+    if (values.some((value) => typeof value !== "number")) {
+      throw badRequest("SQL aggregate parameters must be numeric constant expressions");
+    }
+    const numbers = values as number[];
+    const first = numbers[0];
+    const second = numbers[1];
+    switch (expression.name) {
+      case "ABS": return Math.abs(first!);
+      case "CBRT": return Math.cbrt(first!);
+      case "CEIL":
+      case "CEILING": return Math.ceil(first!);
+      case "E": return Math.E;
+      case "EXP": return Math.exp(first!);
+      case "FLOOR": return Math.floor(first!);
+      case "LOG": return second === undefined ? Math.log(first!) : Math.log(second!) / Math.log(first!);
+      case "LOG10": return Math.log10(first!);
+      case "MOD": return first! % second!;
+      case "PI": return Math.PI;
+      case "POWER": return Math.pow(first!, second!);
+      case "ROUND": {
+        const scale = Math.pow(10, second ?? 0);
+        return Math.round(first! * scale) / scale;
+      }
+      case "SIGN":
+      case "SIGNUM": return Math.sign(first!);
+      case "SQRT": return Math.sqrt(first!);
+      case "TRUNC":
+      case "TRUNCATE": {
+        const scale = Math.pow(10, second ?? 0);
+        return Math.trunc(first! * scale) / scale;
+      }
+      default: throw badRequest(`SQL aggregate parameter function [${expression.name}] must be a supported constant expression`);
+    }
+  }
+  throw badRequest("SQL aggregate parameters must be constant expressions");
+}
+
+export function sqlAggregateParameterValues(projection: SqlProjection): SqlLiteral[] {
+  return (projection.parameters ?? []).map(sqlConstantExpressionValue);
+}
+
+export function sqlAggregateResultProperty(operation: SqlAggregateOperation): string {
+  switch (operation) {
+    case "STDDEV_POP": return "std_deviation";
+    case "STDDEV_SAMP": return "std_deviation_sampling";
+    case "VAR_POP": return "variance";
+    case "VAR_SAMP": return "variance_sampling";
+    case "SUM_OF_SQUARES": return "sum_of_squares";
+    case "KURTOSIS": return "kurtosis";
+    case "SKEWNESS": return "skewness";
+    case "PERCENTILE":
+    case "PERCENTILE_RANK": return "values";
+    default: return "value";
+  }
 }
 
 export function sqlExpressionAggregates(expression: SqlExpression): SqlProjection[] {
@@ -75,6 +178,8 @@ export function sqlExpressionAggregates(expression: SqlExpression): SqlProjectio
       name: "",
       field: expression.field,
       distinct: expression.distinct,
+      ...(expression.inputExpression ? { inputExpression: expression.inputExpression } : {}),
+      ...(expression.parameters ? { parameters: expression.parameters } : {}),
     };
     projection.name = sqlAggregateReference(projection)!;
     return [projection];
@@ -120,7 +225,14 @@ export function sqlProjectionAggregates(projection: SqlProjection): SqlProjectio
 
 export function sqlExpressionFields(expression: SqlExpression, includeAggregateFields = true): string[] {
   if (expression.kind === "field") return [expression.field];
-  if (expression.kind === "aggregate") return includeAggregateFields ? [expression.field].filter((field) => field !== "*") : [];
+  if (expression.kind === "aggregate") return [
+    ...(includeAggregateFields
+      ? expression.inputExpression
+        ? sqlExpressionFields(expression.inputExpression, true)
+        : [expression.field].filter((field) => field !== "*")
+      : []),
+    ...(expression.parameters ?? []).flatMap((parameter) => sqlExpressionFields(parameter, includeAggregateFields)),
+  ];
   if (expression.kind === "unary") return sqlExpressionFields(expression.expression, includeAggregateFields);
   if (expression.kind === "binary") return [
     ...sqlExpressionFields(expression.left, includeAggregateFields),
@@ -174,7 +286,11 @@ function sqlCaseConditionFields(condition: SqlCaseCondition, includeAggregateFie
 
 export function sqlProjectionFields(projection: SqlProjection, includeAggregateFields = true): string[] {
   if (projection.kind === "field") return projection.field ? [projection.field] : [];
-  if (projection.kind === "aggregate") return includeAggregateFields && projection.field && projection.field !== "*" ? [projection.field] : [];
+  if (projection.kind === "aggregate") return includeAggregateFields
+    ? projection.inputExpression
+      ? sqlExpressionFields(projection.inputExpression, true)
+      : projection.field && projection.field !== "*" ? [projection.field] : []
+    : [];
   return projection.kind === "expression" && projection.expression
     ? sqlExpressionFields(projection.expression, includeAggregateFields)
     : [];
@@ -208,6 +324,18 @@ export interface SqlPlan {
   limit?: number;
   offset: number;
 }
+
+export type SqlMetadataQuery =
+  | { kind: "show_catalogs" }
+  | { kind: "show_functions"; like?: string }
+  | {
+    kind: "show_tables" | "show_columns";
+    catalog?: string;
+    catalogLike?: string;
+    includeFrozen: boolean;
+    table?: string;
+    tableLike?: string;
+  };
 
 function tokenize(sql: string): Token[] {
   const tokens: Token[] = [];
@@ -292,6 +420,128 @@ function tokenize(sql: string): Token[] {
     throw badRequest(`SQL contains an unsupported character [${character}]`);
   }
   return tokens;
+}
+
+export function parseSqlMetadataQuery(query: string): SqlMetadataQuery | undefined {
+  if (typeof query !== "string" || query.trim().length === 0) return undefined;
+  const tokens = tokenize(query);
+  let position = 0;
+  const current = (): Token | undefined => tokens[position];
+  const isWord = (value: string): boolean => current()?.kind === "word" && current()?.value.toUpperCase() === value;
+  const consumeWord = (value: string): boolean => {
+    if (!isWord(value)) return false;
+    position += 1;
+    return true;
+  };
+  const expectWord = (value: string): void => {
+    if (!consumeWord(value)) throw badRequest(`SQL expected [${value}]`);
+  };
+  const consumeSymbol = (value: string): boolean => {
+    if (current()?.kind !== "symbol" || current()?.value !== value) return false;
+    position += 1;
+    return true;
+  };
+  const value = (description: string): string => {
+    const token = current();
+    if (!token || !["word", "identifier", "string"].includes(token.kind)) {
+      throw badRequest(`SQL expected ${description}`);
+    }
+    position += 1;
+    return token.value;
+  };
+  const tableIdentifier = (): string => {
+    const first = current();
+    let identifier = "";
+    if (first?.kind === "symbol" && first.value === "*") {
+      identifier = "*";
+      position += 1;
+    } else if (first?.kind === "symbol" && first.value === "-") {
+      position += 1;
+      identifier = `-${value("a table identifier")}`;
+    } else identifier = value("a table identifier");
+    while (current()?.kind === "symbol" && [".", "-", "*"].includes(current()!.value)) {
+      const separator = current()!.value;
+      position += 1;
+      if (separator === "*") identifier += "*";
+      else if (current()?.kind === "symbol" && current()?.value === "*") {
+        identifier += `${separator}*`;
+        position += 1;
+      } else identifier += separator + value("a table identifier");
+    }
+    return identifier;
+  };
+  const finish = (): void => {
+    consumeSymbol(";");
+    if (current()) throw badRequest(`SQL token [${current()!.value}] is not supported here`);
+  };
+
+  if (!isWord("SHOW") && !isWord("DESC") && !isWord("DESCRIBE")) return undefined;
+  if (consumeWord("SHOW")) {
+    if (consumeWord("CATALOGS")) {
+      finish();
+      return { kind: "show_catalogs" };
+    }
+    if (consumeWord("FUNCTIONS")) {
+      const like = consumeWord("LIKE") ? value("a SQL LIKE pattern") : undefined;
+      finish();
+      return { kind: "show_functions", ...(like === undefined ? {} : { like }) };
+    }
+    const command = consumeWord("TABLES") ? "show_tables"
+      : consumeWord("COLUMNS") ? "show_columns"
+        : undefined;
+    if (!command) throw badRequest("SQL SHOW supports CATALOGS, TABLES, COLUMNS, or FUNCTIONS");
+    let catalog: string | undefined;
+    let catalogLike: string | undefined;
+    if (consumeWord("CATALOG")) {
+      if (consumeWord("LIKE")) catalogLike = value("a catalog LIKE pattern");
+      else catalog = value("a catalog identifier");
+    }
+    const includeFrozen = consumeWord("INCLUDE") ? (expectWord("FROZEN"), true) : false;
+    let table: string | undefined;
+    let tableLike: string | undefined;
+    if (command === "show_columns") {
+      if (!consumeWord("FROM") && !consumeWord("IN")) throw badRequest("SQL SHOW COLUMNS requires [FROM] or [IN]");
+    }
+    if (consumeWord("LIKE")) tableLike = value("a table LIKE pattern");
+    else if (current()) table = tableIdentifier();
+    if (command === "show_columns" && table === undefined && tableLike === undefined) {
+      throw badRequest("SQL SHOW COLUMNS requires a table identifier or LIKE pattern");
+    }
+    finish();
+    return {
+      kind: command,
+      ...(catalog === undefined ? {} : { catalog }),
+      ...(catalogLike === undefined ? {} : { catalogLike }),
+      includeFrozen,
+      ...(table === undefined ? {} : { table }),
+      ...(tableLike === undefined ? {} : { tableLike }),
+    };
+  }
+
+  position += 1;
+  const command = "show_columns";
+  consumeWord("TABLE");
+  let catalog: string | undefined;
+  let catalogLike: string | undefined;
+  if (consumeWord("CATALOG")) {
+    if (consumeWord("LIKE")) catalogLike = value("a catalog LIKE pattern");
+    else catalog = value("a catalog identifier");
+  }
+  const includeFrozen = consumeWord("INCLUDE") ? (expectWord("FROZEN"), true) : false;
+  let table: string | undefined;
+  let tableLike: string | undefined;
+  if (consumeWord("LIKE")) tableLike = value("a table LIKE pattern");
+  else if (current()) table = tableIdentifier();
+  if (table === undefined && tableLike === undefined) throw badRequest("SQL DESCRIBE requires a table identifier or LIKE pattern");
+  finish();
+  return {
+    kind: command,
+    ...(catalog === undefined ? {} : { catalog }),
+    ...(catalogLike === undefined ? {} : { catalogLike }),
+    includeFrozen,
+    ...(table === undefined ? {} : { table }),
+    ...(tableLike === undefined ? {} : { tableLike }),
+  };
 }
 
 const SQL_INTERVAL_DAY_NANOS = 86_400_000_000_000n;
@@ -447,7 +697,75 @@ function sqlIntervalValue(value: SqlLiteral, startToken: string, endToken?: stri
   return { type, months: 0, nanoseconds };
 }
 
-const SQL_AGGREGATES = new Set<SqlAggregateOperation>(["COUNT", "SUM", "AVG", "MIN", "MAX"]);
+const SQL_AGGREGATES = new Set<SqlAggregateOperation>([
+  "COUNT", "SUM", "AVG", "MIN", "MAX", "STDDEV_POP", "STDDEV_SAMP", "VAR_POP", "VAR_SAMP", "SUM_OF_SQUARES",
+  "KURTOSIS", "MAD", "PERCENTILE", "PERCENTILE_RANK", "SKEWNESS",
+]);
+const SQL_EXTENDED_STATS_AGGREGATES = new Set<SqlAggregateOperation>([
+  "STDDEV_POP", "STDDEV_SAMP", "VAR_POP", "VAR_SAMP", "SUM_OF_SQUARES",
+]);
+const SQL_MATRIX_STATS_AGGREGATES = new Set<SqlAggregateOperation>(["KURTOSIS", "SKEWNESS"]);
+
+interface SqlPercentileConfiguration {
+  value: number | null;
+  method: "tdigest" | "hdr";
+  methodParameter?: number;
+}
+
+function sqlPercentileConfiguration(projection: SqlProjection): SqlPercentileConfiguration {
+  const parameters = sqlAggregateParameterValues(projection);
+  if (parameters.length < 1 || parameters.length > 3) {
+    throw badRequest(`SQL aggregate [${projection.operation}] requires between 2 and 4 arguments`);
+  }
+  const value = parameters[0];
+  if (value !== null && (typeof value !== "number" || !Number.isFinite(value))) {
+    throw badRequest(`SQL aggregate [${projection.operation}] requires a numeric constant parameter`);
+  }
+  if (projection.operation === "PERCENTILE" && typeof value === "number" && (value < 0 || value > 100)) {
+    throw badRequest("SQL PERCENTILE parameter must be between 0 and 100");
+  }
+  const methodValue = parameters[1];
+  const method = methodValue === undefined ? "tdigest" : methodValue;
+  if (method !== "tdigest" && method !== "hdr") {
+    throw badRequest(`SQL aggregate [${projection.operation}] method must be [tdigest] or [hdr]`);
+  }
+  const rawMethodParameter = parameters[2];
+  if (rawMethodParameter !== undefined && rawMethodParameter !== null && typeof rawMethodParameter !== "number") {
+    throw badRequest(`SQL aggregate [${projection.operation}] method parameter must be numeric`);
+  }
+  const methodParameter = typeof rawMethodParameter === "number" ? rawMethodParameter : undefined;
+  if (methodParameter !== undefined && !Number.isFinite(methodParameter)) {
+    throw badRequest(`SQL aggregate [${projection.operation}] method parameter must be finite`);
+  }
+  if (method === "tdigest" && methodParameter !== undefined && methodParameter < 0) {
+    throw badRequest("SQL tdigest compression must be greater than or equal to 0");
+  }
+  if (method === "hdr" && methodParameter !== undefined
+    && (!Number.isInteger(methodParameter) || methodParameter < 0 || methodParameter > 5)) {
+    throw badRequest("SQL HDR significant value digits must be an integer between 0 and 5");
+  }
+  return {
+    value: value as number | null,
+    method,
+    ...(methodParameter === undefined ? {} : { methodParameter }),
+  };
+}
+
+function sqlPercentileAggregationOptions(configuration: SqlPercentileConfiguration): Record<string, unknown> {
+  if (configuration.method === "hdr") {
+    return { hdr: { number_of_significant_value_digits: configuration.methodParameter ?? 3 } };
+  }
+  return { tdigest: { compression: configuration.methodParameter ?? 100 } };
+}
+
+function sqlAggregateOrderProperty(projection: SqlProjection): string {
+  if (projection.operation === "PERCENTILE" || projection.operation === "PERCENTILE_RANK") {
+    const configuration = sqlPercentileConfiguration(projection);
+    return `values.${configuration.value === null ? "null" : String(configuration.value)}`;
+  }
+  if (SQL_MATRIX_STATS_AGGREGATES.has(projection.operation!)) return "value";
+  return sqlAggregateResultProperty(projection.operation!);
+}
 const SQL_SCALAR_FUNCTIONS = new Set([
   "ABS", "ACOS", "ASIN", "ATAN", "ATAN2", "CBRT", "CEIL", "CEILING", "COS", "COSH", "COT", "DEGREES",
   "E", "EXP", "EXPM1", "FLOOR", "LOG", "LOG10", "PI", "POWER", "RADIANS", "RAND", "RANDOM", "ROUND",
@@ -468,7 +786,11 @@ function sqlExpressionName(expression: SqlExpression): string {
   if (expression.kind === "interval") return expression.source;
   if (expression.kind === "field") return expression.field;
   if (expression.kind === "aggregate") {
-    return `${expression.operation}(${expression.distinct ? "DISTINCT " : ""}${expression.field})`;
+    const parameters = expression.parameters?.map((parameter) => parameter.kind === "literal" && typeof parameter.value === "string"
+      ? `'${parameter.value.replaceAll("'", "''")}'`
+      : sqlExpressionName(parameter)) ?? [];
+    const input = expression.inputExpression ? sqlExpressionName(expression.inputExpression) : expression.field;
+    return `${expression.operation}(${expression.distinct ? "DISTINCT " : ""}${input}${parameters.length > 0 ? `, ${parameters.join(", ")}` : ""})`;
   }
   if (expression.kind === "unary") return `${expression.operator}${sqlExpressionName(expression.expression)}`;
   if (expression.kind === "binary") return `${sqlExpressionName(expression.left)} ${expression.operator} ${sqlExpressionName(expression.right)}`;
@@ -503,6 +825,8 @@ function sqlExpressionTopAggregate(expression: SqlExpression): SqlProjection | u
     name: "",
     field: expression.field,
     distinct: expression.distinct,
+    ...(expression.inputExpression ? { inputExpression: expression.inputExpression } : {}),
+    ...(expression.parameters ? { parameters: expression.parameters } : {}),
   };
   projection.name = sqlAggregateReference(projection)!;
   return projection;
@@ -538,8 +862,12 @@ function sqlExpressionWithoutTableAlias(expression: SqlExpression, alias: string
     })),
     ...(expression.otherwise ? { otherwise: sqlExpressionWithoutTableAlias(expression.otherwise, alias) } : {}),
   };
-  if (expression.kind === "aggregate" && expression.field.startsWith(`${alias}.`)) {
-    return { ...expression, field: expression.field.slice(alias.length + 1) };
+  if (expression.kind === "aggregate") {
+    return {
+      ...expression,
+      ...(expression.inputExpression ? { inputExpression: sqlExpressionWithoutTableAlias(expression.inputExpression, alias) } : {}),
+      ...(expression.field.startsWith(`${alias}.`) ? { field: expression.field.slice(alias.length + 1) } : {}),
+    };
   }
   return expression;
 }
@@ -775,7 +1103,16 @@ class Parser {
     if (SQL_AGGREGATES.has(keyword as SqlAggregateOperation)) {
       const distinct = this.#consumeWord("DISTINCT");
       let field: string;
+      let inputExpression: SqlExpression | undefined;
+      const supportsExpressionInput = keyword === "MAD" || keyword === "PERCENTILE" || keyword === "PERCENTILE_RANK";
       if (this.#consumeSymbol("*")) field = "*";
+      else if (supportsExpressionInput) {
+        inputExpression = this.#expression();
+        if (sqlExpressionAggregates(inputExpression).length > 0) {
+          throw badRequest(`SQL aggregate [${keyword}] cannot contain another aggregate in its input expression`);
+        }
+        field = inputExpression.kind === "field" ? inputExpression.field : sqlExpressionName(inputExpression);
+      }
       else {
         const fieldToken = this.#take();
         if (fieldToken.kind !== "word" && fieldToken.kind !== "identifier") {
@@ -784,8 +1121,33 @@ class Parser {
         field = this.#normalizedIdentifierPath(fieldToken.value);
       }
       if (field === "*" && distinct) throw badRequest(`SQL aggregate [${keyword}] cannot use DISTINCT with *`);
+      if (distinct && keyword !== "COUNT") {
+        throw badRequest(`SQL aggregate [${keyword}] does not support DISTINCT yet it was specified`);
+      }
+      const hasPercentileParameters = keyword === "PERCENTILE" || keyword === "PERCENTILE_RANK";
+      let parameters: SqlExpression[] | undefined;
+      if (hasPercentileParameters) {
+        if (distinct) throw badRequest(`SQL aggregate [${keyword}] does not support DISTINCT yet it was specified`);
+        if (field === "*") throw badRequest(`SQL aggregate [${keyword}] requires a field name`);
+        if (!this.#consumeSymbol(",")) throw badRequest(`SQL aggregate [${keyword}] requires a numeric parameter`);
+        parameters = [];
+        do parameters.push(this.#expression()); while (this.#consumeSymbol(","));
+        if (parameters.length < 1 || parameters.length > 3) {
+          throw badRequest(`SQL aggregate [${keyword}] requires between 2 and 4 arguments`);
+        }
+        if (parameters.some((parameter) => sqlExpressionFields(parameter).length > 0)) {
+          throw badRequest(`SQL aggregate [${keyword}] parameters must be constant expressions`);
+        }
+      }
       this.#expectSymbol(")");
-      return { kind: "aggregate", operation: keyword as SqlAggregateOperation, field, distinct };
+      return {
+        kind: "aggregate",
+        operation: keyword as SqlAggregateOperation,
+        field,
+        distinct,
+        ...(inputExpression && inputExpression.kind !== "field" ? { inputExpression } : {}),
+        ...(parameters === undefined ? {} : { parameters }),
+      };
     }
     if (!SQL_SCALAR_FUNCTIONS.has(keyword)) throw badRequest(`SQL function [${token.value}] is not supported`);
     if (keyword === "EXTRACT") {
@@ -1112,10 +1474,18 @@ class Parser {
         const field = projection.field?.startsWith(`${this.#tableAlias}.`)
           ? projection.field.slice(this.#tableAlias!.length + 1)
           : projection.field;
+        const inputExpression = projection.inputExpression
+          ? sqlExpressionWithoutTableAlias(projection.inputExpression, this.#tableAlias!)
+          : undefined;
         const expression = projection.expression
           ? sqlExpressionWithoutTableAlias(projection.expression, this.#tableAlias!)
           : undefined;
-        const normalized = { ...projection, ...(field !== undefined ? { field } : {}), ...(expression ? { expression } : {}) };
+        const normalized = {
+          ...projection,
+          ...(field !== undefined ? { field } : {}),
+          ...(inputExpression ? { inputExpression } : {}),
+          ...(expression ? { expression } : {}),
+        };
         if (normalized.kind === "aggregate" && projection.name === originalAggregateReference) {
           normalized.name = sqlAggregateReference(normalized)!;
         }
@@ -1274,6 +1644,153 @@ export function parseSqlQuery(query: string, parameters: unknown[] = []): SqlPla
   return plan;
 }
 
+class SqlNumericPainlessCompiler {
+  readonly #statements: string[] = [];
+  #nextVariable = 0;
+
+  compile(expression: SqlExpression): string {
+    const result = this.#expression(expression);
+    return `${this.#statements.join("\n")}\nreturn ${result};`;
+  }
+
+  #local(source: string): string {
+    const name = `sql_value_${this.#nextVariable++}`;
+    this.#statements.push(`def ${name} = ${source};`);
+    return name;
+  }
+
+  #expression(expression: SqlExpression): string {
+    if (expression.kind === "literal") {
+      if (expression.value === null) return "null";
+      if (typeof expression.value === "number") return String(expression.value);
+      throw badRequest("SQL percentile and MAD input expressions must be numeric");
+    }
+    if (expression.kind === "field") {
+      const field = JSON.stringify(expression.field);
+      return this.#local(`doc[${field}].size() == 0 ? null : doc[${field}].value`);
+    }
+    if (expression.kind === "unary") {
+      const value = this.#expression(expression.expression);
+      return this.#local(`${value} == null ? null : (${expression.operator}${value})`);
+    }
+    if (expression.kind === "binary") {
+      const left = this.#expression(expression.left);
+      const right = this.#expression(expression.right);
+      return this.#local(`${left} == null || ${right} == null ? null : (${left} ${expression.operator} ${right})`);
+    }
+    if (expression.kind === "iif") {
+      const condition = this.#condition(expression.condition);
+      const whenTrue = this.#expression(expression.whenTrue);
+      const whenFalse = expression.whenFalse ? this.#expression(expression.whenFalse) : "null";
+      return this.#local(`(${condition}) ? ${whenTrue} : ${whenFalse}`);
+    }
+    if (expression.kind === "case") {
+      const input = expression.input ? this.#expression(expression.input) : undefined;
+      let result = expression.otherwise ? this.#expression(expression.otherwise) : "null";
+      for (let position = expression.arms.length - 1; position >= 0; position -= 1) {
+        const arm = expression.arms[position]!;
+        const condition = arm.when.kind === "condition"
+          ? this.#condition(arm.when.condition)
+          : input === undefined
+            ? "false"
+            : `${input} != null && ${input} == ${this.#expression(arm.when.expression)}`;
+        const value = this.#expression(arm.then);
+        result = `(${condition}) ? ${value} : ${result}`;
+      }
+      return this.#local(result);
+    }
+    if (expression.kind === "function") return this.#function(expression.name, expression.args);
+    throw badRequest("SQL percentile and MAD input expressions must not contain aggregate functions");
+  }
+
+  #condition(condition: SqlCaseCondition): string {
+    if (condition.kind === "logical") {
+      const left = this.#condition(condition.left);
+      const right = this.#condition(condition.right);
+      return `(${left}) ${condition.operator === "AND" ? "&&" : "||"} (${right})`;
+    }
+    if (condition.kind === "not") return `!(${this.#condition(condition.condition)})`;
+    if (condition.kind === "truthy") {
+      const value = this.#expression(condition.expression);
+      return `${value} != null && ${value} != 0`;
+    }
+    if (condition.kind === "comparison") {
+      const left = this.#expression(condition.left);
+      const right = this.#expression(condition.right);
+      const operator = condition.operator === "<>" ? "!=" : condition.operator;
+      return `${left} != null && ${right} != null && ${left} ${operator} ${right}`;
+    }
+    if (condition.kind === "null") {
+      const value = this.#expression(condition.expression);
+      return condition.not ? `${value} != null` : `${value} == null`;
+    }
+    if (condition.kind === "in") {
+      const value = this.#expression(condition.expression);
+      const comparisons = condition.values.map((candidate) => {
+        const candidateValue = this.#expression(candidate);
+        return `${candidateValue} != null && ${value} == ${candidateValue}`;
+      });
+      const matches = comparisons.length > 0 ? `(${comparisons.join(" || ")})` : "false";
+      return `${value} != null && ${condition.not ? `!${matches}` : matches}`;
+    }
+    if (condition.kind === "between") {
+      const value = this.#expression(condition.expression);
+      const lower = this.#expression(condition.lower);
+      const upper = this.#expression(condition.upper);
+      const matches = `${value} != null && ${lower} != null && ${upper} != null && ${value} >= ${lower} && ${value} <= ${upper}`;
+      return condition.not ? `!(${matches})` : matches;
+    }
+    throw badRequest("SQL percentile and MAD input expressions do not support LIKE conditions");
+  }
+
+  #function(name: string, args: SqlExpression[]): string {
+    if (name === "E") return "Math.E";
+    if (name === "PI") return "Math.PI";
+    const values = args.map((argument) => this.#expression(argument));
+    if (name === "COALESCE") {
+      return values.reduceRight((fallback, value) => `${value} == null ? ${fallback} : ${value}`, "null");
+    }
+    if (["IFNULL", "ISNULL", "NVL"].includes(name)) return `${values[0]} == null ? ${values[1]} : ${values[0]}`;
+    if (name === "NULLIF") return `${values[0]} == null || ${values[0]} == ${values[1]} ? null : ${values[0]}`;
+    if (name === "GREATEST" || name === "LEAST") {
+      return values.reduce((best, value) => best === undefined ? value
+        : `${best} == null ? ${value} : ${value} == null ? ${best} : Math.${name === "GREATEST" ? "max" : "min"}(${best}, ${value})`, undefined as string | undefined) ?? "null";
+    }
+    const first = values[0] ?? "null";
+    const second = values[1];
+    const guarded = (source: string): string => this.#local(`${values.map((value) => `${value} == null`).join(" || ") || "false"} ? null : (${source})`);
+    const unaryMath: Record<string, string> = {
+      ABS: "abs", ACOS: "acos", ASIN: "asin", ATAN: "atan", CBRT: "cbrt", CEIL: "ceil", CEILING: "ceil",
+      COS: "cos", COSH: "cosh", EXP: "exp", FLOOR: "floor", LOG10: "log10", SIGN: "signum", SIGNUM: "signum",
+      SIN: "sin", SINH: "sinh", SQRT: "sqrt", TAN: "tan",
+    };
+    if (name === "COT") return guarded(`1.0 / Math.tan(${first})`);
+    if (name === "DEGREES") return guarded(`Math.toDegrees(${first})`);
+    if (name === "RADIANS") return guarded(`Math.toRadians(${first})`);
+    if (name === "EXPM1") return guarded(`Math.exp(${first}) - 1.0`);
+    if (name === "ATAN2") return guarded(`Math.atan2(${first}, ${second})`);
+    if (name === "POWER") return guarded(`Math.pow(${first}, ${second})`);
+    if (name === "LOG") return guarded(second ? `Math.log(${second}) / Math.log(${first})` : `Math.log(${first})`);
+    if (name === "MOD") return guarded(`${first} % ${second}`);
+    if (name === "RAND" || name === "RANDOM") return guarded("Math.random()");
+    if (name === "ROUND") {
+      const scale = `Math.pow(10.0, ${second ?? "0.0"})`;
+      return guarded(`Math.round(${first} * ${scale}) / ${scale}`);
+    }
+    if (name === "TRUNC" || name === "TRUNCATE") {
+      const scale = `Math.pow(10.0, ${second ?? "0.0"})`;
+      return guarded(`(${first} < 0 ? Math.ceil(${first} * ${scale}) : Math.floor(${first} * ${scale})) / ${scale}`);
+    }
+    const method = unaryMath[name];
+    if (method) return guarded(`Math.${method}(${first})`);
+    throw badRequest(`SQL function [${name}] is not supported in percentile and MAD input expressions`);
+  }
+}
+
+function sqlNumericExpressionScript(expression: SqlExpression): string {
+  return new SqlNumericPainlessCompiler().compile(expression);
+}
+
 export function compileSqlQuery(plan: SqlPlan, fetchSize = 1_000): Record<string, unknown> {
   if (!Number.isSafeInteger(fetchSize) || fetchSize <= 0) throw badRequest("SQL fetch_size must be a positive integer");
   const groupFields = plan.groupBy.length > 0
@@ -1314,9 +1831,12 @@ export function compileSqlQuery(plan: SqlPlan, fetchSize = 1_000): Record<string
       const orderedProjection = metricOrder ? selectedMetrics.find((metric) => metric.name === metricOrder.field || sqlAggregateReference(metric) === metricOrder.field) : undefined;
       const orderedReference = orderedProjection ? sqlAggregateReference(orderedProjection) : undefined;
       const orderedMetric = orderedReference ? metrics.findIndex((metric) => sqlAggregateReference(metric) === orderedReference) : -1;
+      const orderedMetricProperty = orderedProjection?.operation ? sqlAggregateOrderProperty(orderedProjection) : "value";
+      const orderedMetricPath = orderedMetric < 0 ? undefined
+        : `sql_metric_${orderedMetric}${orderedMetricProperty === "value" ? "" : `.${orderedMetricProperty}`}`;
       const termsOrder: Record<string, string> = requestedOrder
         ? { _key: requestedOrder.order }
-        : orderedMetric >= 0 ? { [`sql_metric_${orderedMetric}`]: metricOrder!.order }
+        : orderedMetricPath ? { [orderedMetricPath]: metricOrder!.order }
           : { _key: "asc" };
       if (metricOrder && orderedMetric >= 0 && metrics[orderedMetric]?.operation === "COUNT" && metrics[orderedMetric]?.field === "*") {
         termsOrder._count = metricOrder.order;
@@ -1342,10 +1862,36 @@ export function compileSqlQuery(plan: SqlPlan, fetchSize = 1_000): Record<string
     for (let position = 0; position < metrics.length; position += 1) {
       const projection = metrics[position]!;
       if (projection.operation === "COUNT" && projection.field === "*") continue;
-      const operation = projection.operation === "COUNT"
-        ? projection.distinct ? "cardinality" : "value_count"
-        : projection.operation!.toLowerCase();
-      parent[`sql_metric_${position}`] = { [operation]: { field: projection.field } };
+      let operation: string;
+      let options: Record<string, unknown> = { field: projection.field };
+      if (projection.operation === "COUNT") {
+        operation = projection.distinct ? "cardinality" : "value_count";
+      } else if (SQL_EXTENDED_STATS_AGGREGATES.has(projection.operation!)) {
+        operation = "extended_stats";
+      } else if (SQL_MATRIX_STATS_AGGREGATES.has(projection.operation!)) {
+        operation = "matrix_stats";
+        options = { fields: [projection.field], sql_metric: projection.operation!.toLowerCase() };
+      } else if (projection.operation === "MAD") {
+        operation = "median_absolute_deviation";
+        options = projection.inputExpression
+          ? { script: { lang: "painless", source: sqlNumericExpressionScript(projection.inputExpression) } }
+          : { field: projection.field };
+      } else if (projection.operation === "PERCENTILE" || projection.operation === "PERCENTILE_RANK") {
+        const configuration = sqlPercentileConfiguration(projection);
+        operation = projection.operation === "PERCENTILE" ? "percentiles" : "percentile_ranks";
+        options = {
+          ...(projection.inputExpression
+            ? { script: { lang: "painless", source: sqlNumericExpressionScript(projection.inputExpression) } }
+            : { field: projection.field }),
+          ...(projection.operation === "PERCENTILE"
+            ? { percents: configuration.value === null ? [] : [configuration.value], keyed: true }
+            : { values: configuration.value === null ? [] : [configuration.value], keyed: true }),
+          ...sqlPercentileAggregationOptions(configuration),
+        };
+      } else {
+        operation = projection.operation!.toLowerCase();
+      }
+      parent[`sql_metric_${position}`] = { [operation]: options };
     }
     if (Object.keys(aggregations).length > 0) request.aggs = aggregations;
   } else {

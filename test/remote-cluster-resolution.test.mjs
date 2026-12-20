@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -17,15 +17,22 @@ async function request(baseUrl, path, method = "GET", body) {
   return { status: response.status, body: await response.json() };
 }
 
+async function closeServer(server) {
+  await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+}
+
 test("resolve cluster actively discovers configured remote clusters and matches remote indices", async () => {
   const dataPaths = await Promise.all([
     mkdtemp(join(tmpdir(), "elasticsearch-ts-resolve-remote-")),
     mkdtemp(join(tmpdir(), "elasticsearch-ts-resolve-local-")),
   ]);
+  const configPath = await mkdtemp(join(tmpdir(), "elasticsearch-ts-resolve-local-config-"));
+  await writeFile(join(configPath, "elasticsearch.yml"), "transport:\n  compress: true\n  compression_scheme: deflate\n");
   const servers = [];
-  const startServer = async (dataPath, clusterName) => {
+  const startServer = async (dataPath, clusterName, serverConfigPath) => {
     const server = await listenElasticsearchServer({
       dataPath,
+      ...(serverConfigPath ? { configPath: serverConfigPath } : {}),
       clusterName,
       host: "127.0.0.1",
       port: 0,
@@ -41,7 +48,7 @@ test("resolve cluster actively discovers configured remote clusters and matches 
 
   try {
     const remoteUrl = await startServer(dataPaths[0], "resolve-remote-cluster");
-    const localUrl = await startServer(dataPaths[1], "resolve-local-cluster");
+    const localUrl = await startServer(dataPaths[1], "resolve-local-cluster", configPath);
     const remoteIndex = await request(remoteUrl, "/resolve-products", "PUT", {
       settings: { number_of_shards: 1, number_of_replicas: 0 },
       mappings: { properties: { title: { type: "keyword" } } },
@@ -61,8 +68,6 @@ test("resolve cluster actively discovers configured remote clusters and matches 
       persistent: {
         "cluster.remote.warehouse.seeds": [remoteNode.transport_address],
         "cluster.remote.warehouse.skip_unavailable": false,
-        "cluster.remote.warehouse.transport.compress": true,
-        "cluster.remote.warehouse.transport.compression_scheme": "deflate",
       },
     });
     assert.equal(configured.status, 200, JSON.stringify(configured.body));
@@ -156,7 +161,10 @@ test("resolve cluster actively discovers configured remote clusters and matches 
     assert.equal(missingRemoteIndex.body.warehouse.connected, true);
     assert.equal(missingRemoteIndex.body.warehouse.matching_indices, false);
   } finally {
-    for (const server of servers.reverse()) await server.close();
-    await Promise.all(dataPaths.map((dataPath) => rm(dataPath, { recursive: true, force: true })));
+    for (const server of servers.reverse()) await closeServer(server);
+    await Promise.all([
+      ...dataPaths.map((dataPath) => rm(dataPath, { recursive: true, force: true })),
+      rm(configPath, { recursive: true, force: true }),
+    ]);
   }
 });

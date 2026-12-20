@@ -20,6 +20,8 @@ export interface VectorScore {
 
 export type VectorDocumentEligibility = ReadonlySet<string> | ((documentId: string) => boolean);
 
+const MIN_DISK_BBQ_CENTROID_GRAPH_SIZE = 10_000;
+
 function vectorDocumentIsEligible(eligible: VectorDocumentEligibility | undefined, documentId: string): boolean {
   if (eligible === undefined) return true;
   return typeof eligible === "function" ? eligible(documentId) : eligible.has(documentId);
@@ -36,6 +38,207 @@ export interface VectorSegmentMergePolicy {
   deletesPctAllowed: number;
   maxMergeAtOnceExplicit: number;
   expungeDeletesAllowedPct: number;
+}
+
+export type DiskBbqMergeStrategy = "FULL_REBUILD" | "CONCATENATION" | "INSERTION";
+
+export interface DiskBbqMergeCentroidSeed {
+  centroid: number[];
+  documentCount: number;
+}
+
+export interface DiskBbqMergeSegmentProfile {
+  vectorCount: number;
+  centroids: DiskBbqMergeCentroidSeed[];
+}
+
+export type DiskBbqMergeTrainingProfiles = Record<string, DiskBbqMergeSegmentProfile[]>;
+
+export interface VectorIndexSegmentBuildOptions {
+  diskBbqMergeProfiles?: DiskBbqMergeTrainingProfiles;
+}
+
+export interface DiskBbqSearchBudgets {
+  maximumRescoreOversample: number;
+  shardMergeBudget: number;
+  leafCollectorBudgets: number[];
+}
+
+export class SharedMinCompetitiveScore {
+  private constructor(
+    private readonly state: { value: number },
+    readonly canPublish: boolean,
+  ) {}
+
+  static create(): SharedMinCompetitiveScore {
+    return new SharedMinCompetitiveScore({ value: Number.NEGATIVE_INFINITY }, true);
+  }
+
+  get(): number {
+    return this.state.value;
+  }
+
+  publish(score: number): void {
+    if (this.canPublish && Number.isFinite(score) && score > this.state.value) {
+      this.state.value = score;
+    }
+  }
+
+  readOnly(): SharedMinCompetitiveScore {
+    return this.canPublish ? new SharedMinCompetitiveScore(this.state, false) : this;
+  }
+}
+
+interface DiskBbqSearchCandidate {
+  documentId: string;
+  score: number;
+  rawSimilarity: number;
+}
+
+function compareDiskBbqSearchCandidates(left: DiskBbqSearchCandidate, right: DiskBbqSearchCandidate): number {
+  return right.score - left.score || left.documentId.localeCompare(right.documentId);
+}
+
+class DiskBbqCandidateHeap {
+  readonly #candidates: DiskBbqSearchCandidate[] = [];
+  readonly #positions = new Map<string, number>();
+
+  constructor(private readonly maximum: number) {}
+
+  get size(): number {
+    return this.#candidates.length;
+  }
+
+  get minimumCompetitiveScore(): number {
+    return this.#candidates.length < this.maximum
+      ? Number.NEGATIVE_INFINITY
+      : this.#candidates[0]!.score;
+  }
+
+  add(candidate: DiskBbqSearchCandidate): void {
+    const existingPosition = this.#positions.get(candidate.documentId);
+    if (existingPosition !== undefined) {
+      if (candidate.score <= this.#candidates[existingPosition]!.score) return;
+      this.#candidates[existingPosition] = candidate;
+      this.#siftDown(existingPosition);
+      return;
+    }
+    if (this.#candidates.length < this.maximum) {
+      this.#positions.set(candidate.documentId, this.#candidates.length);
+      this.#candidates.push(candidate);
+      this.#siftUp(this.#candidates.length - 1);
+      return;
+    }
+    if (compareDiskBbqSearchCandidates(candidate, this.#candidates[0]!) >= 0) return;
+    this.#positions.delete(this.#candidates[0]!.documentId);
+    this.#candidates[0] = candidate;
+    this.#positions.set(candidate.documentId, 0);
+    this.#siftDown(0);
+  }
+
+  sorted(): DiskBbqSearchCandidate[] {
+    return [...this.#candidates].sort(compareDiskBbqSearchCandidates);
+  }
+
+  #swap(left: number, right: number): void {
+    [this.#candidates[left], this.#candidates[right]] = [this.#candidates[right]!, this.#candidates[left]!];
+    this.#positions.set(this.#candidates[left]!.documentId, left);
+    this.#positions.set(this.#candidates[right]!.documentId, right);
+  }
+
+  #siftUp(position: number): void {
+    while (position > 0) {
+      const parent = Math.floor((position - 1) / 2);
+      if (compareDiskBbqSearchCandidates(this.#candidates[position]!, this.#candidates[parent]!) <= 0) break;
+      this.#swap(position, parent);
+      position = parent;
+    }
+  }
+
+  #siftDown(position: number): void {
+    while (true) {
+      const left = position * 2 + 1;
+      const right = left + 1;
+      let worst = position;
+      if (left < this.#candidates.length
+        && compareDiskBbqSearchCandidates(this.#candidates[left]!, this.#candidates[worst]!) > 0) worst = left;
+      if (right < this.#candidates.length
+        && compareDiskBbqSearchCandidates(this.#candidates[right]!, this.#candidates[worst]!) > 0) worst = right;
+      if (worst === position) break;
+      this.#swap(position, worst);
+      position = worst;
+    }
+  }
+}
+
+export function diskBbqShardMergeBudget(resultK: number, maxSegmentOversample: number): number {
+  if (!Number.isSafeInteger(resultK) || resultK < 1) throw new RangeError("result k must be a positive integer");
+  if (!Number.isFinite(maxSegmentOversample)) throw new RangeError("segment oversample must be finite");
+  const oversample = Math.fround(Math.max(1, Math.fround(maxSegmentOversample)));
+  return Math.ceil(Math.fround(resultK * oversample));
+}
+
+export function diskBbqLeafCollectorBudget(resultK: number, segmentOversample: number): number {
+  return 2 * diskBbqShardMergeBudget(resultK, segmentOversample);
+}
+
+export function diskBbqSearchBudgets(
+  resultK: number,
+  segmentRescoreOversamples: number[],
+  queryRescoreOversample?: number,
+): DiskBbqSearchBudgets {
+  if (queryRescoreOversample !== undefined && !Number.isFinite(queryRescoreOversample)) {
+    throw new RangeError("query rescore oversample must be finite");
+  }
+  const effectiveOversamples = segmentRescoreOversamples.map((segmentOversample) => {
+    if (!Number.isFinite(segmentOversample)) throw new RangeError("segment oversample must be finite");
+    return queryRescoreOversample ?? segmentOversample;
+  });
+  const maximumRescoreOversample = effectiveOversamples.reduce((maximum, value) => Math.max(maximum, value), 0);
+  return {
+    maximumRescoreOversample,
+    shardMergeBudget: diskBbqShardMergeBudget(resultK, maximumRescoreOversample),
+    leafCollectorBudgets: effectiveOversamples.map((oversample) => diskBbqLeafCollectorBudget(resultK, oversample)),
+  };
+}
+
+export function selectDiskBbqMergeStrategy(
+  segmentVectorCounts: number[],
+  segmentCentroidCounts: number[],
+  vectorsPerCluster: number,
+): DiskBbqMergeStrategy {
+  if (segmentVectorCounts.length !== segmentCentroidCounts.length) {
+    throw new RangeError("vector counts and centroid counts must have equal lengths");
+  }
+  if (!Number.isSafeInteger(vectorsPerCluster) || vectorsPerCluster <= 0) {
+    throw new RangeError("vectors per cluster must be a positive integer");
+  }
+
+  let totalVectors = 0;
+  let maximumSegmentSize = 0;
+  let dominantCentroidCount = 0;
+  let totalCentroids = 0;
+  for (let position = 0; position < segmentVectorCounts.length; position += 1) {
+    const vectorCount = segmentVectorCounts[position]!;
+    const centroidCount = segmentCentroidCounts[position]!;
+    if (!Number.isSafeInteger(vectorCount) || vectorCount < 0
+      || !Number.isSafeInteger(centroidCount) || centroidCount < 0) {
+      throw new RangeError("segment vector and centroid counts must be non-negative integers");
+    }
+    totalVectors += vectorCount;
+    totalCentroids += centroidCount;
+    if (vectorCount > maximumSegmentSize) {
+      maximumSegmentSize = vectorCount;
+      dominantCentroidCount = centroidCount;
+    }
+  }
+
+  if (totalVectors < vectorsPerCluster * 4) return "FULL_REBUILD";
+  if (totalVectors > 0 && Math.fround(maximumSegmentSize / totalVectors) >= Math.fround(0.8) && dominantCentroidCount >= 32) {
+    return "INSERTION";
+  }
+  if (totalCentroids >= 32) return "CONCATENATION";
+  return "FULL_REBUILD";
 }
 
 function float32Add(left: number, right: number): number {
@@ -789,6 +992,13 @@ function updateDiskBbqCentroidGraph(
 ): void {
   const documentId = String(cluster.id);
   const graph = fieldIndex.centroidGraph;
+  if (graph.activeNodeByDocument.size === 0) {
+    if (fieldIndex.clusters.size < MIN_DISK_BBQ_CENTROID_GRAPH_SIZE) return;
+    for (const candidate of fieldIndex.clusters.values()) insertNode(graph, String(candidate.id), candidate.centroid);
+    const staleCount = graph.nodes.size - graph.activeNodeByDocument.size;
+    if (staleCount > Math.max(1_000, graph.activeNodeByDocument.size)) compactFieldIndex(graph);
+    return;
+  }
   const activeKey = graph.activeNodeByDocument.get(documentId);
   const activeNode = activeKey === undefined ? undefined : graph.nodes.get(activeKey);
   if (activeNode && !refreshTopology) {
@@ -988,6 +1198,54 @@ function vectorDistanceSquared(left: number[], right: number[]): number {
   return distance;
 }
 
+function selectNearestDiskBbqCandidates<T>(
+  candidates: T[],
+  maximum: number,
+  compare: (left: T, right: T) => number,
+): T[] {
+  const requestedCount = Math.trunc(maximum);
+  const count = Math.min(candidates.length, Math.max(0, requestedCount || 0));
+  if (count === 0) return [];
+  if (count === candidates.length) return candidates.sort(compare);
+
+  const medianIndex = (left: number, middle: number, right: number): number => {
+    const leftMiddle = compare(candidates[left]!, candidates[middle]!);
+    const middleRight = compare(candidates[middle]!, candidates[right]!);
+    const leftRight = compare(candidates[left]!, candidates[right]!);
+    if (leftMiddle < 0) {
+      if (middleRight < 0) return middle;
+      return leftRight < 0 ? right : left;
+    }
+    if (leftRight < 0) return left;
+    return middleRight < 0 ? right : middle;
+  };
+  const partition = (left: number, right: number, pivotIndex: number): number => {
+    const pivot = candidates[pivotIndex]!;
+    [candidates[pivotIndex], candidates[right]] = [candidates[right]!, candidates[pivotIndex]!];
+    let next = left;
+    for (let position = left; position < right; position += 1) {
+      if (compare(candidates[position]!, pivot) < 0) {
+        [candidates[next], candidates[position]] = [candidates[position]!, candidates[next]!];
+        next += 1;
+      }
+    }
+    [candidates[next], candidates[right]] = [candidates[right]!, candidates[next]!];
+    return next;
+  };
+
+  const target = count - 1;
+  let left = 0;
+  let right = candidates.length - 1;
+  while (left < right) {
+    const middle = left + Math.floor((right - left) / 2);
+    const selected = partition(left, right, medianIndex(left, middle, right));
+    if (selected === target) break;
+    if (selected < target) left = selected + 1;
+    else right = selected - 1;
+  }
+  return candidates.slice(0, count).sort(compare);
+}
+
 function nearestDiskBbqClusters(
   fieldIndex: DiskBbqVectorFieldIndex,
   query: number[],
@@ -996,12 +1254,15 @@ function nearestDiskBbqClusters(
 ): DiskBbqVectorCluster[] {
   if (maximum <= 0) return [];
   const graph = fieldIndex.centroidGraph;
-  if (graph.activeNodeByDocument.size < 10_000) {
-    return [...fieldIndex.clusters.values()]
+  if (graph.activeNodeByDocument.size < MIN_DISK_BBQ_CENTROID_GRAPH_SIZE) {
+    const candidates = [...fieldIndex.clusters.values()]
       .filter((cluster) => eligibleClusterIds === undefined || eligibleClusterIds.has(String(cluster.id)))
-      .map((cluster) => ({ cluster, distance: vectorDistanceSquared(query, cluster.centroid) }))
-      .sort((left, right) => left.distance - right.distance || left.cluster.id - right.cluster.id)
-      .slice(0, maximum)
+      .map((cluster) => ({ cluster, distance: vectorDistanceSquared(query, cluster.centroid) }));
+    return selectNearestDiskBbqCandidates(
+      candidates,
+      maximum,
+      (left, right) => left.distance - right.distance || left.cluster.id - right.cluster.id,
+    )
       .map(({ cluster }) => cluster);
   }
   return searchHnswVectorField(
@@ -1541,9 +1802,269 @@ function splitDiskBbqTrainingVectors(entries: DiskBbqTrainingVector[], targetSiz
   return groups.flatMap((group) => splitDiskBbqTrainingVectors(group, targetSize));
 }
 
+function reduceDiskBbqMergeCentroids(
+  priors: DiskBbqMergeCentroidSeed[],
+  targetCount: number,
+): DiskBbqMergeCentroidSeed[] {
+  const count = Math.min(targetCount, priors.length);
+  if (count >= priors.length) return priors.map((prior) => ({
+    centroid: [...prior.centroid],
+    documentCount: prior.documentCount,
+  }));
+
+  const random = javaRandom(42n);
+  const totalPriorDocuments = priors.reduce((sum, prior) => sum + prior.documentCount, 0);
+  const selectByWeight = (weights: number[], totalWeight: number): number => {
+    if (totalWeight <= 0) return random.nextInt(priors.length);
+    const selectedWeight = random.nextDouble() * totalWeight;
+    let cumulative = 0;
+    for (let position = 0; position < weights.length; position += 1) {
+      cumulative += weights[position]!;
+      if (cumulative >= selectedWeight) return position;
+    }
+    return weights.length - 1;
+  };
+
+  const firstWeights = priors.map((prior) => prior.documentCount);
+  const seeds = [priors[selectByWeight(firstWeights, totalPriorDocuments)]!.centroid.slice()];
+  const minimumDistances = new Array<number>(priors.length).fill(Number.POSITIVE_INFINITY);
+  const weights = new Array<number>(priors.length).fill(0);
+  while (seeds.length < count) {
+    const lastSeed = seeds.at(-1)!;
+    let totalWeight = 0;
+    for (let position = 0; position < priors.length; position += 1) {
+      const distance = vectorDistanceSquared(priors[position]!.centroid, lastSeed);
+      minimumDistances[position] = Math.min(minimumDistances[position]!, distance);
+      weights[position] = priors[position]!.documentCount * minimumDistances[position]!;
+      totalWeight += weights[position]!;
+    }
+    const selected = selectByWeight(weights, totalWeight);
+    seeds.push(priors[selected]!.centroid.slice());
+  }
+
+  const distances = priors.map(({ centroid }) => new Float32Array(count));
+  const nearest = new Array<number>(priors.length).fill(0);
+  const nearestDistance = new Array<number>(priors.length).fill(Number.POSITIVE_INFINITY);
+  const secondDistance = new Array<number>(priors.length).fill(Number.POSITIVE_INFINITY);
+  for (let position = 0; position < priors.length; position += 1) {
+    for (let seed = 0; seed < count; seed += 1) {
+      const distance = vectorDistanceSquared(priors[position]!.centroid, seeds[seed]!);
+      distances[position]![seed] = distance;
+      if (distance < nearestDistance[position]!) {
+        secondDistance[position] = nearestDistance[position]!;
+        nearestDistance[position] = distance;
+        nearest[position] = seed;
+      } else if (distance < secondDistance[position]!) {
+        secondDistance[position] = distance;
+      }
+    }
+  }
+
+  const processingOrder = Array.from({ length: priors.length }, (_, position) => position)
+    .sort((left, right) => (secondDistance[right]! - nearestDistance[right]!)
+      - (secondDistance[left]! - nearestDistance[left]!) || left - right);
+  const capacityPerSeed = Math.ceil(totalPriorDocuments / count);
+  const maximumCapacity = capacityPerSeed + Math.floor(capacityPerSeed * 0.25);
+  const remainingCapacity = new Array<number>(count).fill(maximumCapacity);
+  const totalSizes = new Array<number>(count).fill(0);
+  const sums = seeds.map(() => new Array<number>(seeds[0]!.length).fill(0));
+
+  for (const position of processingOrder) {
+    let selected = nearest[position]!;
+    let bestDistance = Number.POSITIVE_INFINITY;
+    for (let seed = 0; seed < count; seed += 1) {
+      if (remainingCapacity[seed]! <= 0) continue;
+      const distance = distances[position]![seed]!;
+      if (distance < bestDistance) {
+        selected = seed;
+        bestDistance = distance;
+      }
+    }
+    const documentCount = priors[position]!.documentCount;
+    totalSizes[selected] = totalSizes[selected]! + documentCount;
+    remainingCapacity[selected] = Math.max(0, remainingCapacity[selected]! - documentCount);
+    for (let dimension = 0; dimension < seeds[selected]!.length; dimension += 1) {
+      sums[selected]![dimension] = float32MultiplyAdd(
+        sums[selected]![dimension]!,
+        documentCount,
+        priors[position]!.centroid[dimension]!,
+      );
+    }
+  }
+
+  return seeds.flatMap((_, position) => {
+    const documentCount = totalSizes[position]!;
+    if (documentCount <= 0) return [];
+    return [{
+      centroid: sums[position]!.map((sum) => Math.fround(sum / documentCount)),
+      documentCount,
+    }];
+  });
+}
+
+function supplementDiskBbqMergeCentroids(
+  priors: DiskBbqMergeCentroidSeed[],
+  entries: DiskBbqTrainingVector[],
+  targetCount: number,
+  usePriorMass: boolean,
+): DiskBbqMergeCentroidSeed[] {
+  const result = priors.map((prior) => ({ centroid: [...prior.centroid], documentCount: prior.documentCount }));
+  if (result.length === 0) return result;
+  const needed = targetCount - result.length;
+  if (needed <= 0 || entries.length === 0) return result;
+
+  const random = javaRandom(42n);
+  const minimumSampleSize = Math.min(4_096, entries.length);
+  const sampleSize = Math.max(minimumSampleSize, Math.min(entries.length, needed * 64));
+  const samplePositions = Array.from({ length: sampleSize }, (_, position) => position);
+  for (let position = sampleSize; position < entries.length; position += 1) {
+    const candidate = random.nextInt(position + 1);
+    if (candidate < sampleSize) samplePositions[candidate] = position;
+  }
+  const sample = samplePositions.map((position) => entries[position]!);
+  const minimumDistances = new Array<number>(sampleSize).fill(Number.POSITIVE_INFINITY);
+  const nearestPriorIds = new Array<number>(sampleSize).fill(-1);
+  for (let position = 0; position < sampleSize; position += 1) {
+    for (let prior = 0; prior < result.length; prior += 1) {
+      const distance = vectorDistanceSquared(sample[position]!.vector, result[prior]!.centroid);
+      if (distance < minimumDistances[position]!) {
+        minimumDistances[position] = distance;
+        nearestPriorIds[position] = prior;
+      }
+    }
+  }
+
+  for (let iteration = 0; iteration < needed; iteration += 1) {
+    const weights = new Array<number>(sampleSize);
+    let totalWeight = 0;
+    for (let position = 0; position < sampleSize; position += 1) {
+      const prior = nearestPriorIds[position]!;
+      const weight = usePriorMass && prior >= 0
+        ? result[prior]!.documentCount * minimumDistances[position]!
+        : minimumDistances[position]!;
+      weights[position] = weight;
+      totalWeight += weight;
+    }
+
+    let selected = 0;
+    if (totalWeight <= 0) {
+      selected = random.nextInt(sampleSize);
+    } else {
+      const selectedWeight = random.nextDouble() * totalWeight;
+      let cumulative = 0;
+      selected = sampleSize - 1;
+      for (let position = 0; position < sampleSize; position += 1) {
+        cumulative += weights[position]!;
+        if (cumulative >= selectedWeight) {
+          selected = position;
+          break;
+        }
+      }
+    }
+
+    const centroid = [...sample[selected]!.vector];
+    result.push({ centroid, documentCount: 0 });
+    for (let position = 0; position < sampleSize; position += 1) {
+      const distance = vectorDistanceSquared(sample[position]!.vector, centroid);
+      if (distance < minimumDistances[position]!) {
+        minimumDistances[position] = distance;
+        nearestPriorIds[position] = -1;
+      }
+    }
+  }
+  return result;
+}
+
+function assignDiskBbqMergeEntries(
+  entries: DiskBbqTrainingVector[],
+  centroids: number[][],
+  targetSize: number,
+): DiskBbqTrainedCluster[] | undefined {
+  const groups = centroids.map((): DiskBbqTrainingVector[] => []);
+  for (const entry of entries) {
+    let selected = 0;
+    let selectedDistance = vectorDistanceSquared(entry.vector, centroids[0]!);
+    for (let centroid = 1; centroid < centroids.length; centroid += 1) {
+      const distance = vectorDistanceSquared(entry.vector, centroids[centroid]!);
+      if (distance < selectedDistance) {
+        selected = centroid;
+        selectedDistance = distance;
+      }
+    }
+    groups[selected]!.push(entry);
+  }
+
+  const nonEmptyGroups = groups.filter((group) => group.length > 0);
+  if (nonEmptyGroups.length === 0 || (groups.length - nonEmptyGroups.length) / groups.length > 0.1) return undefined;
+  const mean = entries.length / groups.length;
+  const variance = groups.length > 1
+    ? groups.reduce((sum, group) => sum + (group.length - mean) ** 2, 0) / (groups.length - 1)
+    : 0;
+  const largest = Math.max(...groups.map((group) => group.length));
+  const standardDeviation = Math.sqrt(variance);
+  if (standardDeviation > 0 && (largest - mean) / standardDeviation > 3) return undefined;
+
+  return nonEmptyGroups.flatMap((group) => {
+    if (group.length <= targetSize) {
+      return [{ entries: group, centroid: meanVector(group.map(({ vector }) => vector), entries[0]!.vector.length) }];
+    }
+    return refineDiskBbqTrainingVectors(group, splitDiskBbqTrainingVectors(group, targetSize));
+  });
+}
+
+function trainDiskBbqVectorFieldFromMergeSeeds(
+  entries: DiskBbqTrainingVector[],
+  profiles: DiskBbqMergeSegmentProfile[],
+  targetSize: number,
+): DiskBbqTrainedCluster[] | undefined {
+  const centroidCounts = profiles.map((profile) => profile.centroids.length);
+  const strategy = selectDiskBbqMergeStrategy(
+    profiles.map((profile) => profile.vectorCount),
+    centroidCounts,
+    targetSize,
+  );
+  if (strategy === "FULL_REBUILD") return undefined;
+
+  let seedProfiles = profiles;
+  if (strategy === "INSERTION") {
+    let dominantPosition = 0;
+    for (let position = 1; position < profiles.length; position += 1) {
+      if (profiles[position]!.vectorCount > profiles[dominantPosition]!.vectorCount) dominantPosition = position;
+    }
+    seedProfiles = [profiles[dominantPosition]!];
+  }
+  const priors = seedProfiles.flatMap((profile) => profile.centroids
+    .filter((seed) => seed.documentCount > 0 && seed.centroid.length === entries[0]!.vector.length)
+    .map((seed) => ({ centroid: [...seed.centroid], documentCount: seed.documentCount })));
+  const priorCount = priors.length;
+  const totalPriorDocuments = priors.reduce((sum, prior) => sum + prior.documentCount, 0);
+  const zeroCount = priors.filter((prior) => prior.documentCount === 0).length;
+  const coveredVectorCount = seedProfiles
+    .filter((profile) => profile.centroids.length > 0)
+    .reduce((sum, profile) => sum + profile.vectorCount, 0);
+  if (priorCount < 2 || totalPriorDocuments === 0 || zeroCount / Math.max(1, priorCount) > 0.5) return undefined;
+
+  let targetCount = Math.max(2, Math.min(128, Math.floor((entries.length + targetSize / 2) / targetSize)));
+  if (strategy === "CONCATENATION" && coveredVectorCount > 0) {
+    const meanClusterSize = totalPriorDocuments / priorCount;
+    if (meanClusterSize > 0 && meanClusterSize < targetSize) {
+      const countFromPrior = Math.round(priorCount * entries.length / coveredVectorCount);
+      targetCount = Math.max(targetCount, Math.max(2, Math.min(128, countFromPrior)));
+    }
+  }
+  if (priorCount < Math.max(2, Math.floor(targetCount / 4))) return undefined;
+
+  const seeds = priorCount > targetCount
+    ? reduceDiskBbqMergeCentroids(priors, targetCount)
+    : supplementDiskBbqMergeCentroids(priors, entries, targetCount, strategy === "CONCATENATION");
+  if (seeds.length < 2) return undefined;
+  return assignDiskBbqMergeEntries(entries, seeds.map(({ centroid }) => centroid), targetSize);
+}
+
 export function trainDiskBbqVectorFields(
   index: InvertedIndex,
   documents: Iterable<VectorSegmentDocument>,
+  mergeProfiles?: DiskBbqMergeTrainingProfiles,
 ): void {
   if (index.diskBbqFields.size === 0) return;
   const storedDocuments = [...documents].filter((document) =>
@@ -1566,7 +2087,10 @@ export function trainDiskBbqVectorFields(
       defaultVisitPercentage: current.defaultVisitPercentage,
       rescoreOversample: current.rescoreOversample,
     });
-    const groups = refineDiskBbqTrainingVectors(entries, splitDiskBbqTrainingVectors(entries, trained.clusterSize));
+    const mergeGroups = mergeProfiles?.[field]
+      ? trainDiskBbqVectorFieldFromMergeSeeds(entries, mergeProfiles[field]!, trained.clusterSize)
+      : undefined;
+    const groups = mergeGroups ?? refineDiskBbqTrainingVectors(entries, splitDiskBbqTrainingVectors(entries, trained.clusterSize));
     for (const group of groups) {
       rebuildDiskBbqCluster(trained, group.entries, group.centroid);
     }
@@ -1713,7 +2237,7 @@ function assignDiskBbqOverspill(
 
   const primaryClusterId = fieldIndex.clusterByDocument.get(documentId);
   const primary = primaryClusterId === undefined ? undefined : fieldIndex.clusters.get(primaryClusterId);
-  if (!primary || fieldIndex.centroidGraph.activeNodeByDocument.size < 2) return;
+  if (!primary || fieldIndex.clusters.size < 2) return;
   let neighbors = neighborCache?.get(primary.id);
   if (!neighbors) {
     const neighborIds = new Set([...fieldIndex.clusters.keys()]
@@ -1722,7 +2246,7 @@ function assignDiskBbqOverspill(
     neighbors = nearestDiskBbqClusters(
       fieldIndex,
       primary.centroid,
-      Math.min(128, fieldIndex.centroidGraph.activeNodeByDocument.size - 1),
+      Math.min(128, fieldIndex.clusters.size - 1),
       neighborIds,
     );
   }
@@ -1952,6 +2476,7 @@ export function indexDenseVectorFields(
   source: Record<string, unknown>,
   mappings?: Record<string, unknown>,
   sequenceNumber = -1,
+  deferDiskBbqTraining = false,
 ): boolean {
   if (!mappings) return false;
   let indexed = false;
@@ -1977,7 +2502,7 @@ export function indexDenseVectorFields(
           const bits = Number(indexOptions.bits ?? 1);
           const rescoreOptions = mappingOptions(indexOptions, "rescore_vector");
           const defaultRescoreOversample = bits === 1 ? 3 : bits === 2 ? 1.5 : 0;
-          addDiskBbqVector(index, path, documentId, vector, {
+          const configuration: DiskBbqConfiguration = {
             similarity: String(fieldMapping.similarity ?? "cosine"),
             elementType,
             dimensions,
@@ -1986,8 +2511,14 @@ export function indexDenseVectorFields(
             clusterSize: Number(indexOptions.cluster_size ?? 384),
             defaultVisitPercentage: Number(indexOptions.default_visit_percentage ?? 0),
             rescoreOversample: Number(rescoreOptions.oversample ?? defaultRescoreOversample),
-          });
-          indexed ||= index.diskBbqFields.get(path)?.vectors.has(documentId) === true;
+          };
+          if (deferDiskBbqTraining) {
+            if (!index.diskBbqFields.has(path)) index.diskBbqFields.set(path, createDiskBbqFieldIndex(configuration));
+            indexed = true;
+          } else {
+            addDiskBbqVector(index, path, documentId, vector, configuration);
+            indexed ||= index.diskBbqFields.get(path)?.vectors.has(documentId) === true;
+          }
           continue;
         }
         if (indexType === "int8_flat" || indexType === "int4_flat") {
@@ -2113,14 +2644,15 @@ function emptyVectorIndex(): InvertedIndex {
 export function buildVectorIndexSegment(
   documents: Iterable<VectorSegmentDocument>,
   mappings: Record<string, unknown>,
+  options: VectorIndexSegmentBuildOptions = {},
 ): VectorIndexSegment | undefined {
   const orderedDocuments = [...documents].sort((left, right) => left.id.localeCompare(right.id));
   const segmentIndex = emptyVectorIndex();
   for (const document of orderedDocuments) {
-    indexDenseVectorFields(segmentIndex, document.id, document.source, mappings, document.seqNo ?? -1);
+    indexDenseVectorFields(segmentIndex, document.id, document.source, mappings, document.seqNo ?? -1, true);
   }
   if (segmentIndex.vectorDocumentSequenceNumbers.size === 0) return undefined;
-  trainDiskBbqVectorFields(segmentIndex, orderedDocuments);
+  trainDiskBbqVectorFields(segmentIndex, orderedDocuments, options.diskBbqMergeProfiles);
   trainScalarQuantizedFlatVectorFields(segmentIndex, orderedDocuments, mappings);
   const segment: VectorIndexSegment = {
     documentSequenceNumbers: segmentIndex.vectorDocumentSequenceNumbers,
@@ -2141,6 +2673,36 @@ function liveDocumentsForSegment(
     const document = documents.get(id);
     return document && (document.seqNo ?? -1) === sequenceNumber ? [document] : [];
   });
+}
+
+export function vectorMergeTrainingProfiles(
+  segments: readonly VectorIndexSegment[],
+  documents: Iterable<VectorSegmentDocument>,
+): DiskBbqMergeTrainingProfiles {
+  const documentsById = new Map([...documents].map((document) => [document.id, document]));
+  const profiles: DiskBbqMergeTrainingProfiles = {};
+  for (const segment of segments) {
+    const liveDocumentIds = new Set([...segment.documentSequenceNumbers].flatMap(([documentId, sequenceNumber]) => {
+      const document = documentsById.get(documentId);
+      return document && (document.seqNo ?? -1) === sequenceNumber ? [documentId] : [];
+    }));
+    if (liveDocumentIds.size === 0) continue;
+    for (const [field, fieldIndex] of segment.diskBbqFields) {
+      const vectorCount = [...fieldIndex.vectors.keys()].filter((documentId) => liveDocumentIds.has(documentId)).length;
+      if (vectorCount === 0) continue;
+      const centroids = [...fieldIndex.clusters.values()].flatMap((cluster) => {
+        let documentCount = 0;
+        for (const documentId of cluster.documentIds) {
+          if (liveDocumentIds.has(documentId)) documentCount += 1;
+        }
+        return documentCount > 0
+          ? [{ centroid: [...cluster.centroid], documentCount }]
+          : [];
+      });
+      (profiles[field] ??= []).push({ vectorCount, centroids });
+    }
+  }
+  return profiles;
 }
 
 export function sealVectorSegment(
@@ -2278,7 +2840,9 @@ export function mergeVectorSegments(
       }
       const deletedPercent = segmentDocuments === 0 ? 0 : 100 * (segmentDocuments - liveDocuments.length) / segmentDocuments;
       if (deletedPercent > expungeDeletesAllowedPct) {
-        const rebuilt = buildVectorIndexSegment(liveDocuments, mappings);
+        const rebuilt = buildVectorIndexSegment(liveDocuments, mappings, {
+          diskBbqMergeProfiles: vectorMergeTrainingProfiles([segment], liveDocuments),
+        });
         if (rebuilt) segments.push(rebuilt);
         changed = true;
       } else {
@@ -2292,19 +2856,25 @@ export function mergeVectorSegments(
     ? Math.max(1, Math.ceil(index.vectorSegments.length / 2))
     : maxNumSegments;
   if (!onlyExpungeDeletes && index.vectorSegments.length <= targetSegments && !hasStaleDocuments) return false;
-  let currentGroups = groups.filter((group) => group.length > 0);
+  let currentGroups = groups.flatMap((group, position) => group.length > 0
+    ? [{ documents: group, sourceSegments: [index.vectorSegments[position]!] }]
+    : []);
   let mergedSegments: VectorIndexSegment[] = [];
   while (currentGroups.length > targetSegments) {
     const outputCount = Math.max(targetSegments, Math.ceil(currentGroups.length / maxMergeAtOnceExplicit));
-    const nextGroups: VectorSegmentDocument[][] = [];
+    const nextGroups: Array<{ documents: VectorSegmentDocument[]; sourceSegments: VectorIndexSegment[] }> = [];
     const nextSegments: VectorIndexSegment[] = [];
     for (let groupIndex = 0; groupIndex < outputCount; groupIndex += 1) {
       const start = Math.floor(groupIndex * currentGroups.length / outputCount);
       const end = Math.floor((groupIndex + 1) * currentGroups.length / outputCount);
-      const segmentDocuments = currentGroups.slice(start, Math.max(start + 1, end)).flat();
-      const segment = buildVectorIndexSegment(segmentDocuments, mappings);
+      const sourceGroups = currentGroups.slice(start, Math.max(start + 1, end));
+      const segmentDocuments = sourceGroups.flatMap((group) => group.documents);
+      const sourceSegments = sourceGroups.flatMap((group) => group.sourceSegments);
+      const segment = buildVectorIndexSegment(segmentDocuments, mappings, {
+        diskBbqMergeProfiles: vectorMergeTrainingProfiles(sourceSegments, segmentDocuments),
+      });
       if (segment) {
-        nextGroups.push(segmentDocuments);
+        nextGroups.push({ documents: segmentDocuments, sourceSegments: [segment] });
         nextSegments.push(segment);
       }
     }
@@ -2315,7 +2885,9 @@ export function mergeVectorSegments(
   replaceVectorSegmentList(index, mergedSegments.length > 0
     ? mergedSegments
     : currentGroups.flatMap((group) => {
-      const segment = buildVectorIndexSegment(group, mappings);
+      const segment = buildVectorIndexSegment(group.documents, mappings, {
+        diskBbqMergeProfiles: vectorMergeTrainingProfiles(group.sourceSegments, group.documents),
+      });
       return segment ? [segment] : [];
     }));
   return true;
@@ -2360,6 +2932,28 @@ export interface VectorSegmentMergePlan {
   changed: boolean;
   mergePositions: number[];
   vectorSegmentOrder: Array<number | null>;
+}
+
+export function shouldMergeVectorSegments(
+  vectorSegments: VectorIndexSegment[],
+  policy: VectorSegmentMergePolicy,
+): boolean {
+  if (!policy.mergesEnabled || vectorSegments.length === 0) return false;
+  const segmentCount = vectorSegments.length;
+  const countTrigger = policy.type === "tiered"
+    ? segmentCount > policy.segmentsPerTier
+    : segmentCount >= policy.mergeFactor;
+  if (countTrigger) return true;
+
+  let totalDocuments = 0;
+  let deletedDocuments = 0;
+  for (const segment of vectorSegments) {
+    const documentCount = segment.documentSequenceNumbers.size;
+    const liveDocumentCount = Math.max(0, Math.min(documentCount, segment.liveDocumentCount));
+    totalDocuments += documentCount;
+    deletedDocuments += documentCount - liveDocumentCount;
+  }
+  return totalDocuments > 0 && deletedDocuments / totalDocuments * 100 > policy.deletesPctAllowed;
 }
 
 export function vectorMergeSourceDocumentsAreCurrent(
@@ -2523,7 +3117,12 @@ export function maybeMergeVectorSegments(
     }
   }
   const merged = plan.mergePositions.length > 0
-    ? buildVectorIndexSegment(selectedDocuments.values(), mappings)
+    ? buildVectorIndexSegment(selectedDocuments.values(), mappings, {
+      diskBbqMergeProfiles: vectorMergeTrainingProfiles(
+        plan.mergePositions.map((position) => index.vectorSegments[position]!),
+        selectedDocuments.values(),
+      ),
+    })
     : undefined;
   replaceVectorSegmentList(index, plan.vectorSegmentOrder.flatMap((position) => position === null
     ? merged ? [merged] : []
@@ -2541,9 +3140,25 @@ export function searchHnswVectorField(
   if (maximum <= 0 || index.entryPoint === undefined || index.activeNodeByDocument.size === 0) return [];
   const expectedLength = index.elementType === "bit" ? index.dimensions / 8 : index.dimensions;
   if (query.length !== expectedLength) return [];
+  const totalNodes = index.nodes.size;
+  if (maximum >= totalNodes) {
+    const candidates = [...index.activeNodeByDocument.entries()].flatMap(([documentId, key]) => {
+      const node = index.nodes.get(key);
+      if (!node || index.activeNodeByDocument.get(node.documentId) !== key
+        || !vectorDocumentIsEligible(eligibleDocumentIds, documentId)) return [];
+      const score = scoreVectors(query, node.vector, index);
+      if (!Number.isFinite(score)) return [];
+      return [{
+        key,
+        documentId,
+        score,
+        rawSimilarity: includeRawSimilarity ? rawSimilarityVectors(query, node.vector, index) : Number.NaN,
+      }];
+    }).sort(sortScoredNodes);
+    return candidates.slice(0, maximum).map(({ documentId, score, rawSimilarity }) => ({ documentId, score, rawSimilarity }));
+  }
   let entryPoint = index.entryPoint;
   for (let layer = index.maxLevel; layer > 0; layer -= 1) entryPoint = greedyAtLayer(index, query, entryPoint, layer);
-  const totalNodes = index.nodes.size;
   let ef = Math.min(totalNodes, Math.max(maximum, index.maxConnections * 2, 1));
   let candidates: ScoredNode[] = [];
   while (true) {
@@ -2576,15 +3191,21 @@ export function searchDiskBbqVectorField(
   k: number,
   visitPercentage = 0,
   eligibleDocumentIds?: VectorDocumentEligibility,
+  numCandidates = maximum,
+  minimumCompetitiveScore: number | SharedMinCompetitiveScore = Number.NEGATIVE_INFINITY,
 ): Array<{ documentId: string; score: number; rawSimilarity: number }> {
   if (maximum <= 0 || index.clusters.size === 0 || query.length !== index.dimensions) return [];
   const vectorCount = index.vectors.size;
   const ratio = visitPercentage > 0
     ? Math.min(1, visitPercentage / 100)
-    : dynamicVisitRatio(vectorCount, k, maximum);
+    : dynamicVisitRatio(vectorCount, k, numCandidates);
   const targetClusters = Math.max(1, Math.min(index.clusters.size, Math.ceil(index.clusters.size * ratio)));
   const rankedClusters = nearestDiskBbqClusters(index, prepareDiskBbqVector(query, index.similarity), targetClusters);
-  const candidatesByDocument = new Map<string, { documentId: string; score: number; rawSimilarity: number }>();
+  const candidates = new DiskBbqCandidateHeap(maximum);
+  const sharedScore = minimumCompetitiveScore instanceof SharedMinCompetitiveScore ? minimumCompetitiveScore : undefined;
+  const fixedMinimumCompetitiveScore = typeof minimumCompetitiveScore === "number"
+    ? minimumCompetitiveScore
+    : Number.NEGATIVE_INFINITY;
   for (let position = 0; position < rankedClusters.length; position += 1) {
     const cluster = rankedClusters[position]!;
     const queryByCentroid = new Map<number, DiskBbqQuantizedVector>();
@@ -2608,15 +3229,19 @@ export function searchDiskBbqVectorField(
         queryByCentroid.set(centroid.id, quantizedQuery);
       }
       const result = diskBbqQuantizedScore(quantizedQuery, document, centroid, index.similarity);
-      const existing = candidatesByDocument.get(documentId);
-      if (result && (!existing || result.score > existing.score)) {
-        candidatesByDocument.set(documentId, { documentId, score: result.score, rawSimilarity: result.rawSimilarity });
+      const currentMinimumCompetitiveScore = Math.max(
+        fixedMinimumCompetitiveScore,
+        sharedScore?.get() ?? Number.NEGATIVE_INFINITY,
+        candidates.minimumCompetitiveScore,
+      );
+      if (result.score < currentMinimumCompetitiveScore) continue;
+      candidates.add({ documentId, score: result.score, rawSimilarity: result.rawSimilarity });
+      if (sharedScore?.canPublish && candidates.size === maximum) {
+        sharedScore.publish(candidates.minimumCompetitiveScore);
       }
     }
   }
-  const candidates = [...candidatesByDocument.values()];
-  candidates.sort((left, right) => right.score - left.score || left.documentId.localeCompare(right.documentId));
-  return candidates.slice(0, maximum);
+  return candidates.sorted();
 }
 
 export function serializeDiskBbqVectorFields(index: InvertedIndex): string | undefined {
@@ -2675,11 +3300,15 @@ function restoredDiskBbqFieldMatches(
       || !restored.clusters.get(clusterId)?.overspillDocumentIds.has(documentId)) return false;
   }
   const graph = restored.centroidGraph;
-  if (!(graph?.nodes instanceof Map) || !(graph.activeNodeByDocument instanceof Map)
-    || graph.activeNodeByDocument.size !== restored.clusters.size) return false;
-  for (const clusterId of restored.clusters.keys()) {
-    const activeKey = graph.activeNodeByDocument.get(String(clusterId));
-    if (activeKey === undefined || !graph.nodes.has(activeKey)) return false;
+  if (!(graph?.nodes instanceof Map) || !(graph.activeNodeByDocument instanceof Map)) return false;
+  const omittedCentroidGraph = restored.clusters.size < MIN_DISK_BBQ_CENTROID_GRAPH_SIZE
+    && graph.activeNodeByDocument.size === 0;
+  if (!omittedCentroidGraph && graph.activeNodeByDocument.size !== restored.clusters.size) return false;
+  if (!omittedCentroidGraph) {
+    for (const clusterId of restored.clusters.keys()) {
+      const activeKey = graph.activeNodeByDocument.get(String(clusterId));
+      if (activeKey === undefined || !graph.nodes.has(activeKey)) return false;
+    }
   }
   return true;
 }

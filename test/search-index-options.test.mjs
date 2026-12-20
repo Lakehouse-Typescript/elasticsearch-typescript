@@ -15,6 +15,10 @@ async function request(baseUrl, path, method = "GET", body) {
   return { status: response.status, body: await response.json() };
 }
 
+async function closeServer(server) {
+  await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+}
+
 test("search and count apply Elasticsearch index options to explicit and implicit targets", async (t) => {
   const dataPath = await mkdtemp(join(tmpdir(), "elasticsearch-ts-search-index-options-"));
   const server = await listenElasticsearchServer({
@@ -29,7 +33,7 @@ test("search and count apply Elasticsearch index options to explicit and implici
     transportTls: false,
   });
   t.after(async () => {
-    await server.close();
+    await closeServer(server);
     await rm(dataPath, { recursive: true, force: true });
   });
   const baseUrl = `http://127.0.0.1:${server.address().port}`;

@@ -76,6 +76,56 @@ test("ES|QL TS reads time-series indices newest-first and skips ordinary indices
       ["2024-01-01T00:00:00.000Z", "node-a", 10],
     ]);
 
+    const tsidResult = await request(baseUrl, "/_query", "POST", {
+      query: "FROM metrics-ts METADATA _tsid | KEEP _tsid, host | SORT host",
+    });
+    assert.equal(tsidResult.status, 200, JSON.stringify(tsidResult.body));
+    assert.deepEqual(tsidResult.body.values, [
+      ["rmr5JPAdn874y-MKKU6gSQ", "node-a"],
+      ["rmr5JPAdn874y-MKKU6gSQ", "node-a"],
+    ]);
+
+    const searchTsid = await request(baseUrl, "/metrics-ts/_search", "POST", {
+      fields: ["_tsid"],
+      _source: false,
+      sort: [{ "@timestamp": "asc" }],
+    });
+    assert.equal(searchTsid.status, 200, JSON.stringify(searchTsid.body));
+    assert.deepEqual(searchTsid.body.hits.hits.map((hit) => hit.fields?._tsid?.[0]), [
+      "rmr5JPAdn874y-MKKU6gSQ",
+      "rmr5JPAdn874y-MKKU6gSQ",
+    ]);
+
+    const routingPathOnly = await request(baseUrl, "/metrics-routing", "PUT", {
+      settings: { "index.mode": "time_series", "index.routing_path": ["host", "rack"] },
+      mappings: { properties: {
+        "@timestamp": { type: "date" },
+        host: { type: "keyword" },
+        rack: { type: "long" },
+      } },
+    });
+    assert.equal(routingPathOnly.status, 200, JSON.stringify(routingPathOnly.body));
+    const routingDocument = await request(baseUrl, "/metrics-routing/_doc/routing-1?refresh=true", "PUT", {
+      "@timestamp": "2024-01-01T00:00:00Z",
+      host: "node-a",
+      rack: 12,
+    });
+    assert.equal(routingDocument.status, 201, JSON.stringify(routingDocument.body));
+
+    const routingPathSearch = await request(baseUrl, "/metrics-routing/_search", "POST", {
+      fields: ["_tsid"],
+      _source: false,
+    });
+    assert.equal(routingPathSearch.status, 200, JSON.stringify(routingPathSearch.body));
+    const routingPathTsid = routingPathSearch.body.hits.hits[0]?.fields?._tsid?.[0];
+    assert.equal(routingPathTsid, "KJGs0uhx31iiBgfKuDxBMwBi-sRfuSvbzyb1LFmDwJi5Qxs9YXOkY-U");
+
+    const routingPathEsql = await request(baseUrl, "/_query", "POST", {
+      query: "FROM metrics-routing METADATA _tsid | KEEP _tsid",
+    });
+    assert.equal(routingPathEsql.status, 200, JSON.stringify(routingPathEsql.body));
+    assert.deepEqual(routingPathEsql.body.values, [[routingPathTsid]]);
+
     const explicitOrder = await request(baseUrl, "/_query", "POST", {
       query: "TS metrics-ts | SORT @timestamp ASC | KEEP @timestamp",
     });

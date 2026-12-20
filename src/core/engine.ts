@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { availableParallelism } from "node:os";
 import { performance } from "node:perf_hooks";
 import { Worker } from "node:worker_threads";
 import { join } from "node:path";
@@ -20,26 +21,57 @@ import {
   type InferenceEncryptionKeyMaterial,
 } from "./inference-secrets.js";
 import { createInvertedIndex, indexDocument, removeDocument } from "./inverted-index.js";
-import { isUnitVector, mergeVectorSegments, numericVector, planVectorSegmentMerge, replaceVectorSegmentList, restoreDiskBbqVectorFields, restoreVectorSegments, sealVectorSegment, serializeDiskBbqVectorFields, storedDenseVector, vectorMergeSourceDocumentsAreCurrent, vectorSegmentDescriptors, vectorSquaredMagnitude, type VectorSegmentDocument, type VectorSegmentMergePolicy } from "./vector-index.js";
+import { isUnitVector, mergeVectorSegments, numericVector, planVectorSegmentMerge, replaceVectorSegmentList, restoreDiskBbqVectorFields, restoreVectorSegments, sealVectorSegment, serializeDiskBbqVectorFields, shouldMergeVectorSegments, storedDenseVector, vectorMergeSourceDocumentsAreCurrent, vectorMergeTrainingProfiles, vectorSegmentDescriptors, vectorSquaredMagnitude, type VectorSegmentDocument, type VectorSegmentMergePolicy } from "./vector-index.js";
+import { parseRankVectorField } from "./rank-vectors.js";
+import { isStoredRankVectorValuesMap } from "./rank-vector-storage.js";
+import {
+  attachJsonNumberTokens,
+  filterJsonNumberTokens,
+  isJsonNumberTokens,
+  jsonNumberTokensAtPath,
+  jsonNumberTokensFor,
+  mergeJsonNumberTokens,
+  type JsonNumberTokens,
+} from "./json-number-tokens.js";
+import { normalizeAutoscalingPolicy } from "./autoscaling.js";
 import { applyDocumentReadPolicy, applyIndexReadPolicy, projectMappings, type IndexReadPolicy } from "./index-read-policy.js";
 import { buildTermVectors, type TermVectorOptions } from "./termvectors.js";
-import { aggregateDocuments, matchesStoredQuery, moreLikeThisReferenceIndices, searchIndices, shouldExcludeVectorSource, sourceForHit, validatePercolateQueries, validateTermsLookups, vectorSimilarity } from "./query.js";
+import { parseEsqlUriParts } from "./esql-uri-parts.js";
+import { parseEsqlRegisteredDomain } from "./esql-registered-domain.js";
+import { aggregateDocuments, matchesStoredQuery, moreLikeThisReferenceIndices, searchIndices, shouldExcludeVectorSource, sourceForHit, validatePercolateQueries, validateTermsLookups, vectorSimilarity, type AggregationDocumentContext } from "./query.js";
 import { emptyFieldUsageCounter, incrementFieldUsageCounter, searchFieldUsage, sumFieldUsageCounters, type FieldUsageCounter } from "./field-usage.js";
 import { aggregationUsageResponse, recordAggregationUsage, type AggregationUsage } from "./aggregation-usage.js";
 import { matchesEnrichValue, type EnrichShapeRelation } from "./enrich.js";
-import { geoIpData, GeoIpDatabaseService } from "./geoip.js";
+import { geoIpData, geoIpOutputFields, GeoIpDatabaseService } from "./geoip.js";
 import { GeoIpDatabaseDownloader, type GeoIpDownloaderStats } from "./geoip-downloader.js";
+import { loadEsqlUserAgentParsers, type EsqlUserAgentParser } from "./esql-user-agent.js";
 import { parseGeoPoints } from "./geo.js";
-import { parseGeoShape, parseGeoShapeOrientation, type GeoShapeGeometry } from "./geo-shape.js";
+import { parseCartesianPoints, parseCartesianShape, parseGeoShape, parseGeoShapeOrientation, type GeoShapeGeometry } from "./geo-shape.js";
 import { validateCompletionContextDocument, validateCompletionContextMappings } from "./suggest.js";
 import { validateParentJoinDocument, validateParentJoinMappingUpdate, validateParentJoinMappings } from "./parent-join.js";
 import { renderSearchTemplateSource } from "./templates.js";
 import { renderSearchApplicationQuery, validateSearchApplicationDefinition } from "./search-applications.js";
 import { extractGrokFields } from "./grok.js";
-import { dissectIngestFields, ingestDateIndexName, parseIngestCsv, resolveIngestDateMathIndexName } from "./ingest-processors.js";
+import {
+  dissectIngestFields,
+  fingerprintIngestFields,
+  formatIngestIndexDate,
+  ingestDateParseFailureCause,
+  ingestDateIndexName,
+  normalizeIngestLocale,
+  parseIngestCsv,
+  parseIngestDateValue,
+  parseIngestJson,
+  resolveIngestDateMathIndexName,
+  validateIngestDateOutputFormat,
+} from "./ingest-processors.js";
+import { networkDirection } from "./network-direction.js";
+import { communityId } from "./community-id.js";
+import { stripIngestHtml } from "./html-strip.js";
 import { validateSolrSynonymRule } from "./synonyms.js";
 import { primaryShardCount, shardForDocument, shardsForRouting } from "./routing.js";
 import { validateIndexAllocationFilterSettings } from "./allocation-filters.js";
+import { delayedAllocationState } from "./allocation-delay.js";
 import { validateIndexTierPreferenceSettings, withDefaultIndexTierPreference } from "./allocation-tiers.js";
 import { resolveLocalIndexTargets, type ResolveIndexOptions } from "./resolve-index.js";
 import {
@@ -102,7 +134,14 @@ import {
   validateDiskRerouteIntervalValue,
 } from "./allocation-disk.js";
 import { createApiKeySecret, hashApiKeySecret, hashPassword, normalizeSecurityApplicationPrivilege, normalizeSecurityRole, verifyApiKeySecret, verifyPassword } from "./security.js";
-import { formatIlmDuration, ilmDurationMilliseconds, normalizeIlmPolicy, phaseMinAgeMilliseconds } from "./ilm.js";
+import {
+  formatIlmDuration,
+  ilmShrinkTargetShardCount,
+  ilmDurationMilliseconds,
+  ilmPhaseActionEntries,
+  normalizeIlmPolicy,
+  phaseMinAgeMilliseconds,
+} from "./ilm.js";
 import { normalizeSlmPolicy, nextSlmExecution } from "./slm.js";
 import { normalizeQueryRule, normalizeQueryRules, orderQueryRules, queryRuleMatches } from "./query-rules.js";
 import { normalizeSecurityRoleMapping, resolveSecurityRoleMappingRoles } from "./security-role-mappings.js";
@@ -112,9 +151,11 @@ import type { SearchIndexAnalysisContext, SynonymAnalysisContext } from "./analy
 import { normalizeRemoteClusterSetting, validateRemoteClusterSettings } from "./remote-clusters.js";
 import { normalizeCcrAutoFollowPattern } from "./ccr.js";
 import { chunkEsqlValue } from "./esql-chunking.js";
+import { effectiveIndexReplicaCount } from "./index-replicas.js";
 import {
   DEFAULT_DATA_STREAM_LIFECYCLE_ROLLOVER,
   effectiveDataStreamRetention,
+  effectiveFailureStoreRetention,
   parseDataStreamRolloverConditions,
   resolvedDataStreamRolloverConditions,
   rolloverConditionsMet,
@@ -123,7 +164,7 @@ import {
   validGlobalRetention,
 } from "./data-stream-lifecycle.js";
 import { safePathSegments, setSafePathValue } from "./safe-path.js";
-import { downsampleTimeSeriesDocuments, type DownsampleConfiguration } from "./downsampling.js";
+import { downsampleTimeSeriesDocuments, normalizeDownsampleConfiguration, type DownsampleConfiguration } from "./downsampling.js";
 import { executePainlessUpdateScript } from "./painless.js";
 import {
   CcrRestoreFileStore,
@@ -209,6 +250,7 @@ import type {
   StoreEvent,
   StoredScriptDefinition,
   StoredDocument,
+  StoredRankVectorValues,
   SnapshotContents,
   SnapshotFeatureStateName,
   SnapshotGlobalState,
@@ -220,6 +262,7 @@ import type {
   EsqlResourceKind,
   EnrichPolicyDefinition,
   EnrichPolicyType,
+  AutoscalingPolicyDefinition,
   IlmIndexLifecycleState,
   IlmOperationMode,
   IlmPolicyDefinition,
@@ -265,6 +308,7 @@ export interface WriteOptions {
   routing?: string;
   pipeline?: string;
   semanticTextInferenceFields?: Record<string, SemanticTextInferenceField>;
+  sourceNumberTokens?: JsonNumberTokens;
   ifSeqNo?: number;
   ifPrimaryTerm?: number;
   version?: number;
@@ -274,7 +318,98 @@ export interface WriteOptions {
 interface IngestPipelineExecution {
   source: DocumentSource;
   index?: string;
+  id?: string;
+  routing?: string;
   rerouted: boolean;
+  dropped: boolean;
+}
+
+const droppedIngestDocumentKey = Symbol("droppedIngestDocument");
+const terminatedIngestDocumentKey = Symbol("terminatedIngestDocument");
+const ingestDocumentIdentityKey = Symbol("ingestDocumentIdentity");
+
+type IngestDocumentIdentity = { id?: string; routing?: string };
+
+function ingestDocumentIdentity(source: DocumentSource): IngestDocumentIdentity {
+  const document = source as DocumentSource & { [ingestDocumentIdentityKey]?: IngestDocumentIdentity };
+  if (!document[ingestDocumentIdentityKey]) {
+    Object.defineProperty(document, ingestDocumentIdentityKey, { configurable: true, value: {} });
+  }
+  return document[ingestDocumentIdentityKey]!;
+}
+
+function markIngestDocumentDropped(source: DocumentSource): void {
+  Object.defineProperty(source, droppedIngestDocumentKey, { configurable: true, value: true });
+}
+
+function ingestDocumentWasDropped(source: DocumentSource): boolean {
+  return (source as Record<PropertyKey, unknown>)[droppedIngestDocumentKey] === true;
+}
+
+function markIngestDocumentTerminated(source: DocumentSource): void {
+  Object.defineProperty(source, terminatedIngestDocumentKey, { configurable: true, value: true });
+}
+
+function ingestDocumentWasTerminated(source: DocumentSource): boolean {
+  return (source as Record<PropertyKey, unknown>)[terminatedIngestDocumentKey] === true;
+}
+
+function ingestJavaTypeName(value: unknown): string {
+  if (typeof value === "string") return "java.lang.String";
+  if (typeof value === "boolean") return "java.lang.Boolean";
+  if (typeof value === "number") {
+    if (Number.isInteger(value) && value >= -2_147_483_648 && value <= 2_147_483_647) return "java.lang.Integer";
+    if (Number.isSafeInteger(value)) return "java.lang.Long";
+    return "java.lang.Double";
+  }
+  if (Array.isArray(value)) return "java.util.ArrayList";
+  if (value !== null && typeof value === "object") return "java.util.LinkedHashMap";
+  return "null";
+}
+
+function parseIngestByteSize(value: string, field: string): number {
+  const fail = (): never => {
+    throw new ApiError(400, "ingest_processor_exception", `field [${field}] value [${value}] could not be parsed as a size in bytes`);
+  };
+  const normalized = value.trim();
+  if (["0", "0b", "1b", "-1", "-1b"].includes(normalized.toLowerCase())) {
+    return normalized.startsWith("-") ? -1 : normalized.startsWith("1") ? 1 : 0;
+  }
+  const match = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?\s*(pb|p|tb|t|gb|g|mb|m|kb|k|b)$/iu.exec(normalized);
+  if (!match || (match[2]!.length === 0 && (match[3] ?? "").length === 0)) return fail();
+  const [, sign, whole, fraction = "", exponentText, suffixValue] = match;
+  const suffix = suffixValue!.toLowerCase();
+  const multiplier = suffix.startsWith("p") ? 1n << 50n
+    : suffix.startsWith("t") ? 1n << 40n
+      : suffix.startsWith("g") ? 1n << 30n
+        : suffix.startsWith("m") ? 1n << 20n
+          : suffix.startsWith("k") ? 1n << 10n
+            : 1n;
+  const exponent = exponentText === undefined ? 0 : Number(exponentText);
+  if (!Number.isSafeInteger(exponent) || Math.abs(exponent) > 100) return fail();
+  if (suffix === "b") {
+    if (fraction.length > 0 || exponent !== 0) return fail();
+    let bytes: bigint;
+    try { bytes = BigInt(`${sign}${whole}`); } catch { return fail(); }
+    if (bytes < -1n || bytes > (1n << 63n) - 1n) return fail();
+    return Number(bytes);
+  }
+  let scale = fraction.length - exponent;
+  if (scale > 2) return fail();
+  let amount: bigint;
+  try { amount = BigInt(`${whole || "0"}${fraction}`); } catch { return fail(); }
+  if (sign === "-" && amount !== 0n) return fail();
+  if (scale < 0) {
+    amount *= 10n ** BigInt(-scale);
+    scale = 0;
+  }
+  let byteCount = amount * multiplier;
+  if (scale > 0) {
+    const denominator = 10n ** BigInt(scale);
+    byteCount = (byteCount + denominator - 1n) / denominator;
+  }
+  if (byteCount > (1n << 63n) - 1n) return fail();
+  return Number(byteCount);
 }
 
 function prepareVectorShardSnapshot(
@@ -532,10 +667,23 @@ export interface WriteResult {
   _index: string;
   _id: string;
   _version: number;
-  result: "created" | "updated";
+  result: "created" | "updated" | "noop";
   _seq_no: number;
   _primary_term: number;
+  failure_store?: "used";
 }
+
+type FailureStoreWriteContext = {
+  originalSource: DocumentSource;
+  failureSource?: DocumentSource;
+  dataStreamName?: string;
+  logicalTargetName?: string;
+  stage: "pre_index" | "pipeline" | "mapping";
+  documentId: string;
+  routing?: string;
+  pipelineName?: string;
+  pipelineTrace: string[];
+};
 
 export interface DeleteResult {
   _index: string;
@@ -550,6 +698,7 @@ export interface QueryDocumentSnapshot {
   _index: string;
   _id: string;
   _source: DocumentSource;
+  sourceNumberTokens?: JsonNumberTokens;
   semanticTextInferenceFields?: Record<string, SemanticTextInferenceField>;
   _seq_no: number;
   _primary_term: number;
@@ -565,7 +714,7 @@ export type AliasAction =
   | { action: "remove_index"; indices: string[]; mustExist?: boolean };
 
 export type DataStreamModifyAction =
-  | { action: "add_backing_index" | "remove_backing_index" | "delete_backing_index"; dataStream: string; index: string };
+  | { action: "add_backing_index" | "remove_backing_index" | "delete_backing_index"; dataStream: string; index: string; failureStore?: boolean };
 
 export interface ClusterHealth {
   cluster_name: string;
@@ -578,7 +727,7 @@ export interface ClusterHealth {
   relocating_shards: 0;
   initializing_shards: 0;
   unassigned_shards: number;
-  delayed_unassigned_shards: 0;
+  delayed_unassigned_shards: number;
   number_of_pending_tasks: 0;
   number_of_in_flight_fetch: 0;
   task_max_waiting_in_queue_millis: 0;
@@ -604,6 +753,8 @@ function isRecoveryStoredDocument(value: unknown, shardId: number): value is Sto
     && Number.isSafeInteger(document.primaryTerm)
     && (document.primaryTerm ?? 0) > 0
     && typeof document.indexedAt === "string"
+    && (document.sourceNumberTokens === undefined || isJsonNumberTokens(document.sourceNumberTokens))
+    && (document.rankVectorValues === undefined || isStoredRankVectorValuesMap(document.rankVectorValues))
     && (document.routing === undefined || typeof document.routing === "string");
 }
 
@@ -835,6 +986,40 @@ function assertDataStreamName(name: string): void {
   }
 }
 
+function normalizeDataStreamOptions(value: unknown): Record<string, unknown> {
+  const options = objectRecord(value);
+  if (!options) throw badRequest("data stream options must be an object");
+  const unknownOption = Object.keys(options).find((key) => key !== "failure_store");
+  if (unknownOption) throw badRequest(`unsupported data stream option [${unknownOption}]`);
+  if (options.failure_store === undefined) return clone(options);
+  const failureStore = objectRecord(options.failure_store);
+  if (!failureStore) throw badRequest("data stream option [failure_store] must be an object");
+  const unsupportedFailureStoreOption = Object.keys(failureStore).find((key) => key !== "enabled" && key !== "lifecycle");
+  if (unsupportedFailureStoreOption) {
+    throw badRequest(`unsupported failure store option [${unsupportedFailureStoreOption}]`);
+  }
+  if (failureStore.enabled !== undefined && typeof failureStore.enabled !== "boolean") {
+    throw badRequest("data stream option [failure_store.enabled] must be a boolean");
+  }
+  if (failureStore.lifecycle !== undefined) {
+    const lifecycle = objectRecord(failureStore.lifecycle);
+    if (!lifecycle) throw badRequest("data stream option [failure_store.lifecycle] must be an object");
+    const unsupportedLifecycleOption = Object.keys(lifecycle).find((key) => key !== "enabled" && key !== "data_retention");
+    if (unsupportedLifecycleOption) {
+      throw badRequest(`unsupported failure store lifecycle option [${unsupportedLifecycleOption}]`);
+    }
+    if (lifecycle.enabled !== undefined && typeof lifecycle.enabled !== "boolean") {
+      throw badRequest("data stream option [failure_store.lifecycle.enabled] must be a boolean");
+    }
+    const retention = lifecycle.data_retention;
+    if (retention !== undefined && retention !== -1 && retention !== 0
+      && (typeof retention !== "string" || ilmDurationMilliseconds(retention) === undefined)) {
+      throw badRequest("data stream option [failure_store.lifecycle.data_retention] must be a time value, [-1], or [0]");
+    }
+  }
+  return clone(options);
+}
+
 function assertSource(source: unknown): asserts source is DocumentSource {
   if (!source || typeof source !== "object" || Array.isArray(source)) {
     throw badRequest("Document source must be a JSON object.");
@@ -842,6 +1027,9 @@ function assertSource(source: unknown): asserts source is DocumentSource {
 }
 
 function validateWriteOptions(options: WriteOptions): void {
+  if (options.sourceNumberTokens !== undefined && !isJsonNumberTokens(options.sourceNumberTokens)) {
+    throw badRequest("[sourceNumberTokens] must contain JSON number tokens by field path");
+  }
   const hasSeqNo = options.ifSeqNo !== undefined;
   const hasPrimaryTerm = options.ifPrimaryTerm !== undefined;
   if (hasSeqNo !== hasPrimaryTerm) {
@@ -929,6 +1117,40 @@ function mergeRecords(target: Record<string, unknown>, source: Record<string, un
     }
   }
   return result;
+}
+
+function mergeIngestJsonRoot(target: DocumentSource, incoming: Record<string, unknown>, recursive: boolean): DocumentSource {
+  const result: DocumentSource = {};
+  const set = (record: DocumentSource, key: string, value: unknown): void => {
+    Object.defineProperty(record, key, { value, enumerable: true, configurable: true, writable: true });
+  };
+  for (const [key, value] of Object.entries(target)) set(result, key, value);
+  for (const [key, value] of Object.entries(incoming)) {
+    const previous = target[key];
+    if (recursive && previous !== null && typeof previous === "object" && !Array.isArray(previous)
+      && value !== null && typeof value === "object" && !Array.isArray(value)) {
+      set(result, key, mergeIngestJsonRoot(previous as DocumentSource, value as Record<string, unknown>, true));
+    } else {
+      set(result, key, value);
+    }
+  }
+  return result;
+}
+
+function replaceIngestDocumentSource(source: DocumentSource, replacement: DocumentSource): void {
+  const ingestMetadata = source._ingest;
+  for (const key of Object.keys(source)) delete source[key];
+  for (const [key, value] of Object.entries(replacement)) {
+    Object.defineProperty(source, key, { value, enumerable: true, configurable: true, writable: true });
+  }
+  if (ingestMetadata !== undefined) source._ingest = ingestMetadata;
+}
+
+function ingestJsonNumberTokensAtTarget(tokens: JsonNumberTokens | undefined, target: string): JsonNumberTokens | undefined {
+  if (!tokens) return undefined;
+  const prefixed: JsonNumberTokens = {};
+  for (const [path, values] of Object.entries(tokens)) prefixed[path.length === 0 ? target : `${target}.${path}`] = [...values];
+  return prefixed;
 }
 
 function flattenSettings(value: Record<string, unknown>, prefix = ""): Record<string, unknown> {
@@ -1019,6 +1241,170 @@ function mergeClusterSettingsScope(
   return next;
 }
 
+const INGEST_PIPELINE_MAX_PIPELINES_SETTING = "ingest.pipeline.max_pipelines";
+const INGEST_PIPELINE_MAX_SIZE_SETTING = "ingest.pipeline.max_pipeline_size";
+const INGEST_PIPELINE_MAX_TOTAL_SIZE_SETTING = "ingest.pipeline.max_total_metadata_size";
+const DEFAULT_INGEST_PIPELINE_MAX_SIZE = 1_048_576;
+const DEFAULT_INGEST_PIPELINE_MAX_TOTAL_SIZE = 26_214_400;
+
+function parseIngestPipelineByteSize(value: unknown): number | undefined {
+  if (typeof value === "number") {
+    if (value === -1) return value;
+    if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0) return undefined;
+    return BigInt(value) <= (1n << 63n) - 1n ? value : undefined;
+  }
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "0" || normalized === "0b") return 0;
+  if (normalized === "-1" || normalized === "-1b") return -1;
+  const match = /^(\d+(?:\.\d{1,2})?)\s*(pb|p|tb|t|gb|g|mb|m|kb|k|b)$/u.exec(normalized);
+  if (!match) return undefined;
+  const unit = match[2]!;
+  const power = unit === "pb" || unit === "p" ? 5
+    : unit === "tb" || unit === "t" ? 4
+      : unit === "gb" || unit === "g" ? 3
+        : unit === "mb" || unit === "m" ? 2
+          : unit === "kb" || unit === "k" ? 1 : 0;
+  const amountParts = match[1]!.split(".");
+  if (power === 0 && amountParts.length > 1) return undefined;
+  const decimalPlaces = amountParts[1]?.length ?? 0;
+  const numerator = BigInt(amountParts.join(""));
+  const denominator = 10n ** BigInt(decimalPlaces);
+  const multiplier = 1_024n ** BigInt(power);
+  const bytes = (numerator * multiplier + denominator - 1n) / denominator;
+  if (bytes > (1n << 63n) - 1n) return undefined;
+  return Number(bytes);
+}
+
+function variableIntSize(value: number): number {
+  let remaining = Math.max(0, Math.trunc(value));
+  let size = 1;
+  while (remaining >= 128) {
+    remaining = Math.floor(remaining / 128);
+    size += 1;
+  }
+  return size;
+}
+
+function serializedIngestStringSize(value: string): number {
+  return variableIntSize(value.length) + Buffer.byteLength(value, "utf8");
+}
+
+function ingestPipelineConfigsMatch(requested: IngestPipelineDefinition, stored: IngestPipelineDefinition): boolean {
+  const managedFields = new Set(["created_date_millis", "modified_date_millis"]);
+  const equal = (left: unknown, right: unknown, root = false): boolean => {
+    if (Object.is(left, right)) return true;
+    if (Array.isArray(left) || Array.isArray(right)) {
+      return Array.isArray(left) && Array.isArray(right)
+        && left.length === right.length
+        && left.every((value, index) => equal(value, right[index]));
+    }
+    if (left === null || right === null || typeof left !== "object" || typeof right !== "object") return false;
+    const leftObject = left as Record<string, unknown>;
+    const rightObject = right as Record<string, unknown>;
+    const leftKeys = Object.keys(leftObject).filter((key) => !root || !managedFields.has(key)).sort();
+    const rightKeys = Object.keys(rightObject).filter((key) => !root || !managedFields.has(key)).sort();
+    return leftKeys.length === rightKeys.length
+      && leftKeys.every((key, index) => key === rightKeys[index] && equal(leftObject[key], rightObject[key]));
+  };
+  return equal(requested, stored, true);
+}
+
+function serializedIngestPipelineSize(name: string, pipeline: IngestPipelineDefinition): number {
+  const numberTokens = jsonNumberTokensFor(pipeline);
+  const numberTokenOffsets = new Map<string, number>();
+  const numberTokenAt = (path: string): string | undefined => {
+    const tokens = numberTokens?.[path];
+    if (!tokens) return undefined;
+    const offset = numberTokenOffsets.get(path) ?? 0;
+    numberTokenOffsets.set(path, offset + 1);
+    return tokens[offset];
+  };
+  const writeGenericValueSize = (value: unknown, path: string): number => {
+    if (value === null || value === undefined) return 1;
+    if (typeof value === "string") return 1 + serializedIngestStringSize(value);
+    if (typeof value === "boolean") return 2;
+    if (typeof value === "number") {
+      const token = numberTokenAt(path);
+      if (!Number.isFinite(value) || token && /[.eE]/u.test(token) || !token && !Number.isInteger(value)) return 9;
+      let integer: bigint;
+      try {
+        integer = BigInt(token ?? String(value));
+      } catch {
+        return 9;
+      }
+      if (integer >= -2_147_483_648n && integer <= 2_147_483_647n) return 5;
+      if (integer >= -9_223_372_036_854_775_808n && integer <= 9_223_372_036_854_775_807n) return 9;
+      return 1 + serializedIngestStringSize(integer.toString());
+    }
+    if (Array.isArray(value)) {
+      return 1 + variableIntSize(value.length)
+        + value.reduce((size, entry) => size + writeGenericValueSize(entry, path), 0);
+    }
+    if (typeof value === "object") {
+      const entries = Object.entries(value);
+      return 1 + variableIntSize(entries.length) + entries.reduce((size, [key, entry]) => {
+        const childPath = path ? path + "." + key : key;
+        return size
+          + 1 + serializedIngestStringSize(key)
+          + writeGenericValueSize(entry, childPath);
+      }, 0);
+    }
+    return 1;
+  };
+  return serializedIngestStringSize(name) + writeGenericValueSize(pipeline, "");
+}
+
+function formatIngestPipelineByteSize(bytes: number): string {
+  if (bytes < 0) return String(bytes) + "b";
+  const units = [
+    { divisor: 1_125_899_906_842_624, suffix: "pb" },
+    { divisor: 1_099_511_627_776, suffix: "tb" },
+    { divisor: 1_073_741_824, suffix: "gb" },
+    { divisor: 1_048_576, suffix: "mb" },
+    { divisor: 1_024, suffix: "kb" },
+  ];
+  const unit = units.find((candidate) => bytes >= candidate.divisor);
+  if (!unit) return String(bytes) + "b";
+  return (bytes / unit.divisor).toFixed(1).replace(/\.0$/u, "") + unit.suffix;
+}
+
+function validateIngestPipelineLimits(
+  name: string,
+  serializedSize: number,
+  existingSizes: ReadonlyMap<string, number>,
+  limits: { maxPipelines: number; maxPipelineSize: number; maxTotalSize: number },
+): void {
+  if (serializedSize > limits.maxPipelineSize) {
+    throw badRequest(
+      "pipeline [" + name + "] of size [" + formatIngestPipelineByteSize(serializedSize)
+        + "] exceeds the maximum allowed size of [" + formatIngestPipelineByteSize(limits.maxPipelineSize)
+        + "]; this limit is controlled by the [" + INGEST_PIPELINE_MAX_SIZE_SETTING + "] setting",
+    );
+  }
+  const replacedSize = existingSizes.get(name) ?? 0;
+  if (!existingSizes.has(name) && existingSizes.size >= limits.maxPipelines) {
+    throw badRequest(
+      "could not create pipeline [" + name + "] because the maximum number of pipelines ["
+        + limits.maxPipelines + "] would be exceeded; this limit is controlled by ["
+        + INGEST_PIPELINE_MAX_PIPELINES_SETTING + "] setting",
+    );
+  }
+  if (serializedSize <= replacedSize) return;
+  let totalSize = serializedSize;
+  for (const [existingName, existingSize] of existingSizes) {
+    if (existingName !== name) totalSize += existingSize;
+  }
+  if (totalSize > limits.maxTotalSize) {
+    throw badRequest(
+      "could not store pipeline [" + name + "] because the total size of all ingest pipelines ["
+        + formatIngestPipelineByteSize(totalSize) + "] would exceed the maximum allowed size of ["
+        + formatIngestPipelineByteSize(limits.maxTotalSize) + "]; this limit is controlled by ["
+        + INGEST_PIPELINE_MAX_TOTAL_SIZE_SETTING + "] setting",
+    );
+  }
+}
+
 const CLUSTER_SETTING_VALIDATORS: Record<string, (value: unknown) => boolean> = {
   "cluster.blocks.read_only": (value) => typeof value === "boolean" || value === "true" || value === "false",
   "cluster.blocks.read_only_allow_delete": (value) => typeof value === "boolean" || value === "true" || value === "false",
@@ -1033,6 +1419,11 @@ const CLUSTER_SETTING_VALIDATORS: Record<string, (value: unknown) => boolean> = 
   "esql.command.rerank.limit": (value) => Number.isSafeInteger(value) && Number(value) >= 1,
   "esql.command.completion.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
   "esql.command.completion.limit": (value) => Number.isSafeInteger(value) && Number(value) >= 1,
+  "esql.command.dense_vector.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
+  "esql.command.dense_vector.limit": (value) => Number.isSafeInteger(value) && Number(value) >= 1,
+  "esql.command.dense_vector.batch_size": (value) => Number.isSafeInteger(value) && Number(value) >= 1 && Number(value) <= 1_000,
+  "esql.command.dense_vector.default_inference_id": (value) => typeof value === "string" && (value.length === 0 || value.trim().length > 0),
+  "esql.external.managed_identity.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
   "esql.query.max_fillnull_fields": (value) => Number.isSafeInteger(value) && Number(value) >= 1 && Number(value) <= 10_000,
   "esql.query.max_branch_count_per_merge": (value) => Number.isSafeInteger(value) && Number(value) >= 1,
   "xpack.prometheus.query.timeout": (value) => value === -1 || value === "-1"
@@ -1042,6 +1433,10 @@ const CLUSTER_SETTING_VALIDATORS: Record<string, (value: unknown) => boolean> = 
     || typeof value === "string" && (durationMilliseconds(value) ?? 0) > 0,
   "ingest.geoip.downloader.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
   "ingest.geoip.downloader.eager.download": (value) => typeof value === "boolean" || value === "true" || value === "false",
+  [INGEST_PIPELINE_MAX_PIPELINES_SETTING]: (value) => Number.isSafeInteger(Number(value))
+    && Number(value) >= 1 && Number(value) <= 2_147_483_647,
+  [INGEST_PIPELINE_MAX_SIZE_SETTING]: (value) => parseIngestPipelineByteSize(value) !== undefined,
+  [INGEST_PIPELINE_MAX_TOTAL_SIZE_SETTING]: (value) => parseIngestPipelineByteSize(value) !== undefined,
   "ingest.geoip.downloader.poll.interval": (value) => {
     const duration = durationMilliseconds(value);
     return duration !== undefined && duration >= 86_400_000;
@@ -1061,11 +1456,14 @@ const CLUSTER_SETTING_VALIDATORS: Record<string, (value: unknown) => boolean> = 
   },
   "data_streams.lifecycle.retention.default": validGlobalRetention,
   "data_streams.lifecycle.retention.max": validGlobalRetention,
+  "data_streams.lifecycle.retention.failures_default": validGlobalRetention,
   "data_streams.lifecycle.poll_interval": (value) => {
     const duration = ilmDurationMilliseconds(value);
     return duration !== undefined && duration >= 1_000;
   },
   "data_streams.lifecycle.minimum.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
+  "data_streams.failure_store.enabled": (value) => Array.isArray(value)
+    && value.every((pattern) => typeof pattern === "string" && pattern.length > 0),
   "cluster.lifecycle.default.rollover": (value) => {
     try {
       parseDataStreamRolloverConditions(value);
@@ -1099,6 +1497,11 @@ const CLUSTER_SETTING_DEFAULTS: Record<string, unknown> = {
   "esql.command.rerank.limit": 1_000,
   "esql.command.completion.enabled": true,
   "esql.command.completion.limit": 100,
+  "esql.command.dense_vector.enabled": true,
+  "esql.command.dense_vector.limit": 1_000,
+  "esql.command.dense_vector.batch_size": 20,
+  "esql.command.dense_vector.default_inference_id": "",
+  "esql.external.managed_identity.enabled": false,
   "esql.query.max_fillnull_fields": 1_000,
   "esql.query.max_branch_count_per_merge": 8,
   "xpack.prometheus.query.timeout": "2m",
@@ -1106,10 +1509,14 @@ const CLUSTER_SETTING_DEFAULTS: Record<string, unknown> = {
   "ingest.geoip.downloader.enabled": true,
   "ingest.geoip.downloader.eager.download": false,
   "ingest.geoip.downloader.poll.interval": "3d",
+  [INGEST_PIPELINE_MAX_PIPELINES_SETTING]: 10_000,
+  [INGEST_PIPELINE_MAX_SIZE_SETTING]: "1mb",
+  [INGEST_PIPELINE_MAX_TOTAL_SIZE_SETTING]: "25mb",
   "slm.retention_schedule": "0 30 1 * * ?",
   "slm.retention_duration": "1h",
   "data_streams.lifecycle.retention.default": -1,
   "data_streams.lifecycle.retention.max": -1,
+  "data_streams.lifecycle.retention.failures_default": "30d",
   "data_streams.lifecycle.poll_interval": "5m",
   "data_streams.lifecycle.minimum.enabled": true,
   "cluster.lifecycle.default.rollover": DEFAULT_DATA_STREAM_LIFECYCLE_ROLLOVER,
@@ -1169,6 +1576,9 @@ function normalizeClusterSettingValue(name: string, value: unknown): unknown {
 }
 
 function getFieldValue(source: DocumentSource, path: string): unknown {
+  if (path === "_index") return asAliasOptions(source._ingest)?.index;
+  if (path === "_id") return ingestDocumentIdentity(source).id;
+  if (path === "_routing") return ingestDocumentIdentity(source).routing;
   const segments = path.split(".");
   const read = (current: unknown, segmentIndex: number): unknown => {
     if (segmentIndex === segments.length) return current;
@@ -1210,6 +1620,20 @@ function mappingAtPath(mappings: Record<string, unknown>, path: string): { mappi
 }
 
 function setFieldValue(source: DocumentSource, path: string, value: unknown): void {
+  if (path === "_index") {
+    const metadata = asAliasOptions(source._ingest) ?? {};
+    metadata.index = value;
+    source._ingest = metadata;
+    return;
+  }
+  if (path === "_id" || path === "_routing") {
+    const identity = ingestDocumentIdentity(source);
+    const key = path === "_id" ? "id" : "routing";
+    if (value === null || value === undefined) delete identity[key];
+    else if (typeof value === "string" || typeof value === "number") identity[key] = String(value);
+    else throw badRequest(`field [${path}] must be a string`);
+    return;
+  }
   setSafePathValue(source, path, value, {
     cloneValue: clone,
     emptyPathMessage: "processor field name must not be empty",
@@ -1368,6 +1792,11 @@ function diskBbqLicenseAvailable(licenseState: LicenseState): boolean {
   return license !== null && ["enterprise", "trial"].includes(license.type) && licenseStatus(license) === "active";
 }
 
+function rankVectorsLicenseAvailable(licenseState: LicenseState): boolean {
+  const license = licenseState.license;
+  return license !== null && ["enterprise", "trial"].includes(license.type) && licenseStatus(license) === "active";
+}
+
 function normalizeDenseVectorIndexOptions(
   mappings: Record<string, unknown>,
   licenseState: LicenseState,
@@ -1465,6 +1894,229 @@ function validateDenseVectorMappings(mappings: Record<string, unknown>): void {
     }
   };
   visit(mappings);
+}
+
+function rankVectorFields(mappings: Record<string, unknown>): Array<{ path: string; mapping: Record<string, unknown> }> {
+  const fields: Array<{ path: string; mapping: Record<string, unknown> }> = [];
+  const visit = (current: Record<string, unknown>, prefix = ""): void => {
+    for (const [name, rawMapping] of Object.entries(objectRecord(current.properties) ?? {})) {
+      const mapping = objectRecord(rawMapping);
+      if (!mapping) continue;
+      const path = prefix ? `${prefix}.${name}` : name;
+      if (mapping.type === "rank_vectors") fields.push({ path, mapping });
+      if (objectRecord(mapping.properties)) visit(mapping, path);
+    }
+  };
+  visit(mappings);
+  return fields;
+}
+
+function rankVectorValuesForSource(
+  mappings: Record<string, unknown>,
+  source: DocumentSource,
+): Record<string, StoredRankVectorValues | null> | undefined {
+  const values: Record<string, StoredRankVectorValues | null> = {};
+  for (const { path, mapping } of rankVectorFields(mappings)) {
+    const value = getFieldValue(source, path);
+    if (value === undefined) continue;
+    if (value === null) {
+      values[path] = null;
+      continue;
+    }
+    const elementType = String(mapping.element_type ?? "float");
+    const dimensions = mapping.dims === undefined ? undefined : Number(mapping.dims);
+    const parsed = parseRankVectorField(value, elementType, dimensions);
+    if (parsed) values[path] = parsed;
+  }
+  return Object.keys(values).length === 0 ? undefined : values;
+}
+
+function rankVectorStorageProperties(metadata: IndexMetadata, source: DocumentSource): Pick<StoredDocument, "rankVectorValues"> {
+  if (!shouldExcludeVectorSource(metadata.settings)) return {};
+  const rankVectorValues = rankVectorValuesForSource(metadata.mappings, source);
+  return rankVectorValues === undefined ? {} : { rankVectorValues };
+}
+
+function normalizeRankVectorMappings(
+  mappings: Record<string, unknown>,
+  source: DocumentSource,
+): { mappings: Record<string, unknown>; changed: boolean } {
+  const updated = clone(mappings);
+  let changed = false;
+  const visit = (current: Record<string, unknown>, prefix = ""): void => {
+    const properties = objectRecord(current.properties) ?? {};
+    for (const [name, rawMapping] of Object.entries(properties)) {
+      const mapping = objectRecord(rawMapping);
+      if (!mapping) continue;
+      const path = prefix ? `${prefix}.${name}` : name;
+      if (mapping.type === "rank_vectors") {
+        const value = getFieldValue(source, path);
+        if (value === undefined || value === null) continue;
+        const elementType = String(mapping.element_type ?? "float");
+        const dimensions = mapping.dims === undefined ? undefined : Number(mapping.dims);
+        const parsed = parseRankVectorField(value, elementType, dimensions);
+        if (!parsed) throw badRequest(`field [${path}] must contain up to [8192] vectors with equal dimensions and valid [${elementType}] values`);
+        if (mapping.dims === undefined) {
+          mapping.dims = parsed.dimensions;
+          changed = true;
+        }
+      } else if (objectRecord(mapping.properties)) {
+        visit(mapping, path);
+      }
+    }
+  };
+  visit(updated);
+  return { mappings: updated, changed };
+}
+
+function validateRankVectorMappings(mappings: Record<string, unknown>, source?: DocumentSource): void {
+  for (const { path, mapping } of rankVectorFields(mappings)) {
+    const elementType = String(mapping.element_type ?? "float");
+    if (!["float", "bfloat16", "byte", "bit"].includes(elementType)) {
+      throw badRequest(`rank_vectors field [${path}] has unsupported element_type [${elementType}]`);
+    }
+    if (mapping.dims !== undefined) {
+      const dimensions = mapping.dims;
+      if (typeof dimensions !== "number" || !Number.isSafeInteger(dimensions) || dimensions < 1 || dimensions > 4096
+        || elementType === "bit" && dimensions % 8 !== 0) {
+        throw badRequest(`rank_vectors field [${path}] has invalid dimensions [${String(mapping.dims)}]`);
+      }
+    }
+    if (source) {
+      const value = getFieldValue(source, path);
+      if (value !== undefined && value !== null
+        && !parseRankVectorField(value, elementType, mapping.dims === undefined ? undefined : Number(mapping.dims))) {
+        throw badRequest(`field [${path}] must contain up to [8192] vectors with equal dimensions and valid [${elementType}] values`);
+      }
+    }
+  }
+}
+
+function validateTokenCountMappings(mappings: Record<string, unknown>): void {
+  function visitField(fieldMapping: Record<string, unknown>, path: string): void {
+    if (fieldMapping.type === "token_count"
+      && (typeof fieldMapping.analyzer !== "string" || fieldMapping.analyzer.length === 0)) {
+      throw badRequest(`Analyzer must be set for field [${path}] but wasn't.`);
+    }
+    visit(fieldMapping, path);
+    for (const [multiFieldName, rawMultiField] of Object.entries(objectRecord(fieldMapping.fields) ?? {})) {
+      const multiField = objectRecord(rawMultiField);
+      if (multiField) visitField(multiField, `${path}.${multiFieldName}`);
+    }
+  }
+  function visit(mapping: Record<string, unknown>, prefix = ""): void {
+    for (const [name, rawMapping] of Object.entries(objectRecord(mapping.properties) ?? {})) {
+      const fieldMapping = objectRecord(rawMapping);
+      if (fieldMapping) visitField(fieldMapping, prefix ? `${prefix}.${name}` : name);
+    }
+  }
+  visit(mappings);
+}
+
+function normalizeConstantKeywordMappings(
+  mappings: Record<string, unknown>,
+  source?: DocumentSource,
+): { mappings: Record<string, unknown>; changed: boolean } {
+  const updated = clone(mappings);
+  let changed = false;
+  const visit = (mapping: Record<string, unknown>, prefix = ""): void => {
+    for (const [name, rawFieldMapping] of Object.entries(objectRecord(mapping.properties) ?? {})) {
+      const fieldMapping = objectRecord(rawFieldMapping);
+      if (!fieldMapping) continue;
+      visitField(fieldMapping, prefix ? prefix + "." + name : name);
+    }
+    for (const [name, rawFieldMapping] of Object.entries(objectRecord(mapping.fields) ?? {})) {
+      const fieldMapping = objectRecord(rawFieldMapping);
+      if (!fieldMapping) continue;
+      visitField(fieldMapping, prefix ? prefix + "." + name : name);
+    }
+  };
+  const visitField = (fieldMapping: Record<string, unknown>, path: string): void => {
+    if (fieldMapping.type === "constant_keyword") {
+      let value: string | undefined;
+      if (Object.hasOwn(fieldMapping, "value")) {
+        const configured = fieldMapping.value;
+        if (typeof configured !== "string" && (typeof configured !== "number" || !Number.isFinite(configured))) {
+          throw badRequest("Property [value] on field [" + path + "] must be a number or a string");
+        }
+        value = String(configured);
+        if (fieldMapping.value !== value) {
+          fieldMapping.value = value;
+          changed = true;
+        }
+      }
+      const raw = source === undefined ? undefined : getFieldValue(source, path);
+      if (raw !== undefined) {
+        const values = flattenValues(raw).map((entry) => {
+          if (entry === null) throw badRequest("[constant_keyword] field [" + path + "] doesn't accept [null] values");
+          if (typeof entry !== "string" && typeof entry !== "number" && typeof entry !== "boolean") {
+            throw badRequest("[constant_keyword] field [" + path + "] only accepts string or numeric values");
+          }
+          return String(entry);
+        });
+        if (values.length > 0) {
+          value ??= values[0];
+          if (values.some((entry) => entry !== value)) {
+            throw badRequest("[constant_keyword] field [" + path + "] only accepts values equal to its mapped value, but got [" + values.find((entry) => entry !== value) + "]");
+          }
+          if (fieldMapping.value === undefined) {
+            fieldMapping.value = value;
+            changed = true;
+          }
+        }
+      }
+    }
+    visit(fieldMapping, path);
+  };
+  visit(updated);
+  return { mappings: updated, changed };
+}
+
+function validateConstantKeywordMappingUpdate(
+  previous: Record<string, unknown>,
+  updated: Record<string, unknown>,
+): void {
+  const visit = (current: Record<string, unknown>, next: Record<string, unknown>, prefix = ""): void => {
+    for (const [name, rawFieldMapping] of Object.entries(objectRecord(current.properties) ?? {})) {
+      const previousField = objectRecord(rawFieldMapping);
+      const nextProperties = objectRecord(next.properties) ?? {};
+      const updatedField = objectRecord(nextProperties[name]);
+      if (previousField?.type === "constant_keyword" && Object.hasOwn(nextProperties, name) && !updatedField) {
+        throw badRequest("[constant_keyword] field [" + (prefix ? prefix + "." + name : name) + "] cannot be removed");
+      }
+      if (!previousField || !updatedField) continue;
+      const path = prefix ? prefix + "." + name : name;
+      if (previousField.type === "constant_keyword") {
+        if (updatedField.type !== "constant_keyword") {
+          throw badRequest("[constant_keyword] field [" + path + "] cannot change its mapped field type");
+        }
+        if (previousField.value !== undefined && String(previousField.value) !== String(updatedField.value)) {
+          throw badRequest("[constant_keyword] field [" + path + "] value cannot be changed once it has been set");
+        }
+      }
+      visit(previousField, updatedField, path);
+    }
+    for (const [name, rawFieldMapping] of Object.entries(objectRecord(current.fields) ?? {})) {
+      const previousField = objectRecord(rawFieldMapping);
+      const nextFields = objectRecord(next.fields) ?? {};
+      const updatedField = objectRecord(nextFields[name]);
+      if (previousField?.type === "constant_keyword" && Object.hasOwn(nextFields, name) && !updatedField) {
+        throw badRequest("[constant_keyword] field [" + (prefix ? prefix + "." + name : name) + "] cannot be removed");
+      }
+      if (!previousField || !updatedField) continue;
+      const path = prefix ? prefix + "." + name : name;
+      if (previousField.type === "constant_keyword") {
+        if (updatedField.type !== "constant_keyword") {
+          throw badRequest("[constant_keyword] field [" + path + "] cannot change its mapped field type");
+        }
+        if (previousField.value !== undefined && String(previousField.value) !== String(updatedField.value)) {
+          throw badRequest("[constant_keyword] field [" + path + "] value cannot be changed once it has been set");
+        }
+      }
+      visit(previousField, updatedField, path);
+    }
+  };
+  visit(previous, updated);
 }
 
 function knnFieldsInRequest(value: unknown): string[] {
@@ -1645,19 +2297,39 @@ function indexSettingsWithDefaults(
   defaultTierPreference?: string,
 ): Record<string, unknown> {
   const settingsWithTier = withDefaultIndexTierPreference(settings, defaultTierPreference);
+  const topMetricsMaxSize = getSetting(settingsWithTier, "index.top_metrics_max_size") ?? settingsWithTier.top_metrics_max_size;
   const resolved = {
     ...clone(settingsWithTier),
     "index.number_of_shards": getSetting(settingsWithTier, "index.number_of_shards") ?? settingsWithTier.number_of_shards ?? 1,
     "index.number_of_replicas": getSetting(settingsWithTier, "index.number_of_replicas") ?? settingsWithTier.number_of_replicas ?? 1,
     "index.translog.flush_threshold_size": getSetting(settingsWithTier, "index.translog.flush_threshold_size") ?? "10gb",
+    ...(topMetricsMaxSize === undefined ? {} : { "index.top_metrics_max_size": topMetricsMaxSize }),
     ...(getSetting(settingsWithTier, "index.number_of_routing_shards") === undefined && settingsWithTier.number_of_routing_shards === undefined
       ? {}
       : { "index.number_of_routing_shards": getSetting(settingsWithTier, "index.number_of_routing_shards") ?? settingsWithTier.number_of_routing_shards }),
   };
+  const excludeSourceVectors = getSetting(resolved, "index.mapping.exclude_source_vectors");
+  if (excludeSourceVectors !== undefined
+    && excludeSourceVectors !== true && excludeSourceVectors !== false
+    && excludeSourceVectors !== "true" && excludeSourceVectors !== "false") {
+    throw badRequest("index setting [index.mapping.exclude_source_vectors] must be a boolean");
+  }
+  validateTopMetricsMaxSize(resolved);
   validateIndexAllocationControlSettings(resolved);
   validateIndexTierPreferenceSettings(resolved);
   validateVectorSegmentMergePolicySettings(resolved);
   return resolved;
+}
+
+function validateTopMetricsMaxSize(settings: Record<string, unknown>): void {
+  const value = getSetting(settings, "index.top_metrics_max_size");
+  if (value === undefined || value === null) return;
+  const maximum = typeof value === "number" ? value
+    : typeof value === "string" && /^\d+$/u.test(value) ? Number(value)
+      : Number.NaN;
+  if (!Number.isSafeInteger(maximum) || maximum < 1 || maximum > 2_147_483_647) {
+    throw badRequest("index setting [index.top_metrics_max_size] must be a positive integer");
+  }
 }
 
 function validateVectorSegmentMergePolicySettings(settings: Record<string, unknown>): void {
@@ -1753,6 +2425,13 @@ interface BackgroundVectorMergeResult {
   merged?: boolean;
   mergedSegment?: VectorIndexSegment;
   error?: string;
+}
+
+export function vectorMergeWorkerLimit(processorCount = availableParallelism()): number {
+  if (!Number.isSafeInteger(processorCount) || processorCount < 1) {
+    throw new RangeError("vector merge processor count must be a positive integer");
+  }
+  return Math.max(1, Math.floor(processorCount / 2));
 }
 
 function vectorSegmentsFromMergeResult(
@@ -2047,6 +2726,55 @@ function inferMappings(mappings: Record<string, unknown>, source: DocumentSource
     : { mappings, changed: false };
 }
 
+function validateMappedDocumentValues(mappings: Record<string, unknown>, source: DocumentSource): void {
+  const validateProperties = (properties: Record<string, unknown>, value: Record<string, unknown>, prefix = ""): void => {
+    for (const [field, rawValue] of Object.entries(value)) {
+      const rawMapping = properties[field];
+      if (rawMapping === undefined || rawValue === null || rawValue === undefined) continue;
+      const mapping = objectRecord(rawMapping) ?? {};
+      if (mapping.enabled === false || mapping.type === "alias") continue;
+      const path = prefix ? `${prefix}.${field}` : field;
+      const fieldValues = Array.isArray(rawValue) ? rawValue : [rawValue];
+      for (const fieldValue of fieldValues) {
+        if (fieldValue === null || fieldValue === undefined) continue;
+        if (mapping.type === "object" || mapping.type === "nested" || mapping.type === undefined) {
+          if (typeof fieldValue !== "object" || Array.isArray(fieldValue)) {
+            throw new ApiError(400, "document_parsing_exception", `failed to parse field [${path}] of type [${mapping.type ?? "object"}]`);
+          }
+          validateProperties(objectRecord(mapping.properties) ?? {}, fieldValue as Record<string, unknown>, path);
+          continue;
+        }
+        if (["byte", "short", "integer", "long", "unsigned_long", "half_float", "float", "double", "scaled_float"].includes(String(mapping.type))) {
+          const numeric = typeof fieldValue === "number"
+            ? fieldValue
+            : typeof fieldValue === "string" && fieldValue.trim() !== "" ? Number(fieldValue) : Number.NaN;
+          if (!Number.isFinite(numeric)) {
+            throw new ApiError(400, "document_parsing_exception", `failed to parse field [${path}] of type [${String(mapping.type)}]`);
+          }
+          if (mapping.type === "unsigned_long" && numeric < 0) {
+            throw new ApiError(400, "document_parsing_exception", `failed to parse field [${path}] of type [unsigned_long]`);
+          }
+          continue;
+        }
+        if (mapping.type === "boolean") {
+          const valid = typeof fieldValue === "boolean"
+            || fieldValue === "true" || fieldValue === "false" || fieldValue === "1" || fieldValue === "0"
+            || fieldValue === 1 || fieldValue === 0;
+          if (!valid) throw new ApiError(400, "document_parsing_exception", `failed to parse field [${path}] of type [boolean]`);
+          continue;
+        }
+        if (mapping.type === "date" || mapping.type === "date_nanos") {
+          const valid = typeof fieldValue === "number"
+            ? Number.isFinite(fieldValue)
+            : typeof fieldValue === "string" && Number.isFinite(Date.parse(fieldValue));
+          if (!valid) throw new ApiError(400, "document_parsing_exception", `failed to parse field [${path}] of type [${String(mapping.type)}]`);
+        }
+      }
+    }
+  };
+  validateProperties(objectRecord(mappings.properties) ?? {}, source);
+}
+
 function denseVectorValues(value: unknown, elementType: string, dimensions?: number): number[] | undefined {
   return numericVector(value, elementType, dimensions);
 }
@@ -2252,7 +2980,70 @@ function validateGeoShapeMappings(mappings: Record<string, unknown>, source: Doc
             orientation: fieldMapping.orientation,
           });
         } catch (error) {
+          if (fieldMapping.ignore_malformed === true) continue;
           throw badRequest(`field [${path}] contains an invalid geo_shape: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        continue;
+      }
+      if (fieldMapping.properties !== null && typeof fieldMapping.properties === "object" && !Array.isArray(fieldMapping.properties)) {
+        visit(fieldMapping, path);
+      }
+    }
+  };
+  visit(mappings);
+}
+
+function validateCartesianPointMappings(mappings: Record<string, unknown>, source: DocumentSource): void {
+  const visit = (mapping: Record<string, unknown>, prefix = ""): void => {
+    const properties = mapping.properties !== null && typeof mapping.properties === "object" && !Array.isArray(mapping.properties)
+      ? mapping.properties as Record<string, unknown>
+      : {};
+    for (const [field, rawFieldMapping] of Object.entries(properties)) {
+      if (rawFieldMapping === null || typeof rawFieldMapping !== "object" || Array.isArray(rawFieldMapping)) continue;
+      const fieldMapping = rawFieldMapping as Record<string, unknown>;
+      const path = prefix ? `${prefix}.${field}` : field;
+      if (fieldMapping.type === "point") {
+        const value = getFieldValue(source, path);
+        if (value === undefined || value === null) continue;
+        try {
+          parseCartesianPoints(value, {
+            ignoreMalformed: fieldMapping.ignore_malformed === true,
+            ignoreZ: fieldMapping.ignore_z_value !== false,
+          });
+        } catch (error) {
+          throw badRequest(`field [${path}] contains an invalid cartesian_point: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        continue;
+      }
+      if (fieldMapping.properties !== null && typeof fieldMapping.properties === "object" && !Array.isArray(fieldMapping.properties)) {
+        visit(fieldMapping, path);
+      }
+    }
+  };
+  visit(mappings);
+}
+
+function validateCartesianShapeMappings(mappings: Record<string, unknown>, source: DocumentSource): void {
+  const visit = (mapping: Record<string, unknown>, prefix = ""): void => {
+    const properties = mapping.properties !== null && typeof mapping.properties === "object" && !Array.isArray(mapping.properties)
+      ? mapping.properties as Record<string, unknown>
+      : {};
+    for (const [field, rawFieldMapping] of Object.entries(properties)) {
+      if (rawFieldMapping === null || typeof rawFieldMapping !== "object" || Array.isArray(rawFieldMapping)) continue;
+      const fieldMapping = rawFieldMapping as Record<string, unknown>;
+      const path = prefix ? `${prefix}.${field}` : field;
+      if (fieldMapping.type === "shape") {
+        const value = getFieldValue(source, path);
+        if (value === undefined || value === null) continue;
+        try {
+          parseCartesianShape(value, {
+            coerce: fieldMapping.coerce === true,
+            ignoreZ: fieldMapping.ignore_z_value !== false,
+          });
+        } catch (error) {
+          if (fieldMapping.ignore_malformed !== true) {
+            throw badRequest(`field [${path}] contains an invalid cartesian_shape: ${error instanceof Error ? error.message : String(error)}`);
+          }
         }
         continue;
       }
@@ -2442,7 +3233,7 @@ function validatePercolatorStoredQueries(
   const unmappedFieldsAsText = getSetting(settings, "index.percolator.map_unmapped_fields_as_text") === true
     || getSetting(settings, "index.percolator.map_unmapped_fields_as_text") === "true";
   const queryFieldNames = new Set([
-    "term", "terms", "terms_set", "range", "match", "match_phrase", "match_phrase_prefix", "match_bool_prefix",
+    "bitmap_terms", "term", "terms", "terms_set", "range", "match", "match_phrase", "match_phrase_prefix", "match_bool_prefix",
     "prefix", "wildcard", "regexp", "fuzzy", "span_term", "rank_feature", "rank_features", "knn", "sparse_vector",
     "text_expansion", "weighted_tokens",
   ]);
@@ -2460,6 +3251,10 @@ function validatePercolatorStoredQueries(
     if (!object) return;
     for (const [name, body] of Object.entries(object)) {
       const options = objectRecord(body);
+      if (name === "bitmap_terms") {
+        validateField(options?.field);
+        continue;
+      }
       if (queryFieldNames.has(name)) {
         if (name === "text_expansion" || name === "weighted_tokens") {
           for (const field of Object.keys(options ?? {})) validateField(field);
@@ -2518,14 +3313,8 @@ function validatePercolatorStoredQueries(
   }
 }
 
-function replicaCount(metadata: IndexMetadata): number {
-  const settings = metadata.settings;
-  const flat = settings["index.number_of_replicas"] ?? settings.number_of_replicas;
-  const nested = typeof settings.index === "object" && settings.index !== null
-    ? (settings.index as Record<string, unknown>).number_of_replicas
-    : undefined;
-  const parsed = Number(flat ?? nested ?? 1);
-  return Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : 1;
+function replicaCount(metadata: IndexMetadata, dataNodeCount = 1): number {
+  return effectiveIndexReplicaCount(metadata.settings, dataNodeCount);
 }
 
 function wildcardMatch(pattern: string, value: string): boolean {
@@ -2537,6 +3326,65 @@ function asAliasOptions(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : undefined;
+}
+
+type IngestFailureMetadata = {
+  on_failure_message: string;
+  on_failure_processor_type: string;
+  on_failure_processor_tag: string | null;
+  on_failure_pipeline: string | null;
+};
+
+const ingestFailureMetadataByError = new WeakMap<object, IngestFailureMetadata>();
+
+function ingestFailureCauseMessage(error: unknown): string {
+  let current = error;
+  const seen = new Set<Error>();
+  while (current instanceof Error && current.cause !== undefined && !seen.has(current)) {
+    seen.add(current);
+    current = current.cause;
+  }
+  return current instanceof Error ? current.message : String(current);
+}
+
+function withIngestFailureMetadata<T>(source: DocumentSource, metadata: IngestFailureMetadata, run: () => T): T {
+  const hadIngestMetadata = Object.hasOwn(source, "_ingest");
+  const originalIngestMetadata = source._ingest;
+  const ingestMetadata = asAliasOptions(source._ingest) ?? {};
+  source._ingest = ingestMetadata;
+  const keys = Object.keys(metadata) as Array<keyof IngestFailureMetadata>;
+  const previous = new Map(keys.map((key) => [key, {
+    present: Object.hasOwn(ingestMetadata, key),
+    value: ingestMetadata[key],
+  }] as const));
+  for (const key of keys) ingestMetadata[key] = metadata[key];
+  try {
+    return run();
+  } finally {
+    for (const key of keys) {
+      const prior = previous.get(key)!;
+      if (prior.present) ingestMetadata[key] = prior.value;
+      else delete ingestMetadata[key];
+    }
+    if (!asAliasOptions(originalIngestMetadata)) {
+      if (hadIngestMetadata) source._ingest = originalIngestMetadata;
+      else delete source._ingest;
+    }
+  }
+}
+
+function ingestFailureMetadata(
+  error: unknown,
+  processorType: string,
+  processorTag: unknown,
+  pipelineStack: string[],
+): IngestFailureMetadata {
+  return {
+    on_failure_message: ingestFailureCauseMessage(error),
+    on_failure_processor_type: processorType,
+    on_failure_processor_tag: typeof processorTag === "string" ? processorTag : null,
+    on_failure_pipeline: pipelineStack.at(-1) ?? null,
+  };
 }
 
 function durationMilliseconds(value: unknown): number | undefined {
@@ -2650,6 +3498,24 @@ interface IndexReadContext {
   owner: string;
 }
 
+interface IngestSecurityPrincipalContext {
+  username: string;
+  roles: string[];
+  full_name?: string | null;
+  email?: string | null;
+  metadata: Record<string, unknown>;
+  apiKey?: { id: string; name: string; realm?: string; realmType?: string; metadata: Record<string, unknown> };
+  serviceAccount?: { namespace: string; service: string };
+  authenticationRealm?: { name: string; type: string };
+  lookupRealm?: { name: string; type: string };
+  authenticationType: "realm" | "api_key" | "bearer" | "service_account" | "internal";
+}
+
+interface IngestSecurityContext {
+  securityEnabled: boolean;
+  principal?: IngestSecurityPrincipalContext;
+}
+
 function emptySearchResult(): SearchResult {
   return {
     took: 0,
@@ -2709,7 +3575,7 @@ function indexMetadataFromEvent(event: StoreEvent): IndexMetadata[] {
     case "modify-data-streams":
       return [...event.updatedIndices, ...event.deletedIndices];
     case "put-data-stream":
-      return event.backingIndex ? [event.backingIndex] : [];
+      return [event.backingIndex, event.failureStoreIndex].filter((metadata): metadata is IndexMetadata => metadata !== undefined);
     case "migrate-index-alias-to-data-stream":
       return event.backingIndices;
     case "rollover-alias":
@@ -2721,9 +3587,14 @@ function indexMetadataFromEvent(event: StoreEvent): IndexMetadata[] {
 
 export class ElasticsearchEngine {
   readonly #indexReadAuthorization = new AsyncLocalStorage<IndexReadContext>();
+  readonly #ingestSecurityContext = new AsyncLocalStorage<IngestSecurityContext>();
 
   withIndexReadAuthorization<T>(authorize: IndexReadAuthorization, owner: string, operation: () => T): T {
     return this.#indexReadAuthorization.run({ authorize, owner }, operation);
+  }
+
+  withIngestSecurityContext<T>(context: IngestSecurityContext, operation: () => T): T {
+    return this.#ingestSecurityContext.run(context, operation);
   }
 
   #authorizeIndexRead(selector: string | undefined, indices: IndexMetadata[], privilege: IndexReadPrivilege = "read"): Map<string, IndexReadPolicy> {
@@ -2806,55 +3677,61 @@ export class ElasticsearchEngine {
     this.#startNextVectorSegmentMerge();
   }
 
-  #ensureVectorMergeWorker(): Worker {
-    if (this.#vectorMergeWorker) return this.#vectorMergeWorker;
+  #ensureVectorMergeWorker(): Worker | undefined {
+    const idleWorker = [...this.#vectorMergeWorkers].find((worker) => !this.#vectorMergeReservations.has(worker));
+    if (idleWorker) return idleWorker;
+    if (this.#vectorMergeWorkers.size >= this.#maxVectorMergeWorkers) return undefined;
     const worker = new Worker(new URL("./vector-merge-worker.js", import.meta.url));
     worker.unref();
-    worker.on("message", (result: BackgroundVectorMergeResult) => this.#completeVectorSegmentMerge(result));
+    this.#vectorMergeWorkers.add(worker);
+    worker.on("message", (result: BackgroundVectorMergeResult) => this.#completeVectorSegmentMerge(worker, result));
     worker.on("error", (error: Error) => this.#failVectorMergeWorker(worker, error));
-    worker.on("exit", (code: number) => {
-      if (this.#vectorMergeWorker !== worker) return;
-      this.#vectorMergeWorker = undefined;
-      if (this.#activeVectorMergeJob) {
-        const job = this.#activeVectorMergeJob;
-        this.#activeVectorMergeJob = undefined;
-        if (!this.#closed) {
-          process.emitWarning(`Vector merge worker exited with code [${code}] while merging [${job.indexName}][${job.shardId}]`);
-        }
-      }
-      this.#startNextVectorSegmentMerge();
-    });
-    this.#vectorMergeWorker = worker;
+    worker.on("exit", (code: number) => this.#handleVectorMergeWorkerExit(worker, code));
     return worker;
   }
 
+  #nextPendingVectorSegmentMerge(): [string, { indexName: string; shardId: number }] | undefined {
+    for (const [key, target] of this.#pendingVectorSegmentMerges) {
+      if (!this.#activeVectorMergeKeys.has(key)) return [key, target];
+    }
+    return undefined;
+  }
+
   #startNextVectorSegmentMerge(): void {
-    if (this.#closed || this.#activeVectorMergeJob || this.#backgroundVectorMergeImmediate
-      || this.#pendingVectorSegmentMerges.size === 0) return;
+    if (this.#closed || this.#backgroundVectorMergeImmediate
+      || this.#pendingVectorSegmentMerges.size === 0
+      || this.#vectorMergeReservations.size >= this.#maxVectorMergeWorkers) return;
+    if (!this.#nextPendingVectorSegmentMerge()) return;
     this.#backgroundVectorMergeImmediate = setImmediate(() => {
       this.#backgroundVectorMergeImmediate = undefined;
-      const next = this.#pendingVectorSegmentMerges.entries().next().value as [string, { indexName: string; shardId: number }] | undefined;
+      const next = this.#nextPendingVectorSegmentMerge();
       if (!next) return;
       const [nextKey, target] = next;
+      let worker: Worker | undefined;
+      try {
+        worker = this.#ensureVectorMergeWorker();
+      } catch (error) {
+        process.emitWarning(`Automatic vector segment merge worker could not start for [${target.indexName}][${target.shardId}]: ${String(error)}`);
+        return;
+      }
+      if (!worker) return;
       this.#pendingVectorSegmentMerges.delete(nextKey);
+      this.#vectorMergeReservations.set(worker, nextKey);
+      this.#activeVectorMergeKeys.add(nextKey);
       void this.#mutex.runExclusive(async () => {
-        if (this.#closed) return false;
+        if (this.#closed) return undefined;
         const state = this.#indices.get(target.indexName);
         const shard = state?.shards[target.shardId];
         if (!state || !shard || state.metadata.state !== "open"
           || (this.#localShardCopies !== undefined && !this.#localShardCopies.has(shardCopyKey(state.metadata, shard.id)))) {
-          return false;
+          return undefined;
         }
-        if (shard.invertedIndex.vectorSegments.length === 0) return false;
+        if (shard.invertedIndex.vectorSegments.length === 0) return undefined;
         const policy = vectorSegmentMergePolicy(state.metadata.settings);
-        const segmentCount = shard.invertedIndex.vectorSegments.length;
-        const thresholdReached = policy.type === "tiered"
-          ? segmentCount > policy.segmentsPerTier
-          : segmentCount >= policy.mergeFactor;
-        if (!policy.mergesEnabled || !thresholdReached) return false;
         const vectorSegments = shard.invertedIndex.vectorSegments;
+        if (!shouldMergeVectorSegments(vectorSegments, policy)) return undefined;
         const plan = planVectorSegmentMerge(vectorSegments, policy);
-        if (!plan.changed) return false;
+        if (!plan.changed) return undefined;
         if (plan.mergePositions.length === 0) {
           const retainedPositions = plan.vectorSegmentOrder.filter((position): position is number => position !== null);
           if (retainedPositions.length !== plan.vectorSegmentOrder.length) {
@@ -2864,7 +3741,7 @@ export class ElasticsearchEngine {
           if (retainedSegments.length !== vectorSegments.length) {
             this.#replaceVectorSegments(shard, retainedSegments);
           }
-          return false;
+          return undefined;
         }
         const selectedDocuments = new Map<string, VectorSegmentDocument>();
         for (const position of plan.mergePositions) {
@@ -2876,7 +3753,7 @@ export class ElasticsearchEngine {
             }
           }
         }
-        if (selectedDocuments.size === 0) return false;
+        if (selectedDocuments.size === 0) return undefined;
         const id = ++this.#nextVectorMergeJobId;
         const job: BackgroundVectorMergeJob = {
           id,
@@ -2891,42 +3768,68 @@ export class ElasticsearchEngine {
           vectorSegments,
           vectorSegmentOrder: plan.vectorSegmentOrder,
         };
-        this.#activeVectorMergeJob = job;
-        this.#ensureVectorMergeWorker().postMessage({
-          id,
-          documents: [...selectedDocuments.values()],
-          mappings: state.metadata.mappings,
-        });
-        return true;
-      }).then((started) => {
-        if (!started) this.#startNextVectorSegmentMerge();
-      }).catch((error: unknown) => {
-        this.#activeVectorMergeJob = undefined;
-        const worker = this.#vectorMergeWorker;
-        this.#vectorMergeWorker = undefined;
-        if (worker) void worker.terminate();
-        process.emitWarning(`Automatic vector segment merge failed for [${target.indexName}][${target.shardId}]: ${String(error)}`);
+        return {
+          job,
+          request: {
+            id,
+            documents: [...selectedDocuments.values()],
+            mappings: state.metadata.mappings,
+            diskBbqMergeProfiles: vectorMergeTrainingProfiles(
+              plan.mergePositions.map((position) => vectorSegments[position]!),
+              selectedDocuments.values(),
+            ),
+          },
+        };
+      }).then((execution) => {
+        if (!execution) {
+          this.#vectorMergeReservations.delete(worker);
+          this.#activeVectorMergeKeys.delete(nextKey);
+          this.#startNextVectorSegmentMerge();
+          return;
+        }
+        if (this.#closed) {
+          this.#vectorMergeReservations.delete(worker);
+          this.#activeVectorMergeKeys.delete(nextKey);
+          return;
+        }
+        this.#activeVectorMergeJobs.set(worker, execution.job);
+        try {
+          worker.postMessage(execution.request);
+        } catch (error) {
+          this.#failVectorMergeWorker(worker, error instanceof Error ? error : new Error(String(error)));
+        }
         this.#startNextVectorSegmentMerge();
+      }).catch((error: unknown) => {
+        this.#failVectorMergeWorker(worker, error instanceof Error ? error : new Error(String(error)));
       });
+      this.#startNextVectorSegmentMerge();
     });
     this.#backgroundVectorMergeImmediate.unref();
   }
 
-  #completeVectorSegmentMerge(result: BackgroundVectorMergeResult): void {
-    const job = this.#activeVectorMergeJob;
-    if (!job || result.id !== job.id) return;
-    this.#activeVectorMergeJob = undefined;
+  #completeVectorSegmentMerge(worker: Worker, result: BackgroundVectorMergeResult): void {
+    const job = this.#activeVectorMergeJobs.get(worker);
+    if (!job) return;
+    if (result.id !== job.id) {
+      this.#failVectorMergeWorker(worker, new Error(`Vector merge worker returned unexpected job [${result.id}]`));
+      return;
+    }
+    this.#activeVectorMergeJobs.delete(worker);
+    this.#vectorMergeReservations.delete(worker);
     if (result.error) {
+      this.#activeVectorMergeKeys.delete(job.key);
       process.emitWarning(`Automatic vector segment merge failed for [${job.indexName}][${job.shardId}]: ${result.error}`);
       this.#startNextVectorSegmentMerge();
       return;
     }
     if (result.merged !== true) {
+      this.#activeVectorMergeKeys.delete(job.key);
       this.#startNextVectorSegmentMerge();
       return;
     }
     const vectorSegments = vectorSegmentsFromMergeResult(job, result);
     if (!vectorSegments) {
+      this.#activeVectorMergeKeys.delete(job.key);
       process.emitWarning(`Automatic vector segment merge returned an invalid result for [${job.indexName}][${job.shardId}]`);
       this.#startNextVectorSegmentMerge();
       return;
@@ -2949,18 +3852,41 @@ export class ElasticsearchEngine {
       if (applied && !this.#closed) this.#pendingVectorSegmentMerges.set(job.key, { indexName: job.indexName, shardId: job.shardId });
     }).catch((error: unknown) => {
       process.emitWarning(`Automatic vector segment merge failed for [${job.indexName}][${job.shardId}]: ${String(error)}`);
-    }).finally(() => this.#startNextVectorSegmentMerge());
+    }).finally(() => {
+      this.#activeVectorMergeKeys.delete(job.key);
+      this.#startNextVectorSegmentMerge();
+    });
+    this.#startNextVectorSegmentMerge();
   }
 
   #failVectorMergeWorker(worker: Worker, error: Error): void {
-    if (this.#vectorMergeWorker !== worker) return;
-    this.#vectorMergeWorker = undefined;
-    const job = this.#activeVectorMergeJob;
-    this.#activeVectorMergeJob = undefined;
-    if (job && !this.#closed) {
-      process.emitWarning(`Automatic vector segment merge failed for [${job.indexName}][${job.shardId}]: ${error.message}`);
+    if (!this.#vectorMergeWorkers.delete(worker)) return;
+    const job = this.#activeVectorMergeJobs.get(worker);
+    const reservedKey = this.#vectorMergeReservations.get(worker);
+    this.#activeVectorMergeJobs.delete(worker);
+    this.#vectorMergeReservations.delete(worker);
+    const activeKey = job?.key ?? reservedKey;
+    if (activeKey) this.#activeVectorMergeKeys.delete(activeKey);
+    if ((job || reservedKey) && !this.#closed) {
+      const target = job ? `[${job.indexName}][${job.shardId}]` : `[${reservedKey}]`;
+      process.emitWarning(`Automatic vector segment merge failed for ${target}: ${error.message}`);
     }
     void worker.terminate();
+    this.#startNextVectorSegmentMerge();
+  }
+
+  #handleVectorMergeWorkerExit(worker: Worker, code: number): void {
+    if (!this.#vectorMergeWorkers.delete(worker)) return;
+    const job = this.#activeVectorMergeJobs.get(worker);
+    const reservedKey = this.#vectorMergeReservations.get(worker);
+    this.#activeVectorMergeJobs.delete(worker);
+    this.#vectorMergeReservations.delete(worker);
+    const activeKey = job?.key ?? reservedKey;
+    if (activeKey) this.#activeVectorMergeKeys.delete(activeKey);
+    if ((job || reservedKey) && !this.#closed) {
+      const target = job ? `[${job.indexName}][${job.shardId}]` : `[${reservedKey}]`;
+      process.emitWarning(`Vector merge worker exited with code [${code}] while merging ${target}`);
+    }
     this.#startNextVectorSegmentMerge();
   }
 
@@ -2984,9 +3910,11 @@ export class ElasticsearchEngine {
   readonly #dataStreams = new Map<string, DataStreamMetadata>();
   readonly #dataStreamLifecycleErrors = new Map<string, string>();
   readonly #ingestPipelines = new Map<string, IngestPipelineDefinition>();
+  readonly #ingestPipelineSerializedSizes = new Map<string, number>();
   readonly #geoIpDatabaseConfigurations = new Map<string, GeoIpDatabaseConfigurationRecord>();
   readonly #geoIpDatabases: GeoIpDatabaseService;
   readonly #geoIpDownloader: GeoIpDatabaseDownloader;
+  readonly #userAgentParsers: ReadonlyMap<string, EsqlUserAgentParser>;
   readonly #logstashPipelines = new Map<string, LogstashPipelineDefinition>();
   #licenseState: LicenseState = createInitialLicenseState();
   readonly #ingestPipelineStats = new Map<string, IngestPipelineRuntimeStats>();
@@ -2996,6 +3924,7 @@ export class ElasticsearchEngine {
   readonly #esqlDatasets = new Map<string, EsqlResourceDefinition>();
   readonly #esqlViews = new Map<string, EsqlResourceDefinition>();
   readonly #enrichPolicies = new Map<string, EnrichPolicyDefinition>();
+  readonly #autoscalingPolicies = new Map<string, AutoscalingPolicyDefinition>();
   readonly #ilmPolicies = new Map<string, IlmPolicyDefinition>();
   #ilmOperationMode: IlmOperationMode = "RUNNING";
   readonly #slmPolicies = new Map<string, SlmPolicyDefinition>();
@@ -3028,6 +3957,8 @@ export class ElasticsearchEngine {
   readonly #mlCalendars = new Map<string, MlCalendarRecord>();
   readonly #ccrAutoFollowPatterns = new Map<string, CcrAutoFollowPatternRecord>();
   readonly #ccrFollowers = new Map<string, CcrFollowerRecord>();
+  #ilmCcrUnfollowHandler: ((indexName: string) => Promise<void>) | undefined;
+  #ilmShrinkPrepareHandler: ((indexName: string) => Promise<boolean>) | undefined;
   #mlUpgradeMode = false;
   readonly #watches = new Map<string, WatcherRecord>();
   #watcherServiceState: WatcherServiceState = "started";
@@ -3078,11 +4009,14 @@ export class ElasticsearchEngine {
   readonly #incomingShardRecoveries = new Map<string, ShardRecoverySession<IncomingShardRecoveryData>>();
   readonly #reservedLocalShardCopies = new Map<string, number>();
   readonly #pendingVectorSegmentMerges = new Map<string, { indexName: string; shardId: number }>();
+  readonly #vectorMergeWorkers = new Set<Worker>();
+  readonly #vectorMergeReservations = new Map<Worker, string>();
+  readonly #activeVectorMergeJobs = new Map<Worker, BackgroundVectorMergeJob>();
+  readonly #activeVectorMergeKeys = new Set<string>();
+  readonly #maxVectorMergeWorkers = vectorMergeWorkerLimit();
   #localShardCopies: Set<string> | undefined;
   #compactionTimer: NodeJS.Timeout | undefined;
   #backgroundVectorMergeImmediate: NodeJS.Immediate | undefined;
-  #vectorMergeWorker: Worker | undefined;
-  #activeVectorMergeJob: BackgroundVectorMergeJob | undefined;
   #nextVectorMergeJobId = 0;
   #closed = false;
 
@@ -3092,6 +4026,7 @@ export class ElasticsearchEngine {
     inferenceEncryptionKeyMaterial: InferenceEncryptionKeyMaterial,
     geoIpDatabases: GeoIpDatabaseService,
     geoIpDownloader: GeoIpDatabaseDownloader,
+    userAgentParsers: ReadonlyMap<string, EsqlUserAgentParser>,
   ) {
     this.dataPath = dataPath;
     this.clusterName = clusterName;
@@ -3102,6 +4037,7 @@ export class ElasticsearchEngine {
     this.#pendingInferenceEncryptionKey = inferenceEncryptionKeyMaterial.pending;
     this.#geoIpDatabases = geoIpDatabases;
     this.#geoIpDownloader = geoIpDownloader;
+    this.#userAgentParsers = userAgentParsers;
     this.#eventLog = new EventLog(join(dataPath, "translog", "events.jsonl"));
     this.#shardDataStore = new ShardDataStore(join(dataPath, "shards"));
     this.#ccrRestoreFileStore = new CcrRestoreFileStore(join(dataPath, "shards"));
@@ -3114,16 +4050,20 @@ export class ElasticsearchEngine {
     configPath = "config",
   ): Promise<ElasticsearchEngine> {
     const keyMaterial = await loadInferenceEncryptionKey(dataPath, inferenceEncryptionKey);
+    const userAgentParsers = await loadEsqlUserAgentParsers(configPath);
     const geoIpDatabases = await GeoIpDatabaseService.open(join(configPath, "ingest-geoip"), join(dataPath, "geoip-databases"));
     const geoIpDownloader = new GeoIpDatabaseDownloader(join(dataPath, "geoip-databases"), geoIpDatabases);
-    const engine = new ElasticsearchEngine(dataPath, clusterName, keyMaterial, geoIpDatabases, geoIpDownloader);
+    const engine = new ElasticsearchEngine(dataPath, clusterName, keyMaterial, geoIpDatabases, geoIpDownloader, userAgentParsers);
     try {
       await engine.#eventLog.load(async (event) => {
       engine.#applyEvent(event);
       if (event.type === "create-index" || event.type === "import-dangling-index" || event.type === "create-ccr-follower-index") {
         await engine.#loadShardData(event.metadata);
       }
-      else if (event.type === "put-data-stream" && event.backingIndex) await engine.#loadShardData(event.backingIndex);
+      else if (event.type === "put-data-stream") {
+        if (event.backingIndex) await engine.#loadShardData(event.backingIndex);
+        if (event.failureStoreIndex) await engine.#loadShardData(event.failureStoreIndex);
+      }
       else if (event.type === "rollover-alias") await engine.#loadShardData(event.newMetadata);
       else if (event.type === "put-document" || event.type === "delete-document" || event.type === "advance-shard-sequence") {
         await engine.#persistShardEvent(event);
@@ -3265,7 +4205,7 @@ export class ElasticsearchEngine {
         legacyKey: this.#inferenceEncryptionBaseKey,
         ...(this.#inferenceEncryptionGenerationId ? { generationId: this.#inferenceEncryptionGenerationId } : {}),
         ...(this.#pendingInferenceEncryptionKey ? { pending: this.#pendingInferenceEncryptionKey } : {}),
-      }, this.#geoIpDatabases, new GeoIpDatabaseDownloader(join(this.dataPath, "geoip-databases"), this.#geoIpDatabases));
+      }, this.#geoIpDatabases, new GeoIpDatabaseDownloader(join(this.dataPath, "geoip-databases"), this.#geoIpDatabases), this.#userAgentParsers);
       for (const event of checkpoint.events) scratch.#applyEvent(event);
       scratch.#restoreLogCheckpoint(checkpoint.state);
       await this.#eventLog.installCheckpoint(checkpoint);
@@ -3278,6 +4218,7 @@ export class ElasticsearchEngine {
       replaceMap(this.#indexMetadataHistory, scratch.#indexMetadataHistory);
       replaceMap(this.#dataStreams, scratch.#dataStreams);
       replaceMap(this.#ingestPipelines, scratch.#ingestPipelines);
+      replaceMap(this.#ingestPipelineSerializedSizes, scratch.#ingestPipelineSerializedSizes);
       replaceMap(this.#geoIpDatabaseConfigurations, scratch.#geoIpDatabaseConfigurations);
       replaceMap(this.#logstashPipelines, scratch.#logstashPipelines);
       replaceMap(this.#storedScripts, scratch.#storedScripts);
@@ -3286,6 +4227,7 @@ export class ElasticsearchEngine {
       replaceMap(this.#esqlDatasets, scratch.#esqlDatasets);
       replaceMap(this.#esqlViews, scratch.#esqlViews);
       replaceMap(this.#enrichPolicies, scratch.#enrichPolicies);
+      replaceMap(this.#autoscalingPolicies, scratch.#autoscalingPolicies);
       replaceMap(this.#ilmPolicies, scratch.#ilmPolicies);
       replaceMap(this.#slmPolicies, scratch.#slmPolicies);
       replaceMap(this.#dataTransforms, scratch.#dataTransforms);
@@ -3394,6 +4336,14 @@ export class ElasticsearchEngine {
     this.#eventLog.setPublisher(publisher);
   }
 
+  setIlmCcrUnfollowHandler(handler: ((indexName: string) => Promise<void>) | undefined): void {
+    this.#ilmCcrUnfollowHandler = handler;
+  }
+
+  setIlmShrinkPrepareHandler(handler: ((indexName: string) => Promise<boolean>) | undefined): void {
+    this.#ilmShrinkPrepareHandler = handler;
+  }
+
   setEventProposer(proposer: ((event: StoreEvent, expectedPosition: number, expectedHash: string) => Promise<number | undefined>) | undefined): void {
     this.#eventLog.setProposer(proposer);
   }
@@ -3425,6 +4375,15 @@ export class ElasticsearchEngine {
           || !Number.isSafeInteger(assignment.copy) || assignment.copy < 0
           || assignment.primary !== (assignment.copy === 0)) {
           throw badRequest(`invalid shard allocation for [${assignment.index}][${assignment.shard}]`);
+        }
+        if (assignment.failedAttempts !== undefined
+          && (!Number.isSafeInteger(assignment.failedAttempts) || assignment.failedAttempts < 0)
+          || assignment.failedNodeIds !== undefined && (!Array.isArray(assignment.failedNodeIds)
+            || assignment.failedNodeIds.some((nodeId) => typeof nodeId !== "string"))
+          || assignment.failureDetails !== undefined && typeof assignment.failureDetails !== "string"
+          || assignment.lastAllocationStatus !== undefined && !["no_attempt", "deciders_no"].includes(assignment.lastAllocationStatus)
+          || assignment.lastAllocatedNodeId !== undefined && typeof assignment.lastAllocatedNodeId !== "string") {
+          throw badRequest(`invalid allocation failure details for [${assignment.index}][${assignment.shard}]`);
         }
       }
       for (const update of primaryTerms) {
@@ -3982,6 +4941,7 @@ export class ElasticsearchEngine {
         legacyIndexTemplates: Object.fromEntries([...this.#legacyIndexTemplates].map(([name, value]) => [name, clone(value)])),
         componentTemplates: Object.fromEntries([...this.#componentTemplates].map(([name, value]) => [name, clone(value)])),
         ingestPipelines: Object.fromEntries([...this.#ingestPipelines].map(([name, value]) => [name, clone(value)])),
+        ingestPipelineSerializedSizes: Object.fromEntries(this.#ingestPipelineSerializedSizes),
         logstashPipelines: Object.fromEntries([...this.#logstashPipelines].map(([name, value]) => [name, clone(value)])),
         licenseState: clone(this.#licenseState),
         storedScripts: Object.fromEntries([...this.#storedScripts].map(([name, value]) => [name, clone(value)])),
@@ -4104,7 +5064,10 @@ export class ElasticsearchEngine {
       await this.createIndex(name, { settings, mappings: saved.metadata.mappings, aliases });
       restoredNames.set(saved.metadata.name, name);
       for (const document of saved.documents) {
-        await this.indexDocument(name, document.id, document.source, { ...(document.routing ? { routing: document.routing } : {}) });
+        await this.indexDocument(name, document.id, document.source, {
+          ...(document.routing ? { routing: document.routing } : {}),
+          ...(document.sourceNumberTokens === undefined ? {} : { sourceNumberTokens: document.sourceNumberTokens }),
+        });
       }
       if (saved.metadata.state === "closed") await this.closeIndex(name);
     }
@@ -4148,6 +5111,11 @@ export class ElasticsearchEngine {
       return this.getEffectiveClusterSetting(NODE_CONCURRENT_RECOVERIES_SETTING);
     }
     return CLUSTER_SETTING_DEFAULTS[name];
+  }
+
+  getIngestPipelineMaxPipelineSizeBytes(): number {
+    return parseIngestPipelineByteSize(this.getEffectiveClusterSetting(INGEST_PIPELINE_MAX_SIZE_SETTING))
+      ?? DEFAULT_INGEST_PIPELINE_MAX_SIZE;
   }
 
   getDefaultClusterSettings(): Record<string, unknown> {
@@ -4197,6 +5165,18 @@ export class ElasticsearchEngine {
     }
     await this.#mutex.runExclusive(async () => {
       await this.#eventLog.appendReplicated(entry);
+    });
+  }
+
+  async prepareReplicatedEvents(entries: EventLogEntry[]): Promise<void> {
+    if (entries.length === 0) return;
+    const activeAppend = this.#eventLog.activeAppend;
+    if (activeAppend) {
+      await this.#eventLog.appendReplicatedBatch(entries);
+      return;
+    }
+    await this.#mutex.runExclusive(async () => {
+      await this.#eventLog.appendReplicatedBatch(entries);
     });
   }
 
@@ -4551,10 +5531,12 @@ export class ElasticsearchEngine {
         this.#componentTemplates.delete(event.name);
         break;
       case "put-data-stream":
-        if (event.backingIndex && !this.#indices.has(event.backingIndex.name)) {
-          const state = createIndexState(event.backingIndex);
-          this.#indices.set(event.backingIndex.name, state);
-          this.#loadSynonymSetsForIndex(state);
+        for (const metadata of [event.backingIndex, event.failureStoreIndex]) {
+          if (metadata && !this.#indices.has(metadata.name)) {
+            const state = createIndexState(metadata);
+            this.#indices.set(metadata.name, state);
+            this.#loadSynonymSetsForIndex(state);
+          }
         }
         this.#dataStreams.set(event.dataStream.name, { ...event.dataStream, aliases: event.dataStream.aliases ?? {} });
         break;
@@ -4576,7 +5558,7 @@ export class ElasticsearchEngine {
         break;
       case "delete-data-stream": {
         const stream = this.#dataStreams.get(event.name);
-        if (stream) for (const index of stream.indices) {
+        if (stream) for (const index of [...stream.indices, ...(stream.failureStore?.indices ?? [])]) {
           const metadata = this.#indices.get(index)?.metadata;
           if (metadata) this.#shardDataStore.forgetIndex(metadata);
           this.#indices.delete(index);
@@ -4599,10 +5581,15 @@ export class ElasticsearchEngine {
       }
       case "put-ingest-pipeline":
         this.#ingestPipelines.set(event.name, event.pipeline);
+        this.#ingestPipelineSerializedSizes.set(
+          event.name,
+          event.serializedSize ?? serializedIngestPipelineSize(event.name, event.pipeline),
+        );
         this.#geoIpDownloader.setPipelines(Object.fromEntries(this.#ingestPipelines));
         break;
       case "delete-ingest-pipeline":
         this.#ingestPipelines.delete(event.name);
+        this.#ingestPipelineSerializedSizes.delete(event.name);
         this.#geoIpDownloader.setPipelines(Object.fromEntries(this.#ingestPipelines));
         break;
       case "put-geoip-database-configuration":
@@ -4657,6 +5644,12 @@ export class ElasticsearchEngine {
         break;
       case "delete-ilm-policy":
         this.#ilmPolicies.delete(event.name);
+        break;
+      case "put-autoscaling-policy":
+        this.#autoscalingPolicies.set(event.name, clone(event.policy));
+        break;
+      case "delete-autoscaling-policy":
+        this.#autoscalingPolicies.delete(event.name);
         break;
       case "set-ilm-operation-mode":
         this.#ilmOperationMode = event.operationMode;
@@ -5079,7 +6072,14 @@ export class ElasticsearchEngine {
         this.#componentTemplates.clear();
         for (const [name, template] of Object.entries(event.state.componentTemplates)) this.#componentTemplates.set(name, clone(template));
         this.#ingestPipelines.clear();
-        for (const [name, pipeline] of Object.entries(event.state.ingestPipelines)) this.#ingestPipelines.set(name, clone(pipeline));
+        this.#ingestPipelineSerializedSizes.clear();
+        for (const [name, pipeline] of Object.entries(event.state.ingestPipelines)) {
+          this.#ingestPipelines.set(name, clone(pipeline));
+          this.#ingestPipelineSerializedSizes.set(
+            name,
+            event.state.ingestPipelineSerializedSizes?.[name] ?? serializedIngestPipelineSize(name, pipeline),
+          );
+        }
         this.#logstashPipelines.clear();
         for (const [name, pipeline] of Object.entries(event.state.logstashPipelines ?? {})) this.#logstashPipelines.set(name, clone(pipeline));
         if (event.state.licenseState) this.#licenseState = clone(event.state.licenseState);
@@ -5339,6 +6339,9 @@ export class ElasticsearchEngine {
     if (left.mappings || right.mappings) merged.mappings = mergeRecords(left.mappings ?? {}, right.mappings ?? {});
     if (left.aliases || right.aliases) merged.aliases = mergeRecords(left.aliases ?? {}, right.aliases ?? {});
     if (left.lifecycle || right.lifecycle) merged.lifecycle = mergeRecords(left.lifecycle ?? {}, right.lifecycle ?? {});
+    if (left.data_stream_options || right.data_stream_options) {
+      merged.data_stream_options = mergeRecords(left.data_stream_options ?? {}, right.data_stream_options ?? {});
+    }
     return merged;
   }
 
@@ -5403,6 +6406,9 @@ export class ElasticsearchEngine {
       validateCompletionContextMappings(metadata.mappings);
       validateSemanticTextMappings(metadata.mappings);
       validateSparseVectorMappings(metadata.mappings);
+      validateTokenCountMappings(metadata.mappings);
+      validateRankVectorMappings(metadata.mappings);
+      this.#assertRankVectorsLicense(metadata.mappings);
       validateParentJoinMappings(metadata.mappings, metadata.settings);
       primaryShardCount(metadata);
       const event: StoreEvent = { type: "create-index", metadata };
@@ -5510,6 +6516,9 @@ export class ElasticsearchEngine {
         mappings: clone(resolved.mappings ?? { dynamic: true, properties: {} }),
         aliases,
       };
+      validateTokenCountMappings(metadata.mappings);
+      validateRankVectorMappings(metadata.mappings);
+      this.#assertRankVectorsLicense(metadata.mappings);
       validateParentJoinMappings(metadata.mappings, metadata.settings);
       if (dataStream) {
         const timestampMapping = mappingAtPath(metadata.mappings, dataStream.timestampField).mapping;
@@ -5572,6 +6581,34 @@ export class ElasticsearchEngine {
     if (diskBbqVectorFields(mappings).length === 0) return;
     if (!diskBbqLicenseAvailable(this.#licenseState)) {
       throw new ApiError(403, "security_exception", "current license is non-compliant for [bbq_disk]");
+    }
+  }
+
+  #assertRankVectorsLicense(mappings: Record<string, unknown>): void {
+    if (rankVectorFields(mappings).length === 0) return;
+    if (!rankVectorsLicenseAvailable(this.#licenseState)) {
+      throw new ApiError(403, "security_exception", "current license is non-compliant for [rank_vectors]");
+    }
+  }
+
+  #assertRankVectorsSearchLicense(states: IndexState[], request: SearchRequest): void {
+    if (rankVectorsLicenseAvailable(this.#licenseState)) return;
+    const usesMaxSim = (value: unknown): boolean => {
+      if (typeof value === "string") return /\bmaxSim(?:DotProduct|InvHamming)\s*\(/u.test(value);
+      if (Array.isArray(value)) return value.some(usesMaxSim);
+      if (!value || typeof value !== "object") return false;
+      const record = value as Record<string, unknown>;
+      if (typeof record.id === "string") {
+        const stored = this.#storedScripts.get(record.id);
+        if (typeof stored?.source === "string" && /\bmaxSim(?:DotProduct|InvHamming)\s*\(/u.test(stored.source)) return true;
+      }
+      return Object.values(record).some(usesMaxSim);
+    };
+    if (!usesMaxSim(request)) return;
+    for (const state of states) {
+      if (rankVectorFields(state.metadata.mappings).length > 0) {
+        throw new ApiError(403, "security_exception", "current license is non-compliant for [rank_vectors]");
+      }
     }
   }
 
@@ -5734,7 +6771,11 @@ export class ElasticsearchEngine {
         for (const document of documents) {
           await this.#putDocumentUnlocked(targetName, document.id, document.source, {
             ...(document.routing === undefined ? {} : { routing: document.routing }),
-          }, { version: document.version, indexedAt: document.indexedAt });
+          }, {
+            version: document.version,
+            indexedAt: document.indexedAt,
+            ...(document.sourceNumberTokens === undefined ? {} : { sourceNumberTokens: document.sourceNumberTokens }),
+          });
         }
         return clone(targetDefinition);
       } catch (error) {
@@ -6168,13 +7209,18 @@ export class ElasticsearchEngine {
       for (const metadata of requested) {
         this.#assertIndexMetadataMutable(metadata);
         const mergedMappings = mergeRecords(metadata.mappings, mapping);
-        const defaultedVectors = normalizeDenseVectorIndexOptions(mergedMappings, this.#licenseState);
+        const normalizedConstants = normalizeConstantKeywordMappings(mergedMappings);
+        const defaultedVectors = normalizeDenseVectorIndexOptions(normalizedConstants.mappings, this.#licenseState);
         const updated: IndexMetadata = { ...metadata, mappings: defaultedVectors.mappings };
+        validateConstantKeywordMappingUpdate(metadata.mappings, updated.mappings);
         validateCompletionContextMappings(updated.mappings);
         validateSemanticTextMappings(updated.mappings);
         validateSparseVectorMappings(updated.mappings);
         validateDenseVectorMappings(updated.mappings);
+        validateTokenCountMappings(updated.mappings);
+        validateRankVectorMappings(updated.mappings);
         this.#assertDiskBbqLicense(updated.mappings);
+        this.#assertRankVectorsLicense(updated.mappings);
         validateParentJoinMappingUpdate(metadata.mappings, updated.mappings, updated.settings);
         const event: StoreEvent = { type: "update-index-metadata", metadata: updated };
         await this.#eventLog.append(event);
@@ -6360,7 +7406,7 @@ export class ElasticsearchEngine {
 
   writeShardStats(indexName: string, activeDataNodes = 1): { total: number; successful: number; failed: number } {
     const metadata = this.getIndex(indexName);
-    const configuredCopies = 1 + replicaCount(metadata);
+    const configuredCopies = 1 + replicaCount(metadata, activeDataNodes);
     const activeCopies = Math.min(configuredCopies, Math.max(0, activeDataNodes));
     return { total: activeCopies, successful: activeCopies, failed: 0 };
   }
@@ -6372,6 +7418,10 @@ export class ElasticsearchEngine {
   ): Promise<void> {
     await this.#mutex.runExclusive(async () => {
       const normalizedSettings = normalizeIndexSettingsUpdate(settings);
+      if (getSetting(normalizedSettings, "index.mapping.exclude_source_vectors") !== undefined) {
+        throw badRequest("index setting [index.mapping.exclude_source_vectors] can only be set at index creation");
+      }
+      validateTopMetricsMaxSize(normalizedSettings);
       validateIndexAllocationFilterSettings(normalizedSettings);
       validateIndexAllocationControlSettings(normalizedSettings);
       const requested = this.listIndices(patterns);
@@ -6384,6 +7434,7 @@ export class ElasticsearchEngine {
         if (Object.keys(indexSettings).length === 0) continue;
         const updated: IndexMetadata = { ...metadata, settings: mergeIndexSettingsUpdate(metadata.settings, indexSettings) };
         validateIndexAllocationControlSettings(updated.settings);
+        validateTopMetricsMaxSize(updated.settings);
         validateIndexTierPreferenceSettings(updated.settings);
         validateVectorSegmentMergePolicySettings(updated.settings);
         validateParentJoinMappings(updated.mappings, updated.settings);
@@ -7565,6 +8616,7 @@ export class ElasticsearchEngine {
       const documents: LuceneStoredDocument[] = [...shard.documents.values()].map((document) => ({
         id: document.id,
         source: document.source,
+        ...(document.rankVectorValues === undefined ? {} : { rankVectorValues: document.rankVectorValues }),
         version: document.version,
         seqNo: document.seqNo,
         primaryTerm: document.primaryTerm,
@@ -7623,6 +8675,7 @@ export class ElasticsearchEngine {
       const writerDocuments: LuceneStoredDocument[] = segment.documents.map((document, ordinal) => ({
         id: `${document.id}#${document.seqNo}#${ordinal}`,
         source: document.source,
+        ...(document.rankVectorValues === undefined ? {} : { rankVectorValues: document.rankVectorValues }),
         version: document.version,
         seqNo: document.seqNo,
         primaryTerm: document.primaryTerm,
@@ -7717,15 +8770,21 @@ export class ElasticsearchEngine {
           const source = clone(operation.source);
           const inferred = inferMappings(state.metadata.mappings, source);
           const normalizedVectors = normalizeDenseVectorMappings(inferred.mappings, source);
-          const defaultedVectors = normalizeDenseVectorIndexOptions(normalizedVectors.mappings, this.#licenseState);
+          const normalizedRankVectors = normalizeRankVectorMappings(normalizedVectors.mappings, source);
+          const defaultedVectors = normalizeDenseVectorIndexOptions(normalizedRankVectors.mappings, this.#licenseState);
           validateGeoPointMappings(defaultedVectors.mappings, source);
           validateGeoShapeMappings(defaultedVectors.mappings, source);
+          validateCartesianPointMappings(defaultedVectors.mappings, source);
+          validateCartesianShapeMappings(defaultedVectors.mappings, source);
           validateCompletionMappings(defaultedVectors.mappings, source);
           validateRankFeatureMappings(defaultedVectors.mappings, source);
           validateSparseVectorMappings(defaultedVectors.mappings, source);
           validateDenseVectorMappings(defaultedVectors.mappings);
+          validateTokenCountMappings(defaultedVectors.mappings);
+          validateRankVectorMappings(defaultedVectors.mappings, source);
           this.#assertDiskBbqLicense(defaultedVectors.mappings);
-          if (inferred.changed || normalizedVectors.changed || defaultedVectors.changed) {
+          this.#assertRankVectorsLicense(defaultedVectors.mappings);
+          if (inferred.changed || normalizedVectors.changed || normalizedRankVectors.changed || defaultedVectors.changed) {
             const metadata: IndexMetadata = { ...state.metadata, mappings: defaultedVectors.mappings };
             const mappingEvent: StoreEvent = { type: "update-index-metadata", metadata, documentShardId: shardId };
             await this.#eventLog.append(mappingEvent);
@@ -7740,6 +8799,7 @@ export class ElasticsearchEngine {
             id: operation.id,
             shardId,
             source,
+            ...rankVectorStorageProperties(state.metadata, source),
             version: operation.version,
             seqNo: operation.seqNo,
             primaryTerm: operation.primaryTerm,
@@ -9564,7 +10624,15 @@ export class ElasticsearchEngine {
       const metrics = config.pivot.aggregations ?? {};
       const pageSize = Math.max(10, Math.min(65_536, Number(config.settings?.max_page_search_size ?? 500)));
       const groupNames = Object.keys(groupBy);
+      const sourceIndices = this.listIndices(transformSourceIndices(config));
+      const sourceMetadataByName = new Map(sourceIndices.map((index) => [index.name, index]));
       const documents = this.documentsMatchingQuery(transformSourceIndices(config), config.source.query ?? { match_all: {} });
+      const aggregationContext: AggregationDocumentContext = {
+        mappingsByDocument: new WeakMap<StoredDocument, Record<string, unknown>>(),
+        mappingsByIndex: new Map(sourceIndices.map((index) => [index.name, index.mappings])),
+        indexByDocument: new WeakMap<StoredDocument, string>(),
+        settingsByIndex: new Map(sourceIndices.map((index) => [index.name, index.settings])),
+      };
       const buckets = new Map<string, { keys: Record<string, unknown>; documents: StoredDocument[] }>();
       for (const hit of documents) {
         const stored: StoredDocument = {
@@ -9575,6 +10643,11 @@ export class ElasticsearchEngine {
           primaryTerm: 1,
           indexedAt: "",
         };
+        const sourceMetadata = sourceMetadataByName.get(hit._index);
+        if (sourceMetadata) {
+          aggregationContext.mappingsByDocument!.set(stored, sourceMetadata.mappings);
+          aggregationContext.indexByDocument!.set(stored, sourceMetadata.name);
+        }
         let combinations: Array<Record<string, unknown>> = [{}];
         for (const name of groupNames) {
           const definition = groupBy[name];
@@ -9619,8 +10692,19 @@ export class ElasticsearchEngine {
             : key;
           setFieldValue(source, name, value);
         }
-        const aggregations = Object.keys(metrics).length === 0 ? {} : aggregateDocuments(metrics, bucket.documents);
-        for (const name of Object.keys(metrics)) setFieldValue(source, name, transformMetricValue(aggregations[name]));
+        const aggregations = Object.keys(metrics).length === 0 ? {} : aggregateDocuments(metrics, bucket.documents, aggregationContext);
+        for (const name of Object.keys(metrics)) {
+          const definition = objectRecord(metrics[name]) ?? {};
+          const result = objectRecord(aggregations[name]);
+          if (Object.hasOwn(definition, "top_metrics") && result && Array.isArray(result.top)) {
+            const first = objectRecord(result.top[0]);
+            const firstMetrics = objectRecord(first?.metrics) ?? {};
+            for (const [field, value] of Object.entries(firstMetrics)) setFieldValue(source, `${name}.${field}`, value);
+            setFieldValue(source, `${name}.top`, result.top);
+          } else {
+            setFieldValue(source, name, transformMetricValue(aggregations[name]));
+          }
+        }
         outputs.push({ id: transformDocumentId(id, bucket.keys), source });
       }
       return {
@@ -10450,6 +11534,48 @@ export class ElasticsearchEngine {
     });
   }
 
+  async putAutoscalingPolicy(name: string, definition: unknown): Promise<{ acknowledged: true }> {
+    return this.#mutex.runExclusive(async () => {
+      const policy = normalizeAutoscalingPolicy(name, definition, this.#autoscalingPolicies.get(name));
+      const event: StoreEvent = { type: "put-autoscaling-policy", name, policy };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { acknowledged: true };
+    });
+  }
+
+  getAutoscalingPolicy(name: string): AutoscalingPolicyDefinition {
+    const policy = this.#autoscalingPolicies.get(name);
+    if (!policy) throw notFound("resource_not_found_exception", `autoscaling policy with name [${name}] does not exist`);
+    return clone(policy);
+  }
+
+  listAutoscalingPolicies(patterns = "_all"): Array<{ name: string; policy: AutoscalingPolicyDefinition }> {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    return [...this.#autoscalingPolicies.entries()]
+      .filter(([name]) => requested.some((pattern) => pattern === "_all" || pattern === "*" || wildcardMatch(pattern, name)))
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([name, policy]) => ({ name, policy: clone(policy) }));
+  }
+
+  async deleteAutoscalingPolicies(patterns: string): Promise<{ acknowledged: true }> {
+    const requested = patterns.split(",").map((pattern) => pattern.trim()).filter(Boolean);
+    if (requested.length === 0) throw badRequest("autoscaling policy name is required");
+    return this.#mutex.runExclusive(async () => {
+      const names = [...this.#autoscalingPolicies.keys()].filter((name) => requested.some((pattern) =>
+        pattern === "_all" || pattern === "*" || wildcardMatch(pattern, name)));
+      if (names.length === 0 && requested.every((pattern) => !pattern.includes("*") && !pattern.includes("?"))) {
+        throw notFound("resource_not_found_exception", `autoscaling policy with name [${requested.join(",")}] does not exist`);
+      }
+      for (const name of names) {
+        const event: StoreEvent = { type: "delete-autoscaling-policy", name };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+      }
+      return { acknowledged: true };
+    });
+  }
+
   async putIlmPolicy(name: string, definition: unknown): Promise<IlmPolicyDefinition> {
     return this.#mutex.runExclusive(async () => {
       const policy = normalizeIlmPolicy(name, definition, this.#ilmPolicies.get(name));
@@ -10680,10 +11806,9 @@ export class ElasticsearchEngine {
     const phaseIndex = phases ? Object.keys(phases).indexOf(phaseName) : -1;
     if (!phases || phaseIndex < 0) throw badRequest(`lifecycle policy [${state.policy}] has no phase [${phaseName}]`);
     const phase = objectRecord(phases[phaseName]);
-    const actions = objectRecord(phase?.actions) ?? {};
-    const actionNames = Object.keys(actions);
+    const actionNames = ilmPhaseActionEntries(phaseName, phase ?? {}).map(([action]) => action);
     const actionName = typeof nextStep.action === "string" ? nextStep.action : actionNames[0];
-    if (actionName && !Object.hasOwn(actions, actionName)) {
+    if (actionName && !actionNames.includes(actionName)) {
       throw badRequest(`lifecycle phase [${phaseName}] has no action [${actionName}]`);
     }
     const actionIndex = actionName ? actionNames.indexOf(actionName) : 0;
@@ -10748,8 +11873,8 @@ export class ElasticsearchEngine {
       }
       const currentPhase = phases[currentPhaseIndex];
       if (!currentPhase) continue;
-      const actions = objectRecord(currentPhase[1].actions) ?? {};
-      const actionNames = Object.keys(actions);
+      const phaseActions = ilmPhaseActionEntries(currentPhase[0], currentPhase[1]);
+      const actionNames = phaseActions.map(([action]) => action);
       if (state.policy_version !== policy.version) {
         const currentAction = state.action === "complete" ? undefined : state.action;
         const currentActionIndex = currentAction === undefined ? actionNames.length : actionNames.indexOf(currentAction);
@@ -10767,9 +11892,9 @@ export class ElasticsearchEngine {
       }
       if (state.action_index < actionNames.length) {
         const actionName = actionNames[state.action_index]!;
-        const action = objectRecord(actions[actionName]) ?? {};
+        const action = phaseActions[state.action_index]?.[1] ?? {};
         try {
-          const completed = await this.#executeIlmAction(metadata.name, actionName, action);
+          const completed = await this.#executeIlmAction(metadata.name, currentPhase[0], actionName, action);
           if (!completed) continue;
           if (actionName === "rollover") {
             const updated = this.getIndex(metadata.name);
@@ -10893,7 +12018,7 @@ export class ElasticsearchEngine {
     phase: Record<string, unknown>,
     policyVersion: number,
   ): Promise<void> {
-    const actionNames = Object.keys(objectRecord(phase.actions) ?? {});
+    const actionNames = ilmPhaseActionEntries(phaseName, phase).map(([action]) => action);
     const action = actionNames[0] ?? "complete";
     const now = Date.now();
     await this.#storeIlmState(indexName, {
@@ -10922,8 +12047,139 @@ export class ElasticsearchEngine {
     });
   }
 
-  async #executeIlmAction(indexName: string, actionName: string, action: Record<string, unknown>): Promise<boolean> {
+  async #executeIlmShrink(
+    indexName: string,
+    phaseName: string,
+    action: Record<string, unknown>,
+  ): Promise<boolean> {
+    const originalMetadata = this.getIndex(indexName);
+    const sourceShardCount = primaryShardCount(originalMetadata);
+    const sourceStoreBytes = this.indexStats(indexName)[0]?.storeBytes ?? 0;
+    const targetShardCount = ilmShrinkTargetShardCount(sourceShardCount, sourceStoreBytes, action);
+    if (targetShardCount === sourceShardCount) return true;
+
+    const stream = [...this.#dataStreams.values()].find((candidate) => candidate.indices.includes(indexName));
+    if (stream?.indices.at(-1) === indexName) return false;
+    if (this.#ccrFollowers.has(indexName)) {
+      if (!this.#ilmCcrUnfollowHandler) return false;
+      await this.#ilmCcrUnfollowHandler(indexName);
+      return false;
+    }
+    const timeSeriesEndTime = timestampSettingMilliseconds(
+      getSetting(originalMetadata.settings, "index.time_series.end_time"),
+    );
+    if (timeSeriesEndTime !== undefined && Date.now() <= timeSeriesEndTime) return false;
+
+    if (!settingEnabled(originalMetadata.settings, "index.blocks.write")
+      && !settingEnabled(originalMetadata.settings, "index.blocks.read_only")) {
+      await this.putSettings(indexName, { "index.blocks.write": true });
+    }
+    if (this.#ilmShrinkPrepareHandler && !(await this.#ilmShrinkPrepareHandler(indexName))) return false;
+    const sourceMetadata = this.getIndex(indexName);
+    const generatedPrefix = `shrink-${randomUUID()}-`;
+    let generatedSuffix = sourceMetadata.name;
+    while (`${generatedPrefix}${generatedSuffix}`.length > 255) {
+      generatedSuffix = [...generatedSuffix].slice(0, -1).join("");
+    }
+    const targetName = `${generatedPrefix}${generatedSuffix}`;
+    const targetSettings: Record<string, unknown> = {
+      "index.number_of_shards": targetShardCount,
+      "index.routing.allocation.require._id": null,
+      "index.routing.allocation.total_shards_per_node": null,
+      ...(action.allow_write_after_shrink === true ? { "index.blocks.write": null } : {}),
+    };
+    let targetCreated = false;
+    let replacementAppended = false;
+    try {
+      const targetIndex = await this.transformIndex(
+        "shrink",
+        indexName,
+        targetName,
+        targetSettings,
+        sourceMetadata.aliases,
+      );
+      targetCreated = true;
+
+      let nextLifecycleState: IndexMetadata["ilm"];
+      const lifecycleState = sourceMetadata.ilm;
+      if (lifecycleState) {
+        const policy = this.#ilmPolicies.get(lifecycleState.policy);
+        const phase = policy?.policy.phases[phaseName];
+        const actionNames = phase ? ilmPhaseActionEntries(phaseName, phase).map(([name]) => name) : [];
+        const actionIndex = lifecycleState.action_index + 1;
+        const nextAction = actionNames[actionIndex] ?? "complete";
+        const now = Date.now();
+        nextLifecycleState = {
+          ...lifecycleState,
+          policy_version: policy?.version ?? lifecycleState.policy_version,
+          action_index: actionIndex,
+          action: nextAction,
+          action_time_millis: now,
+          step: nextAction,
+          step_time_millis: now,
+          failed_step: undefined,
+          step_info: undefined,
+        };
+      }
+
+      const targetState = this.#indices.get(targetName);
+      if (!targetState) throw new Error(`shrink target index [${targetName}] disappeared during creation`);
+      const completedTarget: IndexMetadata = {
+        ...targetIndex,
+        createdAt: sourceMetadata.createdAt,
+        aliases: clone(sourceMetadata.aliases),
+        ...(nextLifecycleState ? { ilm: clone(nextLifecycleState) } : {}),
+      };
+      const replacementEvent: StoreEvent = stream
+        ? {
+          type: "modify-data-streams",
+          updatedIndices: [completedTarget],
+          updatedDataStreams: [{
+            ...stream,
+            indices: stream.indices.map((index) => index === indexName ? targetName : index),
+          }],
+          deletedIndices: [sourceMetadata],
+        }
+        : {
+          type: "update-aliases",
+          updatedIndices: [completedTarget],
+          deletedIndices: [sourceMetadata],
+        };
+      await this.#eventLog.append(replacementEvent);
+      replacementAppended = true;
+      await this.#applyCommittedEvent(replacementEvent);
+      return true;
+    } catch (error) {
+      if (targetCreated && !replacementAppended) {
+        try {
+          const targetMetadata = this.#indices.get(targetName)?.metadata;
+          if (targetMetadata) {
+            const deleteEvent: StoreEvent = { type: "delete-index", index: targetName };
+            await this.#eventLog.append(deleteEvent);
+            this.#applyEvent(deleteEvent);
+            await this.#shardDataStore.deleteIndex(targetMetadata);
+          }
+        } catch {
+          // Keep the original shrink error if target cleanup also fails.
+        }
+      }
+      throw error;
+    }
+  }
+
+  async #executeIlmAction(
+    indexName: string,
+    phaseName: string,
+    actionName: string,
+    action: Record<string, unknown>,
+  ): Promise<boolean> {
     const metadata = this.getIndex(indexName);
+    if (actionName === "shrink") return this.#executeIlmShrink(indexName, phaseName, action);
+    if (this.#ccrFollowers.has(indexName) && (actionName === "rollover" || actionName === "downsample")) {
+      if (!this.#ilmCcrUnfollowHandler) return false;
+      await this.#ilmCcrUnfollowHandler(indexName);
+      return false;
+    }
     if (actionName === "rollover") {
       const stream = this.getDataStreams().find((candidate) => candidate.indices.at(-1) === indexName);
       let result: { rolledOver: boolean };
@@ -10952,13 +12208,92 @@ export class ElasticsearchEngine {
       await this.putSettings(indexName, { "index.priority": priority });
       return true;
     }
-    if (actionName === "forcemerge") return true;
-    if (actionName === "allocate" || actionName === "migrate") {
-      const require = objectRecord(action.require) ?? {};
-      const tier = require.data ?? action.data_tier;
-      if (typeof tier === "string" && tier) {
-        await this.putSettings(indexName, { "index.routing.allocation.include._tier_preference": tier });
+    if (actionName === "downsample") {
+      if (getSetting(metadata.settings, "index.mode") !== "time_series") return true;
+      const configuration = normalizeDownsampleConfiguration({
+        fixed_interval: action.fixed_interval,
+        sampling_method: action.sampling_method,
+      });
+      const originIndexName = metadata.downsample?.origin_index_name ?? metadata.name;
+      const targetIndex = ["downsample", configuration.fixed_interval, originIndexName].join("-");
+      const lifecycleState = metadata.ilm;
+      let nextLifecycleState: IndexMetadata["ilm"];
+      if (lifecycleState) {
+        const policy = this.#ilmPolicies.get(lifecycleState.policy);
+        const phase = policy?.policy.phases[phaseName];
+        const actionNames = phase ? ilmPhaseActionEntries(phaseName, phase).map(([name]) => name) : [];
+        const actionIndex = lifecycleState.action_index + 1;
+        const nextAction = actionNames[actionIndex] ?? "complete";
+        const now = Date.now();
+        nextLifecycleState = {
+          ...lifecycleState,
+          policy_version: policy?.version ?? lifecycleState.policy_version,
+          action_index: actionIndex,
+          action: nextAction,
+          action_time_millis: now,
+          step: nextAction,
+          step_time_millis: now,
+          failed_step: undefined,
+          step_info: undefined,
+        };
       }
+
+      if (metadata.name === targetIndex
+        || metadata.downsample?.interval_milliseconds === configuration.interval_milliseconds) {
+        if (metadata.downsample && action.force_merge_index === true) await this.forceMerge(indexName, 1);
+        if (nextLifecycleState) await this.#storeIlmState(indexName, nextLifecycleState);
+        return true;
+      }
+      if (this.#ccrFollowers.has(indexName)) return false;
+      const timeSeriesEndTime = timestampSettingMilliseconds(
+        getSetting(metadata.settings, "index.time_series.end_time"),
+      );
+      if (timeSeriesEndTime !== undefined && Date.now() <= timeSeriesEndTime) return false;
+      const stream = [...this.#dataStreams.values()].find((candidate) => candidate.indices.includes(indexName));
+      if (stream?.indices.at(-1) === indexName) return false;
+      await this.putSettings(indexName, { "index.blocks.write": true });
+      await this.downsampleDataStreamIndex(indexName, targetIndex, configuration, {
+        lifecycleReplacement: true,
+        ilmState: lifecycleState,
+      });
+      if (action.force_merge_index === true) await this.forceMerge(targetIndex, 1);
+      if (nextLifecycleState) await this.#storeIlmState(targetIndex, nextLifecycleState);
+      return true;
+    }
+    if (actionName === "forcemerge") {
+      if (action.index_codec === "best_compression") {
+        await this.closeIndex(indexName);
+        try {
+          await this.putSettings(indexName, { "index.codec": "best_compression" });
+        } finally {
+          await this.openIndex(indexName);
+        }
+      }
+      await this.forceMerge(indexName, action.max_num_segments as number);
+      return true;
+    }
+    if (actionName === "allocate") {
+      const settings: Record<string, unknown> = {};
+      if (action.number_of_replicas !== undefined) {
+        settings["index.number_of_replicas"] = action.number_of_replicas;
+        settings["index.auto_expand_replicas"] = null;
+      }
+      if (action.total_shards_per_node !== undefined) {
+        settings["index.routing.allocation.total_shards_per_node"] = action.total_shards_per_node;
+      }
+      for (const filter of ["include", "exclude", "require"] as const) {
+        const attributes = objectRecord(action[filter]);
+        for (const [attribute, value] of Object.entries(attributes ?? {})) {
+          settings[`index.routing.allocation.${filter}.${attribute}`] = value;
+        }
+      }
+      await this.putSettings(indexName, settings);
+      return true;
+    }
+    if (actionName === "migrate") {
+      if (action.enabled === false) return true;
+      const tierPreference = phaseName === "warm" ? "data_warm,data_hot" : "data_cold,data_warm,data_hot";
+      await this.putSettings(indexName, { "index.routing.allocation.include._tier_preference": tierPreference });
       return true;
     }
     throw badRequest(`lifecycle action [${actionName}] is not supported by this server`);
@@ -12530,20 +13865,382 @@ export class ElasticsearchEngine {
   async putIngestPipeline(name: string, pipeline: IngestPipelineDefinition): Promise<void> {
     if (!name) throw badRequest("pipeline ID must not be empty");
     if (!pipeline || !Array.isArray(pipeline.processors)) throw badRequest("ingest pipeline requires a processors array");
+    const managedProperties = ["created_date_millis", "created_date", "modified_date_millis", "modified_date"];
+    const managedProperty = managedProperties.find((property) => Object.hasOwn(pipeline, property));
+    if (managedProperty) {
+      throw new ApiError(400, "parse_exception", "Provided a pipeline property which is managed by the system: " + managedProperty + ".");
+    }
+    const serializedSize = serializedIngestPipelineSize(name, pipeline);
+    const maxPipelinesValue = Number(this.getEffectiveClusterSetting(INGEST_PIPELINE_MAX_PIPELINES_SETTING));
+    const limits = {
+      maxPipelines: Number.isSafeInteger(maxPipelinesValue) ? maxPipelinesValue : 10_000,
+      maxPipelineSize: this.getIngestPipelineMaxPipelineSizeBytes(),
+      maxTotalSize: parseIngestPipelineByteSize(this.getEffectiveClusterSetting(INGEST_PIPELINE_MAX_TOTAL_SIZE_SETTING))
+        ?? DEFAULT_INGEST_PIPELINE_MAX_TOTAL_SIZE,
+    };
+    validateIngestPipelineLimits(name, serializedSize, this.#ingestPipelineSerializedSizes, limits);
+    const configException = (reason: string): never => { throw new ApiError(400, "parse_exception", reason); };
+    const javaTypeName = ingestJavaTypeName;
+    const validateDotExpander = (config: Record<string, unknown>): void => {
+      const field = config.field;
+      if (typeof field !== "string") {
+        if (field === undefined || field === null) configException("[field] required property is missing");
+        configException(`[field] property isn't a string, but of type [${javaTypeName(field)}]`);
+        return;
+      }
+      if (!field.includes(".") && field !== "*") {
+        configException("[field] field does not contain a dot and is not a wildcard");
+      }
+      if (field.startsWith(".") || field.endsWith(".")) {
+        configException("[field] Field can't start or end with a dot");
+      }
+      if (field.includes("..")) configException("[field] No space between dots");
+      if (config.path !== undefined && config.path !== null && typeof config.path !== "string") {
+        configException(`[path] property isn't a string, but of type [${javaTypeName(config.path)}]`);
+      }
+      if (config.override !== undefined && config.override !== null && typeof config.override !== "boolean") {
+        configException(`[override] property isn't a boolean, but of type [${javaTypeName(config.override)}]`);
+      }
+      const unknown = Object.keys(config).filter((key) => ![
+        "field", "path", "override", "tag", "description", "if", "ignore_failure", "on_failure",
+      ].includes(key));
+      if (unknown.length > 0) {
+        configException(`processor [dot_expander] doesn't support one or more provided configuration parameters [${unknown.join(", ")}]`);
+      }
+    };
+    const validateDrop = (config: Record<string, unknown>): void => {
+      const unknown = Object.keys(config).filter((key) => !["tag", "description", "if", "ignore_failure", "on_failure"].includes(key));
+      if (unknown.length > 0) {
+        configException(`processor [drop] doesn't support one or more provided configuration parameters [${unknown.join(", ")}]`);
+      }
+    };
     const validateProcessors = (processors: Array<Record<string, unknown>>): void => {
       for (const processor of processors) {
-        if (processor.if !== undefined && processor.if !== true && processor.if !== false
-          && processor.if !== "true" && processor.if !== "false") this.#resolvePainlessScript(processor.if);
+        const [processorName, rawConfig] = Object.entries(processor)
+          .find(([key]) => !["ignore_failure", "on_failure", "tag", "if", "description"].includes(key)) ?? [];
+        const processorConfig = asAliasOptions(rawConfig);
+        const condition = processor.if ?? processorConfig?.if;
+        if (condition !== undefined && condition !== true && condition !== false
+          && condition !== "true" && condition !== "false") this.#resolvePainlessScript(condition);
         if (processor.script !== undefined) this.#resolvePainlessScript(processor.script);
-        if (Array.isArray(processor.on_failure)) {
-          validateProcessors(processor.on_failure.map((entry) => asAliasOptions(entry) ?? {}));
+        const ignoreFailure = processor.ignore_failure ?? processorConfig?.ignore_failure;
+        if (ignoreFailure !== undefined && ignoreFailure !== null && typeof ignoreFailure !== "boolean") {
+          configException(`[ignore_failure] property isn't a boolean, but of type [${javaTypeName(ignoreFailure)}]`);
+        }
+        if (processorName === "dot_expander") {
+          if (!processorConfig) {
+            configException("processor [dot_expander] configuration must be an object");
+            continue;
+          }
+          validateDotExpander(processorConfig);
+        } else if (processorName === "drop") {
+          if (!processorConfig) {
+            configException("processor [drop] configuration must be an object");
+            continue;
+          }
+          validateDrop(processorConfig);
+        } else if (processorName === "recover_failure_document") {
+          if (!processorConfig) {
+            configException("processor [recover_failure_document] configuration must be an object");
+            continue;
+          }
+          const unknown = Object.keys(processorConfig).filter((key) => ![
+            "tag", "description", "if", "ignore_failure", "on_failure",
+          ].includes(key));
+          if (unknown.length > 0) {
+            configException(`processor [recover_failure_document] doesn't support one or more provided configuration parameters [${unknown.join(", ")}]`);
+          }
+        } else if (processorName === "json") {
+          if (!processorConfig) {
+            configException("processor [json] configuration must be an object");
+            continue;
+          }
+          if (typeof processorConfig.field !== "string") {
+            if (processorConfig.field === undefined || processorConfig.field === null) {
+              configException("[field] required property is missing");
+            }
+            configException(`[field] property isn't a string, but of type [${javaTypeName(processorConfig.field)}]`);
+          }
+          if (processorConfig.target_field !== undefined && processorConfig.target_field !== null
+            && typeof processorConfig.target_field !== "string") {
+            configException(`[target_field] property isn't a string, but of type [${javaTypeName(processorConfig.target_field)}]`);
+          }
+          for (const property of ["add_to_root", "allow_duplicate_keys", "strict_json_parsing"] as const) {
+            if (processorConfig[property] !== undefined && processorConfig[property] !== null
+              && typeof processorConfig[property] !== "boolean") {
+              configException(`[${property}] property isn't a boolean, but of type [${javaTypeName(processorConfig[property])}]`);
+            }
+          }
+          const strategy = processorConfig.add_to_root_conflict_strategy;
+          if (strategy !== undefined && strategy !== null && typeof strategy !== "string") {
+            configException(`[add_to_root_conflict_strategy] property isn't a string, but of type [${javaTypeName(strategy)}]`);
+          }
+          if (typeof strategy === "string" && !["replace", "merge"].includes(strategy.toLowerCase())) {
+            configException(`conflict strategy [${strategy}] not supported, cannot convert field.`);
+          }
+          if (processorConfig.add_to_root === true && processorConfig.target_field !== undefined && processorConfig.target_field !== null) {
+            configException("Cannot set a target field while also setting `add_to_root` to true");
+          }
+          if (processorConfig.add_to_root !== true && strategy !== undefined && strategy !== null) {
+            configException("Cannot set `add_to_root_conflict_strategy` if `add_to_root` is false");
+          }
+          const allowed = new Set([
+            "field", "target_field", "add_to_root", "add_to_root_conflict_strategy", "allow_duplicate_keys",
+            "strict_json_parsing", "tag", "description", "if", "ignore_failure", "on_failure",
+          ]);
+          const unknown = Object.keys(processorConfig).filter((property) => !allowed.has(property));
+          if (unknown.length > 0) {
+            configException(`processor [json] doesn't support one or more provided configuration parameters [${unknown.join(", ")}]`);
+          }
+        } else if (processorName === "date") {
+          if (!processorConfig) {
+            configException("processor [date] configuration must be an object");
+            continue;
+          }
+          for (const property of ["field", "target_field", "timezone", "locale", "output_format"] as const) {
+            const value = processorConfig[property];
+            if (value !== undefined && value !== null && typeof value !== "string") {
+              configException(`[${property}] property isn't a string, but of type [${javaTypeName(value)}]`);
+            }
+          }
+          if (typeof processorConfig.field !== "string") {
+            if (processorConfig.field === undefined || processorConfig.field === null) {
+              configException("[field] required property is missing");
+            }
+            configException(`[field] property isn't a string, but of type [${javaTypeName(processorConfig.field)}]`);
+          }
+          if (!Array.isArray(processorConfig.formats)) {
+            if (processorConfig.formats === undefined || processorConfig.formats === null) {
+              configException("[formats] required property is missing");
+            }
+            configException(`[formats] property isn't a list, but of type [${javaTypeName(processorConfig.formats)}]`);
+          }
+          if (!(processorConfig.formats as unknown[]).every((format) => typeof format === "string")) {
+            configException("[formats] property must be a list of strings");
+          }
+          const outputFormat = typeof processorConfig.output_format === "string"
+            ? processorConfig.output_format
+            : "yyyy-MM-dd'T'HH:mm:ss.SSSXXX";
+          try {
+            validateIngestDateOutputFormat(outputFormat);
+          } catch {
+            configException(`invalid output format [${outputFormat}]`);
+          }
+          const allowed = new Set([
+            "field", "target_field", "formats", "timezone", "locale", "output_format", "tag", "description", "if",
+            "ignore_failure", "on_failure",
+          ]);
+          const unknown = Object.keys(processorConfig).filter((property) => !allowed.has(property));
+          if (unknown.length > 0) {
+            configException(`processor [date] doesn't support one or more provided configuration parameters [${unknown.join(", ")}]`);
+          }
+        } else if (["trim", "lowercase", "uppercase", "urldecode", "bytes", "html_strip"].includes(processorName ?? "")) {
+          if (!processorConfig) {
+            configException(`processor [${processorName}] configuration must be an object`);
+            continue;
+          }
+          if (typeof processorConfig.field !== "string") {
+            if (processorConfig.field === undefined || processorConfig.field === null) {
+              configException("[field] required property is missing");
+            }
+            configException(`[field] property isn't a string, but of type [${javaTypeName(processorConfig.field)}]`);
+          }
+          if (processorConfig.target_field !== undefined && processorConfig.target_field !== null
+            && typeof processorConfig.target_field !== "string") {
+            configException(`[target_field] property isn't a string, but of type [${javaTypeName(processorConfig.target_field)}]`);
+          }
+          if (processorConfig.ignore_missing !== undefined && processorConfig.ignore_missing !== null
+            && typeof processorConfig.ignore_missing !== "boolean") {
+            configException(`[ignore_missing] property isn't a boolean, but of type [${javaTypeName(processorConfig.ignore_missing)}]`);
+          }
+        } else if (processorName === "sort") {
+          if (!processorConfig) {
+            configException("processor [sort] configuration must be an object");
+            continue;
+          }
+          if (typeof processorConfig.field !== "string") {
+            if (processorConfig.field === undefined || processorConfig.field === null) {
+              configException("[field] required property is missing");
+            }
+            configException(`[field] property isn't a string, but of type [${javaTypeName(processorConfig.field)}]`);
+          }
+          if (processorConfig.target_field !== undefined && processorConfig.target_field !== null
+            && typeof processorConfig.target_field !== "string") {
+            configException(`[target_field] property isn't a string, but of type [${javaTypeName(processorConfig.target_field)}]`);
+          }
+          const order = processorConfig.order ?? "asc";
+          if (typeof order !== "string") {
+            configException(`[order] property isn't a string, but of type [${javaTypeName(order)}]`);
+          }
+          if (order !== "asc" && order !== "desc") {
+            configException(`[order] Sort direction [${order}] not recognized. Valid values are: [asc, desc]`);
+          }
+        } else if (processorName === "kv") {
+          if (!processorConfig) {
+            configException("processor [kv] configuration must be an object");
+            continue;
+          }
+          for (const property of ["field", "field_split", "value_split"] as const) {
+            if (typeof processorConfig[property] !== "string") {
+              if (processorConfig[property] === undefined || processorConfig[property] === null) {
+                configException(`[${property}] required property is missing`);
+              }
+              configException(`[${property}] property isn't a string, but of type [${javaTypeName(processorConfig[property])}]`);
+            }
+          }
+          for (const property of ["target_field", "trim_key", "trim_value", "prefix"] as const) {
+            if (processorConfig[property] !== undefined && processorConfig[property] !== null
+              && typeof processorConfig[property] !== "string") {
+              configException(`[${property}] property isn't a string, but of type [${javaTypeName(processorConfig[property])}]`);
+            }
+          }
+          for (const property of ["ignore_missing", "strip_brackets"] as const) {
+            if (processorConfig[property] !== undefined && processorConfig[property] !== null
+              && typeof processorConfig[property] !== "boolean") {
+              configException(`[${property}] property isn't a boolean, but of type [${javaTypeName(processorConfig[property])}]`);
+            }
+          }
+          for (const property of ["include_keys", "exclude_keys"] as const) {
+            const values = processorConfig[property];
+            if (values !== undefined && values !== null
+              && (!Array.isArray(values) || !values.every((entry) => typeof entry === "string"))) {
+              configException(`[${property}] property must be a list of strings`);
+            }
+          }
+          try {
+            new RegExp(String(processorConfig.field_split), "u");
+            new RegExp(String(processorConfig.value_split), "u");
+            if (typeof processorConfig.trim_key === "string") new RegExp(`(^([${processorConfig.trim_key}]+))|([${processorConfig.trim_key}]+$)`, "u");
+            if (typeof processorConfig.trim_value === "string") new RegExp(`(^([${processorConfig.trim_value}]+))|([${processorConfig.trim_value}]+$)`, "u");
+          } catch (error) {
+            configException(error instanceof Error ? error.message : String(error));
+          }
+        } else if (processorName === "uri_parts") {
+          if (!processorConfig) {
+            configException("processor [uri_parts] configuration must be an object");
+            continue;
+          }
+          if (typeof processorConfig.field !== "string") {
+            if (processorConfig.field === undefined || processorConfig.field === null) {
+              configException("[field] required property is missing");
+            }
+            configException(`[field] property isn't a string, but of type [${javaTypeName(processorConfig.field)}]`);
+          }
+          if (processorConfig.target_field !== undefined && processorConfig.target_field !== null
+            && typeof processorConfig.target_field !== "string") {
+            configException(`[target_field] property isn't a string, but of type [${javaTypeName(processorConfig.target_field)}]`);
+          }
+          for (const property of ["remove_if_successful", "keep_original", "ignore_missing"] as const) {
+            if (processorConfig[property] !== undefined && processorConfig[property] !== null
+              && typeof processorConfig[property] !== "boolean") {
+              configException(`[${property}] property isn't a boolean, but of type [${javaTypeName(processorConfig[property])}]`);
+            }
+          }
+        } else if (processorName === "community_id") {
+          if (!processorConfig) {
+            configException("processor [community_id] configuration must be an object");
+            continue;
+          }
+          for (const property of [
+            "source_ip", "source_port", "destination_ip", "destination_port", "iana_number", "transport",
+            "icmp_type", "icmp_code", "target_field",
+          ] as const) {
+            const value = processorConfig[property];
+            if (value !== undefined && value !== null && typeof value !== "string") {
+              configException(`[${property}] property isn't a string, but of type [${javaTypeName(value)}]`);
+            }
+          }
+          if (processorConfig.seed !== undefined && processorConfig.seed !== null) {
+            const seedText = typeof processorConfig.seed === "string" || typeof processorConfig.seed === "number"
+              ? String(processorConfig.seed)
+              : "";
+            if (!/^[+-]?\d+$/u.test(seedText) || !Number.isInteger(Number(seedText))) {
+              configException(`[seed] property cannot be converted to an int [${seedText || String(processorConfig.seed)}]`);
+            }
+            const seed = Number(seedText);
+            if (!Number.isSafeInteger(seed) || seed < -0x8000_0000 || seed > 0x7fff_ffff) {
+              configException(`[seed] property cannot be converted to an int [${seedText}]`);
+            }
+            if (seed < 0 || seed > 65535) {
+              configException("[seed] must be a value between 0 and 65535");
+            }
+          }
+          if (processorConfig.ignore_missing !== undefined && processorConfig.ignore_missing !== null
+            && typeof processorConfig.ignore_missing !== "boolean") {
+            configException(`[ignore_missing] property isn't a boolean, but of type [${javaTypeName(processorConfig.ignore_missing)}]`);
+          }
+          const allowed = new Set([
+            "source_ip", "source_port", "destination_ip", "destination_port", "iana_number", "transport",
+            "icmp_type", "icmp_code", "target_field", "seed", "ignore_missing", "tag", "description", "if",
+            "ignore_failure", "on_failure",
+          ]);
+          const unknown = Object.keys(processorConfig).filter((property) => !allowed.has(property));
+          if (unknown.length > 0) {
+            configException(`processor [community_id] doesn't support one or more provided configuration parameters [${unknown.join(", ")}]`);
+          }
+        } else if (processorName === "set_security_user") {
+          if (!processorConfig) {
+            configException("processor [set_security_user] configuration must be an object");
+            continue;
+          }
+          if (typeof processorConfig.field !== "string") {
+            if (processorConfig.field === undefined || processorConfig.field === null) {
+              configException("[field] required property is missing");
+            }
+            configException(`[field] property isn't a string, but of type [${javaTypeName(processorConfig.field)}]`);
+          }
+          const properties = processorConfig.properties;
+          if (properties !== undefined && properties !== null
+            && (!Array.isArray(properties) || !properties.every((property) => typeof property === "string"))) {
+            configException("[properties] property must be a list of strings");
+          }
+          if (Array.isArray(properties)) {
+            const supportedProperties = new Set([
+              "USERNAME", "FULL_NAME", "EMAIL", "ROLES", "METADATA", "API_KEY", "REALM", "AUTHENTICATION_TYPE",
+            ]);
+            for (const property of properties as string[]) {
+              if (!supportedProperties.has(property.toUpperCase())) {
+                configException(`[properties] Property value [${property}] is in valid`);
+              }
+            }
+          }
+          const allowed = new Set(["field", "properties", "tag", "description", "if", "ignore_failure", "on_failure"]);
+          const unknown = Object.keys(processorConfig).filter((property) => !allowed.has(property));
+          if (unknown.length > 0) {
+            configException(`processor [set_security_user] doesn't support one or more provided configuration parameters [${unknown.join(", ")}]`);
+          }
+        }
+        if (processorName === "foreach" && processorConfig) {
+          const nested = asAliasOptions(processorConfig.processor);
+          if (nested) validateProcessors([nested]);
+        }
+        const onFailure = processor.on_failure ?? processorConfig?.on_failure;
+        if (onFailure !== undefined && onFailure !== null && !Array.isArray(onFailure)) {
+          configException("[on_failure] property isn't a list");
+        }
+        if (Array.isArray(onFailure)) {
+          validateProcessors(onFailure.map((entry) => asAliasOptions(entry) ?? {}));
         }
       }
     };
     validateProcessors(pipeline.processors);
     if (pipeline.on_failure) validateProcessors(pipeline.on_failure);
     await this.#mutex.runExclusive(async () => {
-      const event: StoreEvent = { type: "put-ingest-pipeline", name, pipeline: clone(pipeline) };
+      const existingPipeline = this.#ingestPipelines.get(name);
+      if (existingPipeline && ingestPipelineConfigsMatch(pipeline, existingPipeline)) return;
+      const now = Date.now();
+      const createdDateMillis = existingPipeline?.created_date_millis;
+      const storedPipeline = {
+        ...clone(pipeline),
+        ...(existingPipeline
+          ? createdDateMillis === undefined ? {} : { created_date_millis: createdDateMillis }
+          : { created_date_millis: now }),
+        modified_date_millis: now,
+      } as IngestPipelineDefinition;
+      attachJsonNumberTokens(storedPipeline, jsonNumberTokensFor(pipeline));
+      const storedSize = serializedIngestPipelineSize(name, storedPipeline);
+      validateIngestPipelineLimits(name, storedSize, this.#ingestPipelineSerializedSizes, limits);
+      const event: StoreEvent = { type: "put-ingest-pipeline", name, pipeline: storedPipeline, serializedSize: storedSize };
       await this.#eventLog.append(event);
       this.#applyEvent(event);
     });
@@ -12634,6 +14331,11 @@ export class ElasticsearchEngine {
 
   getXPackLicenseInformation(): Record<string, unknown> {
     return xpackLicenseInformation(this.#licenseState.license);
+  }
+
+  isAutoscalingLicenseActive(): boolean {
+    const license = this.#licenseState.license;
+    return license !== null && ["enterprise", "trial"].includes(license.type) && licenseStatus(license) === "active";
   }
 
   getBasicLicenseStatus(): { eligible_to_start_basic: boolean } {
@@ -12811,6 +14513,25 @@ export class ElasticsearchEngine {
     });
   }
 
+  getUserAgentParser(name: string): EsqlUserAgentParser | undefined {
+    return this.#userAgentParsers.get(name);
+  }
+
+  getGeoIpLocationOutputFields(databaseFile: string, properties?: string[]) {
+    const databaseType = this.#geoIpDatabases.databaseType(databaseFile) ?? databaseFile;
+    return geoIpOutputFields(databaseType, properties);
+  }
+
+  getGeoIpLocationData(databaseFile: string, ip: string, properties?: string[]): Record<string, unknown> | null | undefined {
+    const lookup = this.#geoIpDatabases.lookup(databaseFile, ip);
+    if (!lookup) {
+      this.#geoIpDownloader.requestDatabase(databaseFile);
+      return undefined;
+    }
+    if (!lookup.record) return null;
+    return geoIpData("ip_location", lookup.databaseType, lookup.record, ip, properties?.map((property) => property.toLowerCase()));
+  }
+
   getGeoIpDatabaseConfigurations(ids?: string): GeoIpDatabaseConfigurationRecord[] {
     const requested = ids?.split(",").map((id) => id.trim()).filter(Boolean);
     if (requested && requested.length > 1 && requested.some((id) => id.includes("*") || id.includes("?"))) {
@@ -12893,11 +14614,13 @@ export class ElasticsearchEngine {
       const processorStats = (definitions: Array<Record<string, unknown>>, prefix = ""): Array<Record<string, unknown>> =>
         definitions.flatMap((processor, position) => {
           const path = `${prefix}${position}`;
-          const type = Object.keys(processor).find((key) => !["ignore_failure", "on_failure", "tag", "if"].includes(key)) ?? "unknown";
+          const type = Object.keys(processor).find((key) => !["ignore_failure", "on_failure", "tag", "if", "description"].includes(key)) ?? "unknown";
           const current = runtime.processors.get(path) ?? { ...emptyRuntimeOperationStats(), type };
           const result: Array<Record<string, unknown>> = [{ type, stats: runtimeStatsResponse(current) }];
-          if (Array.isArray(processor.on_failure)) {
-            result.push(...processorStats(processor.on_failure as Array<Record<string, unknown>>, `${path}.on_failure.`));
+          const config = asAliasOptions(processor[type]);
+          const onFailure = processor.on_failure ?? config?.on_failure;
+          if (Array.isArray(onFailure)) {
+            result.push(...processorStats(onFailure as Array<Record<string, unknown>>, `${path}.on_failure.`));
           }
           return result;
         });
@@ -12935,8 +14658,13 @@ export class ElasticsearchEngine {
       }
       try {
         const requestedIndex = typeof item._index === "string" ? item._index : undefined;
-        const result = this.#runIngestPipelineWithIndex(pipeline, source as DocumentSource, name, requestedIndex);
-        return { doc: { _index: result.index ?? requestedIndex ?? "_index", ...(item._id === undefined ? {} : { _id: item._id }), _version: "-3", _source: result.source } };
+        const result = this.#runIngestPipelineWithIndex(pipeline, source as DocumentSource, name, requestedIndex, {
+          ...(typeof item._id === "string" || typeof item._id === "number" ? { id: String(item._id) } : {}),
+          ...(typeof item._routing === "string" ? { routing: item._routing } : {}),
+        });
+        if (result.dropped) return { doc: null };
+        const id = result.id ?? (typeof item._id === "string" || typeof item._id === "number" ? String(item._id) : undefined);
+        return { doc: { _index: result.index ?? requestedIndex ?? "_index", ...(id === undefined ? {} : { _id: id }), _version: "-3", _source: result.source } };
       } catch (error) {
         return {
           doc: {
@@ -12993,7 +14721,8 @@ export class ElasticsearchEngine {
       const source = sourceValue !== null && typeof sourceValue === "object" && !Array.isArray(sourceValue)
         ? clone(sourceValue as DocumentSource)
         : {};
-      const id = typeof item._id === "string" || typeof item._id === "number" ? item._id : randomUUID();
+      let id = typeof item._id === "string" || typeof item._id === "number" ? String(item._id) : randomUUID();
+      let routing = typeof item._routing === "string" ? item._routing : undefined;
       const requestedIndex = typeof item._index === "string" ? item._index : options.index;
       let responseIndex = requestedIndex ?? "_index";
       let pipelineIndex = requestedIndex ?? "_index";
@@ -13036,7 +14765,13 @@ export class ElasticsearchEngine {
           const pipeline = options.pipelineSubstitutions?.[step.name] ?? this.#ingestPipelines.get(step.name);
           if (!pipeline) throw notFound("pipeline_missing_exception", `pipeline [${step.name}] does not exist`);
           executedPipelines.push(step.name);
-          const result = this.#runIngestPipelineWithIndex(pipeline, source, step.name, pipelineIndex);
+          const result = this.#runIngestPipelineWithIndex(pipeline, source, step.name, pipelineIndex, {
+            id,
+            ...(routing === undefined ? {} : { routing }),
+          });
+          if (result.dropped) return { doc: null };
+          id = result.id ?? id;
+          routing = result.routing;
           for (const key of Object.keys(source)) delete source[key];
           Object.assign(source, result.source);
           if (result.index === undefined || result.index === pipelineIndex) continue;
@@ -13060,14 +14795,20 @@ export class ElasticsearchEngine {
 
         const inferred = inferMappings(effectiveMappings, source);
         const normalizedVectors = normalizeDenseVectorMappings(inferred.mappings, source);
-        const defaultedVectors = normalizeDenseVectorIndexOptions(normalizedVectors.mappings, this.#licenseState);
+        const normalizedRankVectors = normalizeRankVectorMappings(normalizedVectors.mappings, source);
+        const defaultedVectors = normalizeDenseVectorIndexOptions(normalizedRankVectors.mappings, this.#licenseState);
         validateGeoPointMappings(defaultedVectors.mappings, source);
         validateGeoShapeMappings(defaultedVectors.mappings, source);
+        validateCartesianPointMappings(defaultedVectors.mappings, source);
+        validateCartesianShapeMappings(defaultedVectors.mappings, source);
         validateCompletionMappings(defaultedVectors.mappings, source);
         validateRankFeatureMappings(defaultedVectors.mappings, source);
         validateSparseVectorMappings(defaultedVectors.mappings, source);
         validateDenseVectorMappings(defaultedVectors.mappings);
+        validateTokenCountMappings(defaultedVectors.mappings);
+        validateRankVectorMappings(defaultedVectors.mappings, source);
         this.#assertDiskBbqLicense(defaultedVectors.mappings);
+        this.#assertRankVectorsLicense(defaultedVectors.mappings);
         effectiveMappings = defaultedVectors.mappings;
         return {
           doc: null,
@@ -13092,8 +14833,12 @@ export class ElasticsearchEngine {
     source: DocumentSource,
     pipelineName?: string,
     indexName?: string,
+    identity: IngestDocumentIdentity = {},
   ): IngestPipelineExecution {
+    const sourceNumberTokens = jsonNumberTokensFor(source);
     const document = clone(source);
+    attachJsonNumberTokens(document, sourceNumberTokens);
+    Object.defineProperty(document, ingestDocumentIdentityKey, { configurable: true, value: { ...identity } });
     const hadIngestMetadata = Object.hasOwn(document, "_ingest");
     const originalIngestMetadata = document._ingest;
     document._ingest = {
@@ -13104,10 +14849,15 @@ export class ElasticsearchEngine {
     try {
       const transformed = this.#runIngestPipelineOnDocument(pipeline, document, pipelineName, pipelineName === undefined ? [] : [pipelineName]);
       const metadata = asAliasOptions(document._ingest) ?? {};
+      const dropped = ingestDocumentWasDropped(document);
+      if (dropped) delete (document as Record<PropertyKey, unknown>)[droppedIngestDocumentKey];
       return {
         source: transformed,
         ...(typeof metadata.index === "string" ? { index: metadata.index } : {}),
+        ...(ingestDocumentIdentity(document).id === undefined ? {} : { id: ingestDocumentIdentity(document).id }),
+        ...(ingestDocumentIdentity(document).routing === undefined ? {} : { routing: ingestDocumentIdentity(document).routing }),
         rerouted: metadata.rerouted === true,
+        dropped,
       };
     } finally {
       if (hadIngestMetadata) document._ingest = originalIngestMetadata;
@@ -13140,7 +14890,13 @@ export class ElasticsearchEngine {
         return result;
       } catch (error) {
         if (!pipeline.on_failure?.length) throw error;
-        const result = this.#runIngestProcessors(document, pipeline.on_failure, runtime, "on_failure.", pipelineStack);
+        const failureMetadata = error !== null && (typeof error === "object" || typeof error === "function")
+          ? ingestFailureMetadataByError.get(error as object)
+          : undefined;
+        const runFailureProcessors = () => this.#runIngestProcessors(document, pipeline.on_failure!, runtime, "on_failure.", pipelineStack);
+        const result = failureMetadata
+          ? withIngestFailureMetadata(document, failureMetadata, runFailureProcessors)
+          : runFailureProcessors();
         succeeded = true;
         return result;
       }
@@ -13166,11 +14922,17 @@ export class ElasticsearchEngine {
     pipelineStack: string[] = [],
   ): DocumentSource {
     for (let position = 0; position < processors.length; position += 1) {
+      if (ingestDocumentWasDropped(source)) return source;
       if (asAliasOptions(source._ingest)?.rerouted === true) break;
       const processor = processors[position]!;
-      if (processor.if !== undefined && processor.if !== true && processor.if !== "true") {
-        if (processor.if === false || processor.if === "false") continue;
-        const condition = this.#resolvePainlessScript(processor.if);
+      const [name, rawConfig] = Object.entries(processor)
+        .find(([key]) => !["ignore_failure", "on_failure", "tag", "if", "description"].includes(key)) ?? [];
+      const config = asAliasOptions(rawConfig);
+      if (!name || !config) throw badRequest("each ingest processor must contain a processor name and object configuration");
+      const conditionSource = processor.if ?? config.if;
+      if (conditionSource === false || conditionSource === "false") continue;
+      if (conditionSource !== undefined && conditionSource !== true && conditionSource !== "true") {
+        const condition = this.#resolvePainlessScript(conditionSource);
         const shouldRun = executePainlessScript(condition.source, {
           context: "ingest",
           params: condition.params,
@@ -13180,9 +14942,8 @@ export class ElasticsearchEngine {
         if (typeof shouldRun !== "boolean") throw badRequest("ingest processor if scripts must return a boolean");
         if (!shouldRun) continue;
       }
-      const [name, rawConfig] = Object.entries(processor).find(([key]) => !["ignore_failure", "on_failure", "tag", "if"].includes(key)) ?? [];
-      const config = asAliasOptions(rawConfig);
-      if (!name || !config) throw badRequest("each ingest processor must contain a processor name and object configuration");
+      const ignoreFailure = processor.ignore_failure ?? config.ignore_failure;
+      const onFailure = processor.on_failure ?? config.on_failure;
       const processorPath = `${pathPrefix}${position}`;
       const stats = pipelineStats?.processors.get(processorPath) ?? { ...emptyRuntimeOperationStats(), type: name };
       if (pipelineStats) pipelineStats.processors.set(processorPath, stats);
@@ -13191,17 +14952,35 @@ export class ElasticsearchEngine {
       try {
         this.#runIngestProcessor(source, name, config, pipelineStack, pipelineStats, processorPath);
         stats.count += 1;
+        if (ingestDocumentWasDropped(source)) return source;
+        if (ingestDocumentWasTerminated(source)) {
+          delete (source as Record<PropertyKey, unknown>)[terminatedIngestDocumentKey];
+          return source;
+        }
       } catch (error) {
         stats.failed += 1;
-        if (Array.isArray(processor.on_failure)) {
-          this.#runIngestProcessors(
+        const failure = ingestFailureMetadata(
+          error,
+          name,
+          processor.tag ?? config.tag,
+          pipelineStack,
+        );
+        if (error !== null && (typeof error === "object" || typeof error === "function")) {
+          ingestFailureMetadataByError.set(error as object, failure);
+        }
+        if (Array.isArray(onFailure)) {
+          withIngestFailureMetadata(
             source,
-            processor.on_failure.map((item) => asAliasOptions(item) ?? {}),
-            pipelineStats,
-            `${processorPath}.on_failure.`,
-            pipelineStack,
+            failure,
+            () => this.#runIngestProcessors(
+              source,
+              onFailure.map((item) => asAliasOptions(item) ?? {}),
+              pipelineStats,
+              `${processorPath}.on_failure.`,
+              pipelineStack,
+            ),
           );
-        } else if (processor.ignore_failure !== true) {
+        } else if (ignoreFailure !== true) {
           throw error;
         }
       } finally {
@@ -13335,13 +15114,59 @@ export class ElasticsearchEngine {
     pipelineStats?: IngestPipelineRuntimeStats,
     processorPath = "",
   ): void {
+    const fail = (reason: string): never => { throw new ApiError(400, "ingest_processor_exception", reason); };
+    if (name === "recover_failure_document") {
+      if (!Object.hasOwn(source, "document")) {
+        return fail("failure store document has unexpected structure, missing required [document] field");
+      }
+      const failureDocument = asAliasOptions(source.document);
+      if (!failureDocument || !Object.hasOwn(failureDocument, "source")) {
+        return fail("failure store document has unexpected structure, missing required [document.source] field");
+      }
+      if (!Object.hasOwn(source, "error")) {
+        return fail("failure store document has unexpected structure, missing required [error] field");
+      }
+      const originalSource = asAliasOptions(failureDocument.source);
+      if (!originalSource) return fail("failure store document has unexpected structure, [document.source] must be an object");
+
+      const ingestMetadata = asAliasOptions(source._ingest) ?? {};
+      const preRecovery = clone(source);
+      delete preRecovery._ingest;
+      const preRecoveryDocument = clone(failureDocument);
+      delete preRecoveryDocument.source;
+      preRecovery.document = preRecoveryDocument;
+      if (typeof ingestMetadata.index === "string") preRecovery._index = ingestMetadata.index;
+      const identity = ingestDocumentIdentity(source);
+      if (identity.id !== undefined) preRecovery._id = identity.id;
+      if (identity.routing !== undefined) preRecovery._routing = identity.routing;
+      ingestMetadata.pre_recovery = preRecovery;
+      source._ingest = ingestMetadata;
+
+      if (typeof failureDocument.index === "string") ingestMetadata.index = failureDocument.index;
+      if (typeof failureDocument.routing === "string") setFieldValue(source, "_routing", failureDocument.routing);
+      if (typeof failureDocument.id === "string") setFieldValue(source, "_id", failureDocument.id);
+
+      const originalNumberTokens = jsonNumberTokensAtPath(jsonNumberTokensFor(source), "document.source");
+      for (const key of Object.keys(source)) delete source[key];
+      Object.assign(source, clone(originalSource));
+      source._ingest = ingestMetadata;
+      attachJsonNumberTokens(source, originalNumberTokens);
+      return;
+    }
+    if (name === "drop") {
+      markIngestDocumentDropped(source);
+      return;
+    }
+    if (name === "terminate") {
+      markIngestDocumentTerminated(source);
+      return;
+    }
     const field = typeof config.field === "string" ? config.field : undefined;
     const value = field ? getFieldValue(source, field) : undefined;
     const requiredField = (): string => {
       if (!field) throw badRequest(`processor [${name}] requires a field`);
       return field;
     };
-    const fail = (reason: string): never => { throw new ApiError(400, "ingest_processor_exception", reason); };
     if (name === "date_index_name") {
       const target = requiredField();
       if (value === undefined || value === null) return fail(`field [${target}] is null, cannot process it.`);
@@ -13440,6 +15265,57 @@ export class ElasticsearchEngine {
       } catch (error) {
         return fail(error instanceof Error ? error.message : String(error));
       }
+    } else if (name === "dot_expander") {
+      const target = field;
+      if (!target) return fail("processor [dot_expander] requires a field");
+      const path = typeof config.path === "string" ? config.path : undefined;
+      const override = config.override === true;
+      let map: DocumentSource = source;
+      if (path !== undefined) {
+        if (path.length === 0) return fail("path cannot be empty");
+        const pathValue = getFieldValue(source, path);
+        if (pathValue === undefined || pathValue === null || typeof pathValue !== "object" || Array.isArray(pathValue)) {
+          if (pathValue === undefined) return fail(`field [${path}] not present as part of path [${path}]`);
+          return fail(`field [${path}] of type [${Array.isArray(pathValue) ? "list" : typeof pathValue}] cannot be cast to a map`);
+        }
+        map = pathValue as DocumentSource;
+      }
+      const appendFieldValue = (destination: string, valueToAppend: unknown): void => {
+        const values = Array.isArray(valueToAppend) ? valueToAppend : [valueToAppend];
+        if (values.length === 0) return;
+        const existing = getFieldValue(source, destination);
+        const combined = existing === undefined ? [] : Array.isArray(existing) ? existing : [existing];
+        setFieldValue(source, destination, [...combined, ...values]);
+      };
+      const expandDot = (pathToExpand: string, fieldName: string): void => {
+        if (!Object.hasOwn(map, fieldName)) return;
+        const existing = getFieldValue(source, pathToExpand);
+        if (existing !== undefined) {
+          const expandedValue = map[fieldName];
+          delete map[fieldName];
+          if (override) setFieldValue(source, pathToExpand, expandedValue);
+          else appendFieldValue(pathToExpand, expandedValue);
+          return;
+        }
+        for (let index = pathToExpand.indexOf("."); index !== -1; index = pathToExpand.indexOf(".", index + 1)) {
+          const partialPath = pathToExpand.slice(0, index);
+          const partialValue = getFieldValue(source, partialPath);
+          if (partialValue === undefined) break;
+          if (partialValue === null || typeof partialValue !== "object" || Array.isArray(partialValue)) {
+            return fail(`cannot expand [${pathToExpand}], because [${partialPath}] is not an object field, but a value field`);
+          }
+        }
+        const expandedValue = map[fieldName];
+        delete map[fieldName];
+        setFieldValue(source, pathToExpand, expandedValue);
+      };
+      if (target === "*") {
+        for (const key of Object.keys(map)) {
+          if (key.indexOf(".") > 0) expandDot(path === undefined ? key : `${path}.${key}`, key);
+        }
+      } else {
+        expandDot(path === undefined ? target : `${path}.${target}`, target);
+      }
     } else if (name === "dissect") {
       const target = requiredField();
       const pattern = config.pattern;
@@ -13517,7 +15393,11 @@ export class ElasticsearchEngine {
       };
       try {
         if (Array.isArray(values)) {
-          const result = values.map((entry) => executeForValue(entry));
+          const result: unknown[] = [];
+          for (const entry of values) {
+            result.push(executeForValue(entry));
+            if (ingestDocumentWasDropped(source)) break;
+          }
           setFieldValue(source, target, result);
         } else {
           const result: Record<string, unknown> = {};
@@ -13525,6 +15405,7 @@ export class ElasticsearchEngine {
             const updatedKey = executeForValue(entry, key);
             const keyAfterProcessing = typeof ingestMetadata._key === "string" ? ingestMetadata._key : "";
             if (keyAfterProcessing.length > 0) result[keyAfterProcessing] = updatedKey;
+            if (ingestDocumentWasDropped(source)) break;
           }
           setFieldValue(source, target, result);
         }
@@ -13675,16 +15556,487 @@ export class ElasticsearchEngine {
         return fail(`unsupported convert type [${type}]`);
       };
       setFieldValue(source, target, Array.isArray(value) ? value.map(convert) : convert(value));
-    } else if (["lowercase", "uppercase", "trim"].includes(name)) {
+    } else if (["lowercase", "uppercase", "trim", "urldecode", "bytes", "html_strip"].includes(name)) {
       const target = requiredField();
+      if (config.ignore_missing !== undefined && config.ignore_missing !== null && typeof config.ignore_missing !== "boolean") {
+        return fail("[ignore_missing] must be a boolean");
+      }
+      if (config.target_field !== undefined && config.target_field !== null && typeof config.target_field !== "string") {
+        return fail("[target_field] must be a string");
+      }
+      if (value === undefined || value === null) {
+        if (config.ignore_missing === true) return;
+        return fail(`field [${target}] is null, cannot process it.`);
+      }
+      const targetField = typeof config.target_field === "string" ? config.target_field : target;
       const transform = (entry: unknown): unknown => {
-        if (typeof entry !== "string") return entry;
+        if (typeof entry !== "string") {
+          return fail(`value [${String(entry)}] of type [${ingestJavaTypeName(entry)}] in list field [${target}] cannot be cast to [java.lang.String]`);
+        }
         if (name === "lowercase") return entry.toLowerCase();
         if (name === "uppercase") return entry.toUpperCase();
-        return entry.trim();
+        if (name === "trim") return entry.trim();
+        if (name === "html_strip") return stripIngestHtml(entry);
+        if (name === "bytes") return parseIngestByteSize(entry, target);
+        try {
+          return decodeURIComponent(entry.replace(/\+/gu, " "));
+        } catch {
+          return fail(`field [${target}] contains an invalid URL-encoded value`);
+        }
       };
+      if (Array.isArray(value)) {
+        setFieldValue(source, targetField, value.map(transform));
+      } else if (typeof value !== "string") {
+        return fail(`field [${target}] of type [${ingestJavaTypeName(value)}] cannot be cast to [java.lang.String]`);
+      } else {
+        setFieldValue(source, targetField, transform(value));
+      }
+    } else if (name === "sort") {
+      const target = requiredField();
       if (value === undefined) return fail(`field [${target}] not present as part of path [${target}]`);
-      setFieldValue(source, target, Array.isArray(value) ? value.map(transform) : transform(value));
+      if (value === null) return fail(`field [${target}] is null, cannot sort.`);
+      if (!Array.isArray(value)) {
+        return fail(`field [${target}] of type [${ingestJavaTypeName(value)}] cannot be cast to [java.util.List]`);
+      }
+      const compare = (left: unknown, right: unknown): number => {
+        if (typeof left !== typeof right || !["string", "number", "boolean"].includes(typeof left)) {
+          return fail(`values in field [${target}] cannot be compared`);
+        }
+        if (left === right) return 0;
+        if (typeof left === "string" && typeof right === "string") return left < right ? -1 : 1;
+        if (typeof left === "number" && typeof right === "number") return left < right ? -1 : 1;
+        if (typeof left === "boolean" && typeof right === "boolean") return left ? 1 : -1;
+        return 0;
+      };
+      const order = config.order ?? "asc";
+      if (order !== "asc" && order !== "desc") return fail("[order] must be [asc] or [desc]");
+      const sorted = [...value].sort((left, right) => (order === "asc" ? 1 : -1) * compare(left, right));
+      setFieldValue(source, typeof config.target_field === "string" ? config.target_field : target, sorted);
+    } else if (name === "kv") {
+      const renderTemplate = (template: string): string => template.replace(/\{\{([^{}]+)\}\}/gu,
+        (_match, path: string) => String(getFieldValue(source, path.trim()) ?? ""));
+      const fieldTemplate = typeof config.field === "string" ? config.field : "";
+      const sourceField = renderTemplate(fieldTemplate);
+      const kvValue = sourceField ? getFieldValue(source, sourceField) : undefined;
+      if (!sourceField || kvValue === undefined) {
+        if (config.ignore_missing === true) return;
+        return fail(`field [${sourceField}] doesn't exist`);
+      }
+      if (kvValue === null) {
+        if (config.ignore_missing === true) return;
+        return fail(`field [${sourceField}] is null, cannot extract key-value pairs.`);
+      }
+      if (typeof kvValue !== "string") return fail(`field [${sourceField}] must be a string for processor [kv]`);
+      const fieldSplit = typeof config.field_split === "string" ? config.field_split : "";
+      const valueSplit = typeof config.value_split === "string" ? config.value_split : "";
+      let fieldPattern: RegExp;
+      let valuePattern: RegExp;
+      let keyTrimPattern: RegExp | undefined;
+      let valueTrimPattern: RegExp | undefined;
+      try {
+        fieldPattern = new RegExp(fieldSplit, "gu");
+        valuePattern = new RegExp(valueSplit, "u");
+        if (typeof config.trim_key === "string") keyTrimPattern = new RegExp(`(^([${config.trim_key}]+))|([${config.trim_key}]+$)`, "gu");
+        if (typeof config.trim_value === "string") valueTrimPattern = new RegExp(`(^([${config.trim_value}]+))|([${config.trim_value}]+$)`, "gu");
+      } catch (error) {
+        return fail(error instanceof Error ? error.message : String(error));
+      }
+      const targetTemplate = typeof config.target_field === "string" ? renderTemplate(config.target_field) : "";
+      const prefix = typeof config.prefix === "string" ? config.prefix : "";
+      const outputPrefix = targetTemplate ? `${targetTemplate}.${prefix}` : prefix;
+      const includedKeys = Array.isArray(config.include_keys) ? new Set(config.include_keys as string[]) : undefined;
+      const excludedKeys = Array.isArray(config.exclude_keys) ? new Set(config.exclude_keys as string[]) : undefined;
+      const parts: string[] = [];
+      let previousEnd = 0;
+      for (const match of kvValue.matchAll(fieldPattern)) {
+        const delimiter = match[0];
+        const index = match.index ?? previousEnd;
+        if (delimiter.length === 0) {
+          if (index === 0 && previousEnd === 0) continue;
+          parts.push(kvValue.slice(previousEnd, index));
+          previousEnd = index;
+          continue;
+        }
+        parts.push(kvValue.slice(previousEnd, index));
+        previousEnd = index + delimiter.length;
+      }
+      parts.push(kvValue.slice(previousEnd));
+      while (parts.at(-1) === "") parts.pop();
+      const stripBrackets = (entry: string): string => config.strip_brackets === true
+        ? entry.replace(/(^[\(\[<"'])|([\]\)>"']$)/gu, "")
+        : entry;
+      for (const part of parts) {
+        const delimiter = valuePattern.exec(part);
+        if (!delimiter) return fail(`field [${sourceField}] does not contain value_split [${valueSplit}]`);
+        let key = part.slice(0, delimiter.index);
+        let extractedValue = part.slice(delimiter.index + delimiter[0].length);
+        if (keyTrimPattern) key = key.replace(keyTrimPattern, "");
+        if (includedKeys && !includedKeys.has(key) || excludedKeys?.has(key)) continue;
+        extractedValue = stripBrackets(extractedValue);
+        if (valueTrimPattern) extractedValue = extractedValue.replace(valueTrimPattern, "");
+        const targetField = `${outputPrefix}${key}`;
+        const existing = getFieldValue(source, targetField);
+        if (existing === undefined) setFieldValue(source, targetField, extractedValue);
+        else setFieldValue(source, targetField, [...(Array.isArray(existing) ? existing : [existing]), extractedValue]);
+      }
+    } else if (name === "uri_parts") {
+      const sourceField = requiredField();
+      if (value === undefined || value === null) {
+        if (config.ignore_missing === true) return;
+        return fail(`field [${sourceField}] is null or missing`);
+      }
+      if (typeof value !== "string") return fail(`field [${sourceField}] must be a string for processor [uri_parts]`);
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = Object.fromEntries(Object.entries(parseEsqlUriParts(value)).filter(([, part]) => part !== null));
+      } catch (error) {
+        return fail(error instanceof Error ? error.message : String(error));
+      }
+      if (config.keep_original !== false) parsed.original = value;
+      const targetField = typeof config.target_field === "string" ? config.target_field : "url";
+      if (config.remove_if_successful === true && targetField !== sourceField) removeFieldValue(source, sourceField);
+      setFieldValue(source, targetField, parsed);
+    } else if (name === "registered_domain") {
+      const sourceField = requiredField();
+      if (Object.hasOwn(config, "ignore_missing") && typeof config.ignore_missing !== "boolean") {
+        return fail("[ignore_missing] must be a boolean");
+      }
+      if (Object.hasOwn(config, "target_field") && typeof config.target_field !== "string") {
+        return fail("[target_field] must be a string");
+      }
+      const ignoreMissing = config.ignore_missing !== false;
+      const targetField = typeof config.target_field === "string" ? config.target_field : "";
+      if (value === undefined || value === null) {
+        if (ignoreMissing) return;
+        return value === undefined
+          ? fail(`field [${sourceField}] not present as part of path [${sourceField}]`)
+          : fail(`field [${sourceField}] is null`);
+      }
+      if (typeof value !== "string") {
+        return fail(`field [${sourceField}] of type [${ingestJavaTypeName(value)}] cannot be cast to [java.lang.String]`);
+      }
+      const domainInfo = parseEsqlRegisteredDomain(value);
+      if (!domainInfo) {
+        if (!ignoreMissing) return fail("unable to set domain information for document");
+        return;
+      }
+      for (const [fieldName, fieldValue] of Object.entries(domainInfo)) {
+        if (fieldValue === null) continue;
+        setFieldValue(source, targetField ? `${targetField}.${fieldName}` : fieldName, fieldValue);
+      }
+    } else if (name === "user_agent") {
+      const sourceField = requiredField();
+      for (const property of ["ignore_missing", "extract_device_type"] as const) {
+        if (Object.hasOwn(config, property) && typeof config[property] !== "boolean") {
+          return fail(`[${property}] must be a boolean`);
+        }
+      }
+      for (const property of ["target_field", "regex_file"] as const) {
+        if (Object.hasOwn(config, property) && typeof config[property] !== "string") {
+          return fail(`[${property}] must be a string`);
+        }
+      }
+      const ignoreMissing = config.ignore_missing === true;
+      if (value === undefined || value === null) {
+        if (ignoreMissing) return;
+        return value === undefined
+          ? fail(`field [${sourceField}] not present as part of path [${sourceField}]`)
+          : fail(`field [${sourceField}] is null, cannot parse user-agent.`);
+      }
+      if (typeof value !== "string") {
+        return fail(`field [${sourceField}] of type [${ingestJavaTypeName(value)}] cannot be cast to [java.lang.String]`);
+      }
+      const regexFile = typeof config.regex_file === "string" ? config.regex_file : "_default_";
+      const parser = this.getUserAgentParser(regexFile);
+      if (!parser) return fail(`regex file [${regexFile}] doesn't exist (has to exist at node startup)`);
+      const propertyNames = config.properties ?? ["name", "os", "device", "original", "version"];
+      if (!Array.isArray(propertyNames) || !propertyNames.every((property) => typeof property === "string")) {
+        return fail("[properties] must be an array of strings");
+      }
+      const propertySet = new Set<string>();
+      for (const property of propertyNames as string[]) {
+        const normalized = property.toUpperCase();
+        if (!["NAME", "OS", "DEVICE", "ORIGINAL", "VERSION"].includes(normalized)) {
+          return fail(`illegal property value [${property}]. valid values are [NAME, OS, DEVICE, ORIGINAL, VERSION]`);
+        }
+        propertySet.add(normalized);
+      }
+      const details = parser.parseUserAgentInfo(value, config.extract_device_type === true);
+      const parsed: Record<string, unknown> = {};
+      if (propertySet.has("NAME")) parsed.name = details.name ?? "Other";
+      if (propertySet.has("OS") && details["os.name"] !== null) {
+        const os: Record<string, string> = { name: details["os.name"]! };
+        if (details["os.version"] !== null) {
+          os.version = details["os.version"];
+          os.full = details["os.full"]!;
+        }
+        parsed.os = os;
+      }
+      if (propertySet.has("DEVICE")) {
+        const device: Record<string, string> = { name: details["device.name"] ?? "Other" };
+        if (config.extract_device_type === true) device.type = details["device.type"] ?? "Other";
+        parsed.device = device;
+      }
+      if (propertySet.has("ORIGINAL")) parsed.original = value;
+      if (propertySet.has("VERSION") && details.version !== null) parsed.version = details.version;
+      setFieldValue(source, typeof config.target_field === "string" ? config.target_field : "user_agent", parsed);
+    } else if (name === "community_id") {
+      const fieldDefaults: Record<string, string> = {
+        source_ip: "source.ip",
+        source_port: "source.port",
+        destination_ip: "destination.ip",
+        destination_port: "destination.port",
+        iana_number: "network.iana_number",
+        transport: "network.transport",
+        icmp_type: "icmp.type",
+        icmp_code: "icmp.code",
+        target_field: "network.community_id",
+      };
+      for (const [property, defaultValue] of Object.entries(fieldDefaults)) {
+        if (Object.hasOwn(config, property) && config[property] !== null && typeof config[property] !== "string") {
+          return fail(`[${property}] property isn't a string, but of type [${ingestJavaTypeName(config[property])}]`);
+        }
+        fieldDefaults[property] = typeof config[property] === "string" ? config[property] as string : defaultValue;
+      }
+      if (Object.hasOwn(config, "ignore_missing") && typeof config.ignore_missing !== "boolean") {
+        return fail("[ignore_missing] property isn't a boolean");
+      }
+      const ignoreMissing = config.ignore_missing !== false;
+      const seedValue = config.seed ?? 0;
+      let seed: number;
+      try {
+        if (typeof seedValue === "number" && Number.isInteger(seedValue)) seed = seedValue;
+        else if (typeof seedValue === "string" && /^[+-]?\d+$/u.test(seedValue)) seed = Number(seedValue);
+        else throw new Error();
+        if (!Number.isSafeInteger(seed)) throw new Error();
+      } catch {
+        return fail(`[seed] property cannot be converted to an int [${String(seedValue)}]`);
+      }
+      if (seed < 0 || seed > 65535) return fail("[seed] must be a value between 0 and 65535");
+
+      const readAddress = (fieldName: string): string | null => {
+        const fieldValue = getFieldValue(source, fieldName);
+        if (fieldValue === undefined) {
+          if (ignoreMissing) return null;
+          const leaf = fieldName.split(".").at(-1) ?? fieldName;
+          return fail(`field [${leaf}] not present as part of path [${fieldName}]`);
+        }
+        if (fieldValue === null) return null;
+        if (typeof fieldValue !== "string") {
+          return fail(`field [${fieldName}] of type [${ingestJavaTypeName(fieldValue)}] cannot be cast to [java.lang.String]`);
+        }
+        return fieldValue;
+      };
+      const sourceIp = readAddress(fieldDefaults.source_ip!);
+      const destinationIp = readAddress(fieldDefaults.destination_ip!);
+      if (sourceIp === null || destinationIp === null) {
+        if (ignoreMissing) return;
+        return fail("unable to construct flow from document");
+      }
+
+      const ianaNumber = getFieldValue(source, fieldDefaults.iana_number!);
+      let protocol = ianaNumber;
+      if (protocol === undefined || protocol === null) {
+        protocol = getFieldValue(source, fieldDefaults.transport!);
+        if (protocol === undefined && !ignoreMissing) {
+          const fieldName = fieldDefaults.transport!;
+          const leaf = fieldName.split(".").at(-1) ?? fieldName;
+          return fail(`field [${leaf}] not present as part of path [${fieldName}]`);
+        }
+      }
+      if (protocol === undefined || protocol === null) {
+        if (ignoreMissing) return;
+        return fail("unable to construct flow from document");
+      }
+
+      const readOptional = (fieldName: string): unknown => getFieldValue(source, fieldName);
+      const readPort = (fieldName: string): unknown => {
+        const portValue = getFieldValue(source, fieldName);
+        if (portValue === undefined && !ignoreMissing) {
+          const leaf = fieldName.split(".").at(-1) ?? fieldName;
+          return fail(`field [${leaf}] not present as part of path [${fieldName}]`);
+        }
+        return portValue;
+      };
+      try {
+        const id = communityId(
+          sourceIp,
+          destinationIp,
+          protocol,
+          () => readPort(fieldDefaults.source_port!),
+          () => readPort(fieldDefaults.destination_port!),
+          readOptional(fieldDefaults.icmp_type!),
+          readOptional(fieldDefaults.icmp_code!),
+          seed,
+        );
+        setFieldValue(source, fieldDefaults.target_field!, id);
+      } catch (error) {
+        return fail(error instanceof Error ? error.message : String(error));
+      }
+    } else if (name === "set_security_user") {
+      const targetField = typeof config.field === "string" ? config.field : "";
+      if (!targetField) return fail("processor [set_security_user] requires a field");
+      const securityContext = this.#ingestSecurityContext.getStore();
+      if (!securityContext?.securityEnabled) {
+        return fail("Security (authentication) is not enabled on this cluster, so there is no active user - the [set_security_user] processor cannot be used without security");
+      }
+      const principal = securityContext.principal;
+      if (!principal) {
+        return fail("There is no authenticated user - the [set_security_user] processor requires an authenticated user");
+      }
+      const configuredProperties = config.properties;
+      if (configuredProperties !== undefined && configuredProperties !== null
+        && (!Array.isArray(configuredProperties) || !configuredProperties.every((property) => typeof property === "string"))) {
+        return fail("[properties] property must be a list of strings");
+      }
+      const properties = new Set((Array.isArray(configuredProperties)
+        ? configuredProperties as string[]
+        : ["USERNAME", "FULL_NAME", "EMAIL", "ROLES", "METADATA", "API_KEY", "REALM", "AUTHENTICATION_TYPE"])
+        .map((property) => property.toUpperCase()));
+      const currentUserValue = getFieldValue(source, targetField);
+      const user = currentUserValue !== null && typeof currentUserValue === "object" && !Array.isArray(currentUserValue)
+        ? currentUserValue as Record<string, unknown>
+        : {};
+      const isServiceAccount = principal.authenticationType === "service_account";
+      if (properties.has("USERNAME")) user.username = principal.username;
+      if (properties.has("FULL_NAME")) {
+        const fullName = principal.full_name ?? (principal.serviceAccount
+          ? `Service account - ${principal.serviceAccount.namespace}/${principal.serviceAccount.service}`
+          : undefined);
+        if (fullName !== undefined && fullName !== null) user.full_name = fullName;
+      }
+      if (properties.has("EMAIL") && principal.email !== undefined && principal.email !== null) user.email = principal.email;
+      if (properties.has("ROLES") && !isServiceAccount && principal.roles.length > 0) user.roles = [...principal.roles];
+      if (properties.has("METADATA") && Object.keys(principal.metadata).length > 0) user.metadata = clone(principal.metadata);
+      if (properties.has("API_KEY") && principal.authenticationType === "api_key" && principal.apiKey) {
+        const apiKeyValue = user.api_key;
+        const apiKey = apiKeyValue !== null && typeof apiKeyValue === "object" && !Array.isArray(apiKeyValue)
+          ? apiKeyValue as Record<string, unknown>
+          : {};
+        apiKey.name = principal.apiKey.name;
+        apiKey.id = principal.apiKey.id;
+        if (Object.keys(principal.apiKey.metadata).length > 0) apiKey.metadata = clone(principal.apiKey.metadata);
+        user.api_key = apiKey;
+      }
+      if (properties.has("REALM")) {
+        const apiKey = principal.authenticationType === "api_key" ? principal.apiKey : undefined;
+        const realm = apiKey
+          ? { name: apiKey.realm, type: apiKey.realmType }
+          : principal.serviceAccount
+            ? { name: "_service_account", type: "_service_account" }
+            : principal.lookupRealm ?? principal.authenticationRealm;
+        if (realm) {
+          const realmValue = user.realm;
+          const realmField = realmValue !== null && typeof realmValue === "object" && !Array.isArray(realmValue)
+            ? realmValue as Record<string, unknown>
+            : {};
+          if (realm.name !== undefined && realm.name !== null) realmField.name = realm.name;
+          if (realm.type !== undefined && realm.type !== null) realmField.type = realm.type;
+          if (Object.keys(realmField).length > 0) user.realm = realmField;
+        }
+      }
+      if (properties.has("AUTHENTICATION_TYPE")) {
+        user.authentication_type = principal.authenticationType === "api_key" ? "API_KEY"
+          : principal.authenticationType === "bearer" ? "TOKEN"
+            : principal.authenticationType === "internal" ? "INTERNAL" : "REALM";
+      }
+      setFieldValue(source, targetField, user);
+    } else if (name === "fingerprint") {
+      const rawFields = config.fields;
+      if (!Array.isArray(rawFields) || !rawFields.every((entry) => typeof entry === "string")) {
+        return fail("[fields] must be an array of strings");
+      }
+      if (rawFields.length === 0) return fail("[fields] must specify at least one field");
+      for (const property of ["target_field", "salt", "method"] as const) {
+        if (Object.hasOwn(config, property) && typeof config[property] !== "string") {
+          return fail(`[${property}] must be a string`);
+        }
+      }
+      if (Object.hasOwn(config, "ignore_missing") && typeof config.ignore_missing !== "boolean") {
+        return fail("[ignore_missing] must be a boolean");
+      }
+      const method = typeof config.method === "string" ? config.method : "SHA-1";
+      const supportedMethods = ["MD5", "SHA-1", "SHA-256", "SHA-512", "MurmurHash3"];
+      if (!supportedMethods.includes(method)) {
+        return fail(`[${method}] must be one of the supported hash methods [${supportedMethods.join(", ")}]`);
+      }
+      const values: Array<{ field: string; value: unknown }> = [];
+      for (const sourceField of [...rawFields as string[]].sort()) {
+        const sourceValue = getFieldValue(source, sourceField);
+        if (sourceValue === undefined || sourceValue === null) {
+          if (config.ignore_missing === true) continue;
+          return fail(`missing field [${sourceField}] when calculating fingerprint`);
+        }
+        values.push({ field: sourceField, value: sourceValue });
+      }
+      if (values.length === 0) return;
+      const targetField = typeof config.target_field === "string" ? config.target_field : "fingerprint";
+      const salt = typeof config.salt === "string" ? config.salt : "";
+      try {
+        const numberTokens = filterJsonNumberTokens(source, jsonNumberTokensFor(source));
+        setFieldValue(source, targetField, fingerprintIngestFields(values, method, salt, numberTokens));
+      } catch (error) {
+        return fail(error instanceof Error ? error.message : String(error));
+      }
+    } else if (name === "network_direction") {
+      for (const property of ["source_ip", "destination_ip", "target_field", "internal_networks_field"] as const) {
+        if (Object.hasOwn(config, property) && typeof config[property] !== "string") {
+          return fail(`[${property}] must be a string`);
+        }
+      }
+      if (Object.hasOwn(config, "ignore_missing") && typeof config.ignore_missing !== "boolean") {
+        return fail("[ignore_missing] must be a boolean");
+      }
+      const sourceIpField = typeof config.source_ip === "string" ? config.source_ip : "source.ip";
+      const destinationIpField = typeof config.destination_ip === "string" ? config.destination_ip : "destination.ip";
+      const targetField = typeof config.target_field === "string" ? config.target_field : "network.direction";
+      const ignoreMissing = config.ignore_missing !== false;
+      const hasNetworks = Object.hasOwn(config, "internal_networks");
+      const internalNetworksField = typeof config.internal_networks_field === "string" ? config.internal_networks_field : undefined;
+      if (!hasNetworks && internalNetworksField === undefined) {
+        return fail("[internal_networks] or [internal_networks_field] must be specified");
+      }
+      if (hasNetworks && internalNetworksField !== undefined) {
+        return fail("[internal_networks] and [internal_networks_field] cannot both be used in the same processor");
+      }
+      let internalNetworks: string[];
+      if (internalNetworksField !== undefined) {
+        const configuredNetworks = getFieldValue(source, internalNetworksField);
+        if (configuredNetworks === undefined || configuredNetworks === null) {
+          if (ignoreMissing) return;
+          return fail("unable to calculate network direction from document");
+        }
+        if (!Array.isArray(configuredNetworks)) {
+          return fail(`field [${internalNetworksField}] of type [${ingestJavaTypeName(configuredNetworks)}] cannot be cast to [java.util.List]`);
+        }
+        if (!configuredNetworks.every((network) => typeof network === "string")) {
+          return fail(`field [${internalNetworksField}] must contain only strings`);
+        }
+        internalNetworks = configuredNetworks as string[];
+      } else {
+        if (!Array.isArray(config.internal_networks) || !config.internal_networks.every((network) => typeof network === "string")) {
+          return fail("[internal_networks] must be an array of strings");
+        }
+        internalNetworks = (config.internal_networks as string[]).map((template) => template.replace(/\{\{([^{}]+)\}\}/gu,
+          (_match, path: string) => String(getFieldValue(source, path.trim()) ?? "")));
+      }
+      const sourceIp = getFieldValue(source, sourceIpField);
+      const destinationIp = getFieldValue(source, destinationIpField);
+      if (sourceIp === undefined || sourceIp === null || destinationIp === undefined || destinationIp === null) {
+        if (ignoreMissing) return;
+        return fail("unable to calculate network direction from document");
+      }
+      if (typeof sourceIp !== "string") {
+        return fail(`field [${sourceIpField}] of type [${ingestJavaTypeName(sourceIp)}] cannot be cast to [java.lang.String]`);
+      }
+      if (typeof destinationIp !== "string") {
+        return fail(`field [${destinationIpField}] of type [${ingestJavaTypeName(destinationIp)}] cannot be cast to [java.lang.String]`);
+      }
+      try {
+        setFieldValue(source, targetField, networkDirection(sourceIp, destinationIp, internalNetworks));
+      } catch (error) {
+        return fail(error instanceof Error ? error.message : String(error));
+      }
     } else if (name === "gsub") {
       const target = requiredField();
       if (typeof value !== "string") return fail(`field [${target}] must be a string for processor [gsub]`);
@@ -13700,14 +16052,80 @@ export class ElasticsearchEngine {
       setFieldValue(source, String(config.target_field ?? target), value.join(String(config.separator ?? ",")));
     } else if (name === "json") {
       const target = requiredField();
-      if (typeof value !== "string") return fail(`field [${target}] must be a string for processor [json]`);
-      try { setFieldValue(source, String(config.target_field ?? target), JSON.parse(value) as unknown); }
-      catch { return fail(`field [${target}] does not contain valid JSON`); }
+      if (value === undefined) return fail(`field [${target}] not present as part of path [${target}]`);
+      const input = value === null ? "null" : String(value);
+      const allowDuplicateKeys = config.allow_duplicate_keys === true;
+      const strictJsonParsing = config.strict_json_parsing !== false;
+      let parsed: ReturnType<typeof parseIngestJson>;
+      try {
+        parsed = parseIngestJson(input, allowDuplicateKeys, strictJsonParsing);
+      } catch (error) {
+        return fail(error instanceof Error ? error.message : String(error));
+      }
+
+      const existingNumberTokens = jsonNumberTokensFor(source);
+      if (config.add_to_root === true) {
+        if (parsed.value === null || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+          return fail("cannot add non-map fields to root of document");
+        }
+        const incoming = parsed.value as Record<string, unknown>;
+        const strategy = String(config.add_to_root_conflict_strategy ?? "replace").toLowerCase();
+        const merged = mergeIngestJsonRoot(source, incoming, strategy === "merge");
+        replaceIngestDocumentSource(source, merged);
+        attachJsonNumberTokens(source, mergeJsonNumberTokens(
+          existingNumberTokens,
+          incoming,
+          parsed.numberTokens,
+          source,
+        ));
+      } else {
+        const targetField = typeof config.target_field === "string" ? config.target_field : target;
+        const partial: DocumentSource = {};
+        setFieldValue(partial, targetField, parsed.value);
+        setFieldValue(source, targetField, parsed.value);
+        attachJsonNumberTokens(source, mergeJsonNumberTokens(
+          existingNumberTokens,
+          partial,
+          ingestJsonNumberTokensAtTarget(parsed.numberTokens, targetField),
+          source,
+        ));
+      }
     } else if (name === "date") {
       const target = requiredField();
-      const timestamp = typeof value === "number" ? value : Date.parse(String(value));
-      if (!Number.isFinite(timestamp)) return fail(`field [${target}] could not be parsed as a date`);
-      setFieldValue(source, String(config.target_field ?? "@timestamp"), new Date(timestamp).toISOString());
+      if (value === undefined) return fail(`field [${target}] not present as part of path [${target}]`);
+      const input = value === null ? "null" : String(value);
+      if (!Array.isArray(config.formats) || !config.formats.every((format) => typeof format === "string")) {
+        return fail("processor [date] requires [formats] to be a list of strings");
+      }
+      const renderTemplate = (template: string): string => template.replace(
+        /\{\{\{\s*([^{}]+?)\s*\}\}\}|\{\{\s*([^{}]+?)\s*\}\}/gu,
+        (_match, unescaped: string | undefined, escaped: string | undefined) => {
+          const fieldName = (unescaped ?? escaped ?? "").trim();
+          const templateValue = getFieldValue(source, fieldName);
+          return templateValue === undefined || templateValue === null ? "" : String(templateValue);
+        },
+      );
+      const rawTimezone = typeof config.timezone === "string" ? renderTemplate(config.timezone) : "UTC";
+      const rawLocale = typeof config.locale === "string" ? renderTemplate(config.locale) : "ENGLISH";
+      const outputFormat = typeof config.output_format === "string" ? config.output_format : "yyyy-MM-dd'T'HH:mm:ss.SSSXXX";
+      try {
+        new Intl.DateTimeFormat("en-US", { timeZone: rawTimezone });
+        const locale = normalizeIngestLocale(rawLocale);
+        const parsed = parseIngestDateValue(value, config.formats as string[], rawTimezone, locale);
+        if (!parsed) {
+          throw new ApiError(
+            400,
+            "ingest_processor_exception",
+            `unable to parse date [${input}]`,
+            ingestDateParseFailureCause(input, config.formats as string[]),
+          );
+        }
+        const output = formatIngestIndexDate(parsed.date, outputFormat, rawTimezone, locale, parsed.nanosecond);
+        setFieldValue(source, String(config.target_field ?? "@timestamp"), output);
+      } catch (error) {
+        if (error instanceof ApiError) throw error;
+        throw new ApiError(400, "ingest_processor_exception", `unable to parse date [${input}]`, error);
+      }
     } else if (name === "fail") {
       return fail(String(config.message ?? "ingest pipeline processor failed"));
     } else {
@@ -13756,7 +16174,8 @@ export class ElasticsearchEngine {
       allowCustomRouting: streamConfig.allow_custom_routing === true,
       settingsOverride: {},
       mappingsOverride: {},
-      options: {},
+      options: normalizeDataStreamOptions(definition.data_stream_options ?? {}),
+      failureStore: { generation: 0, indices: [] },
       ...(definition.lifecycle ? { lifecycle: clone(definition.lifecycle) } : {}),
     };
     const event: StoreEvent = { type: "put-data-stream", dataStream, backingIndex };
@@ -13839,7 +16258,8 @@ export class ElasticsearchEngine {
         allowCustomRouting: streamConfig.allow_custom_routing === true,
         settingsOverride: {},
         mappingsOverride: {},
-        options: {},
+        options: normalizeDataStreamOptions(definition.data_stream_options ?? {}),
+        failureStore: { generation: 0, indices: [] },
         ...(definition.lifecycle ? { lifecycle: clone(definition.lifecycle) } : {}),
       };
       const backingIndices = ordered.map((state) => {
@@ -13892,7 +16312,7 @@ export class ElasticsearchEngine {
     return this.#mutex.runExclusive(async () => {
       const stream = this.#dataStreams.get(name);
       if (!stream) throw notFound("resource_not_found_exception", `data stream [${name}] not found`);
-      const metadata = stream.indices.flatMap((index) => {
+      const metadata = [...stream.indices, ...(stream.failureStore?.indices ?? [])].flatMap((index) => {
         const state = this.#indices.get(index);
         return state ? [state.metadata] : [];
       });
@@ -13917,20 +16337,26 @@ export class ElasticsearchEngine {
         if (!stream) throw notFound("resource_not_found_exception", `data stream [${action.dataStream}] not found`);
         const metadata = workingIndices.get(action.index);
         if (!metadata) throw notFound("index_not_found_exception", `no such index [${action.index}]`);
-        const position = stream.indices.indexOf(action.index);
+        const failureIndices = stream.failureStore?.indices ?? [];
+        const selectedIndices = action.failureStore === true ? failureIndices : stream.indices;
+        const position = selectedIndices.indexOf(action.index);
 
         if (action.action === "add_backing_index") {
           if (position !== -1) throw badRequest(`index [${action.index}] is already a backing index of data stream [${stream.name}]`);
-          const owner = [...workingStreams.values()].find((candidate) => candidate.indices.includes(action.index));
+          const owner = [...workingStreams.values()].find((candidate) =>
+            candidate.indices.includes(action.index) || candidate.failureStore?.indices.includes(action.index));
           if (owner) throw badRequest(`index [${action.index}] is already a backing index of data stream [${owner.name}]`);
-          stream.indices.push(action.index);
+          if (action.failureStore === true) {
+            stream.failureStore ??= { generation: 0, indices: [] };
+            stream.failureStore.indices.push(action.index);
+          } else stream.indices.push(action.index);
           metadata.settings = { ...metadata.settings, "index.hidden": true };
         } else {
           if (position === -1) throw badRequest(`index [${action.index}] is not a backing index of data stream [${stream.name}]`);
-          if (position === stream.indices.length - 1) {
+          if (position === selectedIndices.length - 1) {
             throw badRequest(`write index [${action.index}] cannot be removed from data stream [${stream.name}]`);
           }
-          stream.indices.splice(position, 1);
+          selectedIndices.splice(position, 1);
           if (action.action === "delete_backing_index") {
             deletedIndices.set(action.index, metadata);
             workingIndices.delete(action.index);
@@ -13942,7 +16368,7 @@ export class ElasticsearchEngine {
 
       const updatedDataStreams = [...workingStreams].flatMap(([name, stream]) => {
         const current = originalStreams.get(name);
-        return current && JSON.stringify(current.indices) !== JSON.stringify(stream.indices) ? [stream] : [];
+        return current && JSON.stringify(current) !== JSON.stringify(stream) ? [stream] : [];
       });
       const updatedIndexNames = new Set([...workingIndices.keys()]);
       const updatedIndices = [...updatedIndexNames].flatMap((name) => {
@@ -13962,6 +16388,7 @@ export class ElasticsearchEngine {
     sourceIndex: string,
     targetIndex: string,
     configuration: DownsampleConfiguration,
+    options: { lifecycleReplacement?: boolean; ilmState?: IndexMetadata["ilm"] } = {},
   ): Promise<void> {
     assertIndexName(targetIndex);
     await this.#mutex.runExclusive(async () => {
@@ -13974,9 +16401,11 @@ export class ElasticsearchEngine {
       this.#assertIndexReadable(source);
 
       const stream = [...this.#dataStreams.values()].find((candidate) => candidate.indices.includes(sourceIndex));
-      if (!stream) throw badRequest(`index [${sourceIndex}] is not a backing index of a data stream`);
-      const position = stream.indices.indexOf(sourceIndex);
-      if (position === stream.indices.length - 1) {
+      if (!stream && options.lifecycleReplacement !== true) {
+        throw badRequest(`index [${sourceIndex}] is not a backing index of a data stream`);
+      }
+      const position = stream?.indices.indexOf(sourceIndex) ?? -1;
+      if (stream && position === stream.indices.length - 1) {
         throw badRequest(`current write index [${sourceIndex}] of a data stream cannot be downsampled`);
       }
       if (getSetting(source.metadata.settings, "index.mode") !== "time_series") {
@@ -13999,10 +16428,11 @@ export class ElasticsearchEngine {
         throw conflict("resource_already_exists_exception", `index [${targetIndex}] already exists`);
       }
 
+      const timestampField = stream?.timestampField ?? "@timestamp";
       const result = downsampleTimeSeriesDocuments(
         documentsForIndex(source).map((document) => ({ id: document.id, source: document.source })),
         source.metadata.mappings,
-        stream.timestampField,
+        timestampField,
         configuration.interval_milliseconds,
         configuration.sampling_method,
         typeof getSetting(source.metadata.settings, "index.time_series.temporality_field") === "string"
@@ -14013,7 +16443,7 @@ export class ElasticsearchEngine {
       delete targetSettings["index.blocks.write"];
       delete targetSettings["index.blocks.read_only"];
       delete targetSettings["index.blocks.read_only_allow_delete"];
-      targetSettings["index.hidden"] = true;
+      if (stream) targetSettings["index.hidden"] = true;
       const targetMetadata = this.#makeIndexMetadata(targetIndex, {
         settings: targetSettings,
         mappings: result.mappings,
@@ -14041,23 +16471,35 @@ export class ElasticsearchEngine {
         const completedTarget: IndexMetadata = {
           ...targetState.metadata,
           createdAt: source.metadata.createdAt,
-          settings: { ...targetState.metadata.settings, "index.blocks.write": true, "index.hidden": true },
+          settings: {
+            ...targetState.metadata.settings,
+            "index.blocks.write": true,
+            ...(stream ? { "index.hidden": true } : {}),
+          },
+          aliases: stream ? targetState.metadata.aliases : clone(source.metadata.aliases),
+          ...(options.ilmState ? { ilm: clone(options.ilmState) } : {}),
           downsample: {
             fixed_interval: configuration.fixed_interval,
             interval_milliseconds: configuration.interval_milliseconds,
             sampling_method: configuration.sampling_method,
+            origin_index_name: source.metadata.downsample?.origin_index_name ?? source.metadata.name,
           },
         };
-        const updatedStream: DataStreamMetadata = {
-          ...stream,
-          indices: stream.indices.map((index, indexPosition) => indexPosition === position ? targetIndex : index),
-        };
-        const replacementEvent: StoreEvent = {
-          type: "modify-data-streams",
-          updatedIndices: [completedTarget],
-          updatedDataStreams: [updatedStream],
-          deletedIndices: [source.metadata],
-        };
+        const replacementEvent: StoreEvent = stream
+          ? {
+            type: "modify-data-streams",
+            updatedIndices: [completedTarget],
+            updatedDataStreams: [{
+              ...stream,
+              indices: stream.indices.map((index, indexPosition) => indexPosition === position ? targetIndex : index),
+            }],
+            deletedIndices: [source.metadata],
+          }
+          : {
+            type: "update-aliases",
+            updatedIndices: [completedTarget],
+            deletedIndices: [source.metadata],
+          };
         await this.#eventLog.append(replacementEvent);
         replacementAppended = true;
         await this.#applyCommittedEvent(replacementEvent);
@@ -14090,7 +16532,7 @@ export class ElasticsearchEngine {
         if (changes.settings) next.settingsOverride = mergeRecords(next.settingsOverride ?? {}, changes.settings);
         if (changes.mappings) next.mappingsOverride = mergeRecords(next.mappingsOverride ?? {}, changes.mappings);
         if (changes.options === null) next.options = {};
-        else if (changes.options) next.options = mergeRecords(next.options ?? {}, changes.options);
+        else if (changes.options) next.options = normalizeDataStreamOptions(mergeRecords(next.options ?? {}, changes.options));
         if (changes.lifecycle === null) delete next.lifecycle;
         else if (changes.lifecycle) {
           next.lifecycle = mergeRecords(next.lifecycle ?? {}, changes.lifecycle);
@@ -14135,6 +16577,41 @@ export class ElasticsearchEngine {
       const backingIndex = this.#makeDataStreamBackingMetadata(backingName, definition);
       const updated: DataStreamMetadata = { ...stream, generation, indices: [...stream.indices, backingName] };
       const event: StoreEvent = { type: "put-data-stream", dataStream: updated, backingIndex };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      return { oldIndex, newIndex: backingName, rolledOver: true, conditions: conditionResults };
+    });
+  }
+
+  async rolloverDataStreamFailureStore(
+    name: string,
+    newIndex?: string,
+    dryRun = false,
+    conditions: Record<string, unknown> = {},
+  ): Promise<{ oldIndex: string; newIndex: string; rolledOver: boolean; conditions: Record<string, boolean> }> {
+    return this.#mutex.runExclusive(async () => {
+      const stream = this.#dataStreams.get(name);
+      if (!stream) throw notFound("resource_not_found_exception", `data stream [${name}] not found`);
+      const failureStore = stream.failureStore ?? { generation: 0, indices: [] };
+      const oldIndex = failureStore.indices.at(-1);
+      if (!oldIndex) throw conflict("illegal_state_exception", `failure store for data stream [${name}] has no write index`);
+      const current = this.#indices.get(oldIndex);
+      if (!current) throw notFound("index_not_found_exception", `failure store write index [${oldIndex}] not found`);
+      const conditionResults = rolloverConditions(current, conditions);
+      const rolledOver = Object.keys(conditionResults).length === 0 || rolloverConditionsMet(conditionResults);
+      const generation = failureStore.generation + 1;
+      const backingName = newIndex ?? this.#dataStreamFailureIndexName(name, generation);
+      assertIndexName(backingName);
+      if (this.#resourceNameExists(backingName)) {
+        throw conflict("resource_already_exists_exception", `index [${backingName}] already exists`);
+      }
+      if (!rolledOver || dryRun) return { oldIndex, newIndex: backingName, rolledOver, conditions: conditionResults };
+      const failureStoreIndex = this.#makeDataStreamFailureMetadata(backingName);
+      const updated: DataStreamMetadata = {
+        ...stream,
+        failureStore: { generation, indices: [...failureStore.indices, backingName] },
+      };
+      const event: StoreEvent = { type: "put-data-stream", dataStream: updated, failureStoreIndex };
       await this.#eventLog.append(event);
       this.#applyEvent(event);
       return { oldIndex, newIndex: backingName, rolledOver: true, conditions: conditionResults };
@@ -14230,6 +16707,16 @@ export class ElasticsearchEngine {
     const minimumLifecycleEnabled = this.getEffectiveClusterSetting("data_streams.lifecycle.minimum.enabled") !== false;
 
     for (const initialStream of this.getDataStreams()) {
+      const failureWriteIndex = initialStream.failureStore?.indices.at(-1) ?? initialStream.name;
+      try {
+        await this.#runFailureStoreRetention(initialStream, now);
+      } catch (error) {
+        this.#dataStreamLifecycleErrors.set(
+          failureWriteIndex,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+
       const isConfiguredLifecycle = initialStream.lifecycle !== undefined;
       const lifecycle = initialStream.lifecycle;
       const enabled = lifecycle ? lifecycle.enabled !== false : minimumLifecycleEnabled;
@@ -14352,6 +16839,67 @@ export class ElasticsearchEngine {
     }
   }
 
+  async #runFailureStoreRetention(initialStream: DataStreamMetadata, now: number): Promise<void> {
+    const options = asAliasOptions(initialStream.options);
+    const failureStoreOptions = asAliasOptions(options?.failure_store);
+    const lifecycle = asAliasOptions(failureStoreOptions?.lifecycle);
+    let stream = this.#dataStreams.get(initialStream.name);
+    if (!stream) return;
+
+    const failureIndices = stream.failureStore?.indices ?? [];
+    if (lifecycle?.enabled === false) {
+      for (const index of failureIndices) this.#dataStreamLifecycleErrors.delete(index);
+      return;
+    }
+
+    const retention = effectiveFailureStoreRetention(
+      lifecycle,
+      this.getEffectiveClusterSetting("data_streams.lifecycle.retention.failures_default"),
+      this.getEffectiveClusterSetting("data_streams.lifecycle.retention.max"),
+    );
+    if (retention.milliseconds === undefined) return;
+
+    let position = 0;
+    while (true) {
+      stream = this.#dataStreams.get(initialStream.name);
+      const indices = stream?.failureStore?.indices ?? [];
+      if (position >= indices.length - 1) break;
+
+      const indexName = indices[position]!;
+      const metadata = this.#indices.get(indexName)?.metadata;
+      if (!metadata) {
+        position += 1;
+        continue;
+      }
+
+      const origination = getSetting(metadata.settings, "index.lifecycle.origination_date");
+      const originationDate = typeof origination === "number"
+        ? origination
+        : typeof origination === "string" && /^\d+$/.test(origination) ? Number(origination) : Number.NaN;
+      const nextIndexName = indices[position + 1]!;
+      const nextIndex = this.#indices.get(nextIndexName);
+      const generationDate = Number.isFinite(originationDate)
+        ? originationDate
+        : nextIndex ? Date.parse(nextIndex.metadata.createdAt) : Number.NaN;
+
+      if (Number.isFinite(generationDate) && now - generationDate > retention.milliseconds) {
+        await this.modifyDataStreams([{
+          action: "delete_backing_index",
+          dataStream: initialStream.name,
+          index: indexName,
+          failureStore: true,
+        }]);
+        this.#dataStreamLifecycleErrors.delete(indexName);
+      } else {
+        this.#dataStreamLifecycleErrors.delete(indexName);
+        position += 1;
+      }
+    }
+
+    const updatedStream = this.#dataStreams.get(initialStream.name);
+    for (const index of updatedStream?.failureStore?.indices ?? []) this.#dataStreamLifecycleErrors.delete(index);
+  }
+
   #dataStreamLifecycleEnabled(stream: DataStreamMetadata): boolean {
     if (stream.replicated === true) return false;
     if (stream.lifecycle !== undefined) return stream.lifecycle.enabled !== false;
@@ -14369,6 +16917,52 @@ export class ElasticsearchEngine {
     return `.ds-${name}-${day}-${String(generation).padStart(6, "0")}`;
   }
 
+  #dataStreamFailureIndexName(name: string, generation: number): string {
+    const day = new Date().toISOString().slice(0, 10).replaceAll("-", ".");
+    return `.fs-${name}-${day}-${String(generation).padStart(6, "0")}`;
+  }
+
+  #makeDataStreamFailureMetadata(name: string): IndexMetadata {
+    return this.#makeIndexMetadata(name, {
+      settings: { "index.hidden": true, "index.auto_expand_replicas": "0-1" },
+      mappings: {
+        dynamic: false,
+        properties: {
+          "@timestamp": { type: "date" },
+          document: {
+            properties: {
+              id: { type: "keyword" },
+              index: { type: "keyword" },
+              routing: { type: "keyword" },
+              source: { enabled: false },
+            },
+          },
+          error: {
+            properties: {
+              type: { type: "keyword" },
+              message: { type: "text" },
+              stack_trace: { type: "text" },
+              pipeline: { type: "keyword" },
+              pipeline_trace: { type: "keyword" },
+              processor_tag: { type: "keyword" },
+              processor_type: { type: "keyword" },
+            },
+          },
+        },
+      },
+    }, "data_hot");
+  }
+
+  dataStreamFailureStoreEnabled(name: string): boolean {
+    const stream = this.#dataStreams.get(name);
+    if (!stream) return false;
+    const configured = asAliasOptions(asAliasOptions(stream.options)?.failure_store)?.enabled;
+    if (typeof configured === "boolean") return configured;
+    const patterns = this.getEffectiveClusterSetting("data_streams.failure_store.enabled");
+    return Array.isArray(patterns) && patterns.some((pattern) =>
+      typeof pattern === "string" && wildcardMatch(pattern, stream.name));
+  }
+
   #makeIndexMetadata(
     name: string,
     definition: IndexDefinition,
@@ -14381,7 +16975,7 @@ export class ElasticsearchEngine {
       state: "open",
       settings: indexSettingsWithDefaults(definition.settings, defaultTierPreference),
       mappings: normalizeDenseVectorIndexOptions(
-        clone(definition.mappings ?? { dynamic: true, properties: {} }),
+        normalizeConstantKeywordMappings(clone(definition.mappings ?? { dynamic: true, properties: {} })).mappings,
         this.#licenseState,
       ).mappings,
       aliases: clone(definition.aliases ?? {}),
@@ -14389,7 +16983,10 @@ export class ElasticsearchEngine {
     validateSemanticTextMappings(metadata.mappings);
     validateSparseVectorMappings(metadata.mappings);
     validateDenseVectorMappings(metadata.mappings);
+    validateTokenCountMappings(metadata.mappings);
+    validateRankVectorMappings(metadata.mappings);
     this.#assertDiskBbqLicense(metadata.mappings);
+    this.#assertRankVectorsLicense(metadata.mappings);
     validateParentJoinMappings(metadata.mappings, metadata.settings);
     primaryShardCount(metadata);
     return metadata;
@@ -14400,12 +16997,18 @@ export class ElasticsearchEngine {
     if (!Array.isArray(template.index_patterns) || template.index_patterns.length === 0) {
       throw badRequest("index template requires at least one index pattern");
     }
+    if (template.template?.data_stream_options !== undefined) {
+      normalizeDataStreamOptions(template.template.data_stream_options);
+    }
     const mappings = objectRecord(template.template?.mappings);
     if (mappings) {
       validateCompletionContextMappings(mappings);
       validateSemanticTextMappings(mappings);
       validateSparseVectorMappings(mappings);
       validateDenseVectorMappings(mappings);
+      validateTokenCountMappings(mappings);
+      normalizeConstantKeywordMappings(mappings);
+      validateRankVectorMappings(mappings);
       validateParentJoinMappings(mappings, objectRecord(template.template?.settings) ?? {});
     }
     await this.#mutex.runExclusive(async () => {
@@ -14434,6 +17037,9 @@ export class ElasticsearchEngine {
       validateSemanticTextMappings(mappings);
       validateSparseVectorMappings(mappings);
       validateDenseVectorMappings(mappings);
+      validateTokenCountMappings(mappings);
+      normalizeConstantKeywordMappings(mappings);
+      validateRankVectorMappings(mappings);
       validateParentJoinMappings(mappings, objectRecord(template.settings) ?? {});
     }
     await this.#mutex.runExclusive(async () => {
@@ -14488,11 +17094,17 @@ export class ElasticsearchEngine {
   async putComponentTemplate(name: string, template: ComponentTemplateDefinition): Promise<void> {
     assertIndexName(name);
     if (!template || typeof template.template !== "object") throw badRequest("component template requires a template definition");
+    if (template.template.data_stream_options !== undefined) {
+      normalizeDataStreamOptions(template.template.data_stream_options);
+    }
     const mappings = objectRecord(template.template.mappings);
     if (mappings) {
       validateCompletionContextMappings(mappings);
       validateSemanticTextMappings(mappings);
       validateDenseVectorMappings(mappings);
+      validateTokenCountMappings(mappings);
+      normalizeConstantKeywordMappings(mappings);
+      validateRankVectorMappings(mappings);
       validateParentJoinMappings(mappings, objectRecord(template.template.settings) ?? {});
     }
     await this.#mutex.runExclusive(async () => {
@@ -14567,7 +17179,7 @@ export class ElasticsearchEngine {
       state: "open",
       settings: indexSettingsWithDefaults(resolved.settings, "data_content"),
       mappings: normalizeDenseVectorIndexOptions(
-        clone(resolved.mappings ?? { dynamic: true, properties: {} }),
+        normalizeConstantKeywordMappings(clone(resolved.mappings ?? { dynamic: true, properties: {} })).mappings,
         this.#licenseState,
       ).mappings,
       aliases,
@@ -14576,7 +17188,10 @@ export class ElasticsearchEngine {
     validateSemanticTextMappings(metadata.mappings);
     validateSparseVectorMappings(metadata.mappings);
     validateDenseVectorMappings(metadata.mappings);
+    validateTokenCountMappings(metadata.mappings);
+    validateRankVectorMappings(metadata.mappings);
     this.#assertDiskBbqLicense(metadata.mappings);
+    this.#assertRankVectorsLicense(metadata.mappings);
     primaryShardCount(metadata);
     const event: StoreEvent = { type: "create-index", metadata };
     await this.#eventLog.append(event);
@@ -14731,14 +17346,61 @@ export class ElasticsearchEngine {
     documentId: string,
     source: unknown,
     options: WriteOptions,
-    internalCopy?: { version: number; indexedAt: string },
+    internalCopy?: { version: number; indexedAt: string; sourceNumberTokens?: JsonNumberTokens },
+  ): Promise<WriteResult> {
+    const context: FailureStoreWriteContext = {
+      originalSource: clone(source as DocumentSource),
+      stage: "pre_index",
+      documentId,
+      ...(options.routing === undefined ? {} : { routing: options.routing }),
+      pipelineTrace: [],
+    };
+    try {
+      return await this.#putDocumentAttemptUnlocked(indexName, documentId, source, options, internalCopy, context);
+    } catch (error) {
+      const isCapturableFailure = error instanceof ApiError
+        && error.statusCode === 400
+        && !["security_exception", "version_conflict_engine_exception"].includes(error.type)
+        && (context.stage === "pipeline" || context.stage === "mapping");
+      if (!isCapturableFailure || !context.dataStreamName) throw error;
+      const stream = this.#dataStreams.get(context.dataStreamName);
+      if (!stream) throw error;
+      if (!this.dataStreamFailureStoreEnabled(stream.name)) {
+        error.failureStore = "not_enabled";
+        throw error;
+      }
+      try {
+        return await this.#writeFailureDocumentUnlocked(stream, context, error);
+      } catch {
+        error.failureStore = "failed";
+        throw error;
+      }
+    }
+  }
+
+  async #putDocumentAttemptUnlocked(
+    indexName: string,
+    documentId: string,
+    source: unknown,
+    options: WriteOptions,
+    internalCopy: { version: number; indexedAt: string; sourceNumberTokens?: JsonNumberTokens } | undefined,
+    failureContext: FailureStoreWriteContext,
   ): Promise<WriteResult> {
     let target = await this.#resolveIngestWriteTarget(indexName, internalCopy !== undefined);
     let targetName = target.indexName;
     let logicalTargetName = target.logicalName;
     let dataStreamName = target.dataStreamName;
     let state = target.state;
+    if (dataStreamName === undefined) delete failureContext.dataStreamName;
+    else failureContext.dataStreamName = dataStreamName;
+    failureContext.logicalTargetName = logicalTargetName;
+    failureContext.documentId = documentId;
+    failureContext.failureSource = clone(source as DocumentSource);
+    failureContext.stage = "pre_index";
+    let routing = options.routing;
+    const sourceNumberTokens = internalCopy?.sourceNumberTokens ?? options.sourceNumberTokens ?? jsonNumberTokensFor(source);
     let documentSource = clone(source as DocumentSource);
+    attachJsonNumberTokens(documentSource, sourceNumberTokens);
     const pipelineName = (value: unknown): string | undefined => typeof value === "string" && value !== "_none" ? value : undefined;
     const requestedPipeline = options.pipeline === "_none" ? undefined : options.pipeline ?? getSetting(state.metadata.settings, "index.default_pipeline");
     const scheduledPipelines: Array<{ name: string; final: boolean }> = [];
@@ -14751,10 +17413,31 @@ export class ElasticsearchEngine {
     let pipelinePosition = 0;
     while (pipelinePosition < scheduledPipelines.length) {
       const step = scheduledPipelines[pipelinePosition]!;
+      failureContext.stage = "pipeline";
+      failureContext.pipelineName = step.name;
+      failureContext.pipelineTrace.push(step.name);
       const pipeline = this.#ingestPipelines.get(step.name);
       if (!pipeline) throw notFound("pipeline_missing_exception", `pipeline [${step.name}] does not exist`);
-      const pipelineResult = this.#runIngestPipelineWithIndex(pipeline, documentSource, step.name, logicalTargetName);
+      const pipelineResult = this.#runIngestPipelineWithIndex(pipeline, documentSource, step.name, logicalTargetName, {
+        id: documentId,
+        ...(routing === undefined ? {} : { routing }),
+      });
+      if (pipelineResult.dropped) {
+        return {
+          _index: targetName,
+          _id: documentId,
+          _version: -3,
+          result: "noop",
+          _seq_no: -1,
+          _primary_term: 0,
+        };
+      }
       documentSource = pipelineResult.source;
+      if (pipelineResult.id !== undefined) documentId = pipelineResult.id;
+      routing = pipelineResult.routing;
+      failureContext.documentId = documentId;
+      if (routing === undefined) delete failureContext.routing;
+      else failureContext.routing = routing;
       pipelineWasExecuted = true;
       if (pipelineResult.index !== undefined && pipelineResult.index !== logicalTargetName) {
         if (step.final) {
@@ -14769,6 +17452,9 @@ export class ElasticsearchEngine {
         logicalTargetName = target.logicalName;
         dataStreamName = target.dataStreamName;
         state = target.state;
+        if (dataStreamName === undefined) delete failureContext.dataStreamName;
+        else failureContext.dataStreamName = dataStreamName;
+        failureContext.logicalTargetName = logicalTargetName;
         const nextPipelines: Array<{ name: string; final: boolean }> = [];
         if (pipelineResult.rerouted) {
           const targetDefaultPipeline = pipelineName(getSetting(state.metadata.settings, "index.default_pipeline"));
@@ -14780,8 +17466,12 @@ export class ElasticsearchEngine {
       }
       pipelinePosition += 1;
     }
+    failureContext.stage = "pre_index";
+    failureContext.failureSource = clone(documentSource);
     const dataStream = dataStreamName ? this.#dataStreams.get(dataStreamName) : undefined;
-    const effectiveOptions = dataStream && options.opType === undefined ? { ...options, opType: "create" as const } : options;
+    const currentOptions: WriteOptions = { ...options, ...(routing === undefined ? {} : { routing }) };
+    if (routing === undefined) delete currentOptions.routing;
+    const effectiveOptions = dataStream && currentOptions.opType === undefined ? { ...currentOptions, opType: "create" as const } : currentOptions;
     if (dataStream) {
       if (effectiveOptions.opType !== "create") throw badRequest(`data stream [${dataStream.name}] only supports create operations`);
       const timestampValue = documentSource[dataStream.timestampField];
@@ -14791,6 +17481,11 @@ export class ElasticsearchEngine {
       if (!validTimestamp) throw badRequest(`data stream document is missing a valid [${dataStream.timestampField}] timestamp`);
       if (options.routing !== undefined && !dataStream.allowCustomRouting) throw badRequest(`data stream [${dataStream.name}] does not allow custom routing`);
     }
+    failureContext.stage = "mapping";
+    failureContext.documentId = documentId;
+    if (routing === undefined) delete failureContext.routing;
+    else failureContext.routing = routing;
+    failureContext.failureSource = clone(documentSource);
     validateParentJoinDocument(state.metadata.mappings, documentSource, effectiveOptions.routing);
     const writeShard = shardFor(state, documentId, effectiveOptions.routing);
     const shard = state.shards[writeShard.id]!;
@@ -14800,16 +17495,24 @@ export class ElasticsearchEngine {
       throw conflict("version_conflict_engine_exception", `document [${documentId}] already exists`);
     }
     const inferred = inferMappings(state.metadata.mappings, documentSource);
+    const normalizedConstants = normalizeConstantKeywordMappings(inferred.mappings, documentSource);
     validatePercolatorStoredQueries(inferred.mappings, documentSource, state.metadata.settings);
-    const normalizedVectors = normalizeDenseVectorMappings(inferred.mappings, documentSource);
-    const defaultedVectors = normalizeDenseVectorIndexOptions(normalizedVectors.mappings, this.#licenseState);
+    const normalizedVectors = normalizeDenseVectorMappings(normalizedConstants.mappings, documentSource);
+    const normalizedRankVectors = normalizeRankVectorMappings(normalizedVectors.mappings, documentSource);
+    const defaultedVectors = normalizeDenseVectorIndexOptions(normalizedRankVectors.mappings, this.#licenseState);
+    validateMappedDocumentValues(defaultedVectors.mappings, documentSource);
     validateGeoPointMappings(defaultedVectors.mappings, documentSource);
     validateGeoShapeMappings(defaultedVectors.mappings, documentSource);
+    validateCartesianPointMappings(defaultedVectors.mappings, documentSource);
+    validateCartesianShapeMappings(defaultedVectors.mappings, documentSource);
     validateCompletionMappings(defaultedVectors.mappings, documentSource);
     validateRankFeatureMappings(defaultedVectors.mappings, documentSource);
     validateSparseVectorMappings(defaultedVectors.mappings, documentSource);
     validateDenseVectorMappings(defaultedVectors.mappings);
+    validateTokenCountMappings(defaultedVectors.mappings);
+    validateRankVectorMappings(defaultedVectors.mappings, documentSource);
     this.#assertDiskBbqLicense(defaultedVectors.mappings);
+    this.#assertRankVectorsLicense(defaultedVectors.mappings);
     const reusableInferenceFields = !internalCopy && pipelineWasExecuted
       ? undefined
       : effectiveOptions.semanticTextInferenceFields;
@@ -14827,7 +17530,7 @@ export class ElasticsearchEngine {
     const inferenceFields = semanticTextInferenceFields === undefined && semanticInferenceFields === undefined
       ? undefined
       : { ...semanticTextInferenceFields, ...semanticInferenceFields };
-    if (inferred.changed || normalizedVectors.changed || defaultedVectors.changed) {
+    if (inferred.changed || normalizedConstants.changed || normalizedVectors.changed || normalizedRankVectors.changed || defaultedVectors.changed) {
       const metadata: IndexMetadata = { ...state.metadata, mappings: defaultedVectors.mappings };
       const mappingEvent: StoreEvent = { type: "update-index-metadata", metadata, documentShardId: writeShard.id };
       await this.#eventLog.append(mappingEvent);
@@ -14835,10 +17538,13 @@ export class ElasticsearchEngine {
       state = this.#indices.get(targetName)!;
     }
     const nextVersion = nextDocumentVersion(previous, effectiveOptions);
+    const storedSourceNumberTokens = filterJsonNumberTokens(documentSource, jsonNumberTokensFor(documentSource) ?? sourceNumberTokens);
     const document: StoredDocument = {
       id: documentId,
       shardId: shard.id,
       source: documentSource,
+      ...(storedSourceNumberTokens === undefined ? {} : { sourceNumberTokens: storedSourceNumberTokens }),
+      ...rankVectorStorageProperties(state.metadata, documentSource),
       ...(inferenceFields === undefined ? {} : { inferenceFields }),
       version: internalCopy?.version ?? nextVersion,
       seqNo: shard.nextSeqNo,
@@ -14858,6 +17564,55 @@ export class ElasticsearchEngine {
       _seq_no: document.seqNo,
       _primary_term: document.primaryTerm,
     };
+  }
+
+  async #writeFailureDocumentUnlocked(
+    stream: DataStreamMetadata,
+    context: FailureStoreWriteContext,
+    error: ApiError,
+  ): Promise<WriteResult> {
+    let currentStream = this.#dataStreams.get(stream.name);
+    if (!currentStream) throw notFound("resource_not_found_exception", `data stream [${stream.name}] not found`);
+    let failureStore = currentStream.failureStore ?? { generation: 0, indices: [] };
+    let failureIndexName = failureStore.indices.at(-1);
+    if (!failureIndexName) {
+      const generation = failureStore.generation + 1;
+      failureIndexName = this.#dataStreamFailureIndexName(stream.name, generation);
+      if (this.#resourceNameExists(failureIndexName)) {
+        throw conflict("resource_already_exists_exception", `index [${failureIndexName}] already exists`);
+      }
+      const failureIndex = this.#makeDataStreamFailureMetadata(failureIndexName);
+      currentStream = {
+        ...currentStream,
+        failureStore: { generation, indices: [...failureStore.indices, failureIndexName] },
+      };
+      const event: StoreEvent = { type: "put-data-stream", dataStream: currentStream, failureStoreIndex: failureIndex };
+      await this.#eventLog.append(event);
+      this.#applyEvent(event);
+      failureStore = currentStream.failureStore!;
+    }
+    const source = context.failureSource ?? context.originalSource;
+    const ingestFailure = ingestFailureMetadataByError.get(error);
+    const failureSource: DocumentSource = {
+      "@timestamp": new Date().toISOString(),
+      document: {
+        id: context.documentId,
+        index: context.logicalTargetName ?? stream.name,
+        ...(context.routing === undefined ? {} : { routing: context.routing }),
+        source: clone(context.stage === "pipeline" ? context.originalSource : source),
+      },
+      error: {
+        type: error.type,
+        message: error.message,
+        stack_trace: error.stack ?? error.message,
+        ...(context.pipelineName === undefined ? {} : { pipeline: ingestFailure?.on_failure_pipeline ?? context.pipelineName }),
+        ...(context.pipelineTrace.length === 0 ? {} : { pipeline_trace: [...context.pipelineTrace] }),
+        ...(ingestFailure?.on_failure_processor_tag ? { processor_tag: ingestFailure.on_failure_processor_tag } : {}),
+        ...(ingestFailure?.on_failure_processor_type ? { processor_type: ingestFailure.on_failure_processor_type } : {}),
+      },
+    };
+    const result = await this.#putDocumentUnlocked(failureIndexName, randomUUID(), failureSource, { opType: "create" });
+    return { ...result, failure_store: "used" };
   }
 
   getDocument(
@@ -14899,6 +17654,7 @@ export class ElasticsearchEngine {
         state.metadata.mappings,
         shouldExcludeVectorSource(state.metadata.settings),
         document.inferenceFields,
+        document.rankVectorValues,
       ) ?? {},
     };
   }
@@ -14939,6 +17695,7 @@ export class ElasticsearchEngine {
         state.metadata.mappings,
         shouldExcludeVectorSource(state.metadata.settings),
         document.inferenceFields,
+        document.rankVectorValues,
       ) ?? {},
     };
   }
@@ -15044,7 +17801,10 @@ export class ElasticsearchEngine {
             sourceSelector,
             metadata.mappings,
             shouldExcludeVectorSource(metadata.settings),
+            undefined,
+            document.rankVectorValues,
           ) ?? {},
+          ...(document.sourceNumberTokens === undefined ? {} : { sourceNumberTokens: clone(document.sourceNumberTokens) }),
           ...((objectRecord(sourceSelector)?.exclude_vectors === false
             || objectRecord(sourceSelector)?.exclude_vectors === undefined && !shouldExcludeVectorSource(metadata.settings))
             && document.inferenceFields !== undefined
@@ -15111,8 +17871,16 @@ export class ElasticsearchEngine {
       if (!targetName || !state || !current) {
         throw notFound("document_missing_exception", `document [${id}] not found`);
       }
-      return this.#putDocumentUnlocked(targetName, id, mergeObjects(current.source, partial), {
+      const mergedSource = mergeObjects(current.source, partial);
+      const sourceNumberTokens = mergeJsonNumberTokens(
+        current.sourceNumberTokens,
+        partial,
+        options.sourceNumberTokens ?? jsonNumberTokensFor(partial),
+        mergedSource,
+      );
+      return this.#putDocumentUnlocked(targetName, id, mergedSource, {
         ...options,
+        ...(sourceNumberTokens === undefined ? {} : { sourceNumberTokens }),
         ...(routing === undefined ? {} : { routing }),
       });
     }));
@@ -15125,7 +17893,7 @@ export class ElasticsearchEngine {
     params: Record<string, unknown> = {},
     routing?: string,
     options: WriteOptions = {},
-    allowNoneOperation = true,
+    upsert?: { source: unknown; scripted: boolean; sourceNumberTokens?: JsonNumberTokens },
   ): Promise<WriteResult | DeleteResult | {
     _index: string;
     _id: string;
@@ -15149,7 +17917,45 @@ export class ElasticsearchEngine {
       const shard = state ? shardContainingDocument(state, id, routing) : undefined;
       const current = shard?.documents.get(id);
       if (!targetName || !state || !shard || !current) {
-        throw notFound("document_missing_exception", `document [${id}] not found`);
+        if (!upsert) throw notFound("document_missing_exception", `document [${id}] not found`);
+        assertSource(upsert.source);
+        if (!upsert.scripted) {
+          return this.#putDocumentUnlocked(indexName, id, upsert.source, {
+            ...options,
+            ...(upsert.sourceNumberTokens === undefined ? {} : { sourceNumberTokens: upsert.sourceNumberTokens }),
+            ...(routing === undefined ? {} : { routing }),
+          });
+        }
+        const target = await this.#resolveIngestWriteTarget(indexName);
+        const execution = executePainlessUpdateScript(script, {
+          document: clone(upsert.source as DocumentSource),
+          params,
+          index: target.indexName,
+          id,
+          version: 0,
+          op: "create",
+          ...(routing === undefined ? {} : { routing }),
+        });
+        if (execution.op === "noop" || execution.op === "delete") {
+          return {
+            _index: target.indexName,
+            _id: id,
+            _version: -1,
+            result: "noop",
+            _seq_no: -1,
+            _primary_term: 0,
+          };
+        }
+        if (execution.op !== "index" && execution.op !== "create") {
+          throw badRequest(`update script operation [${execution.op}] is not supported`);
+        }
+        const sourceNumberTokens = filterJsonNumberTokens(execution.source, upsert.sourceNumberTokens);
+        return this.#putDocumentUnlocked(target.logicalName, id, execution.source, {
+          ...options,
+          opType: "create",
+          ...(sourceNumberTokens === undefined ? {} : { sourceNumberTokens }),
+          ...(routing === undefined ? {} : { routing }),
+        });
       }
       assertWriteConditions(current, options);
       const execution = executePainlessUpdateScript(script, {
@@ -15160,9 +17966,6 @@ export class ElasticsearchEngine {
         version: current.version,
         ...(current.routing === undefined ? {} : { routing: current.routing }),
       });
-      if (execution.op === "none" && !allowNoneOperation) {
-        throw badRequest("update-by-query scripts must use [noop] instead of [none]");
-      }
       if (execution.op === "delete") {
         const seqNo = shard.nextSeqNo;
         const event: StoreEvent = { type: "delete-document", index: targetName, id, seqNo, shardId: shard.id };
@@ -15178,7 +17981,7 @@ export class ElasticsearchEngine {
           _primary_term: current.primaryTerm,
         };
       }
-      if (execution.op === "noop" || execution.op === "none"
+      if (execution.op === "noop"
         || JSON.stringify(execution.source) === JSON.stringify(current.source)) {
         return {
           _index: targetName,
@@ -15189,9 +17992,12 @@ export class ElasticsearchEngine {
           _primary_term: current.primaryTerm,
         };
       }
-      if (execution.op !== "index") throw badRequest(`update script operation [${execution.op}] is not supported`);
+      if (execution.op !== "index" && execution.op !== "create") throw badRequest(`update script operation [${execution.op}] is not supported`);
+      const sourceNumberTokens = filterJsonNumberTokens(execution.source, current.sourceNumberTokens);
       return this.#putDocumentUnlocked(targetName, id, execution.source, {
         ...options,
+        ...(execution.op === "create" ? { opType: "create" as const } : {}),
+        ...(sourceNumberTokens === undefined ? {} : { sourceNumberTokens }),
         ...(current.routing === undefined ? routing === undefined ? {} : { routing } : { routing: current.routing }),
       });
     }));
@@ -16008,6 +18814,7 @@ export class ElasticsearchEngine {
     patterns: string | undefined,
     request: SearchRequest = {},
     indexOptions: ResolveIndexOptions = {},
+    includeShardAggregationState = false,
   ): SearchResult {
     if (request.retriever !== undefined) {
       const retriever = objectRecord(request.retriever);
@@ -16037,6 +18844,7 @@ export class ElasticsearchEngine {
       this.#assertSearchContextOwner(pointInTime.owner);
       const readable = this.#readableIndices(pointInTime.selector, pointInTime.indices);
       this.#assertDiskBbqSearchLicense(readable, request);
+      this.#assertRankVectorsSearchLicense(readable, request);
       for (const snapshot of pointInTime.indices) {
         this.#assertIndexReadable(this.#indices.get(snapshot.metadata.name) ?? snapshot);
       }
@@ -16051,7 +18859,7 @@ export class ElasticsearchEngine {
         request,
         this.#storedScripts,
         resolveGeoShape,
-        false,
+        includeShardAggregationState,
         queryContexts.documentsByIndex,
         queryContexts.indexAnalysisContextsByName,
         this.#mlTrainedModels,
@@ -16070,6 +18878,7 @@ export class ElasticsearchEngine {
       return state ? [state] : [];
     });
     this.#assertDiskBbqSearchLicense(states, request);
+    this.#assertRankVectorsSearchLicense(states, request);
     for (const state of states) this.#assertIndexReadable(state);
     const readable = this.#readableIndices(patterns, states);
     const references = this.#readableReferences(referencedMltIndices);
@@ -16082,7 +18891,7 @@ export class ElasticsearchEngine {
         request,
         this.#storedScripts,
         resolveGeoShape,
-        false,
+        includeShardAggregationState,
         queryContexts.documentsByIndex,
         queryContexts.indexAnalysisContextsByName,
         this.#mlTrainedModels,
@@ -16107,7 +18916,7 @@ export class ElasticsearchEngine {
       request,
       this.#storedScripts,
       resolveGeoShape,
-      false,
+      includeShardAggregationState,
       queryContexts.documentsByIndex,
       queryContexts.indexAnalysisContextsByName,
       this.#mlTrainedModels,
@@ -16159,6 +18968,7 @@ export class ElasticsearchEngine {
     }
     this.#assertIndexReadable(state);
     this.#assertDiskBbqSearchLicense([state], request);
+    this.#assertRankVectorsSearchLicense([state], request);
     if (!Number.isSafeInteger(shardId) || shardId < 0 || shardId >= state.shards.length) {
       throw badRequest(`invalid shard [${shardId}] for index [${indexName}]`);
     }
@@ -16303,6 +19113,7 @@ export class ElasticsearchEngine {
       ? { ...context.request, from: context.position, size: context.pageSize }
       : { ...context.request, from: 0, size: context.pageSize, search_after: context.searchAfter };
     this.#assertDiskBbqSearchLicense(readable, request);
+    this.#assertRankVectorsSearchLicense(readable, request);
     const referencedMltIndices = moreLikeThisReferenceIndices(request);
     const resolveTermsLookup = this.#createTermsLookupResolver();
     const resolvePercolateDocument = this.#createPercolateDocumentResolver();
@@ -16929,6 +19740,8 @@ export class ElasticsearchEngine {
     const resolvePercolateDocument = this.#createPercolateDocumentResolver();
     return this.#mutex.runExclusive(async () => {
       let updated = 0;
+      let total = 0;
+      let noops = 0;
       const indices = this.listIndices(patterns);
       const policies = this.#authorizeIndexRead(patterns, indices);
       for (const metadata of indices) {
@@ -16963,20 +19776,32 @@ export class ElasticsearchEngine {
             resolveTermsLookup,
             resolvePercolateDocument,
           })) continue;
+          total += 1;
           const stored = shardFor(original, document.id, document.routing).documents.get(document.id)!;
-          await this.#putDocumentUnlocked(metadata.name, document.id, mergeObjects(stored.source, partial), document.routing === undefined ? {} : { routing: document.routing });
-          updated += 1;
+          const mergedSource = mergeObjects(stored.source, partial);
+          const sourceNumberTokens = mergeJsonNumberTokens(
+            stored.sourceNumberTokens,
+            partial,
+            jsonNumberTokensFor(partial),
+            mergedSource,
+          );
+          const result = await this.#putDocumentUnlocked(metadata.name, document.id, mergedSource, {
+            ...(document.routing === undefined ? {} : { routing: document.routing }),
+            ...(sourceNumberTokens === undefined ? {} : { sourceNumberTokens }),
+          });
+          if (result.result === "noop") noops += 1;
+          else updated += 1;
         }
       }
       return {
         took: Math.max(0, Math.floor(performance.now() - startedAt)),
         timed_out: false,
-        total: updated,
+        total,
         updated,
         deleted: 0,
-        batches: Math.ceil(updated / 1_000),
+        batches: Math.ceil(total / 1_000),
         version_conflicts: 0,
-        noops: 0,
+        noops,
         retries: { bulk: 0, search: 0 },
         throttled_millis: 0,
         failures: [],
@@ -17025,6 +19850,7 @@ export class ElasticsearchEngine {
     }
     let created = 0;
     let updated = 0;
+    let noops = 0;
     let total = 0;
     for (const { metadata, document, sourceDocuments, state } of documents) {
       this.#assertIndexReadable(state);
@@ -17043,8 +19869,10 @@ export class ElasticsearchEngine {
         opType,
         ...(pipeline === undefined ? {} : { pipeline }),
         ...(document.routing === undefined ? {} : { routing: document.routing }),
+        ...(document.sourceNumberTokens === undefined ? {} : { sourceNumberTokens: document.sourceNumberTokens }),
       });
       if (result.result === "created") created += 1;
+      else if (result.result === "noop") noops += 1;
       else updated += 1;
     }
     return {
@@ -17056,7 +19884,7 @@ export class ElasticsearchEngine {
       deleted: 0,
       batches: Math.ceil(total / 1_000),
       version_conflicts: 0,
-      noops: 0,
+      noops,
       retries: { bulk: 0, search: 0 },
       throttled_millis: 0,
       requests_per_second: -1,
@@ -17069,14 +19897,20 @@ export class ElasticsearchEngine {
     const openIndices = indices.filter((metadata) => metadata.state === "open");
     const activeCopiesPerShard = Math.max(0, activeDataNodes);
     const primaryShards = openIndices.reduce((sum, metadata) => sum + primaryShardCount(metadata), 0);
-    const totalShards = openIndices.reduce((sum, metadata) => sum + primaryShardCount(metadata) * (1 + replicaCount(metadata)), 0);
+    const totalShards = openIndices.reduce((sum, metadata) => sum + primaryShardCount(metadata) * (1 + replicaCount(metadata, activeDataNodes)), 0);
     const activeShards = openIndices.reduce((sum, metadata) => {
-      const copies = Math.min(1 + replicaCount(metadata), activeCopiesPerShard);
+      const copies = Math.min(1 + replicaCount(metadata, activeDataNodes), activeCopiesPerShard);
       return sum + primaryShardCount(metadata) * copies;
     }, 0);
     const activePrimaryShards = activeCopiesPerShard > 0 ? primaryShards : 0;
     const unassignedShards = totalShards - activeShards;
     const unassignedPrimaryShards = primaryShards - activePrimaryShards;
+    const openIndicesByName = new Map(openIndices.map((metadata) => [metadata.name, metadata]));
+    const delayedUnassignedShards = this.#shardAllocationAssignments.filter((assignment) => {
+      if (assignment.state !== "UNASSIGNED" || assignment.primary || assignment.unassignedReason !== "NODE_LEFT") return false;
+      const metadata = openIndicesByName.get(assignment.index);
+      return metadata !== undefined && delayedAllocationState(metadata, assignment).delayed;
+    }).length;
     return {
       cluster_name: this.clusterName,
       status: unassignedPrimaryShards > 0 ? "red" : unassignedShards > 0 ? "yellow" : "green",
@@ -17088,7 +19922,7 @@ export class ElasticsearchEngine {
       relocating_shards: 0,
       initializing_shards: 0,
       unassigned_shards: unassignedShards,
-      delayed_unassigned_shards: 0,
+      delayed_unassigned_shards: delayedUnassignedShards,
       number_of_pending_tasks: 0,
       number_of_in_flight_fetch: 0,
       task_max_waiting_in_queue_millis: 0,
@@ -17102,10 +19936,12 @@ export class ElasticsearchEngine {
     if (this.#backgroundVectorMergeImmediate) clearImmediate(this.#backgroundVectorMergeImmediate);
     this.#backgroundVectorMergeImmediate = undefined;
     this.#pendingVectorSegmentMerges.clear();
-    const vectorMergeWorker = this.#vectorMergeWorker;
-    this.#vectorMergeWorker = undefined;
-    this.#activeVectorMergeJob = undefined;
-    if (vectorMergeWorker) await vectorMergeWorker.terminate();
+    const vectorMergeWorkers = [...this.#vectorMergeWorkers];
+    this.#vectorMergeWorkers.clear();
+    this.#vectorMergeReservations.clear();
+    this.#activeVectorMergeJobs.clear();
+    this.#activeVectorMergeKeys.clear();
+    await Promise.all(vectorMergeWorkers.map((worker) => worker.terminate()));
     await this.#mutex.runExclusive(async () => undefined);
     await this.#geoIpDownloader.close();
     await this.#geoIpDatabases.close();

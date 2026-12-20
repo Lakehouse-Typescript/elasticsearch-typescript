@@ -2,7 +2,9 @@ import { randomBytes } from "node:crypto";
 import { connect as connectTcp, isIP, type Socket } from "node:net";
 import { connect as connectTls } from "node:tls";
 import type { ClusterSettings } from "./types.js";
+import { ApiError } from "./errors.js";
 import { configuredRemoteClusters, type RemoteClusterConnectionConfig } from "./remote-clusters.js";
+import { DEFAULT_TRANSPORT_SETTINGS, type TransportSettings } from "./transport-settings.js";
 import {
   decodeLeaderShardStatsResponse,
   encodeIndicesStatsRequestPayload,
@@ -42,6 +44,7 @@ import {
 } from "./ccr-retention-transport.js";
 import {
   decodeV9HandshakeResponse,
+  encodeTransportPing,
   ElasticsearchTransportFrameDecoder,
   encodeTransportActionRequest,
   encodeTransportHandshakeActionRequest,
@@ -69,6 +72,31 @@ import {
   RESOLVE_INDEX_ACTION,
   type ResolveIndexRequestOptions,
 } from "./resolve-index-transport.js";
+import {
+  decodeFieldCapabilitiesResponse,
+  encodeFieldCapabilitiesRequestPayload,
+  FIELD_CAPABILITIES_ACTION,
+  type FieldCapabilitiesRequest,
+  type FieldCapabilitiesResponse,
+} from "./field-caps-transport.js";
+import {
+  decodeGetIndexMetadataResponse,
+  encodeGetIndexRequestPayload,
+  GET_INDEX_ACTION,
+} from "./get-index-transport.js";
+import {
+  decodeRemoteSearchResponse,
+  encodeRemoteSearchClearScrollRequestPayload,
+  encodeRemoteSearchQueryRequestPayload,
+  encodeRemoteSearchRequestPayload,
+  encodeRemoteSearchScrollRequestPayload,
+  SEARCH_ACTION,
+  SEARCH_CLEAR_SCROLL_ACTION,
+  SEARCH_SCROLL_ACTION,
+  type RemoteSearchHit,
+  type RemoteSearchResponse,
+} from "./search-transport.js";
+import type { SearchRequest } from "./types.js";
 import type { TlsMaterial } from "../http/tls.js";
 
 const TRANSPORT_VERSION_9_6_0 = 9_610_006;
@@ -78,6 +106,7 @@ const DISCOVERY_TIMEOUT_MS = 30_000;
 const RECONNECT_DELAY_MS = 5_000;
 const RECONCILE_INTERVAL_MS = 1_000;
 const DISCOVERY_REFRESH_INTERVAL_MS = 30_000;
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 interface TransportAddress {
   host: string;
@@ -116,6 +145,9 @@ interface RemoteClusterRuntime {
   lastDiscoveryAt: number;
   lastDiscoveryAttemptAt: number;
   discoveryInProgress: boolean;
+  pingTimers: Map<Socket, NodeJS.Timeout>;
+  socketActivityAt: Map<Socket, number>;
+  lastPingAt: Map<Socket, number>;
 }
 
 interface PendingTransportRequest {
@@ -194,6 +226,7 @@ function openTransportSocket(
   compressionScheme: TransportCompressionScheme | undefined,
   onSocket: (socket: Socket) => void,
   onTransportFrame: (socket: Socket, frame: ElasticsearchTransportPacket) => void,
+  onSocketActivity: (socket: Socket) => void,
 ): Promise<OpenedRemoteSocket> {
   const target = parseTransportAddress(address);
   const tlsServerName = serverName ?? (isIP(target.host) === 0 ? target.host : undefined);
@@ -244,6 +277,7 @@ function openTransportSocket(
     socket.once("close", () => finish(new Error(`transport connection closed during handshake for [${address}]`)));
     socket.on("data", (chunk) => {
       try {
+        onSocketActivity(socket);
         for (const frame of decoder.push(chunk)) {
           if ("type" in frame) continue;
           if (settled) {
@@ -287,6 +321,13 @@ function openTransportSocket(
           }
         }
       } catch (error) {
+        if (handshakePhase === "state"
+          && handshakeNode
+          && error instanceof Error
+          && error.message === "cluster-state response included unrequested project metadata custom") {
+          finish(undefined, [handshakeNode]);
+          return;
+        }
         finish(error instanceof Error ? error : new Error(String(error)));
       }
     });
@@ -307,14 +348,20 @@ function openTransportSocket(
 export class RemoteClusterConnections {
   readonly #settings: () => ClusterSettings;
   readonly #tls: TlsMaterial;
+  readonly #transportDefaults: TransportSettings;
   readonly #clusters = new Map<string, RemoteClusterRuntime>();
   #timer?: NodeJS.Timeout;
   #refreshPromise: Promise<void> | undefined;
   #closed = false;
 
-  constructor(settings: () => ClusterSettings, tls: TlsMaterial) {
+  constructor(
+    settings: () => ClusterSettings,
+    tls: TlsMaterial,
+    transportDefaults: TransportSettings = DEFAULT_TRANSPORT_SETTINGS,
+  ) {
     this.#settings = settings;
     this.#tls = tls;
+    this.#transportDefaults = transportDefaults;
   }
 
   async start(): Promise<void> {
@@ -392,10 +439,20 @@ export class RemoteClusterConnections {
     if (indexPatterns !== undefined) {
       try {
         const positivePatterns = indexPatterns.filter((pattern) => !pattern.startsWith("-"));
-        const indices = positivePatterns.length > 0
-          ? await this.readIndexMetadataMatches(alias, positivePatterns, Math.max(1, timeoutMs))
-          : [];
-        const names = indices.flatMap((metadata) => [metadata.name, ...Object.keys(metadata.aliases)]);
+        const resolved = positivePatterns.length > 0
+          ? await this.resolveIndex(alias, positivePatterns, {
+            allowNoIndices: true,
+            ignoreUnavailable: true,
+            expandOpen: true,
+            expandClosed: true,
+            expandHidden: true,
+          }, Math.max(1, timeoutMs))
+          : { indices: [], aliases: [], data_streams: [] };
+        const names = [
+          ...resolved.indices.map((index) => index.name),
+          ...resolved.aliases.map((entry) => entry.name),
+          ...resolved.data_streams.map((stream) => stream.name),
+        ];
         response.matching_indices = names.some((name) => remoteIndexExpressionMatches(indexPatterns, name));
         const unavailableConcrete = positivePatterns.filter((pattern) => !pattern.includes("*") && !pattern.includes("?")
           && !names.some((name) => remoteIndexPatternMatches(pattern, name)));
@@ -554,6 +611,7 @@ export class RemoteClusterConnections {
     const connectionPromise = openTransportSocket(node.address, this.#tls, runtime.config.serverName, false, undefined, (socket) => {
       runtime.pendingSockets.set(socket, { address: node.address, expectedNodeId: node.id });
       socket.once("close", () => {
+        this.#stopPingSchedule(runtime, socket);
         runtime.pendingSockets.delete(socket);
         this.#rejectSocketRequests(runtime, socket, new Error(`remote transport connection to [${node.address}] closed`));
         const wasConnected = runtime.connectedSockets.delete(socket);
@@ -564,6 +622,8 @@ export class RemoteClusterConnections {
       });
     }, (socket, frame) => {
       this.#handleTransportFrame(runtime, socket, frame);
+    }, (socket) => {
+      runtime.socketActivityAt.set(socket, Date.now());
     }).then((opened): ConnectedRemoteSocket => {
       if (opened.node.id !== node.id) {
         opened.socket.destroy();
@@ -588,6 +648,7 @@ export class RemoteClusterConnections {
         return { socket: raced[0], info: raced[1] };
       }
       runtime.connectedSockets.set(opened.socket, info);
+      this.#startPingSchedule(runtime, opened.socket);
       return { socket: opened.socket, info };
     }).finally(() => {
       runtime.targetConnectPromises.delete(node.id);
@@ -630,6 +691,7 @@ export class RemoteClusterConnections {
       const frame = compress
         ? encodeCompressedTransportActionRequest({ ...request, compressionScheme: runtime.config.compressionScheme })
         : encodeTransportActionRequest(request);
+      runtime.socketActivityAt.set(socket, Date.now());
       socket.write(frame, (error) => {
         if (error) this.#settleTransportRequest(runtime, socket, requestId, undefined, error);
       });
@@ -671,7 +733,109 @@ export class RemoteClusterConnections {
         includeMetadata: true,
         includeNodes: false,
       }), timeoutMs);
-    return decodeRemoteIndexMetadataListResponse(response, response.requestId, response.transportVersion);
+    try {
+      return decodeRemoteIndexMetadataListResponse(response, response.requestId, response.transportVersion);
+    } catch (stateError) {
+      try {
+        const getIndexResponse = await this.request(alias, GET_INDEX_ACTION, (transportVersion) =>
+          encodeGetIndexRequestPayload(indexPatterns, transportVersion), timeoutMs);
+        return decodeGetIndexMetadataResponse(
+          getIndexResponse,
+          getIndexResponse.requestId,
+          getIndexResponse.transportVersion,
+        );
+      } catch (getIndexError) {
+        throw new Error(`remote cluster [${alias}] could not return compatible index metadata`, {
+          cause: new AggregateError([stateError, getIndexError]),
+        });
+      }
+    }
+  }
+
+  async readIndexDocuments(alias: string, indexName: string, maxRows: number, timeoutMs = 30_000): Promise<RemoteSearchHit[]> {
+    if (!indexName || !Number.isSafeInteger(maxRows) || maxRows < 1 || maxRows > 1_000_000) {
+      throw new RangeError("remote index reads require an index name and a row limit from 1 to 1000000");
+    }
+    const pageSize = Math.min(10_000, maxRows);
+    const rows: RemoteSearchHit[] = [];
+    let scrollId: string | undefined;
+    const decodeResponse = (packet: ElasticsearchTransportPacket) => {
+      try {
+        return decodeRemoteSearchResponse(packet);
+      } catch (error) {
+        throw new ApiError(502, "remote_transport_action_exception",
+          `remote cluster [${alias}] returned an invalid search response${error instanceof Error ? `: ${error.message}` : ""}`);
+      }
+    };
+    try {
+      let packet = await this.request(alias, SEARCH_ACTION,
+        (transportVersion) => encodeRemoteSearchRequestPayload(indexName, pageSize, transportVersion), timeoutMs);
+      let response = decodeResponse(packet);
+      if (response.timedOut) throw new ApiError(504, "search_phase_execution_exception", `remote search on [${alias}:${indexName}] timed out`);
+      scrollId = response.scrollId;
+      rows.push(...response.hits);
+      if (rows.length > maxRows) {
+        throw new ApiError(400, "illegal_argument_exception", `ES|QL source [${alias}:${indexName}] exceeds the maximum row count [${maxRows}]`);
+      }
+      while (scrollId !== undefined) {
+        packet = await this.request(alias, SEARCH_SCROLL_ACTION,
+          encodeRemoteSearchScrollRequestPayload(scrollId), timeoutMs);
+        response = decodeResponse(packet);
+        if (response.timedOut) throw new ApiError(504, "search_phase_execution_exception", `remote search on [${alias}:${indexName}] timed out`);
+        scrollId = response.scrollId ?? scrollId;
+        if (rows.length + response.hits.length > maxRows) {
+          throw new ApiError(400, "illegal_argument_exception", `ES|QL source [${alias}:${indexName}] exceeds the maximum row count [${maxRows}]`);
+        }
+        rows.push(...response.hits);
+        if (response.hits.length < pageSize) break;
+      }
+      return rows;
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      throw new ApiError(502, "remote_transport_action_exception",
+        `remote search on [${alias}:${indexName}] failed${error instanceof Error ? `: ${error.message}` : ""}`);
+    } finally {
+      if (scrollId !== undefined) {
+        await this.request(alias, SEARCH_CLEAR_SCROLL_ACTION, encodeRemoteSearchClearScrollRequestPayload(scrollId), timeoutMs)
+          .catch(() => undefined);
+      }
+    }
+  }
+
+  async searchIndices(
+    alias: string,
+    indices: string[],
+    request: SearchRequest,
+    timeoutMs = 30_000,
+  ): Promise<RemoteSearchResponse> {
+    let packet: ElasticsearchTransportPacket;
+    try {
+      packet = await this.request(alias, SEARCH_ACTION,
+        (transportVersion) => encodeRemoteSearchQueryRequestPayload(indices, request, transportVersion), timeoutMs);
+    } catch (error) {
+      if (error instanceof TypeError || error instanceof RangeError) {
+        throw new ApiError(400, "illegal_argument_exception", error.message);
+      }
+      if (error instanceof ApiError) throw error;
+      throw new ApiError(502, "remote_transport_action_exception",
+        `remote search on [${alias}:${indices.join(",")}] failed${error instanceof Error ? `: ${error.message}` : ""}`);
+    }
+    try {
+      return decodeRemoteSearchResponse(packet);
+    } catch (error) {
+      throw new ApiError(502, "remote_transport_action_exception",
+        `remote cluster [${alias}] returned an invalid search response${error instanceof Error ? `: ${error.message}` : ""}`);
+    }
+  }
+
+  async readFieldCapabilities(
+    alias: string,
+    request: FieldCapabilitiesRequest,
+    timeoutMs = 30_000,
+  ): Promise<FieldCapabilitiesResponse> {
+    const response = await this.request(alias, FIELD_CAPABILITIES_ACTION, (transportVersion) =>
+      encodeFieldCapabilitiesRequestPayload(request, transportVersion), timeoutMs);
+    return decodeFieldCapabilitiesResponse(response, response.transportVersion);
   }
 
   async resolveIndex(
@@ -754,7 +918,7 @@ export class RemoteClusterConnections {
   }
 
   async #reconcile(settings: ClusterSettings): Promise<void> {
-    const configured = new Map(configuredRemoteClusters(settings).map((config) => [config.alias, config]));
+    const configured = new Map(configuredRemoteClusters(settings, this.#transportDefaults).map((config) => [config.alias, config]));
     for (const [alias, runtime] of this.#clusters) {
       const config = configured.get(alias);
       if (config && JSON.stringify(config) === runtime.signature) continue;
@@ -780,6 +944,9 @@ export class RemoteClusterConnections {
           lastDiscoveryAt: 0,
           lastDiscoveryAttemptAt: 0,
           discoveryInProgress: false,
+          pingTimers: new Map(),
+          socketActivityAt: new Map(),
+          lastPingAt: new Map(),
         };
         this.#clusters.set(alias, runtime);
       }
@@ -858,6 +1025,7 @@ export class RemoteClusterConnections {
         ...(expectedNodeId ? { expectedNodeId } : {}),
       });
       socket.once("close", () => {
+        this.#stopPingSchedule(runtime, socket);
         runtime.pendingSockets.delete(socket);
         this.#rejectSocketRequests(runtime, socket, new Error(`remote transport connection to [${address}] closed`));
         const wasConnected = runtime.connectedSockets.delete(socket);
@@ -868,6 +1036,8 @@ export class RemoteClusterConnections {
       });
     }, (socket, frame) => {
       this.#handleTransportFrame(runtime, socket, frame);
+    }, (socket) => {
+      runtime.socketActivityAt.set(socket, Date.now());
     }).then((opened) => {
       const { socket, node, discoveredNodes, transportVersion } = opened;
       if (this.#closed || this.#clusters.get(runtime.config.alias) !== runtime || socket.destroyed) {
@@ -902,6 +1072,7 @@ export class RemoteClusterConnections {
       }
 
       runtime.connectedSockets.set(socket, { address, nodeId: node.id, transportVersion, versionId: node.versionId });
+      this.#startPingSchedule(runtime, socket);
     }).catch(() => {
       runtime.retryAfter = Date.now() + RECONNECT_DELAY_MS;
     }).finally(() => {
@@ -917,6 +1088,48 @@ export class RemoteClusterConnections {
     return new Set([...runtime.connectedSockets]
       .filter(([socket]) => socket.readyState === "open" && !socket.destroyed)
       .map(([, node]) => node.nodeId));
+  }
+
+  #startPingSchedule(runtime: RemoteClusterRuntime, socket: Socket): void {
+    const interval = runtime.config.pingScheduleMs;
+    if (interval < 0 || socket.destroyed || runtime.pingTimers.has(socket)) return;
+    const firstPingAt = Date.now() + Math.max(interval, 1);
+    runtime.socketActivityAt.set(socket, Date.now());
+    runtime.lastPingAt.set(socket, Date.now());
+    let nextPingAt = firstPingAt;
+
+    const schedulePing = (): void => {
+      if (this.#closed || socket.destroyed || !runtime.connectedSockets.has(socket)) return;
+      const timer = setTimeout(() => {
+        runtime.pingTimers.delete(socket);
+        if (this.#closed || socket.destroyed || !runtime.connectedSockets.has(socket)) return;
+        if (Date.now() < nextPingAt) {
+          schedulePing();
+          return;
+        }
+        const previousPingAt = runtime.lastPingAt.get(socket) ?? Date.now();
+        const lastActivityAt = runtime.socketActivityAt.get(socket) ?? Date.now();
+        if (lastActivityAt <= previousPingAt) {
+          socket.write(encodeTransportPing(), (error) => {
+            if (error) socket.destroy(error);
+          });
+        }
+        runtime.lastPingAt.set(socket, Date.now());
+        nextPingAt = Date.now() + Math.max(interval, 1);
+        schedulePing();
+      }, Math.min(Math.max(nextPingAt - Date.now(), 1), MAX_TIMER_DELAY_MS));
+      timer.unref();
+      runtime.pingTimers.set(socket, timer);
+    };
+    schedulePing();
+  }
+
+  #stopPingSchedule(runtime: RemoteClusterRuntime, socket: Socket): void {
+    const timer = runtime.pingTimers.get(socket);
+    if (timer) clearTimeout(timer);
+    runtime.pingTimers.delete(socket);
+    runtime.socketActivityAt.delete(socket);
+    runtime.lastPingAt.delete(socket);
   }
 
   #handleTransportFrame(
@@ -966,6 +1179,10 @@ export class RemoteClusterConnections {
   }
 
   #closeRuntime(runtime: RemoteClusterRuntime): void {
+    for (const timer of runtime.pingTimers.values()) clearTimeout(timer);
+    runtime.pingTimers.clear();
+    runtime.socketActivityAt.clear();
+    runtime.lastPingAt.clear();
     for (const socket of runtime.pendingRequests.keys()) {
       this.#rejectSocketRequests(runtime, socket, new Error(`remote cluster [${runtime.config.alias}] connection pool closed`));
     }

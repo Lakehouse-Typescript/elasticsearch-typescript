@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { ApiError, badRequest } from "./errors.js";
 import type { InferenceEndpointRecord, InferenceRegionPolicy } from "./types.js";
 
@@ -7,6 +8,32 @@ export const ELASTIC_INFERENCE_TASK_TYPES = new Set([
 
 const ELASTIC_DENSE_EMBEDDING_TASK_TYPES = new Set(["text_embedding", "embedding"]);
 const ELASTIC_COMPLETION_TASK_TYPES = new Set(["completion", "chat_completion"]);
+const elasticInferenceRequestHeaders = new AsyncLocalStorage<Record<string, string>>();
+const elasticInferenceForwardedHeaderNames = [
+  "x-elastic-trace-id",
+  "x-elastic-user-id",
+  "x-elastic-space-id",
+  "x-elastic-product-solution",
+  "x-elastic-product-feature",
+  "x-elastic-inference-interaction-id",
+] as const;
+
+export function withElasticInferenceRequestHeaders<T>(
+  requestHeaders: Record<string, string | string[] | undefined>,
+  callback: () => T,
+): T {
+  const forwardedHeaders: Record<string, string> = {};
+  for (const name of elasticInferenceForwardedHeaderNames) {
+    const value = requestHeaders[name];
+    if (typeof value === "string" && value.length > 0) forwardedHeaders[name] = value;
+    else if (Array.isArray(value) && value.length > 0) forwardedHeaders[name] = value.join(", ");
+  }
+  return elasticInferenceRequestHeaders.run(forwardedHeaders, callback);
+}
+
+function currentElasticInferenceRequestHeaders(): Record<string, string> {
+  return elasticInferenceRequestHeaders.getStore() ?? {};
+}
 
 type InferenceString = { type: string; format: string; value: string };
 type DecisionQuestion = Record<string, unknown>;
@@ -517,18 +544,27 @@ function upstreamUrl(taskType: string): URL {
   }
 }
 
-function upstreamError(response: Response, body: string): ApiError {
-  let message = `Elastic inference service returned HTTP status [${response.status}]`;
+function upstreamError(response: Response, body: string, inferenceId: string): ApiError {
+  let upstreamMessage: string | undefined;
   try {
     const parsed = object(JSON.parse(body));
-    if (typeof parsed?.error === "string" && parsed.error.length > 0) message = parsed.error;
+    if (typeof parsed?.error === "string" && parsed.error.length > 0) upstreamMessage = parsed.error;
   } catch {
-    // Keep the status message when the upstream response is not JSON.
+    // Preserve the status message when the upstream response is not JSON.
   }
   const status = [400, 405, 413, 422, 429].includes(response.status)
     ? response.status
     : response.status >= 500 ? 503 : 502;
-  return new ApiError(status, "inference_exception", message);
+  if (response.status === 422) {
+    const message = `Received an input validation error response for request from inference entity id [${inferenceId}] status [422]`
+      + (upstreamMessage === undefined ? "" : `. Error message: [${upstreamMessage}]`);
+    return new ApiError(status, "status_exception", message);
+  }
+  return new ApiError(
+    status,
+    "inference_exception",
+    upstreamMessage ?? `Elastic inference service returned HTTP status [${response.status}]`,
+  );
 }
 
 function normalizeUnifiedMessages(value: unknown): Record<string, unknown>[] {
@@ -769,7 +805,12 @@ async function sendElasticCompletionRequest(
   const body = elasticCompletionRequestBody(endpoint, request, streaming);
   let headers: Headers;
   try {
-    headers = new Headers({ authorization, "content-type": "application/json", "x-elastic-es-version": "9.6.0" });
+    headers = new Headers({
+      authorization,
+      "content-type": "application/json",
+      "x-elastic-es-version": "9.6.0",
+      ...currentElasticInferenceRequestHeaders(),
+    });
   } catch {
     throw new ApiError(503, "inference_exception", "ELASTICSEARCH_TS_ELASTIC_INFERENCE_AUTHORIZATION is not a valid HTTP header value");
   }
@@ -793,7 +834,7 @@ async function sendElasticCompletionRequest(
     }
     throw new ApiError(502, "inference_exception", "Elastic inference service request failed");
   }
-  if (!response.ok) throw upstreamError(response, await response.text());
+  if (!response.ok) throw upstreamError(response, await response.text(), endpoint.inference_id);
   if (streaming && !response.body) throw new ApiError(502, "inference_exception", "Elastic inference service returned no stream body");
   return response;
 }
@@ -940,6 +981,7 @@ export async function executeElasticInference(
       "content-type": "application/json",
       "x-elastic-es-version": "9.6.0",
       ...(usage === undefined ? {} : { "x-elastic-product-use-case": usage.productUseCase }),
+      ...currentElasticInferenceRequestHeaders(),
     });
   } catch {
     throw new ApiError(503, "inference_exception", "ELASTICSEARCH_TS_ELASTIC_INFERENCE_AUTHORIZATION is not a valid HTTP header value");
@@ -965,7 +1007,7 @@ export async function executeElasticInference(
     throw new ApiError(502, "inference_exception", "Elastic inference service request failed");
   }
   const responseText = await response.text();
-  if (!response.ok) throw upstreamError(response, responseText);
+  if (!response.ok) throw upstreamError(response, responseText, endpoint.inference_id);
   let result: unknown;
   try {
     result = JSON.parse(responseText);

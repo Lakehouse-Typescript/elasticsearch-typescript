@@ -99,20 +99,50 @@ test("EQL samples match events without timestamps", async () => {
     });
     assert.equal(created.status, 200, JSON.stringify(created.body));
 
-    for (const [id, kind] of [["1", "start"], ["2", "finish"]]) {
-      const indexed = await request(baseUrl, `/${index}/_doc/${id}?refresh=true`, "PUT", { host: "alpha", kind });
+    for (const [id, kind, host] of [
+      ["1", "start", "alpha"], ["2", "finish", "alpha"],
+      ["3", "start", "beta"], ["4", "finish", "beta"],
+    ]) {
+      const indexed = await request(baseUrl, `/${index}/_doc/${id}?refresh=true`, "PUT", { host, kind });
       assert.equal(indexed.status, 201, JSON.stringify(indexed.body));
     }
 
+    const sampleQuery = 'sample by host [any where kind == "start"] [any where kind == "finish"]';
     const result = await request(baseUrl, `/${index}/_eql/search`, "POST", {
-      query: 'sample by host [any where kind == "start"] [any where kind == "finish"]',
+      query: sampleQuery,
     });
     assert.equal(result.status, 200, JSON.stringify(result.body));
     assert.equal(result.body.is_partial, false);
     assert.equal(result.body.is_running, false);
-    assert.equal(result.body.hits.total.value, 1);
+    assert.equal(result.body.hits.total.value, 2);
     assert.deepEqual(result.body.hits.sequences[0].join_keys, ["alpha"]);
     assert.deepEqual(result.body.hits.sequences[0].events.map((event) => event._id), ["1", "2"]);
+
+    const samplePipe = await request(baseUrl, `/${index}/_eql/search`, "POST", {
+      query: `${sampleQuery} | head 1`,
+    });
+    assert.equal(samplePipe.status, 400, JSON.stringify(samplePipe.body));
+    assert.match(samplePipe.body.error.reason, /Samples do not support pipes yet/);
+
+    const sampleBulkLines = [];
+    for (let sample = 0; sample < 101; sample += 1) {
+      for (const kind of ["start", "finish"]) {
+        const id = `gamma-${kind}-${sample}`;
+        sampleBulkLines.push(JSON.stringify({ index: { _index: index, _id: id } }));
+        sampleBulkLines.push(JSON.stringify({ host: "gamma", kind }));
+      }
+    }
+    const sampleBulk = await bulkRequest(baseUrl, `/${index}/_bulk?refresh=true`, `${sampleBulkLines.join("\n")}\n`);
+    assert.equal(sampleBulk.status, 200, JSON.stringify(sampleBulk.body));
+    assert.equal(sampleBulk.body.errors, false);
+    const expandedSamples = await request(baseUrl, `/${index}/_eql/search`, "POST", {
+      query: 'sample by host [any where host == "gamma" and kind == "start"] [any where host == "gamma" and kind == "finish"]',
+      max_samples_per_key: 101,
+      size: 101,
+    });
+    assert.equal(expandedSamples.status, 200, JSON.stringify(expandedSamples.body));
+    assert.equal(expandedSamples.body.hits.total.value, 101);
+    assert.equal(expandedSamples.body.hits.sequences.length, 101);
 
     const runtimeIndex = "eql-runtime-fields";
     const runtimeCreated = await request(baseUrl, `/${runtimeIndex}`, "PUT", {
@@ -142,6 +172,175 @@ test("EQL samples match events without timestamps", async () => {
       derived_status: ["up"],
       "@timestamp": ["1767312000000"],
     });
+  } finally {
+    await close(server);
+    await rm(dataPath, { recursive: true, force: true });
+  }
+});
+
+test("EQL rejects pipes that Elasticsearch 9.6 has not implemented", async () => {
+  const dataPath = await mkdtemp(join(tmpdir(), "elasticsearch-ts-eql-unsupported-pipes-"));
+  const server = await listenElasticsearchServer({
+    dataPath,
+    host: "127.0.0.1",
+    port: 0,
+    transportHost: "127.0.0.1",
+    transportPort: 0,
+    securityEnabled: false,
+    httpTls: false,
+    transportTls: false,
+  });
+  try {
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    for (const pipe of ["filter true", "sort host", "unique host", "unique_count host", "count"]) {
+      const name = pipe.split(/\s+/, 1)[0];
+      const result = await request(baseUrl, "/missing-index/_eql/search", "POST", {
+        query: `any where true | ${pipe}`,
+      });
+      assert.equal(result.status, 400, JSON.stringify(result.body));
+      assert.match(result.body.error.reason, new RegExp(`Pipe \\[${name}\\] is not supported`));
+    }
+
+    const sequencePipe = await request(baseUrl, "/missing-index/_eql/search", "POST", {
+      query: 'sequence [any where true] [any where true] | filter events[1].host == "alpha"',
+    });
+    assert.equal(sequencePipe.status, 400, JSON.stringify(sequencePipe.body));
+    assert.match(sequencePipe.body.error.reason, /Pipe \[filter\] is not supported/);
+
+    const samplePipe = await request(baseUrl, "/missing-index/_eql/search", "POST", {
+      query: "sample by host [any where true] [any where true] | head 1",
+    });
+    assert.equal(samplePipe.status, 400, JSON.stringify(samplePipe.body));
+    assert.match(samplePipe.body.error.reason, /Samples do not support pipes yet/);
+
+    const unknownPipe = await request(baseUrl, "/missing-index/_eql/search", "POST", {
+      query: "any where true | unknown true",
+    });
+    assert.equal(unknownPipe.status, 400, JSON.stringify(unknownPipe.body));
+    assert.match(unknownPipe.body.error.reason, /Unrecognized pipe \[unknown\]/);
+  } finally {
+    await close(server);
+    await rm(dataPath, { recursive: true, force: true });
+  }
+});
+
+test("EQL head and tail pipes select event and sequence results", async () => {
+  const dataPath = await mkdtemp(join(tmpdir(), "elasticsearch-ts-eql-head-tail-pipes-"));
+  const server = await listenElasticsearchServer({
+    dataPath,
+    host: "127.0.0.1",
+    port: 0,
+    transportHost: "127.0.0.1",
+    transportPort: 0,
+    securityEnabled: false,
+    httpTls: false,
+    transportTls: false,
+  });
+  try {
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const index = "eql-head-tail-pipes";
+    const created = await request(baseUrl, `/${index}`, "PUT", {
+      mappings: { properties: {
+        "@timestamp": { type: "date" },
+        host: { type: "keyword" },
+        kind: { type: "keyword" },
+      } },
+    });
+    assert.equal(created.status, 200, JSON.stringify(created.body));
+
+    const documents = [
+      ["alpha-start", "2026-01-02T00:00:00Z", "alpha", "start"],
+      ["alpha-finish-1", "2026-01-02T00:00:01Z", "alpha", "finish"],
+      ["alpha-finish-2", "2026-01-02T00:00:02Z", "alpha", "finish"],
+      ["beta-start", "2026-01-02T00:00:03Z", "beta", "start"],
+      ["beta-finish", "2026-01-02T00:00:04Z", "beta", "finish"],
+    ];
+    for (const [id, timestamp, host, kind] of documents) {
+      const indexed = await request(baseUrl, `/${index}/_doc/${id}?refresh=true`, "PUT", {
+        "@timestamp": timestamp,
+        host,
+        kind,
+      });
+      assert.equal(indexed.status, 201, JSON.stringify(indexed.body));
+    }
+
+    for (const [position, expected] of [["head", "alpha-finish-1"], ["tail", "beta-finish"]]) {
+      const result = await request(baseUrl, `/${index}/_eql/search`, "POST", {
+        query: `any where kind == "finish" | ${position} 1`,
+      });
+      assert.equal(result.status, 200, JSON.stringify(result.body));
+      assert.deepEqual(result.body.hits.events.map((event) => event._id), [expected]);
+    }
+
+    for (const [position, expected] of [
+      ["head", ["alpha-start", "alpha-finish-1"]],
+      ["tail", ["beta-start", "beta-finish"]],
+    ]) {
+      const result = await request(baseUrl, `/${index}/_eql/search`, "POST", {
+        query: `sequence by host [any where kind == "start"] [any where kind == "finish"] | ${position} 1`,
+      });
+      assert.equal(result.status, 200, JSON.stringify(result.body));
+      assert.deepEqual(result.body.hits.sequences[0].events.map((event) => event._id), expected);
+    }
+  } finally {
+    await close(server);
+    await rm(dataPath, { recursive: true, force: true });
+  }
+});
+
+test("EQL substring uses exclusive end positions and negative offsets", async () => {
+  const dataPath = await mkdtemp(join(tmpdir(), "elasticsearch-ts-eql-substring-"));
+  const server = await listenElasticsearchServer({
+    dataPath,
+    host: "127.0.0.1",
+    port: 0,
+    transportHost: "127.0.0.1",
+    transportPort: 0,
+    securityEnabled: false,
+    httpTls: false,
+    transportTls: false,
+  });
+  try {
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const index = "eql-substring-semantics";
+    const created = await request(baseUrl, `/${index}`, "PUT", {
+      mappings: { properties: {
+        "@timestamp": { type: "date" },
+        path: { type: "keyword" },
+      } },
+    });
+    assert.equal(created.status, 200, JSON.stringify(created.body));
+    for (const [id, path] of [["1", "cmd.exe"], ["2", "explorer.dll"]]) {
+      const indexed = await request(baseUrl, `/${index}/_doc/${id}?refresh=true`, "PUT", {
+        "@timestamp": `2026-01-02T00:00:0${id}Z`, path,
+      });
+      assert.equal(indexed.status, 201, JSON.stringify(indexed.body));
+    }
+
+    const query = (condition) => request(baseUrl, `/${index}/_eql/search`, "POST", { query: `any where ${condition}` });
+    const exclusiveEnd = await query('substring(path, 0, 3) == "cmd"');
+    assert.equal(exclusiveEnd.status, 200, JSON.stringify(exclusiveEnd.body));
+    assert.deepEqual(exclusiveEnd.body.hits.events.map((event) => event._id), ["1"]);
+
+    const negativeOffsets = await query('substring(path, -4, -1) == ".ex"');
+    assert.equal(negativeOffsets.status, 200, JSON.stringify(negativeOffsets.body));
+    assert.deepEqual(negativeOffsets.body.hits.events.map((event) => event._id), ["1"]);
+
+    const fractionalOffsets = await query('substring(path, 2.9, 5.9) == "d.e"');
+    assert.equal(fractionalOffsets.status, 200, JSON.stringify(fractionalOffsets.body));
+    assert.deepEqual(fractionalOffsets.body.hits.events.map((event) => event._id), ["1"]);
+
+    const outOfRange = await query('substring(path, 30) == ""');
+    assert.equal(outOfRange.status, 200, JSON.stringify(outOfRange.body));
+    assert.deepEqual(outOfRange.body.hits.events.map((event) => event._id), ["1", "2"]);
+
+    const nullStart = await query('substring("sample", null) == "sample"');
+    assert.equal(nullStart.status, 200, JSON.stringify(nullStart.body));
+    assert.deepEqual(nullStart.body.hits.events.map((event) => event._id), ["1", "2"]);
+
+    const invalidPosition = await query('substring(path, "2") == "d.exe"');
+    assert.equal(invalidPosition.status, 400, JSON.stringify(invalidPosition.body));
+    assert.match(invalidPosition.body.error.reason, /start position must be a number/);
   } finally {
     await close(server);
     await rm(dataPath, { recursive: true, force: true });
@@ -190,7 +389,39 @@ test("EQL applies wildcard and unavailable-index request options", async () => {
       fetch_size: 1,
     });
     assert.equal(invalidFetchSize.status, 400, JSON.stringify(invalidFetchSize.body));
-    assert.match(invalidFetchSize.body.error.reason, /fetch_size.*between 2 and 10000/);
+    assert.match(invalidFetchSize.body.error.reason, /fetch_size.*between 2 and 2147483647/);
+
+    for (const options of [
+      { size: 10_001 },
+      { max_samples_per_key: 101 },
+    ]) {
+      const accepted = await request(baseUrl, path, "POST", {
+        query: 'any where status == "ready"',
+        ...options,
+      });
+      assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+    }
+
+    const oversizedFetchSize = await request(baseUrl, path, "POST", {
+      query: 'any where status == "ready"',
+      fetch_size: 10_001,
+    });
+    assert.equal(oversizedFetchSize.status, 400, JSON.stringify(oversizedFetchSize.body));
+    assert.match(oversizedFetchSize.body.error.reason, /result window.*10000/);
+
+    for (const options of [
+      { size: "1" },
+      { size: null },
+      { fetch_size: "2" },
+      { max_samples_per_key: "1" },
+      { size: 2_147_483_648 },
+    ]) {
+      const rejected = await request(baseUrl, path, "POST", {
+        query: 'any where status == "ready"',
+        ...options,
+      });
+      assert.equal(rejected.status, 400, JSON.stringify(rejected.body));
+    }
 
     const expanded = await request(baseUrl, `${path}?expand_wildcards=open%2Chidden`, "POST", {
       query: 'any where status == "ready"',
@@ -410,6 +641,10 @@ test("EQL preserves date_nanos order and maxspan precision", async () => {
       { id: "alpha-finish", source: { "@timestamp": "2026-01-02T00:00:01.001000000Z", host: "alpha", kind: "finish" } },
       { id: "beta-start", source: { "@timestamp": "2026-01-02T00:00:02.000000000Z", host: "beta", kind: "start" } },
       { id: "beta-finish", source: { "@timestamp": "2026-01-02T00:00:02.001000001Z", host: "beta", kind: "finish" } },
+      { id: "micro-start", source: { "@timestamp": "2026-01-02T00:00:03.000000000Z", host: "micro", kind: "micro-start" } },
+      { id: "micro-finish", source: { "@timestamp": "2026-01-02T00:00:03.000001000Z", host: "micro", kind: "micro-finish" } },
+      { id: "nano-start", source: { "@timestamp": "2026-01-02T00:00:04.000000000Z", host: "nano", kind: "nano-start" } },
+      { id: "nano-finish", source: { "@timestamp": "2026-01-02T00:00:04.000000001Z", host: "nano", kind: "nano-finish" } },
     ];
     for (const document of documents) {
       const indexed = await request(baseUrl, `/${index}/_doc/${document.id}?refresh=true`, "PUT", document.source);
@@ -428,6 +663,18 @@ test("EQL preserves date_nanos order and maxspan precision", async () => {
     assert.equal(sequence.status, 200, JSON.stringify(sequence.body));
     assert.equal(sequence.body.hits.total.value, 1, JSON.stringify(sequence.body));
     assert.deepEqual(sequence.body.hits.sequences[0].events.map((event) => event._id), ["alpha-start", "alpha-finish"]);
+
+    const microsecondSequence = await request(baseUrl, `/${index}/_eql/search`, "POST", {
+      query: 'sequence by host with maxspan=1micros [any where kind == "micro-start"] [any where kind == "micro-finish"]',
+    });
+    assert.equal(microsecondSequence.status, 200, JSON.stringify(microsecondSequence.body));
+    assert.deepEqual(microsecondSequence.body.hits.sequences[0].events.map((event) => event._id), ["micro-start", "micro-finish"]);
+
+    const nanosecondSequence = await request(baseUrl, `/${index}/_eql/search`, "POST", {
+      query: 'sequence by host with maxspan=1nanos [any where kind == "nano-start"] [any where kind == "nano-finish"]',
+    });
+    assert.equal(nanosecondSequence.status, 200, JSON.stringify(nanosecondSequence.body));
+    assert.deepEqual(nanosecondSequence.body.hits.sequences[0].events.map((event) => event._id), ["nano-start", "nano-finish"]);
   } finally {
     await close(server);
     await rm(dataPath, { recursive: true, force: true });

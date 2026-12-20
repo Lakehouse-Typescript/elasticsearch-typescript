@@ -3,12 +3,18 @@ import { isIP } from "node:net";
 import { createHash } from "node:crypto";
 import { ApiError, badRequest, notFound } from "./errors.js";
 import { analyzedTokens } from "./analysis.js";
-import { matchesQuery, queryFieldTargets, queryStringFieldTargets } from "./query.js";
+import { matchesQuery, queryFieldTargets, queryStringFieldTargets, shouldExcludeVectorSource, sourceForHit } from "./query.js";
 import { compileEsqlKqlQuery } from "./esql-kql.js";
 import { detectEsqlChangePoints } from "./esql-change-point.js";
+import { EsqlCategorizer, type EsqlCategorizeOptions } from "./esql-categorize.js";
 import { chunkEsqlValue, validateEsqlChunkingSettings } from "./esql-chunking.js";
 import { esqlTopSnippetsOptions, topSnippets } from "./esql-top-snippets.js";
-import type { EsqlFederationTable } from "./esql-federation.js";
+import { ESQL_FILE_METADATA_COLUMNS } from "./esql-federation.js";
+import type {
+  EsqlFederationPartitionPredicate,
+  EsqlFederationPartitionSpec,
+  EsqlFederationTable,
+} from "./esql-federation.js";
 import { parsePrometheusTime } from "./prometheus.js";
 import { evaluatePromQL, parsePromQL, parsePromQLDuration, PromQLExecutionError, PromQLSyntaxError, type PromQLPoint, type PromQLQueryRange, type PromQLValue } from "./promql.js";
 import { evaluateEsqlMultivalueCall, isEsqlMultivalueFunction, validateEsqlMultivaluePattern } from "./esql-multivalue.js";
@@ -20,6 +26,37 @@ import { safePathSegments, setOwnValue, setSafePathValue } from "./safe-path.js"
 import { isUnitVector, numericVector, storedDenseVector, vectorSimilarity } from "./vector-index.js";
 import { licenseRank } from "./license.js";
 import type { SemanticTextVector } from "./types.js";
+import { geoDistanceMeters, parseDistanceMeters, parseGeoPoints, type GeoPoint } from "./geo.js";
+import { esqlRegisteredDomainFields, parseEsqlRegisteredDomain } from "./esql-registered-domain.js";
+import {
+  convertEsqlSpatialGridValue,
+  encodeEsqlSpatialGridPoint,
+  esqlSpatialGridCells,
+  esqlSpatialGridPointMatches,
+  esqlSpatialGridShape,
+  stringifyEsqlSpatialGrid,
+  validateEsqlSpatialGridPrecision,
+  type EsqlSpatialGridType,
+} from "./esql-spatial-grid.js";
+import {
+  bufferGeoShape,
+  geoShapeFromPoints,
+  geoShapeIsEmpty,
+  matchesGeoShapeRelation,
+  parseCartesianPoints,
+  parseCartesianShape,
+  parseGeoShape,
+  overlayGeoShapes,
+  simplifyGeoShape,
+  simplifyGeoShapePreserveTopology,
+  type GeoShapeBufferOptions,
+  type GeoShapeGeometry,
+  type GeoShapeOverlayOperation,
+  type GeoShapeRelation,
+} from "./geo-shape.js";
+import { esqlUriPartFields, parseEsqlUriParts } from "./esql-uri-parts.js";
+import { esqlUserAgentDefaultParserName, esqlUserAgentOutputFields } from "./esql-user-agent.js";
+import { geoIpOutputFields } from "./geoip.js";
 
 export interface EsqlColumn {
   name: string;
@@ -55,21 +92,47 @@ export interface EsqlExecutionOptions {
   rerankLimit?: number;
   completionEnabled?: boolean;
   completionLimit?: number;
+  denseVectorEnabled?: boolean;
+  denseVectorLimit?: number;
+  denseVectorBatchSize?: number;
+  denseVectorBatchSizeExplicit?: boolean;
+  denseVectorDefaultInferenceId?: string;
   executeRerank?: (inferenceId: string, query: string, input: string[], timeoutMs: number) => Promise<{
     rerank: Array<{ index: number; relevance_score: number }>;
   }>;
   executeCompletion?: (inferenceId: string, input: string, timeoutMs: number) => Promise<string>;
+  executeDenseVector?: (
+    inferenceId: string,
+    inputType: "text" | "image",
+    inputs: string[],
+    timeoutMs: number,
+  ) => Promise<number[][]>;
+  resolveInferenceSimilarity?: (inferenceId: string) => string | undefined;
+  executeEmbedding?: (
+    inferenceId: string,
+    inputType: "text" | "image" | "audio" | "video" | "pdf",
+    input: string,
+    timeoutMs: number,
+  ) => Promise<number[]>;
   executeTextEmbedding?: (inferenceId: string, input: string, timeoutMs: number) => Promise<number[]>;
   executeSemanticTextInference?: (inferenceId: string, input: string, timeoutMs: number) => Promise<SemanticTextVector>;
   semanticTextDefaultInferenceId?: string;
   buildInfo?: { version: string; date: string; hash: string };
   loadPrometheusPoints?: (indexSelector: string, filter?: unknown) => PromQLPoint[];
-  loadDataset?: (name: string, maxRows: number) => Promise<EsqlFederationTable | undefined>;
+  loadDataset?: (
+    name: string,
+    maxRows: number,
+    partitionPredicate?: EsqlFederationPartitionPredicate,
+    metadataFields?: string[],
+  ) => Promise<EsqlFederationTable | undefined>;
 }
 
 const esqlSourceIndex = Symbol("esqlSourceIndex");
 const esqlSourceId = Symbol("esqlSourceId");
 const esqlSourceDocument = Symbol("esqlSourceDocument");
+const esqlSourceMetadata = Symbol("esqlSourceMetadata");
+const esqlDenseVectorMappingsKey = Symbol("esqlDenseVectorMappings");
+const esqlMetadataFields = Symbol("esqlMetadataFields");
 
 interface EsqlTable {
   columns: EsqlColumn[];
@@ -77,6 +140,19 @@ interface EsqlTable {
   highlightQueries?: Expr[];
   shards?: { total: number; successful: number; skipped: number; failed: number };
   totalRows?: number;
+}
+
+interface EsqlSubqueryResult {
+  columns: EsqlColumn[];
+  values: unknown[][];
+  normalized?: boolean;
+  scalarValues?: unknown[];
+  shards?: EsqlTable["shards"];
+}
+
+interface EsqlFromSource {
+  kind: "index" | "subquery";
+  value: string;
 }
 
 interface EsqlRangeValue {
@@ -98,6 +174,8 @@ type Expr =
   | { kind: "field"; name: string }
   | { kind: "star" }
   | { kind: "list"; values: Expr[] }
+  | { kind: "tuple"; values: Expr[] }
+  | { kind: "subquery"; query: string }
   | { kind: "map"; entries: Array<{ key: string; value: Expr }> }
   | { kind: "unary"; operator: string; value: Expr }
   | { kind: "binary"; operator: string; left: Expr; right: Expr }
@@ -113,17 +191,41 @@ interface ExpressionParseState {
   timeZone?: string;
   timestampType?: string;
   textEmbeddingCache?: Map<string, Promise<number[]>>;
+  embeddingCache?: Map<string, Promise<number[]>>;
   semanticTextInferenceCache?: Map<string, Promise<SemanticTextVector>>;
   fullTextMatcher?: (name: "MATCH" | "QSTR" | "KQL", args: unknown[], row: Record<string, unknown>, expression?: Expr) => boolean;
+  fullTextScorer?: (expression: Expr, row: Record<string, unknown>) => number;
+  knnScoresByCall?: Map<Expr, WeakMap<Record<string, unknown>, number>>;
+  knnWarnings?: Set<string>;
+  knnWarningQuery?: string;
+  knnWarningPosition?: number;
+  vectorInferenceIdsByExpression?: WeakMap<Expr, Set<string>>;
+  vectorInferenceIdsByField?: Map<string, Set<string>>;
   runtimeTextAnalyzers?: Map<string, string>;
   computedFields?: Set<string>;
+  subqueryResults?: Map<string, EsqlSubqueryResult>;
+  spatialShapeLicenseAllowed?: boolean;
+  analysisSettingsForRow?: (row: Record<string, unknown>) => Record<string, unknown>;
+  analysisSettingsForQuery?: () => Record<string, unknown>;
+  spatialGridWarnings?: Set<string>;
   topSnippetsSettingsForRow?: (row: Record<string, unknown>) => Record<string, unknown>;
 }
 
 interface ExprToken {
   kind: "word" | "identifier" | "string" | "number" | "symbol" | "parameter" | "identifier_parameter";
   value: string;
+  start: number;
+  end: number;
 }
+
+const esqlSubqueryDepthKey = Symbol("esqlSubqueryDepth");
+const esqlQueryNowKey = Symbol("esqlQueryNow");
+const esqlIncludeVectorFieldsKey = Symbol("esqlIncludeVectorFields");
+type InternalEsqlExecutionOptions = EsqlExecutionOptions & {
+  [esqlSubqueryDepthKey]?: number;
+  [esqlQueryNowKey]?: number;
+  [esqlIncludeVectorFieldsKey]?: boolean;
+};
 
 const esqlTimeSeriesFunctionCalls = new Set([
   "ABSENT_OVER_TIME", "AVG_OVER_TIME", "CHANGES", "COUNT_DISTINCT_OVER_TIME", "COUNT_OVER_TIME", "DELTA", "DERIV",
@@ -188,7 +290,7 @@ function tokenizeExpression(value: string): ExprToken[] {
       position += 3;
       const end = value.indexOf("\"\"\"", position);
       if (end < 0) throw badRequest(`ES|QL has an unterminated triple-quoted value at position [${start}]`);
-      tokens.push({ kind: "string", value: value.slice(position, end) });
+      tokens.push({ kind: "string", value: value.slice(position, end), start, end: end + 3 });
       position = end + 3;
       continue;
     }
@@ -211,10 +313,11 @@ function tokenizeExpression(value: string): ExprToken[] {
         } else text += current;
       }
       if (!closed) throw badRequest(`ES|QL has an unterminated quoted value at position [${start}]`);
-      tokens.push({ kind: character === "`" ? "identifier" : "string", value: text });
+      tokens.push({ kind: character === "`" ? "identifier" : "string", value: text, start, end: position });
       continue;
     }
     if (character === "?") {
+      const tokenStart = position;
       const identifier = value[position + 1] === "?";
       position += identifier ? 2 : 1;
       const start = position;
@@ -222,6 +325,8 @@ function tokenizeExpression(value: string): ExprToken[] {
       tokens.push({
         kind: identifier ? "identifier_parameter" : "parameter",
         value: value.slice(start, position),
+        start: tokenStart,
+        end: position,
       });
       continue;
     }
@@ -235,24 +340,24 @@ function tokenizeExpression(value: string): ExprToken[] {
       }
       const text = value.slice(start, position);
       if (!Number.isFinite(Number(text))) throw badRequest(`ES|QL has an invalid number [${text}]`);
-      tokens.push({ kind: "number", value: text });
+      tokens.push({ kind: "number", value: text, start, end: position });
       continue;
     }
     if (/[A-Za-z_@$#]/.test(character)) {
       const start = position++;
       while (/[A-Za-z0-9_@$#]/.test(value[position] ?? "")) position += 1;
       if (value[position] === "~") position += 1;
-      tokens.push({ kind: "word", value: value.slice(start, position) });
+      tokens.push({ kind: "word", value: value.slice(start, position), start, end: position });
       continue;
     }
     const two = value.slice(position, position + 2);
     if (["==", "!=", "<=", ">=", "<>", "::", "||"].includes(two)) {
-      tokens.push({ kind: "symbol", value: two });
+      tokens.push({ kind: "symbol", value: two, start: position, end: position + 2 });
       position += 2;
       continue;
     }
-    if ("(),[]{}.+-*/%<>=:;".includes(character)) {
-      tokens.push({ kind: "symbol", value: character });
+    if ("(),[]{}.+-*/%<>=:;|".includes(character)) {
+      tokens.push({ kind: "symbol", value: character, start: position, end: position + 1 });
       position += 1;
       continue;
     }
@@ -262,12 +367,14 @@ function tokenizeExpression(value: string): ExprToken[] {
 }
 
 class ExpressionParser {
+  readonly #source: string;
   readonly #tokens: ExprToken[];
   readonly #params: unknown;
   readonly #state: ExpressionParseState;
   #position = 0;
 
   constructor(value: string, params: unknown, state: ExpressionParseState) {
+    this.#source = value;
     this.#tokens = tokenizeExpression(value);
     this.#params = params;
     this.#state = state;
@@ -334,9 +441,10 @@ class ExpressionParser {
 
   #primary(): Expr {
     if (this.#consumeSymbol("(")) {
-      const value = this.#expression(0);
+      const values = [this.#expression(0)];
+      while (this.#consumeSymbol(",")) values.push(this.#expression(0));
       this.#expectSymbol(")");
-      return value;
+      return values.length === 1 ? values[0]! : { kind: "tuple", values };
     }
     if (this.#consumeSymbol("[")) {
       const values: Expr[] = [];
@@ -448,6 +556,17 @@ class ExpressionParser {
       }
       return { kind: "call", name, args };
     }
+    if (upper === "BUCKET") {
+      if (!this.#consumeSymbol(")")) {
+        args.push(this.#expression(0));
+        if (this.#consumeSymbol(",")) {
+          args.push(this.#timeSpanLiteral() ?? this.#expression(0));
+          while (this.#consumeSymbol(",")) args.push(this.#expression(0));
+        }
+        this.#expectSymbol(")");
+      }
+      return { kind: "call", name, args };
+    }
     if (esqlTimeSeriesFunctionCalls.has(upper)) {
       if (!this.#consumeSymbol(")")) {
         args.push(this.#expression(0));
@@ -537,9 +656,28 @@ class ExpressionParser {
         const upper = this.#expression(precedence + 1);
         left = { kind: "between", value: left, lower, upper, not };
       } else {
-        const right = normalized.startsWith("IN") && this.#consumeSymbol("(")
-          ? this.#parseList()
-          : this.#expression(precedence + 1);
+        let right: Expr;
+        if (normalized === "IN" && this.#consumeSymbol("(")) {
+          const first = this.#current();
+          if (first?.kind === "word" && ["FROM", "ROW", "TS"].includes(first.value.toUpperCase())) {
+            let depth = 0;
+            let closing = -1;
+            for (let index = this.#position; index < this.#tokens.length; index += 1) {
+              const token = this.#tokens[index]!;
+              if (token.kind !== "symbol") continue;
+              if (token.value === "(") depth += 1;
+              else if (token.value === ")") {
+                if (depth === 0) { closing = index; break; }
+                depth -= 1;
+              }
+            }
+            if (closing < 0) throw badRequest("ES|QL IN subquery is missing its closing parenthesis");
+            const query = this.#source.slice(first.start, this.#tokens[closing]!.start).trim();
+            if (!query) throw badRequest("ES|QL IN subquery requires a query");
+            this.#position = closing + 1;
+            right = { kind: "subquery", query };
+          } else right = this.#parseList();
+        } else right = this.#expression(precedence + 1);
         left = { kind: "binary", operator: not ? `NOT ${normalized}` : normalized, left, right };
       }
     }
@@ -576,9 +714,9 @@ function fieldValue(row: Record<string, unknown>, name: string): unknown {
   return value;
 }
 
-function comparable(value: unknown): string | number | boolean | null {
+function comparable(value: unknown): string | number | boolean | bigint | null {
   if (value instanceof Date) return value.getTime();
-  if (typeof value === "number" || typeof value === "boolean" || typeof value === "string" || value === null) return value;
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "string" || typeof value === "bigint" || value === null) return value;
   return value === undefined ? null : JSON.stringify(value);
 }
 
@@ -589,12 +727,32 @@ function compare(leftValue: unknown, rightValue: unknown): number {
   if (left === null) return -1;
   if (right === null) return 1;
   if (typeof left === "number" && typeof right === "number") return left < right ? -1 : 1;
+  if (typeof left === "bigint" && typeof right === "bigint") return left < right ? -1 : 1;
   return String(left).localeCompare(String(right));
 }
 
 function compareEsqlSortValues(leftValue: unknown, rightValue: unknown, type: string): number {
   if (leftValue === null || leftValue === undefined) return rightValue === null || rightValue === undefined ? 0 : 1;
   if (rightValue === null || rightValue === undefined) return -1;
+  if (type === "date_nanos") {
+    const dateNanos = (value: unknown): bigint | undefined => {
+      if (typeof value === "bigint") return value;
+      if (typeof value === "number") return Number.isSafeInteger(value) ? BigInt(value) : undefined;
+      if (value instanceof Date) return Number.isNaN(value.getTime()) ? undefined : BigInt(value.getTime()) * 1_000_000n;
+      const text = String(value);
+      if (/^[+-]?\d+$/.test(text)) {
+        try {
+          return BigInt(text);
+        } catch {
+          return undefined;
+        }
+      }
+      return epochNanoseconds(text, "UTC") ?? undefined;
+    };
+    const leftNanos = dateNanos(leftValue);
+    const rightNanos = dateNanos(rightValue);
+    if (leftNanos !== undefined && rightNanos !== undefined) return leftNanos < rightNanos ? -1 : leftNanos > rightNanos ? 1 : 0;
+  }
   if (type === "date" || type === "date_nanos") {
     const dateValue = (value: unknown): number | bigint | undefined => {
       if (value instanceof Date) return value.getTime();
@@ -622,6 +780,82 @@ function truth(value: unknown): boolean {
   return value === true;
 }
 
+function compatibleInSubqueryTypes(left: string, right: string): boolean {
+  if (left === "null" || right === "null" || left === right) return true;
+  const numeric = new Set(["byte", "short", "integer", "long", "unsigned_long", "half_float", "float", "double", "scaled_float"]);
+  if (numeric.has(left) && numeric.has(right)) return true;
+  if (["keyword", "text", "version"].includes(left) && ["keyword", "text", "version"].includes(right)) return true;
+  if (["date", "date_nanos", "datetime"].includes(left) && ["date", "date_nanos", "datetime"].includes(right)) return true;
+  return false;
+}
+
+interface ResolvedInSubqueryCandidates {
+  values: unknown[];
+  columnTypes: string[];
+  tuple: boolean;
+}
+
+function subqueryCandidates(
+  expression: Extract<Expr, { kind: "binary" }>,
+  options: ExpressionEvaluationOptions,
+): ResolvedInSubqueryCandidates | undefined {
+  if (expression.right.kind !== "subquery") return undefined;
+  const result = options.subqueryResults?.get(expression.right.query);
+  if (!result) throw badRequest("ES|QL subquery results were not prepared before evaluation");
+  const leftExpressions = expression.left.kind === "tuple" ? expression.left.values : [expression.left];
+  if (result.columns.length !== leftExpressions.length) {
+    throw badRequest(`ES|QL IN subquery returned [${result.columns.length}] columns but the left side has [${leftExpressions.length}]`);
+  }
+  for (let index = 0; index < leftExpressions.length; index += 1) {
+    const leftType = inferredExpressionType(leftExpressions[index]!, options.columns ?? []);
+    const rightType = result.columns[index]!.type;
+    if (!compatibleInSubqueryTypes(leftType, rightType)) {
+      throw badRequest(`ES|QL IN subquery has incompatible types [${leftType}] and [${rightType}] at position [${index + 1}]`);
+    }
+  }
+  if (!result.normalized) {
+    for (const row of result.values) {
+      for (let index = 0; index < row.length; index += 1) {
+        row[index] = normalizeInSubqueryValue(row[index], result.columns[index]!.type);
+      }
+    }
+    result.normalized = true;
+  }
+  const tuple = expression.left.kind === "tuple";
+  return {
+    values: tuple ? result.values : result.scalarValues ??= result.values.map((row) => row[0]),
+    columnTypes: result.columns.map((column) => column.type),
+    tuple,
+  };
+}
+
+function normalizeInSubqueryValue(value: unknown, type: string): unknown {
+  if (value === null || value === undefined) return value;
+  const normalized = normalizedFieldType(type);
+  if (["date", "date_nanos", "datetime"].includes(normalized)) return epochNanoseconds(value, "UTC") ?? value;
+  if (["integer", "long", "unsigned_long", "double"].includes(normalized) && typeof value !== "bigint") {
+    const number = Number(value);
+    return Number.isFinite(number) ? number : value;
+  }
+  return value;
+}
+
+function matchesInSubqueryCandidate(
+  left: unknown,
+  candidate: unknown,
+  resolved: ResolvedInSubqueryCandidates,
+): boolean {
+  const leftValues = resolved.tuple && Array.isArray(left) ? left : [left];
+  const candidateValues = resolved.tuple && Array.isArray(candidate) ? candidate : [candidate];
+  if (leftValues.length !== candidateValues.length) return false;
+  return leftValues.every((value, index) => value !== null && value !== undefined
+    && candidateValues[index] !== null && candidateValues[index] !== undefined
+    && compare(
+      normalizeInSubqueryValue(value, resolved.columnTypes[index]!),
+      candidateValues[index],
+    ) === 0);
+}
+
 function castValue(value: unknown, target: string): unknown {
   if (value === null || value === undefined) return null;
   switch (target.toLowerCase()) {
@@ -629,9 +863,12 @@ function castValue(value: unknown, target: string): unknown {
     case "text":
     case "string":
       return String(value);
+    case "long":
+      return esqlLongValue(value);
+    case "unsigned_long":
+      return toEsqlUnsignedLong(value);
     case "integer":
     case "int":
-    case "long":
     case "short":
     case "byte": {
       const number = Number(value);
@@ -664,13 +901,95 @@ function castValue(value: unknown, target: string): unknown {
       if (!vector) throw badRequest("ES|QL cannot cast values to [dense_vector]");
       return vector;
     }
+    case "aggregate_metric_double":
+      return toEsqlAggregateMetricDouble(value);
     case "date_period":
       return parseEsqlTimeSpan(value, "date_period");
     case "time_duration":
       return parseEsqlTimeSpan(value, "time_duration");
+    case "tdigest":
+      return toEsqlTDigest(value);
+    case "exponential_histogram":
+      return toEsqlExponentialHistogram(value);
+    case "geohash":
+    case "geotile":
+    case "geohex":
+      return convertEsqlSpatialGridValue(value, target as EsqlSpatialGridType);
+    case "counter":
+    case "gauge":
+      return value;
     default:
       throw badRequest(`ES|QL cannot cast values to [${target}]`);
   }
+}
+
+function esqlLongValue(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (Array.isArray(value)) return value.map(esqlLongValue);
+  if (typeof value === "bigint") return value;
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.trunc(number) : null;
+}
+
+const maxUnsignedLongValue = (1n << 64n) - 1n;
+
+function unsignedLongInRange(value: bigint): bigint | null {
+  return value >= 0n && value <= maxUnsignedLongValue ? value : null;
+}
+
+function unsignedLongFromDecimal(value: string): bigint | null {
+  const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(value.trim());
+  if (!match) return null;
+  const integerPart = match[2] ?? "0";
+  const fractionalPart = match[3] ?? match[4] ?? "";
+  const exponent = Number(match[5] ?? "0");
+  const digits = `${integerPart}${fractionalPart}`;
+  if (/^0+$/.test(digits)) return 0n;
+  if (!Number.isSafeInteger(exponent)) return exponent > 0 ? null : 0n;
+  const scale = fractionalPart.length - exponent;
+  let integerDigits: string;
+  if (scale <= 0) {
+    const zeroCount = -scale;
+    if (digits.length + zeroCount > 20) return null;
+    integerDigits = digits + "0".repeat(zeroCount);
+  } else {
+    const integerLength = digits.length - scale;
+    integerDigits = integerLength <= 0 ? "0" : digits.slice(0, integerLength);
+  }
+  const magnitude = BigInt(integerDigits || "0");
+  return unsignedLongInRange(match[1] === "-" ? -magnitude : magnitude);
+}
+
+function toEsqlUnsignedLong(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (Array.isArray(value)) return value.map(toEsqlUnsignedLong);
+  if (typeof value === "boolean") return value ? 1n : 0n;
+  if (typeof value === "bigint") return unsignedLongInRange(value);
+  if (value instanceof Date) return unsignedLongFromDecimal(String(value.getTime()));
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? unsignedLongFromDecimal(String(Math.trunc(value))) : null;
+  }
+  if (typeof value !== "string") return null;
+  const parsed = unsignedLongFromDecimal(value);
+  if (parsed !== null) return parsed;
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) ? unsignedLongFromDecimal(String(Math.trunc(timestamp))) : null;
+}
+
+function toEsqlAggregateMetricDouble(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (!Array.isArray(value) && typeof value === "object") return value;
+  const numbers = (Array.isArray(value) ? value.flat(Infinity) : [value]).flatMap((entry) => {
+    const number = typeof entry === "bigint" ? Number(entry) : typeof entry === "number" ? entry : Number.NaN;
+    return Number.isFinite(number) ? [number] : [];
+  });
+  if (numbers.length === 0) return null;
+  return {
+    min: Math.min(...numbers),
+    max: Math.max(...numbers),
+    sum: numbers.reduce((total, number) => total + number, 0),
+    value_count: numbers.length,
+  };
 }
 
 function toVersionValue(value: unknown): unknown {
@@ -894,6 +1213,97 @@ function conditionalExtreme(name: string, values: unknown[], greatest: boolean):
     const comparison = compareConditionalValues(current, value);
     return greatest ? (comparison >= 0 ? current : value) : (comparison <= 0 ? current : value);
   }, values[0]);
+}
+
+function esqlDecayNumber(value: unknown, name: string): number {
+  const number = typeof value === "bigint" ? Number(value) : typeof value === "number" ? value : Number.NaN;
+  if (!Number.isFinite(number)) throw badRequest(`ES|QL DECAY ${name} must be a finite number`);
+  return number;
+}
+
+function esqlDecayDurationNanoseconds(value: unknown, name: string): bigint {
+  const span = parseEsqlTimeSpan(value, "time_duration");
+  if (!span) throw badRequest(`ES|QL DECAY ${name} must be a time_duration`);
+  const multiplier: Partial<Record<EsqlTimeSpan["unit"], bigint>> = {
+    hour: 3_600_000_000_000n,
+    minute: 60_000_000_000n,
+    second: 1_000_000_000n,
+    millisecond: 1_000_000n,
+  };
+  const unit = multiplier[span.unit];
+  if (unit === undefined) throw badRequest(`ES|QL DECAY ${name} contains an invalid time_duration`);
+  return BigInt(span.count) * unit;
+}
+
+function evaluateEsqlDecay(
+  value: unknown,
+  valueType: string,
+  origin: unknown,
+  scale: unknown,
+  decayOptions: Record<string, unknown>,
+  timeZone: string,
+): number | null {
+  if (value === null || value === undefined) return null;
+  if (Array.isArray(value) && !((value.length === 2 || value.length === 3) && value.every((entry) => typeof entry === "number"))) {
+    throw badRequest("ES|QL DECAY requires a single-valued input");
+  }
+
+  const decay = decayOptions.decay == null ? 0.5 : esqlDecayNumber(decayOptions.decay, "decay");
+  if (decay <= 0 || decay >= 1) throw badRequest("ES|QL DECAY [decay] must be greater than 0 and less than 1");
+  const decayType = decayOptions.type == null ? "linear" : String(decayOptions.type).toLowerCase();
+  if (!(decayType === "linear" || decayType === "exp" || decayType === "gauss")) {
+    throw badRequest(`ES|QL DECAY [type] must be one of [linear, exp, gauss], found [${decayType}]`);
+  }
+
+  let distance: number;
+  let scaleValue: number;
+  let offsetValue: number;
+  if (["date", "datetime", "date_nanos"].includes(valueType)) {
+    const valueNanos = typeof value === "bigint" ? value : epochNanoseconds(value, timeZone);
+    const originNanos = typeof origin === "bigint" ? origin : epochNanoseconds(origin, timeZone);
+    if (valueNanos === null || originNanos === null) return null;
+    const durationNanos = esqlDecayDurationNanoseconds(scale, "scale");
+    const offsetNanos = decayOptions.offset == null ? 0n : esqlDecayDurationNanoseconds(decayOptions.offset, "offset");
+    if (durationNanos <= 0n) throw badRequest("ES|QL DECAY scale must be greater than zero");
+    if (offsetNanos < 0n) throw badRequest("ES|QL DECAY offset must be non-negative");
+    const difference = valueNanos >= originNanos ? valueNanos - originNanos : originNanos - valueNanos;
+    distance = Number(difference > offsetNanos ? difference - offsetNanos : 0n);
+    scaleValue = Number(durationNanos);
+    offsetValue = 0;
+  } else if (valueType === "geo_point") {
+    const valuePoints = parseGeoPoints(value);
+    const originPoints = parseGeoPoints(origin);
+    if (valuePoints.length === 0) return null;
+    if (valuePoints.length !== 1 || originPoints.length !== 1) throw badRequest("ES|QL DECAY requires a single geo_point value and origin");
+    try {
+      distance = geoDistanceMeters(originPoints[0]!, valuePoints[0]!);
+      scaleValue = parseDistanceMeters(scale);
+      offsetValue = decayOptions.offset == null ? 0 : parseDistanceMeters(decayOptions.offset);
+    } catch (error) {
+      throw badRequest(error instanceof Error ? error.message : "ES|QL DECAY geo_point parameters are invalid");
+    }
+    distance = Math.max(0, distance - offsetValue);
+  } else if (valueType === "cartesian_point") {
+    const valuePoints = parseCartesianPoints(value);
+    const originPoints = parseCartesianPoints(origin);
+    if (valuePoints.length === 0) return null;
+    if (valuePoints.length !== 1 || originPoints.length !== 1) throw badRequest("ES|QL DECAY requires a single cartesian_point value and origin");
+    distance = Math.hypot(valuePoints[0]!.lon - originPoints[0]!.lon, valuePoints[0]!.lat - originPoints[0]!.lat);
+    scaleValue = esqlDecayNumber(scale, "scale");
+    offsetValue = decayOptions.offset == null ? 0 : esqlDecayNumber(decayOptions.offset, "offset");
+    distance = Math.max(0, distance - offsetValue);
+  } else {
+    const input = esqlDecayNumber(value, "value");
+    const originValue = esqlDecayNumber(origin, "origin");
+    scaleValue = esqlDecayNumber(scale, "scale");
+    offsetValue = decayOptions.offset == null ? 0 : esqlDecayNumber(decayOptions.offset, "offset");
+    distance = Math.max(0, Math.abs(input - originValue) - offsetValue);
+  }
+  if (!Number.isFinite(scaleValue) || scaleValue <= 0) throw badRequest("ES|QL DECAY scale must be greater than zero");
+  if (!Number.isFinite(offsetValue) || offsetValue < 0) throw badRequest("ES|QL DECAY offset must be non-negative");
+  if (decayType === "linear") return Math.max(0, 1 - distance * (1 - decay) / scaleValue);
+  if (decayType === "exp") return Math.exp(Math.log(decay) * distance / scaleValue);
+  return Math.exp(Math.log(decay) * (distance / scaleValue) ** 2);
 }
 
 export function dateValue(value: unknown, timeZone = "UTC"): Date | null {
@@ -1155,6 +1565,140 @@ export function dateDiff(
     nanosecond: 0.000001,
   };
   return Math.trunc((end.getTime() - start.getTime()) / divisor[normalized]!);
+}
+
+type EsqlDateUnitPart = "year" | "quarter" | "month" | "dayofyear" | "day" | "week" | "weekday"
+  | "hour" | "minute" | "second" | "millisecond" | "microsecond" | "nanosecond";
+
+const esqlDateUnitAliases: Record<string, EsqlDateUnitPart> = {
+  year: "year", years: "year", yy: "year", yyyy: "year",
+  quarter: "quarter", quarters: "quarter", qq: "quarter", q: "quarter",
+  month: "month", months: "month", mm: "month", m: "month",
+  dayofyear: "dayofyear", dy: "dayofyear", y: "dayofyear",
+  day: "day", days: "day", dd: "day", d: "day",
+  week: "week", weeks: "week", wk: "week", ww: "week",
+  weekday: "weekday", weekdays: "weekday", dw: "weekday",
+  hour: "hour", hours: "hour", hh: "hour",
+  minute: "minute", minutes: "minute", mi: "minute", n: "minute",
+  second: "second", seconds: "second", ss: "second", s: "second",
+  millisecond: "millisecond", milliseconds: "millisecond", ms: "millisecond",
+  microsecond: "microsecond", microseconds: "microsecond", mcs: "microsecond",
+  nanosecond: "nanosecond", nanoseconds: "nanosecond", ns: "nanosecond",
+};
+
+const esqlDateUnitNanos: Partial<Record<EsqlDateUnitPart, bigint>> = {
+  hour: 3_600_000_000_000n,
+  minute: 60_000_000_000n,
+  second: 1_000_000_000n,
+  millisecond: 1_000_000n,
+  microsecond: 1_000n,
+  nanosecond: 1n,
+};
+
+interface EsqlCalendarDate {
+  year: number;
+  month: number;
+  day: number;
+}
+
+function resolveEsqlDateUnit(value: unknown): EsqlDateUnitPart {
+  if (typeof value !== "string") throw badRequest("ES|QL DATE_UNIT_COUNT units must be strings");
+  const part = esqlDateUnitAliases[value.toLowerCase()];
+  if (!part) throw badRequest(`ES|QL DATE_UNIT_COUNT received an unsupported date part [${value}]`);
+  return part;
+}
+
+function esqlCalendarDateValue(value: EsqlCalendarDate): Date {
+  const date = new Date(0);
+  date.setUTCFullYear(value.year, value.month - 1, value.day);
+  date.setUTCHours(0, 0, 0, 0);
+  return date;
+}
+
+function shiftEsqlCalendarDate(value: EsqlCalendarDate, days: number): EsqlCalendarDate {
+  const date = esqlCalendarDateValue(value);
+  date.setUTCDate(date.getUTCDate() + days);
+  return { year: date.getUTCFullYear(), month: date.getUTCMonth() + 1, day: date.getUTCDate() };
+}
+
+function esqlCalendarDateOrdinal(value: EsqlCalendarDate): number {
+  return esqlCalendarDateValue(value).getTime() / 86_400_000;
+}
+
+function esqlTimeZoneCalendarDate(timestampNanos: bigint, timeZone: string): EsqlCalendarDate | null {
+  const milliseconds = Number(floorDivide(timestampNanos, 1_000_000n));
+  const instant = new Date(milliseconds);
+  if (Number.isNaN(instant.getTime())) return null;
+  const parts = Object.fromEntries(dateTimePartsFormatter(timeZone).formatToParts(instant).map((part) => [part.type, part.value]));
+  const year = Number(parts.year);
+  const month = Number(parts.month);
+  const day = Number(parts.day);
+  if (![year, month, day].every(Number.isFinite)) return null;
+  return { year, month, day };
+}
+
+function esqlCalendarDateEpochNanos(value: EsqlCalendarDate, timeZone: string): bigint {
+  return BigInt(zonedLocalDateTimeToEpoch(esqlCalendarDateValue(value), timeZone)) * 1_000_000n;
+}
+
+function esqlDateUnitCountConstant(toUnit: EsqlDateUnitPart, fromUnit: EsqlDateUnitPart): bigint | null {
+  if (toUnit === fromUnit) return 1n;
+  const sourceNanos = esqlDateUnitNanos[fromUnit];
+  const targetNanos = esqlDateUnitNanos[toUnit];
+  if (sourceNanos !== undefined && targetNanos !== undefined) return sourceNanos / targetNanos;
+  if (fromUnit === "week" && ["day", "dayofyear", "weekday"].includes(toUnit)) return 7n;
+  if (fromUnit === "year" && toUnit === "month") return 12n;
+  if (fromUnit === "year" && toUnit === "quarter") return 4n;
+  return null;
+}
+
+function esqlDateUnitCount(fromUnit: EsqlDateUnitPart, toUnit: EsqlDateUnitPart, dateValueInput: unknown, timeZone: string): number | bigint | null {
+  const timestampNanos = typeof dateValueInput === "bigint"
+    ? dateValueInput
+    : epochNanoseconds(dateValueInput, timeZone);
+  if (timestampNanos === null) return null;
+
+  const constant = esqlDateUnitCountConstant(toUnit, fromUnit);
+  if (constant !== null) return constant <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(constant) : constant;
+  if (!["day", "week", "month", "year"].includes(fromUnit)) {
+    throw badRequest(`ES|QL DATE_UNIT_COUNT does not support [${fromUnit}] as a from_unit`);
+  }
+
+  const currentDate = esqlTimeZoneCalendarDate(timestampNanos, timeZone);
+  if (!currentDate) return null;
+  let intervalStart = currentDate;
+  let intervalEnd: EsqlCalendarDate;
+  if (fromUnit === "week") {
+    const weekday = esqlCalendarDateValue(currentDate).getUTCDay();
+    intervalStart = shiftEsqlCalendarDate(currentDate, -((weekday + 6) % 7));
+    intervalEnd = shiftEsqlCalendarDate(intervalStart, 7);
+  } else if (fromUnit === "month") {
+    intervalStart = { year: currentDate.year, month: currentDate.month, day: 1 };
+    intervalEnd = { year: currentDate.month === 12 ? currentDate.year + 1 : currentDate.year, month: currentDate.month === 12 ? 1 : currentDate.month + 1, day: 1 };
+  } else if (fromUnit === "year") {
+    intervalStart = { year: currentDate.year, month: 1, day: 1 };
+    intervalEnd = { year: currentDate.year + 1, month: 1, day: 1 };
+  } else {
+    intervalEnd = shiftEsqlCalendarDate(intervalStart, 1);
+  }
+
+  const elapsedNanos = esqlCalendarDateEpochNanos(intervalEnd, timeZone) - esqlCalendarDateEpochNanos(intervalStart, timeZone);
+  const unitNanos = esqlDateUnitNanos[toUnit];
+  if (unitNanos !== undefined) {
+    const count = elapsedNanos / unitNanos;
+    return count <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(count) : count;
+  }
+
+  const monthDifference = (intervalEnd.year - intervalStart.year) * 12 + intervalEnd.month - intervalStart.month
+    - Number(intervalEnd.day < intervalStart.day);
+  const count = toUnit === "day" || toUnit === "dayofyear" || toUnit === "weekday"
+    ? esqlCalendarDateOrdinal(intervalEnd) - esqlCalendarDateOrdinal(intervalStart)
+    : toUnit === "week" ? Math.trunc((esqlCalendarDateOrdinal(intervalEnd) - esqlCalendarDateOrdinal(intervalStart)) / 7)
+      : toUnit === "month" ? monthDifference
+        : toUnit === "quarter" ? Math.trunc(monthDifference / 3)
+          : toUnit === "year" ? Math.trunc(monthDifference / 12)
+            : 0;
+  return count;
 }
 
 function javaDatePatternTokens(pattern: string, apiName = "ES|QL"): Array<{ token: string; literal: boolean }> {
@@ -1564,7 +2108,7 @@ export function parseJavaDate(value: string, patternValue: unknown, optionsValue
 function validateDateCall(expression: Extract<Expr, { kind: "call" }>): void {
   const name = expression.name.toUpperCase();
   const exact: Record<string, number[]> = {
-    DATE_DIFF: [3], DATE_EXTRACT: [2], DAY: [1], DAY_NAME: [1], HOUR: [1], MONTH: [1], MONTH_NAME: [1], YEAR: [1],
+    DATE_DIFF: [3], DATE_UNIT_COUNT: [3], DATE_EXTRACT: [2], DAY: [1], DAY_NAME: [1], HOUR: [1], MONTH: [1], MONTH_NAME: [1], YEAR: [1],
     TO_DATEPERIOD: [1], TO_TIMEDURATION: [1], TO_DATE_NANOS: [1],
   };
   if (exact[name] && !exact[name]!.includes(expression.args.length)) {
@@ -1593,6 +2137,20 @@ function validateDateCall(expression: Extract<Expr, { kind: "call" }>): void {
   }
 }
 
+function validateDateUnitCountTypes(expression: Extract<Expr, { kind: "call" }>, columns: EsqlColumn[]): void {
+  if (expression.name.toUpperCase() !== "DATE_UNIT_COUNT") return;
+  for (const argument of expression.args.slice(0, 2)) {
+    const type = inferredExpressionType(argument, columns);
+    if (!["keyword", "text", "null"].includes(type)) {
+      throw badRequest("ES|QL DATE_UNIT_COUNT unit arguments must be strings");
+    }
+  }
+  const dateType = inferredExpressionType(expression.args[2]!, columns);
+  if (!["date", "date_nanos", "null"].includes(dateType)) {
+    throw badRequest("ES|QL DATE_UNIT_COUNT date argument must be [date] or [date_nanos]");
+  }
+}
+
 function validateToVersionCall(expression: Extract<Expr, { kind: "call" }>, columns?: EsqlColumn[]): void {
   const name = expression.name.toUpperCase();
   if (name !== "TO_VERSION" && name !== "TO_VER") return;
@@ -1604,7 +2162,390 @@ function validateToVersionCall(expression: Extract<Expr, { kind: "call" }>, colu
   }
 }
 
-function evaluateCall(name: string, args: unknown[]): unknown {
+function validateMetricConversionType(name: "TO_COUNTER" | "TO_GAUGE", type: string): void {
+  if (type === "null") return;
+  const normalized = normalizedFieldType(type);
+  const supported = name === "TO_COUNTER"
+    ? ["integer", "long", "double", "counter_integer", "counter_long", "counter_double"]
+    : ["integer", "long", "double", "counter_integer", "counter_long", "counter_double", "aggregate_metric_double"];
+  if (!supported.includes(normalized)) {
+    throw badRequest(`ES|QL ${name} does not support input type [${type}]`);
+  }
+}
+
+function validateMetricConversionCall(expression: Extract<Expr, { kind: "call" }>, columns?: EsqlColumn[]): void {
+  const name = expression.name.toUpperCase();
+  if (name !== "TO_COUNTER" && name !== "TO_GAUGE") return;
+  if (expression.args.length !== 1) throw badRequest(`ES|QL ${name} requires one argument`);
+  if (!columns) return;
+  validateMetricConversionType(name, inferredExpressionType(expression.args[0]!, columns));
+}
+
+function validateMetricConversionCast(expression: Extract<Expr, { kind: "cast" }>, columns: EsqlColumn[]): void {
+  const target = expression.target.toLowerCase();
+  if (target !== "counter" && target !== "gauge") return;
+  validateMetricConversionType(target === "counter" ? "TO_COUNTER" : "TO_GAUGE", inferredExpressionType(expression.value, columns));
+}
+
+function validateHistogramConversionType(name: "TO_TDIGEST" | "TO_EXPONENTIAL_HISTOGRAM", type: string): void {
+  if (type === "null") return;
+  if (!["histogram", "tdigest", "exponential_histogram"].includes(type)) {
+    throw badRequest(`ES|QL ${name} does not support input type [${type}]`);
+  }
+}
+
+function validateHistogramConversionCall(expression: Extract<Expr, { kind: "call" }>, columns?: EsqlColumn[]): void {
+  const name = expression.name.toUpperCase();
+  if (name !== "TO_TDIGEST" && name !== "TO_EXPONENTIAL_HISTOGRAM") return;
+  if (expression.args.length !== 1) throw badRequest(`ES|QL ${name} requires one argument`);
+  if (!columns) return;
+  validateHistogramConversionType(name, inferredExpressionType(expression.args[0]!, columns));
+}
+
+function validateHistogramConversionCast(expression: Extract<Expr, { kind: "cast" }>, columns: EsqlColumn[]): void {
+  const target = expression.target.toLowerCase();
+  if (target !== "tdigest" && target !== "exponential_histogram") return;
+  validateHistogramConversionType(target === "tdigest" ? "TO_TDIGEST" : "TO_EXPONENTIAL_HISTOGRAM", inferredExpressionType(expression.value, columns));
+}
+
+function validateScalarConversionType(name: "TO_UNSIGNED_LONG" | "TO_AGGREGATE_METRIC_DOUBLE" | "TO_DENSE_VECTOR", type: string): void {
+  if (type === "null") return;
+  const supported: Record<typeof name, string[]> = {
+    TO_UNSIGNED_LONG: ["boolean", "date", "double", "integer", "keyword", "long", "text", "unsigned_long"],
+    TO_AGGREGATE_METRIC_DOUBLE: ["aggregate_metric_double", "double", "integer", "long", "unsigned_long"],
+    TO_DENSE_VECTOR: ["double", "integer", "keyword", "long"],
+  };
+  if (!supported[name].includes(normalizedFieldType(type))) {
+    throw badRequest(`ES|QL ${name} does not support input type [${type}]`);
+  }
+}
+
+function scalarConversionName(name: string): "TO_UNSIGNED_LONG" | "TO_AGGREGATE_METRIC_DOUBLE" | "TO_DENSE_VECTOR" | undefined {
+  const upper = name.toUpperCase();
+  if (["TO_UNSIGNED_LONG", "TO_ULONG", "TO_UL"].includes(upper)) return "TO_UNSIGNED_LONG";
+  if (upper === "TO_AGGREGATE_METRIC_DOUBLE" || upper === "TO_DENSE_VECTOR") return upper;
+  return undefined;
+}
+
+function validateScalarConversionCall(expression: Extract<Expr, { kind: "call" }>, columns?: EsqlColumn[]): void {
+  const name = scalarConversionName(expression.name);
+  if (!name) return;
+  if (expression.args.length !== 1) throw badRequest(`ES|QL ${expression.name.toUpperCase()} requires one argument`);
+  if (!columns) return;
+  validateScalarConversionType(name, inferredExpressionType(expression.args[0]!, columns));
+}
+
+function validateScalarConversionCast(expression: Extract<Expr, { kind: "cast" }>, columns: EsqlColumn[]): void {
+  const target = expression.target.toLowerCase();
+  const name = target === "unsigned_long" ? "TO_UNSIGNED_LONG"
+    : target === "aggregate_metric_double" ? "TO_AGGREGATE_METRIC_DOUBLE"
+      : target === "dense_vector" ? "TO_DENSE_VECTOR" : undefined;
+  if (!name) return;
+  validateScalarConversionType(name, inferredExpressionType(expression.value, columns));
+}
+
+function validateAngleConversionCall(expression: Extract<Expr, { kind: "call" }>, columns?: EsqlColumn[]): void {
+  const name = expression.name.toUpperCase();
+  if (name !== "TO_DEGREES" && name !== "TO_RADIANS") return;
+  if (expression.args.length !== 1) throw badRequest(`ES|QL ${name} requires one argument`);
+  if (!columns) return;
+  const type = inferredExpressionType(expression.args[0]!, columns);
+  if (type !== "null" && !["double", "integer", "long", "unsigned_long"].includes(normalizedFieldType(type))) {
+    throw badRequest(`ES|QL ${name} does not support input type [${type}]`);
+  }
+}
+
+interface EsqlSpatialBounds {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+const esqlSpatialBoundsSymbol = Symbol("esqlSpatialBounds");
+
+function esqlGeometryPoints(geometry: GeoShapeGeometry): GeoPoint[] {
+  switch (geometry.type) {
+    case "Point": return geometry.coordinates ? [geometry.coordinates] : [];
+    case "LineString":
+    case "MultiPoint": return geometry.coordinates;
+    case "Polygon": return geometry.coordinates.flat();
+    case "MultiLineString": return geometry.coordinates.flat();
+    case "MultiPolygon": return geometry.coordinates.flat(2);
+    case "GeometryCollection": return geometry.geometries.flatMap(esqlGeometryPoints);
+  }
+}
+
+function esqlGeometryDimension(geometry: GeoShapeGeometry): number {
+  switch (geometry.type) {
+    case "Point":
+    case "MultiPoint": return 0;
+    case "LineString":
+    case "MultiLineString": return 1;
+    case "Polygon":
+    case "MultiPolygon": return 2;
+    case "GeometryCollection": return geometry.geometries.reduce(
+      (dimension, child) => Math.max(dimension, esqlGeometryDimension(child)),
+      0,
+    );
+  }
+}
+
+function esqlGeometryTypeName(geometry: GeoShapeGeometry): string {
+  switch (geometry.type) {
+    case "Point": return "ST_Point";
+    case "MultiPoint": return "ST_MultiPoint";
+    case "LineString": return "ST_LineString";
+    case "MultiLineString": return "ST_MultiLineString";
+    case "Polygon": return "ST_Polygon";
+    case "MultiPolygon": return "ST_MultiPolygon";
+    case "GeometryCollection": return "ST_GeometryCollection";
+  }
+}
+
+function esqlGeometryToGeoJson(geometry: GeoShapeGeometry): Record<string, unknown> {
+  const coordinates = (points: GeoPoint[]): number[][] => points.map((point) => [point.lon, point.lat]);
+  switch (geometry.type) {
+    case "Point": return { type: geometry.type, coordinates: geometry.coordinates ? [geometry.coordinates.lon, geometry.coordinates.lat] : [] };
+    case "LineString":
+    case "MultiPoint": return { type: geometry.type, coordinates: coordinates(geometry.coordinates) };
+    case "Polygon":
+    case "MultiLineString": return { type: geometry.type, coordinates: geometry.coordinates.map(coordinates) };
+    case "MultiPolygon": return { type: geometry.type, coordinates: geometry.coordinates.map((polygon) => polygon.map(coordinates)) };
+    case "GeometryCollection": return { type: geometry.type, geometries: geometry.geometries.map(esqlGeometryToGeoJson) };
+  }
+}
+
+function esqlStringPointValues(value: unknown, cartesian: boolean): GeoPoint[] {
+  const values = Array.isArray(value) ? value.flat(Infinity) : [value];
+  return values.flatMap((entry) => {
+    if (typeof entry !== "string" || !/^\s*POINT(?:\s+[ZM]{1,2})?\s*\(/iu.test(entry)) return [];
+    return cartesian ? parseCartesianPoints(entry, { ignoreMalformed: true })
+      : parseGeoPoints(entry, { ignoreMalformed: true });
+  });
+}
+
+function convertEsqlSpatialValue(name: string, value: unknown, inputType: string): unknown {
+  if (value == null) return null;
+  try {
+    if (name === "TO_GEOPOINT") {
+      if (inputType === "geo_point") return value;
+      const points = inputType === "keyword" || inputType === "text"
+        ? esqlStringPointValues(value, false)
+        : parseGeoPoints(value, { ignoreMalformed: true });
+      if (points.length === 0) return null;
+      const asPoint = (point: GeoPoint): Record<string, number> => ({ lat: point.lat, lon: point.lon });
+      return points.length === 1 ? asPoint(points[0]!) : points.map(asPoint);
+    }
+    if (name === "TO_CARTESIANPOINT") {
+      if (inputType === "cartesian_point") return value;
+      const points = inputType === "keyword" || inputType === "text"
+        ? esqlStringPointValues(value, true)
+        : parseCartesianPoints(value, { ignoreMalformed: true });
+      if (points.length === 0) return null;
+      const asPoint = (point: GeoPoint): Record<string, number> => ({ x: point.lon, y: point.lat });
+      return points.length === 1 ? asPoint(points[0]!) : points.map(asPoint);
+    }
+    const cartesian = name === "TO_CARTESIANSHAPE";
+    if (name === "TO_GEOSHAPE" && inputType === "geo_shape") return value;
+    if (name === "TO_CARTESIANSHAPE" && inputType === "cartesian_shape") return value;
+    if (inputType === "geohash" || inputType === "geotile" || inputType === "geohex") {
+      const geometry = esqlSpatialGridShape(value, inputType);
+      if (geometry === null) return null;
+      return Array.isArray(geometry) ? geometry.map(esqlGeometryToGeoJson) : esqlGeometryToGeoJson(geometry);
+    }
+    if (inputType === "geo_point" || inputType === "cartesian_point") {
+      const points = cartesian ? parseCartesianPoints(value, { ignoreMalformed: true })
+        : parseGeoPoints(value, { ignoreMalformed: true });
+      if (points.length === 0) return null;
+      return esqlGeometryToGeoJson(geoShapeFromPoints(points));
+    }
+    if ((inputType === "keyword" || inputType === "text") && Array.isArray(value)) {
+      const shapes = value.flat(Infinity)
+        .map((entry) => convertEsqlSpatialValue(name, entry, inputType))
+        .filter((entry): entry is Record<string, unknown> => entry !== null && typeof entry === "object");
+      return shapes.length === 0 ? null : shapes;
+    }
+    const geometry = cartesian ? parseCartesianShape(value) : parseGeoShape(value);
+    return esqlGeometryToGeoJson(geometry);
+  } catch {
+    return null;
+  }
+}
+
+function esqlQuantizeGeoCoordinate(value: number, longitude: boolean): number {
+  const range = longitude ? 360 : 180;
+  const boundary = range / 2;
+  const decodeScale = 1 / (2 ** 32 / range);
+  const bounded = value === boundary ? boundary - Number.EPSILON * boundary : value;
+  return Math.floor(bounded / decodeScale) * decodeScale;
+}
+
+function esqlSpatialCoordinate(value: number, cartesian: boolean, longitude: boolean): number {
+  return cartesian ? Math.fround(value) : esqlQuantizeGeoCoordinate(value, longitude);
+}
+
+export function esqlQuantizeSpatialPoint(point: GeoPoint, cartesian: boolean): GeoPoint {
+  return {
+    lon: esqlSpatialCoordinate(point.lon, cartesian, true),
+    lat: esqlSpatialCoordinate(point.lat, cartesian, false),
+  };
+}
+
+function esqlQuantizeGeometry(geometry: GeoShapeGeometry, cartesian: boolean): GeoShapeGeometry {
+  const quantizePoints = (points: GeoPoint[]): GeoPoint[] => points.map((point) => esqlQuantizeSpatialPoint(point, cartesian));
+  switch (geometry.type) {
+    case "Point": return { ...geometry, coordinates: geometry.coordinates ? esqlQuantizeSpatialPoint(geometry.coordinates, cartesian) : null };
+    case "LineString":
+    case "MultiPoint": return { ...geometry, coordinates: quantizePoints(geometry.coordinates) };
+    case "Polygon": return { ...geometry, coordinates: geometry.coordinates.map(quantizePoints) };
+    case "MultiLineString": return { ...geometry, coordinates: geometry.coordinates.map(quantizePoints) };
+    case "MultiPolygon": return { ...geometry, coordinates: geometry.coordinates.map((polygon) => polygon.map(quantizePoints)) };
+    case "GeometryCollection": return { ...geometry, geometries: geometry.geometries.map((child) => esqlQuantizeGeometry(child, cartesian)) };
+  }
+}
+
+function esqlSpatialGeometry(value: unknown, spatialType?: string, quantize = true): GeoShapeGeometry | null {
+  if (value === null || value === undefined) return null;
+  const cartesian = spatialType?.startsWith("cartesian_") === true;
+  if (spatialType === "geo_point" || spatialType === "cartesian_point") {
+    const points = cartesian ? parseCartesianPoints(value, { ignoreMalformed: true })
+      : parseGeoPoints(value, { ignoreMalformed: true });
+    if (points.length === 0) return null;
+    const geometry = geoShapeFromPoints(points);
+    return quantize ? esqlQuantizeGeometry(geometry, cartesian) : geometry;
+  }
+  const geometry = cartesian ? parseCartesianShape(value) : parseGeoShape(value);
+  return quantize ? esqlQuantizeGeometry(geometry, cartesian) : geometry;
+}
+
+function esqlSpatialDistance(left: GeoPoint[], right: GeoPoint[], cartesian: boolean): number | null {
+  if (left.length === 0 || right.length === 0) return null;
+  let minimum = Number.POSITIVE_INFINITY;
+  for (const leftPoint of left) {
+    for (const rightPoint of right) {
+      const first = esqlQuantizeSpatialPoint(leftPoint, cartesian);
+      const second = esqlQuantizeSpatialPoint(rightPoint, cartesian);
+      const deltaX = first.lon - second.lon;
+      const deltaY = first.lat - second.lat;
+      const distance = cartesian
+        ? Math.sqrt(deltaX * deltaX + deltaY * deltaY)
+        : 2 * 6_371_008.7714 * Math.asin(Math.min(1, Math.sqrt(
+          Math.sin(deltaY * Math.PI / 360) ** 2
+          + Math.cos(first.lat * Math.PI / 180) * Math.cos(second.lat * Math.PI / 180) * Math.sin(deltaX * Math.PI / 360) ** 2,
+        )));
+      minimum = Math.min(minimum, distance);
+    }
+  }
+  return Number.isFinite(minimum) ? minimum : null;
+}
+
+function esqlCartesianPoints(value: unknown): GeoPoint[] {
+  return parseCartesianPoints(value, { ignoreMalformed: true }).map((point) => esqlQuantizeSpatialPoint(point, true));
+}
+
+function esqlBoundsForPoints(points: GeoPoint[], wrapLongitudes = false, cartesian = false): EsqlSpatialBounds | null {
+  if (points.length === 0) return null;
+  const quantizedPoints = points.map((point) => esqlQuantizeSpatialPoint(point, cartesian));
+  const bounds = quantizedPoints.reduce<EsqlSpatialBounds>((current, point) => ({
+    minX: Math.min(current.minX, point.lon),
+    maxX: Math.max(current.maxX, point.lon),
+    minY: Math.min(current.minY, point.lat),
+    maxY: Math.max(current.maxY, point.lat),
+  }), {
+    minX: quantizedPoints[0]!.lon,
+    maxX: quantizedPoints[0]!.lon,
+    minY: quantizedPoints[0]!.lat,
+    maxY: quantizedPoints[0]!.lat,
+  });
+  if (!wrapLongitudes) return bounds;
+
+  const longitudeExtents = quantizedPoints.reduce((extents, point) => {
+    if (point.lon < 0) {
+      extents.negativeLeft = Math.min(extents.negativeLeft, point.lon);
+      extents.negativeRight = Math.max(extents.negativeRight, point.lon);
+    } else {
+      extents.positiveLeft = Math.min(extents.positiveLeft, point.lon);
+      extents.positiveRight = Math.max(extents.positiveRight, point.lon);
+    }
+    return extents;
+  }, {
+    negativeLeft: Number.POSITIVE_INFINITY,
+    negativeRight: Number.NEGATIVE_INFINITY,
+    positiveLeft: Number.POSITIVE_INFINITY,
+    positiveRight: Number.NEGATIVE_INFINITY,
+  });
+  if (!Number.isFinite(longitudeExtents.negativeLeft) || !Number.isFinite(longitudeExtents.positiveLeft)) return bounds;
+  const { negativeLeft, negativeRight, positiveLeft, positiveRight } = longitudeExtents;
+  const unwrappedWidth = positiveRight - negativeLeft;
+  const wrappedWidth = 360 + negativeRight - positiveLeft;
+  if (wrappedWidth < unwrappedWidth) {
+    bounds.minX = positiveLeft;
+    bounds.maxX = negativeRight;
+  } else {
+    bounds.minX = negativeLeft;
+    bounds.maxX = positiveRight;
+  }
+  return bounds;
+}
+
+function esqlSpatialBounds(value: unknown, fieldType?: string): EsqlSpatialBounds | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "object" && !Array.isArray(value)) {
+    const bounds = (value as Record<string | symbol, unknown>)[esqlSpatialBoundsSymbol];
+    if (bounds !== null && typeof bounds === "object" && !Array.isArray(bounds)) {
+      const candidate = bounds as Record<string, unknown>;
+      if ([candidate.minX, candidate.maxX, candidate.minY, candidate.maxY].every((item) => typeof item === "number" && Number.isFinite(item))) {
+        return {
+          minX: candidate.minX as number,
+          maxX: candidate.maxX as number,
+          minY: candidate.minY as number,
+          maxY: candidate.maxY as number,
+        };
+      }
+    }
+  }
+  const cartesian = fieldType?.startsWith("cartesian_") === true;
+  if (fieldType === "geo_point" || fieldType === "cartesian_point") {
+    const points = cartesian ? esqlCartesianPoints(value) : parseGeoPoints(value, { ignoreMalformed: true });
+    if (points.length > 0) return esqlBoundsForPoints(points, !cartesian, cartesian);
+  }
+  try {
+    const geometry = cartesian ? parseCartesianShape(value) : parseGeoShape(value);
+    return esqlBoundsForPoints(esqlGeometryPoints(geometry), !cartesian, cartesian);
+  } catch {
+    return null;
+  }
+}
+
+function esqlSpatialEnvelope(bounds: EsqlSpatialBounds): Record<string, unknown> {
+  const envelope: Record<string, unknown> = {
+    type: "Envelope",
+    coordinates: [[bounds.minX, bounds.maxY], [bounds.maxX, bounds.minY]],
+  };
+  Object.defineProperty(envelope, esqlSpatialBoundsSymbol, { value: bounds });
+  return envelope;
+}
+
+function esqlSpatialGridBounds(geometry: GeoShapeGeometry): boolean {
+  if (geometry.type !== "Polygon" || geometry.coordinates.length !== 1) return false;
+  const ring = geometry.coordinates[0]!;
+  if (ring.length !== 5 || ring[0]!.lon !== ring[4]!.lon || ring[0]!.lat !== ring[4]!.lat) return false;
+  const longitudes = new Set(ring.slice(0, 4).map((point) => point.lon));
+  const latitudes = new Set(ring.slice(0, 4).map((point) => point.lat));
+  if (longitudes.size > 2 || latitudes.size > 2) return false;
+  return ring.slice(1).every((point, index) => point.lon === ring[index]!.lon || point.lat === ring[index]!.lat);
+}
+
+function evaluateCall(
+  name: string,
+  args: unknown[],
+  spatialType?: string,
+  rightSpatialType?: string,
+  spatialGridWarnings?: Set<string>,
+  spatialInputIsConstant = false,
+  spatialRightInputIsConstant = false,
+): unknown {
   const values = args.map((value) => value instanceof Date ? value.toISOString() : value);
   const upper = name.toUpperCase();
   if (isEsqlMultivalueFunction(upper)) return evaluateEsqlMultivalueCall(upper, values);
@@ -1853,11 +2794,29 @@ function evaluateCall(name: string, args: unknown[]): unknown {
     case "TAN": return values[0] == null ? null : finiteMathResult(Math.tan(Number(values[0])));
     case "TANH": return values[0] == null ? null : finiteMathResult(Math.tanh(Number(values[0])));
     case "TAU": return 2 * Math.PI;
+    case "TO_DEGREES":
+    case "TO_RADIANS": {
+      const convert = (value: unknown): number | null => {
+        if (value == null) return null;
+        const number = Number(value);
+        return finiteMathResult(upper === "TO_DEGREES" ? number * (180 / Math.PI) : number * (Math.PI / 180));
+      };
+      return Array.isArray(values[0]) ? values[0].map(convert) : convert(values[0]);
+    }
     case "TO_STRING": return values[0] == null ? null : String(values[0]);
-    case "TO_INTEGER":
-    case "TO_LONG": return values[0] == null || !Number.isFinite(Number(values[0])) ? null : Math.trunc(Number(values[0]));
+    case "TO_INTEGER": return values[0] == null || !Number.isFinite(Number(values[0])) ? null : Math.trunc(Number(values[0]));
+    case "TO_LONG": return esqlLongValue(values[0]);
     case "TO_DOUBLE":
     case "TO_FLOAT": return values[0] == null || !Number.isFinite(Number(values[0])) ? null : Number(values[0]);
+    case "TO_COUNTER":
+    case "TO_GAUGE": return values[0] ?? null;
+    case "TO_TDIGEST": return toEsqlTDigest(values[0]);
+    case "TO_EXPONENTIAL_HISTOGRAM": return toEsqlExponentialHistogram(values[0]);
+    case "TO_UNSIGNED_LONG":
+    case "TO_ULONG":
+    case "TO_UL": return toEsqlUnsignedLong(values[0]);
+    case "TO_AGGREGATE_METRIC_DOUBLE": return toEsqlAggregateMetricDouble(values[0]);
+    case "TO_DENSE_VECTOR": return castValue(values[0], "dense_vector");
     case "TO_BOOLEAN": return castValue(values[0], "boolean");
     case "TO_DATETIME":
     case "TO_DATE": return castValue(values[0], "date");
@@ -1917,6 +2876,207 @@ function evaluateCall(name: string, args: unknown[]): unknown {
       if (leftRange) return rightPoint! >= leftRange.from && rightPoint! < leftRange.to;
       if (rightRange) return leftPoint! >= rightRange.from && leftPoint! < rightRange.to;
       return leftPoint === rightPoint;
+    }
+    case "ST_X":
+    case "ST_Y": {
+      if (values[0] == null) return null;
+      const point = spatialType === "cartesian_point"
+        ? esqlCartesianPoints(values[0])[0]
+        : parseGeoPoints(values[0], { ignoreMalformed: true })[0];
+      const quantized = point ? esqlQuantizeSpatialPoint(point, spatialType === "cartesian_point") : undefined;
+      return quantized ? upper === "ST_X" ? quantized.lon : quantized.lat : null;
+    }
+    case "ST_SIMPLIFY":
+    case "ST_SIMPLIFYPRESERVETOPOLOGY": {
+      if (values.length !== 2) throw badRequest(`ES|QL ${upper} requires a geometry and a tolerance`);
+      if (values[0] == null || values[1] == null) return null;
+      if (typeof values[1] !== "number") {
+        throw badRequest(`ES|QL tolerance for ${upper.toLowerCase()} must be an integer or floating-point number`);
+      }
+      if (values[1] < 0) throw badRequest("ES|QL tolerance must not be negative");
+      try {
+        const geometry = esqlSpatialGeometry(values[0], spatialType, !spatialInputIsConstant);
+        if (!geometry) return null;
+        const simplified = upper === "ST_SIMPLIFY"
+          ? simplifyGeoShape(geometry, values[1])
+          : simplifyGeoShapePreserveTopology(geometry, values[1]);
+        return esqlGeometryToGeoJson(simplified);
+      } catch (error) {
+        if (error instanceof ApiError) throw error;
+        return null;
+      }
+    }
+    case "ST_BUFFER": {
+      if (values.length < 2 || values.length > 3) throw badRequest("ES|QL ST_BUFFER requires a geometry, a distance, and optional options");
+      if (values[0] == null || values[1] == null) return null;
+      if (typeof values[1] !== "number") throw badRequest("ES|QL ST_BUFFER distance must be numeric");
+      try {
+        const geometry = esqlSpatialGeometry(values[0], spatialType, !spatialInputIsConstant);
+        if (!geometry) return null;
+        const options = values[2] == null ? {} : values[2] as GeoShapeBufferOptions;
+        return esqlGeometryToGeoJson(bufferGeoShape(geometry, values[1], options));
+      } catch (error) {
+        if (error instanceof ApiError) throw error;
+        return null;
+      }
+    }
+    case "ST_ISEMPTY": {
+      if (values[0] == null) return null;
+      try {
+        const geometry = esqlSpatialGeometry(values[0], spatialType);
+        return geometry === null ? null : geoShapeIsEmpty(geometry);
+      } catch {
+        return null;
+      }
+    }
+    case "ST_UNION":
+    case "ST_INTERSECTION":
+    case "ST_DIFFERENCE":
+    case "ST_SYMDIFFERENCE": {
+      if (values.length !== 2) throw badRequest(`ES|QL ${upper} requires two geometry arguments`);
+      if (values[0] == null || values[1] == null) return null;
+      try {
+        const left = esqlSpatialGeometry(values[0], spatialType, !spatialInputIsConstant);
+        const right = esqlSpatialGeometry(values[1], rightSpatialType ?? spatialType, !spatialRightInputIsConstant);
+        if (!left || !right) return null;
+        const operation: GeoShapeOverlayOperation = upper === "ST_UNION" ? "union"
+          : upper === "ST_INTERSECTION" ? "intersection"
+            : upper === "ST_DIFFERENCE" ? "difference" : "symDifference";
+        return esqlGeometryToGeoJson(overlayGeoShapes(left, right, operation));
+      } catch (error) {
+        if (error instanceof ApiError) throw error;
+        return null;
+      }
+    }
+    case "ST_DISTANCE": {
+      if (values[0] == null || values[1] == null) return null;
+      const cartesian = spatialType === "cartesian_point";
+      const left = cartesian ? esqlCartesianPoints(values[0])
+        : parseGeoPoints(values[0], { ignoreMalformed: true });
+      const right = cartesian ? esqlCartesianPoints(values[1])
+        : parseGeoPoints(values[1], { ignoreMalformed: true });
+      return esqlSpatialDistance(left, right, cartesian);
+    }
+    case "ST_GEOHASH":
+    case "ST_GEOTILE":
+    case "ST_GEOHEX": {
+      if (values[0] == null || values[1] == null || values.length > 2 && values[2] == null) return null;
+      const gridType = upper === "ST_GEOHASH" ? "geohash" : upper === "ST_GEOTILE" ? "geotile" : "geohex";
+      const precision = Number(values[1]);
+      try {
+        validateEsqlSpatialGridPrecision(gridType, precision);
+        const bounds = values[2] === undefined ? undefined : parseGeoShape(values[2]);
+        if (spatialType === "geo_point") {
+          const points = parseGeoPoints(values[0], { ignoreMalformed: true });
+          if (points.length === 0) return null;
+          const grids: bigint[] = [];
+          for (const point of points) {
+            const quantized = esqlQuantizeSpatialPoint(point, false);
+            const value = encodeEsqlSpatialGridPoint(quantized, gridType, precision);
+            if (!bounds || esqlSpatialGridCells({ type: "Point", coordinates: quantized }, gridType, precision, bounds).values.length > 0) {
+              grids.push(value);
+            }
+          }
+          return grids.length === 0 ? null : grids.length === 1 ? grids[0] : grids;
+        }
+        const geometry = esqlQuantizeGeometry(parseGeoShape(values[0]), false);
+        const points = geometry.type === "Point"
+          ? geometry.coordinates ? [geometry.coordinates] : []
+          : undefined;
+        if (points) {
+          if (points.length === 0) return null;
+          const value = encodeEsqlSpatialGridPoint(points[0]!, gridType, precision);
+          return !bounds || esqlSpatialGridCells(geometry, gridType, precision, bounds).values.length > 0 ? value : null;
+        }
+        const result = esqlSpatialGridCells(geometry, gridType, precision, bounds);
+        if (result.truncated) spatialGridWarnings?.add(`${upper} generated more than 10000 grid cells`);
+        return result.values.length === 0 ? null : result.values.length === 1 ? result.values[0] : result.values;
+      } catch (error) {
+        if (error instanceof ApiError) throw error;
+        return null;
+      }
+    }
+    case "ST_INTERSECTS":
+    case "ST_DISJOINT":
+    case "ST_CONTAINS":
+    case "ST_WITHIN": {
+      if (values[0] == null || values[1] == null) return null;
+      const leftIsGrid = spatialType === "geohash" || spatialType === "geotile" || spatialType === "geohex";
+      const rightIsGrid = rightSpatialType === "geohash" || rightSpatialType === "geotile" || rightSpatialType === "geohex";
+      if (leftIsGrid || rightIsGrid) {
+        if (upper !== "ST_INTERSECTS" && upper !== "ST_DISJOINT") {
+          throw badRequest(`ES|QL ${upper} does not support geo-grid values`);
+        }
+        const gridType = (leftIsGrid ? spatialType : rightSpatialType) as EsqlSpatialGridType;
+        const pointValue = leftIsGrid ? values[1] : values[0];
+        const gridValue = leftIsGrid ? values[0] : values[1];
+        const points = parseGeoPoints(pointValue, { ignoreMalformed: true });
+          const grids = (Array.isArray(gridValue) ? gridValue.flat(Infinity) : [gridValue]).filter((value) => value !== null && value !== undefined);
+        if (points.length === 0 || grids.length === 0) return null;
+        const intersects = points.some((point) => {
+          const quantized = esqlQuantizeSpatialPoint(point, false);
+          return grids.some((grid) => esqlSpatialGridPointMatches(quantized, grid, gridType));
+        });
+        return upper === "ST_INTERSECTS" ? intersects : !intersects;
+      }
+      try {
+        const left = esqlSpatialGeometry(values[0], spatialType);
+        const right = esqlSpatialGeometry(values[1], rightSpatialType ?? spatialType);
+        if (!left || !right) return null;
+        const relation: GeoShapeRelation = upper === "ST_INTERSECTS" ? "intersects"
+          : upper === "ST_DISJOINT" ? "disjoint"
+            : upper === "ST_CONTAINS" ? "contains" : "within";
+        return matchesGeoShapeRelation(left, right, relation);
+      } catch {
+        return null;
+      }
+    }
+    case "ST_GEOMETRYTYPE": {
+      if (values[0] == null) return null;
+      if (spatialType === "geo_point") return parseGeoPoints(values[0], { ignoreMalformed: true }).length > 0 ? "ST_Point" : null;
+      if (spatialType === "cartesian_point") return esqlCartesianPoints(values[0]).length > 0 ? "ST_Point" : null;
+      try {
+        return esqlGeometryTypeName(spatialType?.startsWith("cartesian_") ? parseCartesianShape(values[0]) : parseGeoShape(values[0]));
+      } catch {
+        return null;
+      }
+    }
+    case "ST_DIMENSION": {
+      if (values[0] == null) return null;
+      if (spatialType === "geo_point") return parseGeoPoints(values[0], { ignoreMalformed: true }).length > 0 ? 0 : null;
+      if (spatialType === "cartesian_point") return esqlCartesianPoints(values[0]).length > 0 ? 0 : null;
+      try {
+        const geometry = spatialType?.startsWith("cartesian_") ? parseCartesianShape(values[0]) : parseGeoShape(values[0]);
+        return esqlGeometryDimension(geometry);
+      } catch {
+        return null;
+      }
+    }
+    case "ST_NPOINTS": {
+      if (values[0] == null) return null;
+      if (spatialType === "geo_point") return parseGeoPoints(values[0], { ignoreMalformed: true }).length || null;
+      if (spatialType === "cartesian_point") return esqlCartesianPoints(values[0]).length || null;
+      try {
+        const geometry = spatialType?.startsWith("cartesian_") ? parseCartesianShape(values[0]) : parseGeoShape(values[0]);
+        return esqlGeometryPoints(geometry).length;
+      } catch {
+        return null;
+      }
+    }
+    case "ST_ENVELOPE": {
+      const bounds = esqlSpatialBounds(values[0], spatialType);
+      return bounds ? esqlSpatialEnvelope(bounds) : null;
+    }
+    case "ST_XMIN":
+    case "ST_XMAX":
+    case "ST_YMIN":
+    case "ST_YMAX": {
+      const bounds = esqlSpatialBounds(values[0], spatialType);
+      if (!bounds) return null;
+      if (upper === "ST_XMIN") return bounds.minX;
+      if (upper === "ST_XMAX") return bounds.maxX;
+      if (upper === "ST_YMIN") return bounds.minY;
+      return bounds.maxY;
     }
     case "TO_IP": {
       if (values[0] == null) return null;
@@ -2026,8 +3186,21 @@ interface ExpressionEvaluationOptions {
   timeZone?: string;
   timestampType?: string;
   columns?: EsqlColumn[];
+  bucketSpecs?: Map<Expr, EsqlBucketSpec>;
+  subqueryResults?: Map<string, EsqlSubqueryResult>;
   fullTextMatcher?: (name: "MATCH" | "QSTR" | "KQL", args: unknown[], row: Record<string, unknown>, expression?: Expr) => boolean;
+  fullTextScorer?: (expression: Expr, row: Record<string, unknown>) => number;
+  spatialShapeLicenseAllowed?: boolean;
+  spatialGridWarnings?: Set<string>;
   topSnippetsSettingsForRow?: (row: Record<string, unknown>) => Record<string, unknown>;
+}
+
+interface EsqlBucketSpec {
+  fieldType: string;
+  interval: number | EsqlTimeSpan;
+  from?: number | bigint;
+  to?: number | bigint;
+  includeEmptyBuckets: boolean;
 }
 
 function evaluationOptions(state: ExpressionParseState, columns?: EsqlColumn[]): ExpressionEvaluationOptions {
@@ -2037,7 +3210,11 @@ function evaluationOptions(state: ExpressionParseState, columns?: EsqlColumn[]):
     ...(state.timeZone === undefined ? {} : { timeZone: state.timeZone }),
     ...(timestampType === undefined ? {} : { timestampType }),
     ...(columns === undefined ? {} : { columns }),
+    ...(state.subqueryResults === undefined ? {} : { subqueryResults: state.subqueryResults }),
     ...(state.fullTextMatcher === undefined ? {} : { fullTextMatcher: state.fullTextMatcher }),
+    ...(state.fullTextScorer === undefined ? {} : { fullTextScorer: state.fullTextScorer }),
+    ...(state.spatialShapeLicenseAllowed === undefined ? {} : { spatialShapeLicenseAllowed: state.spatialShapeLicenseAllowed }),
+    ...(state.spatialGridWarnings === undefined ? {} : { spatialGridWarnings: state.spatialGridWarnings }),
     ...(state.topSnippetsSettingsForRow === undefined ? {} : { topSnippetsSettingsForRow: state.topSnippetsSettingsForRow }),
   };
 }
@@ -2263,6 +3440,44 @@ function validateIpCall(expression: Extract<Expr, { kind: "call" }>): void {
   }
 }
 
+function esqlSpatialGridConversionType(name: string): EsqlSpatialGridType | undefined {
+  const upper = name.toUpperCase();
+  if (upper === "TO_GEOHASH") return "geohash";
+  if (upper === "TO_GEOTILE") return "geotile";
+  if (upper === "TO_GEOHEX") return "geohex";
+  return undefined;
+}
+
+function validateSpatialConversionCall(expression: Extract<Expr, { kind: "call" }>, columns?: EsqlColumn[]): void {
+  const name = expression.name.toUpperCase();
+  const gridType = esqlSpatialGridConversionType(name);
+  const supportedTypes: Record<string, string[]> = {
+    TO_GEOPOINT: ["geo_point", "keyword", "text", "null"],
+    TO_GEOSHAPE: ["geo_point", "geo_shape", "geohash", "geohex", "geotile", "keyword", "text", "null"],
+    TO_CARTESIANPOINT: ["cartesian_point", "keyword", "text", "null"],
+    TO_CARTESIANSHAPE: ["cartesian_point", "cartesian_shape", "keyword", "text", "null"],
+    ...(gridType ? { [name]: [gridType, "keyword", "long", "text", "null"] } : {}),
+  };
+  const supported = supportedTypes[name];
+  if (!supported) return;
+  if (expression.args.length !== 1) throw badRequest(`ES|QL ${name} requires one argument`);
+  if (!columns) return;
+  const inputType = inferredExpressionType(expression.args[0]!, columns);
+  if (!supported.includes(inputType)) {
+    throw badRequest(`ES|QL ${name} does not support input type [${inputType}]`);
+  }
+}
+
+function validateSpatialConversionCast(expression: Extract<Expr, { kind: "cast" }>, columns: EsqlColumn[]): void {
+  const target = expression.target.toLowerCase();
+  if (!(["geohash", "geotile", "geohex"] as string[]).includes(target)) return;
+  const supported = [target, "keyword", "long", "text", "null"];
+  const inputType = inferredExpressionType(expression.value, columns);
+  if (!supported.includes(inputType)) {
+    throw badRequest(`ES|QL ${target.toUpperCase()} does not support input type [${inputType}]`);
+  }
+}
+
 function validateRangeCall(expression: Extract<Expr, { kind: "call" }>, columns?: EsqlColumn[]): void {
   const name = expression.name.toUpperCase();
   if (name === "TRANGE") {
@@ -2361,18 +3576,29 @@ function validateRangeCall(expression: Extract<Expr, { kind: "call" }>, columns?
 function validateRangeExpressionTypes(expression: Expr, columns: EsqlColumn[]): void {
   switch (expression.kind) {
     case "call":
+      validateMetricConversionCall(expression, columns);
+      validateHistogramConversionCall(expression, columns);
+      validateScalarConversionCall(expression, columns);
+      validateAngleConversionCall(expression, columns);
       validateRangeCall(expression, columns);
       validateToVersionCall(expression, columns);
       expression.args.forEach((argument) => validateRangeExpressionTypes(argument, columns));
       break;
     case "list":
+    case "tuple":
       expression.values.forEach((value) => validateRangeExpressionTypes(value, columns));
       break;
     case "map":
       expression.entries.forEach((entry) => validateRangeExpressionTypes(entry.value, columns));
       break;
-    case "unary":
     case "cast":
+      validateMetricConversionCast(expression, columns);
+      validateHistogramConversionCast(expression, columns);
+      validateScalarConversionCast(expression, columns);
+      validateSpatialConversionCast(expression, columns);
+      validateRangeExpressionTypes(expression.value, columns);
+      break;
+    case "unary":
     case "is_null":
       validateRangeExpressionTypes(expression.value, columns);
       break;
@@ -2430,6 +3656,32 @@ function evaluateEqlCall(name: string, values: unknown[], caseSensitive: boolean
     if (start > source.length) return null;
     const index = source.indexOf(substring, start);
     return index < 0 ? null : index;
+  }
+  if (upper === "SUBSTRING") {
+    if (values.length < 2 || values.length > 3) throw badRequest("EQL SUBSTRING requires two or three arguments");
+    const input = values[0];
+    if (input == null) return null;
+    if (typeof input !== "string") throw badRequest("EQL SUBSTRING requires a string argument");
+    const integerPosition = (value: unknown, label: string): number => {
+      if (typeof value === "bigint") return Number(BigInt.asIntN(32, value));
+      if (typeof value !== "number") throw badRequest(`EQL SUBSTRING ${label} must be a number`);
+      if (Number.isNaN(value)) return 0;
+      if (value >= 2_147_483_647) return 2_147_483_647;
+      if (value <= -2_147_483_648) return -2_147_483_648;
+      return Math.trunc(value);
+    };
+    const startValue = values[1];
+    if (startValue == null) return input;
+    let start = integerPosition(startValue, "start position");
+    const length = input.length;
+    if (start < 0) start += length;
+    if (start < 0) start = 0;
+    const endValue = values[2];
+    let end = endValue == null ? length : integerPosition(endValue, "end position");
+    if (end < 0) end += length;
+    if (end < 0) end = 0;
+    else if (end > length) end = length;
+    return start >= end ? "" : input.slice(start, end);
   }
   if (upper === "ISONEOF") {
     if (values[0] == null) return false;
@@ -2511,7 +3763,9 @@ function evaluate(
     case "literal": return expression.value;
     case "field": return fieldValue(row, expression.name);
     case "star": return expression;
-    case "list": return expression.values.map((value) => evaluate(value, row, options));
+    case "list":
+    case "tuple": return expression.values.map((value) => evaluate(value, row, options));
+    case "subquery": throw badRequest("ES|QL subqueries can only be used on the right side of IN or NOT IN");
     case "map": {
       const value: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
       for (const entry of expression.entries) value[entry.key] = evaluate(entry.value, row, options);
@@ -2535,8 +3789,9 @@ function evaluate(
     }
     case "binary": {
       const left = evaluate(expression.left, row, options);
-      const right = evaluate(expression.right, row, options);
       const operator = expression.operator.toUpperCase();
+      const subquery = ["IN", "NOT IN"].includes(operator) ? subqueryCandidates(expression, options) : undefined;
+      const right = subquery === undefined ? evaluate(expression.right, row, options) : subquery.values;
       if (operator === "AND") {
         if (left === false || right === false) return false;
         return left == null || right == null ? null : truth(left) && truth(right);
@@ -2591,7 +3846,9 @@ function evaluate(
       if (operator === "RLIKE") return compileQueryLuceneRegex(String(right)).test(String(left));
       if (operator === "IN" || operator === "NOT IN") {
         const values = Array.isArray(right) ? right : [right];
-        const found = values.some((entry) => entry !== null && compare(left, entry) === 0);
+        const found = subquery
+          ? values.some((entry) => matchesInSubqueryCandidate(left, entry, subquery))
+          : values.some((entry) => entry !== null && compare(left, entry) === 0);
         return operator === "NOT IN" ? !found : found;
       }
       if (operator === "+") return typeof left === "string" || typeof right === "string" ? String(left) + String(right) : Number(left) + Number(right);
@@ -2615,7 +3872,59 @@ function evaluate(
     }
     case "call": {
       const upper = expression.name.toUpperCase();
+      if (upper === "DATE_UNIT_COUNT") {
+        const values = expression.args.map((argument) => evaluate(argument, row, options));
+        if (values.some((value) => value === null || value === undefined)) return null;
+        if (options.columns) validateDateUnitCountTypes(expression, options.columns);
+        return esqlDateUnitCount(
+          resolveEsqlDateUnit(values[1]),
+          resolveEsqlDateUnit(values[0]),
+          values[2],
+          options.timeZone ?? "UTC",
+        );
+      }
+      if (upper === "DECAY") {
+        const valueType = validateEsqlDecayTypes(expression, options.columns ?? []);
+        const value = evaluate(expression.args[0]!, row, options);
+        const decayOptions: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+        const optionsExpression = expression.args[3];
+        if (optionsExpression?.kind === "map") {
+          for (const entry of optionsExpression.entries) decayOptions[entry.key] = evaluate(entry.value, {}, options);
+        }
+        return evaluateEsqlDecay(
+          value,
+          valueType,
+          evaluate(expression.args[1]!, {}, options),
+          evaluate(expression.args[2]!, {}, options),
+          decayOptions,
+          options.timeZone ?? "UTC",
+        );
+      }
+      if (upper === "SCORE") {
+        if (expression.args.length !== 1) throw badRequest("ES|QL SCORE requires one boolean expression");
+        const query = expression.args[0]!;
+        const queryType = inferredExpressionType(query, options.columns ?? []);
+        if (queryType !== "boolean" && queryType !== "null") {
+          throw badRequest(`ES|QL SCORE requires a boolean expression, found [${queryType}]`);
+        }
+        return options.fullTextScorer?.(query, row) ?? 0;
+      }
       if (upper === "NOW") return new Date(options.queryNow ?? Date.now());
+      if (["V_COSINE", "V_DOT_PRODUCT", "V_HAMMING", "V_L1_NORM", "V_L2_NORM", "V_MAGNITUDE"].includes(upper)) {
+        if (options.columns) validateVectorFunctionTypes(expression, options.columns);
+        const indexedVectorElementType = indexedDenseVectorElementType(expression, row);
+        return evaluateVectorFunction(
+          upper,
+          expression.args.map((argument) => evaluate(argument, row, options)),
+          indexedVectorElementType,
+        );
+      }
+      if (upper === "BUCKET") {
+        const spec = options.bucketSpecs?.get(expression);
+        if (!spec) throw badRequest("ES|QL BUCKET can only be used as a direct STATS grouping expression");
+        const value = evaluate(expression.args[0]!, row, options);
+        return evaluateEsqlBucket(value, spec, options.timeZone ?? "UTC");
+      }
       if (upper === "TO_VERSION" || upper === "TO_VER") {
         validateToVersionCall(expression, options.columns ?? []);
         return toVersionValue(evaluate(expression.args[0]!, row, options));
@@ -2623,8 +3932,256 @@ function evaluate(
       if (upper === "TO_DATE_NANOS") {
         return toDateNanosValue(evaluate(expression.args[0]!, row, options), options.timeZone ?? "UTC");
       }
+      const gridConversionType = esqlSpatialGridConversionType(upper);
+      if (gridConversionType) {
+        validateSpatialConversionCall(expression, options.columns ?? []);
+        return convertEsqlSpatialGridValue(evaluate(expression.args[0]!, row, options), gridConversionType);
+      }
+      if (["TO_GEOPOINT", "TO_GEOSHAPE", "TO_CARTESIANPOINT", "TO_CARTESIANSHAPE"].includes(upper)) {
+        validateSpatialConversionCall(expression, options.columns ?? []);
+        const inputType = options.columns
+          ? inferredExpressionType(expression.args[0]!, options.columns)
+          : inferredExpressionType(expression.args[0]!, []);
+        return convertEsqlSpatialValue(upper, evaluate(expression.args[0]!, row, options), inputType);
+      }
       if (upper === "TO_DATETIME" || upper === "TO_DATE") {
         return toDateTimeValue(evaluate(expression.args[0]!, row, options), options.timeZone ?? "UTC");
+      }
+      if (["ST_GEOHASH", "ST_GEOTILE", "ST_GEOHEX"].includes(upper)) {
+        if (expression.args.length < 2 || expression.args.length > 3) {
+          throw badRequest(`ES|QL ${upper} requires a geometry, precision, and optional bounds`);
+        }
+        const spatialType = options.columns ? inferredExpressionType(expression.args[0]!, options.columns) : "geo_point";
+        if (!options.columns && expression.args[0]?.kind === "map") {
+          throw badRequest(`ES|QL ${upper} requires a geo_point or geo_shape expression`);
+        }
+        if (!["geo_point", "geo_shape"].includes(spatialType)) {
+          throw badRequest(`ES|QL ${upper} requires a geo_point or geo_shape expression, found [${spatialType}]`);
+        }
+        if ((upper === "ST_GEOHEX" || spatialType === "geo_shape") && !options.spatialShapeLicenseAllowed) {
+          throw new ApiError(403, "security_exception", `current license is non-compliant for [${upper}]`);
+        }
+        if (!isConstantExpression(expression.args[1]!)) throw badRequest(`ES|QL ${upper} precision must be constant`);
+        const precisionType = inferredExpressionType(expression.args[1]!, options.columns ?? []);
+        if (!["integer", "long", "null"].includes(precisionType)) {
+          throw badRequest(`ES|QL ${upper} precision must be an integer`);
+        }
+        const rawPrecision = evaluate(expression.args[1]!, {}, options);
+        if (rawPrecision !== null && rawPrecision !== undefined) {
+          if (typeof rawPrecision !== "number" || !Number.isSafeInteger(rawPrecision)) {
+            throw badRequest(`ES|QL ${upper} precision must be an integer`);
+          }
+          const gridType = upper === "ST_GEOHASH" ? "geohash" : upper === "ST_GEOTILE" ? "geotile" : "geohex";
+          try {
+            validateEsqlSpatialGridPrecision(gridType, rawPrecision);
+          } catch (error) {
+            throw badRequest(error instanceof Error ? error.message : String(error));
+          }
+        }
+        if (expression.args[2]) {
+          if (!isConstantExpression(expression.args[2])) throw badRequest(`ES|QL ${upper} bounds must be constant`);
+          const boundsType = inferredExpressionType(expression.args[2], options.columns ?? []);
+          const literalMap = expression.args[2].kind === "map";
+          const literalGeometry = expression.args[2].kind === "literal" && expression.args[2].value !== null
+            && typeof expression.args[2].value === "object";
+          if (!["geo_shape", "null"].includes(boundsType) && !literalMap && !literalGeometry) {
+            throw badRequest(`ES|QL ${upper} bounds must be a geo_shape bounding box`);
+          }
+          const rawBounds = evaluate(expression.args[2], {}, options);
+          if (rawBounds !== null && rawBounds !== undefined) {
+            try {
+              if (!esqlSpatialGridBounds(parseGeoShape(rawBounds))) {
+                throw badRequest(`ES|QL ${upper} bounds must be a geo_shape bounding box`);
+              }
+            } catch (error) {
+              if (error instanceof ApiError) throw error;
+              throw badRequest(`ES|QL ${upper} bounds must be a geo_shape bounding box`);
+            }
+          }
+        }
+        const values = expression.args.map((argument) => evaluate(argument, row, options));
+        return evaluateCall(expression.name, values, spatialType, undefined, options.spatialGridWarnings);
+      }
+      if (upper === "ST_BUFFER") {
+        if (expression.args.length < 2 || expression.args.length > 3) {
+          throw badRequest("ES|QL ST_BUFFER requires a geometry, a distance, and optional options");
+        }
+        const geometryType = options.columns
+          ? inferredExpressionType(expression.args[0]!, options.columns)
+          : "geo_shape";
+        const supportedGeometryTypes = ["geo_point", "geo_shape", "cartesian_point", "cartesian_shape"];
+        if (!supportedGeometryTypes.includes(geometryType) && geometryType !== "null") {
+          throw badRequest(`ES|QL ST_BUFFER requires a spatial geometry, found [${geometryType}]`);
+        }
+        const distanceType = inferredExpressionType(expression.args[1]!, options.columns ?? []);
+        if (!["double", "float", "long", "integer", "null"].includes(distanceType)) {
+          throw badRequest(`ES|QL ST_BUFFER distance must be numeric, found [${distanceType}]`);
+        }
+        if (expression.args[2]) {
+          const optionExpression = expression.args[2];
+          if (optionExpression.kind !== "map" || !isConstantExpression(optionExpression)) {
+            throw badRequest("ES|QL ST_BUFFER options must be a constant map");
+          }
+          for (const entry of optionExpression.entries) {
+            if (!["quad_segs", "endcap", "join", "mitre_limit"].includes(entry.key)) {
+              throw badRequest(`ES|QL ST_BUFFER does not support option [${entry.key}]`);
+            }
+            const optionValue = constantExpressionValue(entry.value);
+            const optionType = inferredExpressionType(entry.value, options.columns ?? []);
+            if (!optionValue.constant || optionValue.value !== null && (
+              entry.key === "endcap" || entry.key === "join"
+                ? typeof optionValue.value !== "string"
+                : typeof optionValue.value !== "number"
+            )) {
+              throw badRequest(`ES|QL ST_BUFFER option [${entry.key}] has an invalid value`);
+            }
+            if (optionValue.value !== null && entry.key === "quad_segs" && !Number.isInteger(optionValue.value)) {
+              throw badRequest("ES|QL ST_BUFFER option [quad_segs] must be an integer");
+            }
+            if (optionValue.value !== null && entry.key === "endcap" && !["round", "flat", "square"].includes(String(optionValue.value))) {
+              throw badRequest("ES|QL ST_BUFFER option [endcap] must be [round], [flat], or [square]");
+            }
+            if (optionValue.value !== null && entry.key === "join" && !["round", "mitre", "bevel"].includes(String(optionValue.value))) {
+              throw badRequest("ES|QL ST_BUFFER option [join] must be [round], [mitre], or [bevel]");
+            }
+            if (optionValue.value !== null && entry.key === "mitre_limit" && !Number.isFinite(optionValue.value as number)) {
+              throw badRequest("ES|QL ST_BUFFER option [mitre_limit] must be finite");
+            }
+            if (optionType === "unsupported") throw badRequest(`ES|QL ST_BUFFER option [${entry.key}] has an invalid value`);
+          }
+        }
+        const values = expression.args.map((argument) => evaluate(argument, row, options));
+        return evaluateCall(expression.name, values, geometryType, undefined, undefined, isConstantExpression(expression.args[0]!));
+      }
+      if (["ST_UNION", "ST_INTERSECTION", "ST_DIFFERENCE", "ST_SYMDIFFERENCE"].includes(upper)) {
+        if (expression.args.length !== 2) throw badRequest(`ES|QL ${upper} requires two geometry arguments`);
+        const leftType = options.columns
+          ? inferredExpressionType(expression.args[0]!, options.columns)
+          : "geo_shape";
+        const rightType = options.columns
+          ? inferredExpressionType(expression.args[1]!, options.columns)
+          : "geo_shape";
+        const supportedTypes = ["geo_point", "geo_shape", "cartesian_point", "cartesian_shape"];
+        if (!supportedTypes.includes(leftType) || !supportedTypes.includes(rightType)) {
+          throw badRequest(`ES|QL ${upper} requires spatial geometry arguments, found [${leftType}] and [${rightType}]`);
+        }
+        if (leftType.startsWith("cartesian_") !== rightType.startsWith("cartesian_")) {
+          throw badRequest(`ES|QL ${upper} requires both arguments to use the same coordinate system, found [${leftType}] and [${rightType}]`);
+        }
+        return evaluateCall(expression.name, [
+          evaluate(expression.args[0]!, row, options),
+          evaluate(expression.args[1]!, row, options),
+        ], leftType, rightType, undefined,
+        isConstantExpression(expression.args[0]!), isConstantExpression(expression.args[1]!));
+      }
+      if (upper === "ST_SIMPLIFY" || upper === "ST_SIMPLIFYPRESERVETOPOLOGY") {
+        if (expression.args.length !== 2) {
+          throw badRequest(`ES|QL ${upper} requires a geometry and a tolerance`);
+        }
+        const geometryType = options.columns
+          ? inferredExpressionType(expression.args[0]!, options.columns)
+          : "geo_shape";
+        const supportedGeometryTypes = ["geo_point", "geo_shape", "cartesian_point", "cartesian_shape"];
+        if (!supportedGeometryTypes.includes(geometryType) && geometryType !== "null") {
+          throw badRequest(`ES|QL ${upper} requires a spatial geometry, found [${geometryType}]`);
+        }
+        const toleranceExpression = expression.args[1]!;
+        if (!isConstantExpression(toleranceExpression)) {
+          throw badRequest(`ES|QL ${upper} tolerance must be constant`);
+        }
+        const toleranceType = inferredExpressionType(toleranceExpression, options.columns ?? []);
+        if (!["double", "float", "long", "integer", "null"].includes(toleranceType)) {
+          throw badRequest(`ES|QL ${upper} tolerance must be numeric, found [${toleranceType}]`);
+        }
+        const tolerance = evaluate(toleranceExpression, {}, options);
+        if (tolerance !== null && tolerance !== undefined) {
+          if (typeof tolerance !== "number") {
+            throw badRequest(`ES|QL tolerance for ${upper.toLowerCase()} must be an integer or floating-point number`);
+          }
+          if (tolerance < 0) throw badRequest("ES|QL tolerance must not be negative");
+        }
+        return evaluateCall(expression.name, [evaluate(expression.args[0]!, row, options), tolerance],
+          geometryType, undefined, undefined, isConstantExpression(expression.args[0]!));
+      }
+      if (upper === "ST_DISTANCE") {
+        if (expression.args.length !== 2) throw badRequest("ES|QL ST_DISTANCE requires two point arguments");
+        if (options.columns) {
+          const leftType = inferredExpressionType(expression.args[0]!, options.columns);
+          const rightType = inferredExpressionType(expression.args[1]!, options.columns);
+          const supportedTypes = ["geo_point", "cartesian_point"];
+          if (!supportedTypes.includes(leftType) || !supportedTypes.includes(rightType)) {
+            throw badRequest(`ES|QL ST_DISTANCE requires geo_point or cartesian_point arguments, found [${leftType}] and [${rightType}]`);
+          }
+          if (leftType !== rightType) {
+            throw badRequest(`ES|QL ST_DISTANCE requires both arguments to use the same coordinate system, found [${leftType}] and [${rightType}]`);
+          }
+          return evaluateCall(expression.name, [
+            evaluate(expression.args[0]!, row, options),
+            evaluate(expression.args[1]!, row, options),
+          ], leftType);
+        }
+        return evaluateCall(expression.name, [
+          evaluate(expression.args[0]!, row, options),
+          evaluate(expression.args[1]!, row, options),
+        ]);
+      }
+      if (["ST_INTERSECTS", "ST_DISJOINT", "ST_CONTAINS", "ST_WITHIN"].includes(upper)) {
+        if (expression.args.length !== 2) throw badRequest(`ES|QL ${upper} requires two geometry arguments`);
+        if (options.columns) {
+          const leftType = inferredExpressionType(expression.args[0]!, options.columns);
+          const rightType = inferredExpressionType(expression.args[1]!, options.columns);
+          const gridTypes = ["geohash", "geotile", "geohex"];
+          if (gridTypes.includes(leftType) || gridTypes.includes(rightType)) {
+            const validGridPair = upper === "ST_INTERSECTS" || upper === "ST_DISJOINT"
+              ? leftType === "geo_point" && gridTypes.includes(rightType)
+                || rightType === "geo_point" && gridTypes.includes(leftType)
+              : false;
+            if (!validGridPair) {
+              throw badRequest(`ES|QL ${upper} requires a geo_point and a geo-grid value for grid comparisons`);
+            }
+            return evaluateCall(expression.name, [
+              evaluate(expression.args[0]!, row, options),
+              evaluate(expression.args[1]!, row, options),
+            ], leftType, rightType);
+          }
+          const supportedTypes = ["geo_point", "geo_shape", "cartesian_point", "cartesian_shape"];
+          if (!supportedTypes.includes(leftType) || !supportedTypes.includes(rightType)) {
+            throw badRequest(`ES|QL ${upper} requires spatial geometry arguments, found [${leftType}] and [${rightType}]`);
+          }
+          if (leftType.startsWith("cartesian_") !== rightType.startsWith("cartesian_")) {
+            throw badRequest(`ES|QL ${upper} requires both arguments to use the same coordinate system, found [${leftType}] and [${rightType}]`);
+          }
+          return evaluateCall(expression.name, [
+            evaluate(expression.args[0]!, row, options),
+            evaluate(expression.args[1]!, row, options),
+          ], leftType, rightType);
+        }
+        return evaluateCall(expression.name, [
+          evaluate(expression.args[0]!, row, options),
+          evaluate(expression.args[1]!, row, options),
+        ]);
+      }
+      if (upper === "TO_STRING" && expression.args.length === 1 && options.columns) {
+        const argumentType = inferredExpressionType(expression.args[0]!, options.columns);
+        if (["geohash", "geotile", "geohex"].includes(argumentType)) {
+          const value = evaluate(expression.args[0]!, row, options);
+          return stringifyEsqlSpatialGrid(value, argumentType as EsqlSpatialGridType);
+        }
+      }
+      if (["ST_X", "ST_Y", "ST_XMIN", "ST_XMAX", "ST_YMIN", "ST_YMAX", "ST_GEOMETRYTYPE", "ST_DIMENSION", "ST_NPOINTS", "ST_ISEMPTY", "ST_ENVELOPE"].includes(upper)) {
+        if (expression.args.length !== 1) throw badRequest(`ES|QL ${upper} requires one geometry argument`);
+        if (options.columns) {
+          const argumentType = inferredExpressionType(expression.args[0]!, options.columns);
+          const pointAccessor = upper === "ST_X" || upper === "ST_Y";
+          const supportedTypes = pointAccessor
+            ? ["geo_point", "cartesian_point"]
+            : ["geo_point", "cartesian_point", "geo_shape", "cartesian_shape"];
+          if (!supportedTypes.includes(argumentType)) {
+            throw badRequest(`ES|QL ${upper} requires a spatial geometry, found [${argumentType}]`);
+          }
+          return evaluateCall(expression.name, [evaluate(expression.args[0]!, row, options)], argumentType);
+        }
+        return evaluateCall(expression.name, [evaluate(expression.args[0]!, row, options)]);
       }
       if (upper === "FIELD_EXTRACT") {
         if (expression.args.length !== 2) throw badRequest("ES|QL FIELD_EXTRACT requires two arguments");
@@ -2700,6 +4257,11 @@ function constantExpressionValue(expression: Expr): { constant: boolean; value?:
     if (values.some((item) => !item.constant)) return { constant: false };
     return { constant: true, value: values.map((item) => item.value) };
   }
+  if (expression.kind === "tuple") {
+    const values = expression.values.map(constantExpressionValue);
+    if (values.some((item) => !item.constant)) return { constant: false };
+    return { constant: true, value: values.map((item) => item.value) };
+  }
   if (expression.kind === "unary" && (expression.operator === "+" || expression.operator === "-")) {
     const value = constantExpressionValue(expression.value);
     if (value.constant && typeof value.value === "number") {
@@ -2713,6 +4275,7 @@ function isConstantExpression(expression: Expr): boolean {
   switch (expression.kind) {
     case "literal": return true;
     case "list": return expression.values.every(isConstantExpression);
+    case "tuple": return expression.values.every(isConstantExpression);
     case "map": return expression.entries.every((entry) => isConstantExpression(entry.value));
     case "unary":
     case "cast":
@@ -2723,13 +4286,773 @@ function isConstantExpression(expression: Expr): boolean {
     case "case": return expression.branches.every((branch) => isConstantExpression(branch.when) && isConstantExpression(branch.then))
       && (!expression.otherwise || isConstantExpression(expression.otherwise));
     case "field":
-    case "star": return false;
+    case "star":
+    case "subquery": return false;
   }
 }
 
-function parseTextEmbeddingTimeout(value: string): number {
+function isSparklineTimeExpression(expression: Expr): boolean {
+  switch (expression.kind) {
+    case "literal": return true;
+    case "list": return expression.values.every(isSparklineTimeExpression);
+    case "tuple": return expression.values.every(isSparklineTimeExpression);
+    case "map": return expression.entries.every((entry) => isSparklineTimeExpression(entry.value));
+    case "unary":
+    case "cast":
+    case "is_null": return isSparklineTimeExpression(expression.value);
+    case "binary": return isSparklineTimeExpression(expression.left) && isSparklineTimeExpression(expression.right);
+    case "between": return isSparklineTimeExpression(expression.value) && isSparklineTimeExpression(expression.lower)
+      && isSparklineTimeExpression(expression.upper);
+    case "call": return expression.args.every(isSparklineTimeExpression);
+    case "case": return expression.branches.every((branch) => isSparklineTimeExpression(branch.when) && isSparklineTimeExpression(branch.then))
+      && (!expression.otherwise || isSparklineTimeExpression(expression.otherwise));
+    case "field":
+    case "star":
+    case "subquery": return false;
+  }
+}
+
+const esqlBucketNumericTypes = new Set([
+  "byte", "short", "integer", "long", "unsigned_long", "half_float", "scaled_float", "float", "double",
+]);
+const esqlBucketHistogramTypes = new Set(["tdigest", "exponential_histogram"]);
+
+function bucketSpan(type: EsqlTimeSpan["type"], count: number, unit: EsqlTimeSpan["unit"]): EsqlTimeSpan {
+  return { __esqlTimeSpan: true, type, count, unit };
+}
+
+function bucketConstantValue(expression: Expr, label: string, options: ExpressionEvaluationOptions): unknown {
+  if (!isConstantExpression(expression)) throw badRequest(`ES|QL BUCKET ${label} must be constant`);
+  return evaluate(expression, {}, options);
+}
+
+function dateBucketBound(value: unknown, fieldType: string, timeZone: string): bigint | null {
+  const timestamp = epochNanoseconds(value, timeZone);
+  if (timestamp === null) return null;
+  return fieldType === "date" ? floorDivide(timestamp, 1_000_000n) * 1_000_000n : timestamp;
+}
+
+function bucketTimeZoneParts(timestamp: number, timeZone: string): Date {
+  const offset = timeZoneOffsetMilliseconds(timestamp, timeZone);
+  return new Date(timestamp + offset);
+}
+
+function dateBucketStart(timestamp: number, span: EsqlTimeSpan, timeZone: string): number {
+  if (!Number.isFinite(timestamp) || !Number.isSafeInteger(timestamp)) {
+    throw badRequest("ES|QL BUCKET date is outside the supported range");
+  }
+  const offset = timeZoneOffsetMilliseconds(timestamp, timeZone);
+  const local = bucketTimeZoneParts(timestamp, timeZone);
+  const count = span.count;
+  if (!Number.isSafeInteger(count) || count < 1) throw badRequest("ES|QL BUCKET interval must be positive");
+  if (span.type === "time_duration") {
+    const unitMilliseconds: Partial<Record<EsqlTimeSpan["unit"], number>> = {
+      hour: 3_600_000, minute: 60_000, second: 1_000, millisecond: 1,
+    };
+    const unit = unitMilliseconds[span.unit];
+    if (unit === undefined) throw badRequest("ES|QL BUCKET has an invalid fixed interval");
+    const interval = count * unit;
+    if (!Number.isSafeInteger(interval) || interval < 1) throw badRequest("ES|QL BUCKET interval is outside the supported range");
+    const localRounded = Math.floor(local.getTime() / interval) * interval;
+    return zonedLocalDateTimeToEpoch(new Date(localRounded), timeZone, offset);
+  }
+  if (span.unit === "year") {
+    const year = Math.floor(local.getUTCFullYear() / count) * count;
+    local.setUTCFullYear(year, 0, 1);
+  } else if (span.unit === "quarter" || span.unit === "month") {
+    const months = count * (span.unit === "quarter" ? 3 : 1);
+    const monthIndex = local.getUTCFullYear() * 12 + local.getUTCMonth();
+    const roundedMonthIndex = Math.floor(monthIndex / months) * months;
+    local.setUTCFullYear(Math.floor(roundedMonthIndex / 12), ((roundedMonthIndex % 12) + 12) % 12, 1);
+  } else if (span.unit === "week") {
+    const days = Math.floor(Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate()) / 86_400_000);
+    const weekStart = 4 + Math.floor((days - 4) / (7 * count)) * 7 * count;
+    local.setTime(weekStart * 86_400_000);
+  } else if (span.unit === "day") {
+    const days = Math.floor(Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate()) / 86_400_000);
+    local.setTime(Math.floor(days / count) * count * 86_400_000);
+  } else {
+    throw badRequest("ES|QL BUCKET has an invalid calendar interval");
+  }
+  local.setUTCHours(0, 0, 0, 0);
+  return zonedLocalDateTimeToEpoch(local, timeZone, offset);
+}
+
+function advanceDateBucket(timestamp: number, span: EsqlTimeSpan, timeZone: string): number {
+  if (span.type === "time_duration") {
+    const unitMilliseconds: Partial<Record<EsqlTimeSpan["unit"], number>> = {
+      hour: 3_600_000, minute: 60_000, second: 1_000, millisecond: 1,
+    };
+    const unit = unitMilliseconds[span.unit];
+    if (unit === undefined) throw badRequest("ES|QL BUCKET has an invalid fixed interval");
+    const next = timestamp + span.count * unit;
+    if (!Number.isSafeInteger(next) || next <= timestamp) throw badRequest("ES|QL BUCKET interval is outside the supported range");
+    return next;
+  }
+  const offset = timeZoneOffsetMilliseconds(timestamp, timeZone);
+  const local = bucketTimeZoneParts(timestamp, timeZone);
+  if (span.unit === "year") local.setUTCFullYear(local.getUTCFullYear() + span.count);
+  else if (span.unit === "quarter") local.setUTCMonth(local.getUTCMonth() + span.count * 3);
+  else if (span.unit === "month") local.setUTCMonth(local.getUTCMonth() + span.count);
+  else if (span.unit === "week") local.setUTCDate(local.getUTCDate() + span.count * 7);
+  else if (span.unit === "day") local.setUTCDate(local.getUTCDate() + span.count);
+  else throw badRequest("ES|QL BUCKET has an invalid calendar interval");
+  const next = zonedLocalDateTimeToEpoch(local, timeZone, offset);
+  if (!Number.isSafeInteger(next) || next <= timestamp) throw badRequest("ES|QL BUCKET interval is outside the supported range");
+  return next;
+}
+
+function numericBucketInterval(from: number, to: number, bucketCount: number): number {
+  const raw = (to - from) / bucketCount;
+  if (!Number.isFinite(raw) || raw <= 0) throw badRequest("ES|QL BUCKET range is outside the supported numeric range");
+  const power = 10 ** Math.ceil(Math.log10(raw));
+  const interval = raw < power / 2 ? power / 2 : power;
+  if (!Number.isFinite(interval) || interval <= 0) throw badRequest("ES|QL BUCKET could not determine a numeric interval");
+  return interval;
+}
+
+function autoDateBucketInterval(from: bigint, to: bigint, bucketCount: number, timeZone: string): EsqlTimeSpan {
+  const fromMilliseconds = Number(floorDivide(from, 1_000_000n));
+  const toMilliseconds = Number(floorDivide(to, 1_000_000n));
+  if (!Number.isSafeInteger(fromMilliseconds) || !Number.isSafeInteger(toMilliseconds)) {
+    throw badRequest("ES|QL BUCKET date range is outside the supported range");
+  }
+  const candidates = [
+    bucketSpan("time_duration", 1, "millisecond"), bucketSpan("time_duration", 10, "millisecond"),
+    bucketSpan("time_duration", 50, "millisecond"), bucketSpan("time_duration", 100, "millisecond"),
+    bucketSpan("time_duration", 1, "second"), bucketSpan("time_duration", 5, "second"),
+    bucketSpan("time_duration", 10, "second"), bucketSpan("time_duration", 30, "second"),
+    bucketSpan("time_duration", 1, "minute"), bucketSpan("time_duration", 5, "minute"),
+    bucketSpan("time_duration", 10, "minute"), bucketSpan("time_duration", 30, "minute"),
+    bucketSpan("time_duration", 1, "hour"), bucketSpan("time_duration", 3, "hour"),
+    bucketSpan("time_duration", 12, "hour"), bucketSpan("date_period", 1, "day"),
+    bucketSpan("date_period", 1, "week"), bucketSpan("date_period", 1, "month"),
+    bucketSpan("date_period", 1, "year"),
+  ];
+  for (const candidate of candidates) {
+    let current = dateBucketStart(fromMilliseconds, candidate, timeZone);
+    let count = 0;
+    while (BigInt(current) * 1_000_000n < to) {
+      count += 1;
+      if (count > bucketCount) break;
+      current = advanceDateBucket(current, candidate, timeZone);
+    }
+    if (count <= bucketCount) return candidate;
+  }
+  return candidates.at(-1)!;
+}
+
+function bucketOptions(expression: Expr | undefined, options: ExpressionEvaluationOptions): boolean {
+  if (!expression || expression.kind !== "map") throw badRequest("ES|QL BUCKET options must be a map");
+  const keys = new Set<string>();
+  let includeEmptyBuckets = false;
+  for (const entry of expression.entries) {
+    if (keys.has(entry.key)) throw badRequest(`ES|QL BUCKET option [${entry.key}] is specified more than once`);
+    keys.add(entry.key);
+    if (entry.key !== "include_empty_buckets") throw badRequest(`ES|QL BUCKET option [${entry.key}] is not supported`);
+    const value = bucketConstantValue(entry.value, "options", options);
+    if (typeof value !== "boolean") throw badRequest("ES|QL BUCKET [include_empty_buckets] must be a boolean");
+    includeEmptyBuckets = value;
+  }
+  return includeEmptyBuckets;
+}
+
+function buildEsqlBucketSpec(
+  expression: Expr,
+  columns: EsqlColumn[],
+  options: ExpressionEvaluationOptions,
+): EsqlBucketSpec {
+  if (expression.kind !== "call" || expression.name.toUpperCase() !== "BUCKET") {
+    throw badRequest("ES|QL BUCKET requires a grouping expression");
+  }
+  if (![2, 4, 5].includes(expression.args.length) || !expression.args[0] || !expression.args[1]) {
+    throw badRequest("ES|QL BUCKET requires two arguments or a target count with range bounds");
+  }
+  const fieldType = inferredExpressionType(expression.args[0], columns);
+  const dateField = fieldType === "date" || fieldType === "date_nanos";
+  const numericField = esqlBucketNumericTypes.has(fieldType);
+  const histogramField = esqlBucketHistogramTypes.has(fieldType);
+  if (!dateField && !numericField && !histogramField) {
+    throw badRequest(`ES|QL BUCKET requires a date, numeric, or histogram field, found [${fieldType}]`);
+  }
+  const hasRange = expression.args.length >= 4;
+  const includeEmptyBuckets = expression.args.length === 5 ? bucketOptions(expression.args[4], options) : false;
+  if (histogramField && includeEmptyBuckets) {
+    throw badRequest("ES|QL BUCKET [include_empty_buckets] is not supported for histogram fields");
+  }
+  const timeZone = options.timeZone ?? "UTC";
+  if (!hasRange) {
+    const value = bucketConstantValue(expression.args[1], "interval", options);
+    if (dateField) {
+      const interval = parseEsqlTimeSpan(value);
+      if (!interval || interval.count <= 0) throw badRequest("ES|QL BUCKET date interval must be a positive date period or time duration");
+      return { fieldType, interval, includeEmptyBuckets };
+    }
+    const interval = typeof value === "number" ? value : Number.NaN;
+    if (!Number.isFinite(interval) || interval <= 0) throw badRequest("ES|QL BUCKET numeric interval must be positive");
+    return { fieldType, interval, includeEmptyBuckets };
+  }
+  const bucketValue = bucketConstantValue(expression.args[1], "interval or target bucket count", options);
+  const fromValue = bucketConstantValue(expression.args[2]!, "range start", options);
+  const toValue = bucketConstantValue(expression.args[3]!, "range end", options);
+  if (dateField) {
+    const from = dateBucketBound(fromValue, fieldType, timeZone);
+    const to = dateBucketBound(toValue, fieldType, timeZone);
+    if (from === null || to === null || from >= to) throw badRequest("ES|QL BUCKET date range must have valid bounds with start before end");
+    const explicitInterval = parseEsqlTimeSpan(bucketValue);
+    if (explicitInterval) {
+      if (explicitInterval.count <= 0) throw badRequest("ES|QL BUCKET date interval must be positive");
+      return { fieldType, interval: explicitInterval, from, to, includeEmptyBuckets };
+    }
+    if (typeof bucketValue !== "number" || !Number.isSafeInteger(bucketValue) || bucketValue < 1) {
+      throw badRequest("ES|QL BUCKET date target bucket count must be a positive integer or date interval");
+    }
+    const interval = autoDateBucketInterval(from, to, bucketValue, timeZone);
+    return { fieldType, interval, from, to, includeEmptyBuckets };
+  }
+  if (typeof bucketValue !== "number" || !Number.isSafeInteger(bucketValue) || bucketValue < 1) {
+    throw badRequest("ES|QL BUCKET target bucket count must be a positive integer");
+  }
+  const from = typeof fromValue === "number" ? fromValue : Number.NaN;
+  const to = typeof toValue === "number" ? toValue : Number.NaN;
+  if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to) {
+    throw badRequest("ES|QL BUCKET numeric range must have finite bounds with start before end");
+  }
+  return { fieldType, interval: numericBucketInterval(from, to, bucketValue), from, to, includeEmptyBuckets };
+}
+
+function numericBucketStart(value: number, interval: number): number {
+  const rounded = Math.floor(value / interval) * interval;
+  return Number(rounded.toPrecision(15));
+}
+
+interface EsqlHistogramCentroid {
+  mean: number;
+  count: number;
+}
+
+interface EsqlExponentialHistogramEntry {
+  center: number;
+  count: number;
+}
+
+function esqlHistogramObject(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function esqlHistogramCentroids(value: unknown): EsqlHistogramCentroid[] {
+  const histogram = esqlHistogramObject(value);
+  if (!histogram || !Array.isArray(histogram.centroids) || !Array.isArray(histogram.counts)
+    || histogram.centroids.length !== histogram.counts.length) return [];
+  const counts = histogram.counts as unknown[];
+  const centroids = histogram.centroids.flatMap((rawMean, index) => {
+    const mean = Number(rawMean);
+    const count = Number(counts[index]);
+    return Number.isFinite(mean) && Number.isFinite(count) && count > 0 ? [{ mean, count }] : [];
+  }).sort((left, right) => left.mean - right.mean);
+  const merged: EsqlHistogramCentroid[] = [];
+  for (const centroid of centroids) {
+    const previous = merged.at(-1);
+    if (previous?.mean === centroid.mean) previous.count += centroid.count;
+    else merged.push({ ...centroid });
+  }
+  return merged;
+}
+
+function esqlHistogramCount(value: unknown, fieldType: string): number {
+  if (fieldType === "tdigest") {
+    return esqlHistogramCentroids(value).reduce((total, centroid) => total + centroid.count, 0);
+  }
+  const histogram = esqlHistogramObject(value);
+  if (!histogram) return 0;
+  const zero = esqlHistogramObject(histogram.zero);
+  const positive = esqlHistogramObject(histogram.positive);
+  const negative = esqlHistogramObject(histogram.negative);
+  const bucketCounts = [
+    ...(Array.isArray(positive?.counts) ? positive.counts : []),
+    ...(Array.isArray(negative?.counts) ? negative.counts : []),
+    zero?.count ?? 0,
+  ];
+  return bucketCounts.reduce<number>((total, rawCount) => {
+    const count = Number(rawCount);
+    return Number.isFinite(count) && count > 0 ? total + count : total;
+  }, 0);
+}
+
+function tdigestCdf(value: number, centroids: EsqlHistogramCentroid[], minValue: number, maxValue: number): number {
+  const totalWeight = centroids.reduce((total, centroid) => total + centroid.count, 0);
+  if (totalWeight <= 0 || centroids.length === 0) return 0;
+  if (centroids.length === 1) {
+    if (value < minValue) return 0;
+    if (value > maxValue) return 1;
+    return 0.5;
+  }
+  if (value < minValue) return 0;
+  if (value === minValue) {
+    const weight = centroids.filter((centroid) => centroid.mean === value).reduce((total, centroid) => total + centroid.count, 0);
+    return weight / 2 / totalWeight;
+  }
+  if (value > maxValue) return 1;
+  if (value === maxValue) {
+    const weight = [...centroids].reverse().reduce((total, centroid) => centroid.mean === value ? total + centroid.count : total, 0);
+    return (totalWeight - weight / 2) / totalWeight;
+  }
+  const interpolate = (point: number, lower: number, upper: number): number => (point - lower) / (upper - lower);
+  const first = centroids[0]!;
+  const second = centroids[1]!;
+  const leftWidth = (second.mean - first.mean) / 2;
+  if (value < first.mean) {
+    return Math.max(first.count * interpolate(value, first.mean - leftWidth, first.mean + leftWidth) / totalWeight, 0);
+  }
+  let weightSoFar = 0;
+  for (let index = 0; index < centroids.length - 1; index += 1) {
+    const left = centroids[index]!;
+    const right = centroids[index + 1]!;
+    if (left.mean <= value && value < right.mean) {
+      const halfLeftWeight = left.count / 2;
+      const weightBetween = halfLeftWeight + right.count / 2;
+      const rank = weightSoFar + halfLeftWeight + weightBetween * interpolate(value, left.mean, right.mean);
+      return rank / totalWeight;
+    }
+    weightSoFar += left.count;
+  }
+  const last = centroids.at(-1)!;
+  const previous = centroids.at(-2)!;
+  const rightWidth = (last.mean - previous.mean) / 2;
+  if (value < last.mean + rightWidth) {
+    return (weightSoFar + last.count * interpolate(value, last.mean - rightWidth, last.mean + rightWidth)) / totalWeight;
+  }
+  return 1;
+}
+
+function exponentialHistogramPoint(index: number, scale: number): number {
+  const scaleFactor = 2 ** -scale;
+  const histogramBase = 2 ** scaleFactor;
+  if (!Number.isFinite(histogramBase)) return index >= 0 ? Number.POSITIVE_INFINITY : 0;
+  const upperBound = Math.exp(Math.LN2 * (index + 1) * scaleFactor);
+  return 2 / (histogramBase + 1) * upperBound;
+}
+
+function esqlExponentialHistogramEntries(
+  value: unknown,
+  bounds?: { min: number; max: number },
+): EsqlExponentialHistogramEntry[] {
+  const histogram = esqlHistogramObject(value);
+  if (!histogram || !Number.isSafeInteger(histogram.scale)) return [];
+  const scale = Number(histogram.scale);
+  if (scale < -11 || scale > 38) return [];
+  const zero = esqlHistogramObject(histogram.zero);
+  const positive = esqlHistogramObject(histogram.positive);
+  const negative = esqlHistogramObject(histogram.negative);
+  const entries: EsqlExponentialHistogramEntry[] = [];
+  const readBuckets = (source: Record<string, unknown> | null, sign: number): void => {
+    if (!source || !Array.isArray(source.indices) || !Array.isArray(source.counts)
+      || source.indices.length !== source.counts.length) return;
+    for (let index = 0; index < source.indices.length; index += 1) {
+      const bucketIndex = Number(source.indices[index]);
+      const count = Number(source.counts[index]);
+      if (!Number.isSafeInteger(bucketIndex) || !Number.isFinite(count) || count <= 0) continue;
+      entries.push({ center: sign * exponentialHistogramPoint(bucketIndex, scale), count });
+    }
+  };
+  readBuckets(negative, -1);
+  if (Number(zero?.count) > 0) entries.push({ center: 0, count: Number(zero!.count) });
+  readBuckets(positive, 1);
+  if (entries.length === 0) return [];
+
+  const candidateMin = entries.reduce((minimum, entry) => Math.min(minimum, entry.center), Number.POSITIVE_INFINITY);
+  const candidateMax = entries.reduce((maximum, entry) => Math.max(maximum, entry.center), Number.NEGATIVE_INFINITY);
+  const min = bounds?.min ?? (typeof histogram.min === "number" && Number.isFinite(histogram.min) ? histogram.min : candidateMin);
+  const max = bounds?.max ?? (typeof histogram.max === "number" && Number.isFinite(histogram.max) ? histogram.max : candidateMax);
+  if (min > max) return [];
+  return entries.map(({ center, count }) => ({ center: Math.min(max, Math.max(min, center)), count }))
+    .sort((left, right) => left.center - right.center);
+}
+
+function esqlHistogramConversionCentroids(value: unknown): EsqlHistogramCentroid[] {
+  const histogram = esqlHistogramObject(value);
+  if (!histogram) return [];
+  if (Array.isArray(histogram.centroids) && Array.isArray(histogram.counts)) return esqlHistogramCentroids(histogram);
+  if (Array.isArray(histogram.values) && Array.isArray(histogram.counts)) {
+    return esqlHistogramCentroids({ centroids: histogram.values, counts: histogram.counts });
+  }
+  return esqlExponentialHistogramEntries(value).map(({ center, count }) => ({ mean: center, count }));
+}
+
+function esqlHistogramConversionSum(value: unknown, centroids: EsqlHistogramCentroid[]): number {
+  const histogram = esqlHistogramObject(value);
+  if (typeof histogram?.sum === "number" && Number.isFinite(histogram.sum)) return histogram.sum;
+  return centroids.reduce((sum, centroid) => sum + centroid.mean * centroid.count, 0);
+}
+
+function toEsqlTDigest(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  const histogram = esqlHistogramObject(value);
+  if (!histogram) return null;
+  if (Array.isArray(histogram.centroids) && Array.isArray(histogram.counts)) return value;
+
+  const centroids = esqlHistogramConversionCentroids(value);
+  const result: Record<string, unknown> = {
+    centroids: centroids.map(({ mean }) => mean),
+    counts: centroids.map(({ count }) => count),
+    sum: esqlHistogramConversionSum(value, centroids),
+  };
+  const min = typeof histogram.min === "number" && Number.isFinite(histogram.min)
+    ? histogram.min : centroids[0]?.mean;
+  const max = typeof histogram.max === "number" && Number.isFinite(histogram.max)
+    ? histogram.max : centroids.at(-1)?.mean;
+  if (min !== undefined) result.min = min;
+  if (max !== undefined) result.max = max;
+  return result;
+}
+
+function toEsqlExponentialHistogram(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  const histogram = esqlHistogramObject(value);
+  if (!histogram) return null;
+  if (Number.isSafeInteger(histogram.scale)) return value;
+
+  const centroids = esqlHistogramConversionCentroids(value);
+  if (centroids.length === 0) return { scale: 38 };
+  const scale = 38;
+  const scaleFactor = 2 ** scale;
+  const positive = new Map<number, number>();
+  const negative = new Map<number, number>();
+  let zeroCount = 0;
+  for (const { mean, count } of centroids) {
+    if (mean === 0) {
+      zeroCount += count;
+      continue;
+    }
+    const index = Math.ceil(Math.log2(Math.abs(mean)) * scaleFactor) - 1;
+    if (!Number.isSafeInteger(index)) continue;
+    const buckets = mean < 0 ? negative : positive;
+    buckets.set(index, (buckets.get(index) ?? 0) + count);
+  }
+  const result: Record<string, unknown> = { scale };
+  const sum = esqlHistogramConversionSum(value, centroids);
+  if (Number.isFinite(sum)) result.sum = sum;
+  const min = typeof histogram.min === "number" && Number.isFinite(histogram.min) ? histogram.min : centroids[0]!.mean;
+  const max = typeof histogram.max === "number" && Number.isFinite(histogram.max) ? histogram.max : centroids.at(-1)!.mean;
+  result.min = min;
+  result.max = max;
+  if (zeroCount > 0) result.zero = { threshold: 0, count: zeroCount };
+  for (const [name, buckets] of [["negative", negative], ["positive", positive]] as const) {
+    if (buckets.size === 0) continue;
+    const indices = [...buckets.keys()].sort((left, right) => left - right);
+    result[name] = { indices, counts: indices.map((index) => buckets.get(index)!) };
+  }
+  return result;
+}
+
+function esqlHistogramBounds(value: unknown, fieldType: string): { min: number; max: number } | null {
+  const histogram = esqlHistogramObject(value);
+  if (!histogram || esqlHistogramCount(value, fieldType) <= 0) return null;
+  if (fieldType === "tdigest") {
+    const centroids = esqlHistogramCentroids(value);
+    if (centroids.length === 0) return null;
+    return {
+      min: typeof histogram.min === "number" && Number.isFinite(histogram.min) ? histogram.min : centroids[0]!.mean,
+      max: typeof histogram.max === "number" && Number.isFinite(histogram.max) ? histogram.max : centroids.at(-1)!.mean,
+    };
+  }
+  const entries = esqlExponentialHistogramEntries(value);
+  if (entries.length === 0) return null;
+  return {
+    min: typeof histogram.min === "number" && Number.isFinite(histogram.min) ? histogram.min : entries[0]!.center,
+    max: typeof histogram.max === "number" && Number.isFinite(histogram.max) ? histogram.max : entries.at(-1)!.center,
+  };
+}
+
+function esqlHistogramSum(value: unknown, fieldType: string): number | null {
+  const histogram = esqlHistogramObject(value);
+  if (!histogram || esqlHistogramCount(value, fieldType) <= 0) return null;
+  if (typeof histogram.sum === "number" && Number.isFinite(histogram.sum)) return histogram.sum;
+  if (fieldType === "tdigest") {
+    return esqlHistogramCentroids(value).reduce((sum, centroid) => sum + centroid.mean * centroid.count, 0);
+  }
+  return esqlExponentialHistogramEntries(value).reduce((sum, entry) => sum + entry.center * entry.count, 0);
+}
+
+function esqlHistogramWeightedAverage(left: number, leftWeight: number, right: number, rightWeight: number): number {
+  const totalWeight = leftWeight + rightWeight;
+  if (totalWeight === 0) return Number.NaN;
+  return left + ((right - left) * rightWeight) / totalWeight;
+}
+
+function tdigestQuantile(
+  percentile: number,
+  centroids: EsqlHistogramCentroid[],
+  min: number,
+  max: number,
+): number | null {
+  const totalWeight = centroids.reduce((total, centroid) => total + centroid.count, 0);
+  if (totalWeight <= 0 || centroids.length === 0) return null;
+  if (centroids.length === 1) return centroids[0]!.mean;
+  const index = (percentile / 100) * totalWeight;
+  if (index < 0) return min;
+  if (index >= totalWeight) return max;
+
+  let weightSoFar = centroids[0]!.count / 2;
+  const first = centroids[0]!;
+  if (first.count > 1 && index < weightSoFar) {
+    return esqlHistogramWeightedAverage(min, weightSoFar - index, first.mean, index);
+  }
+  const last = centroids.at(-1)!;
+  if (last.count > 1 && totalWeight - index <= last.count / 2) {
+    const denominator = last.count / 2 - 1;
+    return denominator <= 0
+      ? max
+      : max - ((totalWeight - index - 1) / denominator) * (max - last.mean);
+  }
+  for (let position = 0; position < centroids.length - 1; position += 1) {
+    const left = centroids[position]!;
+    const right = centroids[position + 1]!;
+    const between = (left.count + right.count) / 2;
+    if (weightSoFar + between > index) {
+      const leftWeight = index - weightSoFar;
+      const rightWeight = weightSoFar + between - index;
+      return esqlHistogramWeightedAverage(left.mean, rightWeight, right.mean, leftWeight);
+    }
+    weightSoFar += between;
+  }
+  const lastWeight = last.count / 2;
+  const leftWeight = index - weightSoFar;
+  const rightWeight = lastWeight - leftWeight;
+  return esqlHistogramWeightedAverage(last.mean, leftWeight, max, rightWeight);
+}
+
+function mergedExponentialHistogramEntries(histograms: unknown[]): EsqlExponentialHistogramEntry[] {
+  const values = histograms.map((value) => esqlHistogramObject(value))
+    .filter((value): value is Record<string, unknown> => value !== null && Number.isSafeInteger(value.scale)
+      && Number(value.scale) >= -11 && Number(value.scale) <= 38
+      && esqlHistogramCount(value, "exponential_histogram") > 0);
+  if (values.length === 0) return [];
+  const scale = Math.min(...values.map((value) => Number(value.scale)));
+  const buckets = new Map<string, { index: number; sign: number; count: number }>();
+  let zeroCount = 0;
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  for (const histogram of values) {
+    if (typeof histogram.min === "number" && Number.isFinite(histogram.min)) min = Math.min(min, histogram.min);
+    if (typeof histogram.max === "number" && Number.isFinite(histogram.max)) max = Math.max(max, histogram.max);
+    const zero = esqlHistogramObject(histogram.zero);
+    const rawZeroCount = Number(zero?.count);
+    if (Number.isFinite(rawZeroCount) && rawZeroCount > 0) zeroCount += rawZeroCount;
+    const divisor = 2 ** (Number(histogram.scale) - scale);
+    for (const [name, sign] of [["negative", -1], ["positive", 1]] as const) {
+      const source = esqlHistogramObject(histogram[name]);
+      if (!source || !Array.isArray(source.indices) || !Array.isArray(source.counts)
+        || source.indices.length !== source.counts.length) continue;
+      for (let position = 0; position < source.indices.length; position += 1) {
+        const index = Number(source.indices[position]);
+        const count = Number(source.counts[position]);
+        if (!Number.isSafeInteger(index) || !Number.isFinite(count) || count <= 0) continue;
+        const rebinnedIndex = Math.floor(index / divisor);
+        if (!Number.isSafeInteger(rebinnedIndex)) continue;
+        const key = `${sign}:${rebinnedIndex}`;
+        const bucket = buckets.get(key);
+        if (bucket) bucket.count += count;
+        else buckets.set(key, { index: rebinnedIndex, sign, count });
+      }
+    }
+  }
+  const entries: EsqlExponentialHistogramEntry[] = [...buckets.values()].map(({ index, sign, count }) => ({
+    center: sign * exponentialHistogramPoint(index, scale),
+    count,
+  }));
+  if (zeroCount > 0) entries.push({ center: 0, count: zeroCount });
+  if (entries.length === 0) return [];
+  const candidateMin = entries.reduce((minimum, entry) => Math.min(minimum, entry.center), Number.POSITIVE_INFINITY);
+  const candidateMax = entries.reduce((maximum, entry) => Math.max(maximum, entry.center), Number.NEGATIVE_INFINITY);
+  if (!Number.isFinite(min)) min = candidateMin;
+  if (!Number.isFinite(max)) max = candidateMax;
+  if (min > max) return [];
+  return entries.map(({ center, count }) => ({ center: Math.min(max, Math.max(min, center)), count }))
+    .sort((left, right) => left.center - right.center);
+}
+
+function exponentialHistogramQuantile(percentile: number, histograms: unknown[]): number | null {
+  const entries = mergedExponentialHistogramEntries(histograms);
+  const totalCount = entries.reduce((total, entry) => total + entry.count, 0);
+  if (totalCount <= 0) return null;
+  const exactRank = (percentile / 100) * (totalCount - 1);
+  const lowerRank = Math.floor(exactRank);
+  const upperRank = Math.ceil(exactRank);
+  const valueAtRank = (rank: number): number => {
+    let count = 0;
+    for (const entry of entries) {
+      count += entry.count;
+      if (rank < count) return entry.center;
+    }
+    return entries.at(-1)!.center;
+  };
+  const lower = valueAtRank(lowerRank);
+  const upper = valueAtRank(upperRank);
+  return lower + (upper - lower) * (exactRank - lowerRank);
+}
+
+function aggregateEsqlHistogramMetric(
+  aggregate: InlineStatsAggregate,
+  rows: Array<Record<string, unknown>>,
+  options: ExpressionEvaluationOptions,
+  columns: EsqlColumn[],
+): number | null {
+  if (!aggregate.argument) return null;
+  const fieldType = inferredExpressionType(aggregate.argument, columns);
+  const histograms = rows.map((row) => evaluate(aggregate.argument!, row, options))
+    .filter((value) => esqlHistogramObject(value) !== null);
+  const nonEmpty = histograms.filter((value) => esqlHistogramCount(value, fieldType) > 0);
+  if (aggregate.operation === "SUM" || aggregate.operation === "AVG") {
+    const sum = nonEmpty.reduce<number>((total, histogram) => total + (esqlHistogramSum(histogram, fieldType) ?? 0), 0);
+    if (nonEmpty.length === 0) return null;
+    const count = nonEmpty.reduce<number>((total, histogram) => total + esqlHistogramCount(histogram, fieldType), 0);
+    return aggregate.operation === "SUM" ? sum : count > 0 ? sum / count : null;
+  }
+  if (aggregate.operation === "MIN" || aggregate.operation === "MAX") {
+    const bounds = nonEmpty.flatMap((histogram) => {
+      const result = esqlHistogramBounds(histogram, fieldType);
+      return result ? [result] : [];
+    });
+    if (bounds.length === 0) return null;
+    return aggregate.operation === "MIN"
+      ? Math.min(...bounds.map((bound) => bound.min))
+      : Math.max(...bounds.map((bound) => bound.max));
+  }
+  if (aggregate.operation === "MEDIAN" || aggregate.operation === "PERCENTILE") {
+    const percentile = aggregate.operation === "MEDIAN" ? 50 : aggregate.parameter;
+    if (percentile === undefined) return null;
+    if (fieldType === "exponential_histogram") return exponentialHistogramQuantile(percentile, nonEmpty);
+    const centroids = nonEmpty.flatMap((histogram) => esqlHistogramCentroids(histogram))
+      .sort((left, right) => left.mean - right.mean);
+    const merged: EsqlHistogramCentroid[] = [];
+    for (const centroid of centroids) {
+      const previous = merged.at(-1);
+      if (previous?.mean === centroid.mean) previous.count += centroid.count;
+      else merged.push({ ...centroid });
+    }
+    const bounds = nonEmpty.flatMap((histogram) => {
+      const result = esqlHistogramBounds(histogram, fieldType);
+      return result ? [result] : [];
+    });
+    if (bounds.length === 0) return null;
+    return tdigestQuantile(
+      percentile,
+      merged,
+      Math.min(...bounds.map((bound) => bound.min)),
+      Math.max(...bounds.map((bound) => bound.max)),
+    );
+  }
+  return null;
+}
+
+function histogramBucketRanges(value: unknown, fieldType: string, interval: number): EsqlRangeValue[] {
+  const bucketIndexes = new Set<number>();
+  if (fieldType === "tdigest") {
+    const histogram = esqlHistogramObject(value);
+    const centroids = esqlHistogramCentroids(value);
+    if (centroids.length === 0) return [];
+    const min = typeof histogram?.min === "number" && Number.isFinite(histogram.min) ? histogram.min : centroids[0]!.mean;
+    const max = typeof histogram?.max === "number" && Number.isFinite(histogram.max) ? histogram.max : centroids.at(-1)!.mean;
+    const firstIndex = Math.floor(centroids[0]!.mean / interval);
+    const lastIndex = Math.floor(centroids.at(-1)!.mean / interval);
+    if (!Number.isFinite(firstIndex) || !Number.isFinite(lastIndex)) return [];
+    if (lastIndex - firstIndex > 10_000) {
+      throw badRequest(`ES|QL BUCKET T-Digest is too large to create buckets of size [${interval}]`);
+    }
+    for (let index = firstIndex; index <= lastIndex; index += 1) bucketIndexes.add(index);
+    if (min > max) return [];
+  } else {
+    const entries = esqlExponentialHistogramEntries(value);
+    for (const entry of entries) {
+      const index = Math.floor(entry.center / interval);
+      if (Number.isFinite(index)) bucketIndexes.add(index);
+    }
+  }
+  return [...bucketIndexes].sort((left, right) => left - right).map((index) => ({
+    __esqlRange: true,
+    type: "double_range",
+    from: index * interval,
+    to: (index + 1) * interval,
+  }));
+}
+
+function exponentialHistogramRank(value: number, histogramValue: unknown): number {
+  const entries = esqlExponentialHistogramEntries(histogramValue);
+  const histogram = esqlHistogramObject(histogramValue);
+  if (entries.length === 0 || !histogram) return 0;
+  const min = typeof histogram.min === "number" && Number.isFinite(histogram.min)
+    ? histogram.min : entries[0]!.center;
+  const max = typeof histogram.max === "number" && Number.isFinite(histogram.max)
+    ? histogram.max : entries.at(-1)!.center;
+  if (value < min) return 0;
+  if (value > max) return entries.reduce((total, entry) => total + entry.count, 0);
+  return entries.reduce((total, entry) => entry.center < value ? total + entry.count : total, 0);
+}
+
+function histogramRangeRanks(value: unknown, fieldType: string, range: EsqlRangeValue): { lower: number; upper: number } {
+  if (fieldType === "tdigest") {
+    const histogram = esqlHistogramObject(value);
+    const centroids = esqlHistogramCentroids(value);
+    const total = centroids.reduce((count, centroid) => count + centroid.count, 0);
+    if (total === 0 || centroids.length === 0) return { lower: 0, upper: 0 };
+    const min = typeof histogram?.min === "number" && Number.isFinite(histogram.min) ? histogram.min : centroids[0]!.mean;
+    const max = typeof histogram?.max === "number" && Number.isFinite(histogram.max) ? histogram.max : centroids.at(-1)!.mean;
+    return {
+      lower: tdigestCdf(range.from, centroids, min, max) * total,
+      upper: tdigestCdf(range.to, centroids, min, max) * total,
+    };
+  }
+  return {
+    lower: exponentialHistogramRank(range.from, value),
+    upper: exponentialHistogramRank(range.to, value),
+  };
+}
+
+function evaluateEsqlBucket(value: unknown, spec: EsqlBucketSpec, timeZone: string): unknown {
+  if (value === null || value === undefined) return null;
+  if (esqlBucketHistogramTypes.has(spec.fieldType)) {
+    if (typeof spec.interval !== "number") return null;
+    const ranges = histogramBucketRanges(value, spec.fieldType, spec.interval);
+    return ranges.length === 0 ? null : ranges.length === 1 ? ranges[0] : ranges;
+  }
+  if (spec.fieldType === "date" || spec.fieldType === "date_nanos") {
+    const timestamp = epochNanoseconds(value, timeZone);
+    if (timestamp === null || typeof spec.interval === "number") return null;
+    const milliseconds = Number(floorDivide(timestamp, 1_000_000n));
+    const start = dateBucketStart(milliseconds, spec.interval, timeZone);
+    return spec.fieldType === "date_nanos" ? BigInt(start) * 1_000_000n : formatEsqlDateValue(start, "date", timeZone);
+  }
+  const numeric = typeof value === "number" ? value : typeof value === "bigint" ? Number(value) : Number.NaN;
+  return Number.isFinite(numeric) && typeof spec.interval === "number" ? numericBucketStart(numeric, spec.interval) : null;
+}
+
+function emptyBucketValues(spec: EsqlBucketSpec, timeZone: string, maxRows: number): unknown[] {
+  if (!spec.includeEmptyBuckets || spec.from === undefined || spec.to === undefined) return [];
+  const values: unknown[] = [];
+  if (typeof spec.from === "number" && typeof spec.to === "number" && typeof spec.interval === "number") {
+    for (let value = numericBucketStart(spec.from, spec.interval); value < spec.to; value = numericBucketStart(value + spec.interval, spec.interval)) {
+      if (values.length >= maxRows) throw badRequest(`ES|QL BUCKET empty buckets exceed the maximum row count [${maxRows}]`);
+      values.push(value);
+      if (value + spec.interval <= value) throw badRequest("ES|QL BUCKET interval is outside the supported range");
+    }
+    return values;
+  }
+  if (typeof spec.from !== "bigint" || typeof spec.to !== "bigint" || typeof spec.interval === "number") return [];
+  let current = dateBucketStart(Number(floorDivide(spec.from, 1_000_000n)), spec.interval, timeZone);
+  while (BigInt(current) * 1_000_000n < spec.to) {
+    if (values.length >= maxRows) throw badRequest(`ES|QL BUCKET empty buckets exceed the maximum row count [${maxRows}]`);
+    values.push(spec.fieldType === "date_nanos" ? BigInt(current) * 1_000_000n : formatEsqlDateValue(current, "date", timeZone));
+    current = advanceDateBucket(current, spec.interval, timeZone);
+  }
+  return values;
+}
+
+function parseEsqlInferenceTimeout(value: string, functionName: "TEXT_EMBEDDING" | "EMBEDDING"): number {
   const match = /^(\d+(?:\.\d+)?)(nanos|micros|ms|s|m|h|d)$/i.exec(value.trim());
-  if (!match) throw badRequest("ES|QL TEXT_EMBEDDING [timeout] must be a valid duration such as [30s] or [1m]");
+  if (!match) throw badRequest(`ES|QL ${functionName} [timeout] must be a valid duration such as [30s] or [1m]`);
   const scales: Record<string, number> = {
     nanos: 0.000001,
     micros: 0.001,
@@ -2741,103 +5064,240 @@ function parseTextEmbeddingTimeout(value: string): number {
   };
   const timeoutMs = Number(match[1]) * scales[match[2]!.toLowerCase()]!;
   if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > 2_147_483_647) {
-    throw badRequest("ES|QL TEXT_EMBEDDING [timeout] must be between [0ms] and [2147483647ms]");
+    throw badRequest(`ES|QL ${functionName} [timeout] must be between [0ms] and [2147483647ms]`);
   }
   return Math.ceil(timeoutMs);
 }
 
-async function resolveTextEmbeddingCalls(
+function parseTextEmbeddingTimeout(value: string): number {
+  return parseEsqlInferenceTimeout(value, "TEXT_EMBEDDING");
+}
+
+async function resolveEmbeddingCall(
+  expression: Extract<Expr, { kind: "call" }>,
+  state: ExpressionParseState,
+  options: EsqlExecutionOptions,
+): Promise<Expr> {
+  if (expression.args.length < 2 || expression.args.length > 3) {
+    throw badRequest("ES|QL EMBEDDING requires value, inference_id, and optional options");
+  }
+  const [inputExpression, inferenceIdExpression, optionsExpression] = expression.args;
+  if (!inputExpression || !isConstantExpression(inputExpression)) {
+    throw badRequest("ES|QL EMBEDDING value must be constant");
+  }
+  const input = evaluate(inputExpression, {});
+  if (typeof input !== "string") throw badRequest("ES|QL EMBEDDING value must be a string");
+  if (!inferenceIdExpression || !isConstantExpression(inferenceIdExpression)) {
+    throw badRequest("ES|QL EMBEDDING inference_id must be constant");
+  }
+  const inferenceId = evaluate(inferenceIdExpression, {});
+  if (typeof inferenceId !== "string") throw badRequest("ES|QL EMBEDDING inference_id must be a string");
+  if (!options.executeEmbedding) {
+    throw badRequest("ES|QL EMBEDDING requires an inference endpoint configured for the [embedding] task");
+  }
+
+  let inputType: "text" | "image" | "audio" | "video" | "pdf" = "text";
+  let timeoutMs = 30_000;
+  if (optionsExpression !== undefined) {
+    if (optionsExpression.kind !== "map" || !isConstantExpression(optionsExpression)) {
+      throw badRequest("ES|QL EMBEDDING options must be a constant object");
+    }
+    for (const entry of optionsExpression.entries) {
+      const key = entry.key.toLowerCase();
+      if (key !== "type" && key !== "timeout") {
+        throw badRequest(`ES|QL EMBEDDING does not support option [${key}]`);
+      }
+      const value = evaluate(entry.value, {});
+      if (typeof value !== "string") throw badRequest(`ES|QL EMBEDDING option [${key}] must be a string`);
+      if (key === "type") {
+        const normalizedType = value.toLowerCase();
+        if (!new Set(["text", "image", "audio", "video", "pdf"]).has(normalizedType)) {
+          throw badRequest(`Invalid options for EMBEDDING: Unsupported type [${value}], must be one of [text, image, audio, video, pdf]`);
+        }
+        inputType = normalizedType as typeof inputType;
+      } else {
+        timeoutMs = parseEsqlInferenceTimeout(value, "EMBEDDING");
+      }
+    }
+  }
+
+  const cacheKey = JSON.stringify([inferenceId, inputType, input, timeoutMs]);
+  const cache = state.embeddingCache ??= new Map<string, Promise<number[]>>();
+  let embedding = cache.get(cacheKey);
+  if (!embedding) {
+    embedding = options.executeEmbedding(inferenceId, inputType, input, timeoutMs);
+    cache.set(cacheKey, embedding);
+  }
+  const vector = await embedding;
+  if (!Array.isArray(vector) || vector.length === 0 || vector.some((value) => typeof value !== "number" || !Number.isFinite(value))) {
+    throw new ApiError(502, "inference_exception", "embedding inference service returned an invalid dense vector");
+  }
+  const resolved: Expr = { kind: "literal", value: vector };
+  (state.vectorInferenceIdsByExpression ??= new WeakMap()).set(resolved, new Set([inferenceId]));
+  return resolved;
+}
+
+function esqlVectorInferenceIds(expression: Expr, state: ExpressionParseState, ids = new Set<string>()): Set<string> {
+  if (expression.kind === "field") {
+    for (const inferenceId of state.vectorInferenceIdsByField?.get(expression.name) ?? []) ids.add(inferenceId);
+    return ids;
+  }
+  if (expression.kind === "literal") {
+    for (const inferenceId of state.vectorInferenceIdsByExpression?.get(expression) ?? []) ids.add(inferenceId);
+    return ids;
+  }
+  if (expression.kind === "call") {
+    const name = expression.name.toUpperCase();
+    if (name === "EMBEDDING" || name === "TEXT_EMBEDDING") {
+      const inferenceIdExpression = expression.args[1];
+      if (inferenceIdExpression && isConstantExpression(inferenceIdExpression)) {
+        const inferenceId = evaluate(inferenceIdExpression, {});
+        if (typeof inferenceId === "string") ids.add(inferenceId);
+      }
+      return ids;
+    }
+    for (const argument of expression.args) esqlVectorInferenceIds(argument, state, ids);
+    return ids;
+  }
+  if (expression.kind === "case") {
+    for (const branch of expression.branches) esqlVectorInferenceIds(branch.then, state, ids);
+    if (expression.otherwise) esqlVectorInferenceIds(expression.otherwise, state, ids);
+    return ids;
+  }
+  if (expression.kind === "list" || expression.kind === "tuple") {
+    for (const value of expression.values) esqlVectorInferenceIds(value, state, ids);
+  } else if (expression.kind === "map") {
+    for (const entry of expression.entries) esqlVectorInferenceIds(entry.value, state, ids);
+  } else if (expression.kind === "unary" || expression.kind === "cast" || expression.kind === "is_null") {
+    esqlVectorInferenceIds(expression.value, state, ids);
+  } else if (expression.kind === "binary") {
+    esqlVectorInferenceIds(expression.left, state, ids);
+    esqlVectorInferenceIds(expression.right, state, ids);
+  } else if (expression.kind === "between") {
+    esqlVectorInferenceIds(expression.value, state, ids);
+    esqlVectorInferenceIds(expression.lower, state, ids);
+    esqlVectorInferenceIds(expression.upper, state, ids);
+  }
+  return ids;
+}
+
+function rememberEsqlVectorInferenceIds(field: string, expression: Expr, state: ExpressionParseState): Set<string> {
+  const inferenceIds = esqlVectorInferenceIds(expression, state);
+  const fields = state.vectorInferenceIdsByField ??= new Map();
+  if (inferenceIds.size > 0) fields.set(field, inferenceIds);
+  else fields.delete(field);
+  return inferenceIds;
+}
+
+function inferenceSimilarities(
+  inferenceIds: Set<string>,
+  options: EsqlExecutionOptions,
+): Set<string> {
+  return new Set([...inferenceIds]
+    .map((inferenceId) => options.resolveInferenceSimilarity?.(inferenceId)?.toLocaleLowerCase("en-US"))
+    .filter((similarity): similarity is string => typeof similarity === "string" && similarity.length > 0));
+}
+
+async function resolveInferenceCalls(
   expression: Expr,
   state: ExpressionParseState,
   options: EsqlExecutionOptions,
 ): Promise<Expr> {
   if (expression.kind === "call") {
-    if (expression.name.toUpperCase() === "TEXT_EMBEDDING") {
+    const functionName = expression.name.toUpperCase();
+    if (functionName === "EMBEDDING") return resolveEmbeddingCall(expression, state, options);
+    if (functionName === "TEXT_EMBEDDING") {
       if (expression.args.length < 2 || expression.args.length > 3) {
         throw badRequest("ES|QL TEXT_EMBEDDING requires text, inference_id, and optional options");
       }
       const [textExpression, inferenceIdExpression, optionsExpression] = expression.args;
-      if (textExpression?.kind !== "literal" || typeof textExpression.value !== "string") {
-        throw badRequest("ES|QL TEXT_EMBEDDING text must be a literal string");
+      if (!textExpression || !isConstantExpression(textExpression)) {
+        throw badRequest("ES|QL TEXT_EMBEDDING text must be constant");
       }
-      if (inferenceIdExpression?.kind !== "literal" || typeof inferenceIdExpression.value !== "string"
-        || inferenceIdExpression.value.length === 0) {
-        throw badRequest("ES|QL TEXT_EMBEDDING inference_id must be a non-empty literal string");
+      const input = evaluate(textExpression, {});
+      if (typeof input !== "string") throw badRequest("ES|QL TEXT_EMBEDDING text must be a string");
+      if (!inferenceIdExpression || !isConstantExpression(inferenceIdExpression)) {
+        throw badRequest("ES|QL TEXT_EMBEDDING inference_id must be constant");
       }
+      const inferenceId = evaluate(inferenceIdExpression, {});
+      if (typeof inferenceId !== "string") throw badRequest("ES|QL TEXT_EMBEDDING inference_id must be a string");
       if (!options.executeTextEmbedding) {
         throw badRequest("ES|QL TEXT_EMBEDDING requires an inference endpoint configured for the [text_embedding] task");
       }
       let timeoutMs = 30_000;
       if (optionsExpression !== undefined) {
-        if (optionsExpression.kind !== "map") {
+        if (optionsExpression.kind !== "map" || !isConstantExpression(optionsExpression)) {
           throw badRequest("ES|QL TEXT_EMBEDDING options must be a constant object");
         }
         for (const entry of optionsExpression.entries) {
           const key = entry.key.toLowerCase();
           if (key !== "timeout") throw badRequest(`ES|QL TEXT_EMBEDDING does not support option [${key}]`);
-          if (entry.value.kind !== "literal" || typeof entry.value.value !== "string") {
+          const timeout = evaluate(entry.value, {});
+          if (typeof timeout !== "string") {
             throw badRequest("ES|QL TEXT_EMBEDDING [timeout] must be a duration string");
           }
-          timeoutMs = parseTextEmbeddingTimeout(entry.value.value);
+          timeoutMs = parseTextEmbeddingTimeout(timeout);
         }
       }
-      const cacheKey = JSON.stringify([inferenceIdExpression.value, textExpression.value, timeoutMs]);
+      const cacheKey = JSON.stringify([inferenceId, input, timeoutMs]);
       const cache = state.textEmbeddingCache ??= new Map<string, Promise<number[]>>();
       let embedding = cache.get(cacheKey);
       if (!embedding) {
-        embedding = options.executeTextEmbedding(inferenceIdExpression.value, textExpression.value, timeoutMs);
+        embedding = options.executeTextEmbedding(inferenceId, input, timeoutMs);
         cache.set(cacheKey, embedding);
       }
       const vector = await embedding;
       if (!Array.isArray(vector) || vector.length === 0 || vector.some((value) => typeof value !== "number" || !Number.isFinite(value))) {
         throw new ApiError(502, "inference_exception", "text_embedding inference service returned an invalid dense vector");
       }
-      return { kind: "literal", value: vector };
+      const resolved: Expr = { kind: "literal", value: vector };
+      (state.vectorInferenceIdsByExpression ??= new WeakMap()).set(resolved, new Set([inferenceId]));
+      return resolved;
     }
     const args: Expr[] = [];
-    for (const argument of expression.args) args.push(await resolveTextEmbeddingCalls(argument, state, options));
+    for (const argument of expression.args) args.push(await resolveInferenceCalls(argument, state, options));
     return { ...expression, args };
   }
-  if (expression.kind === "list") {
+  if (expression.kind === "list" || expression.kind === "tuple") {
     const values: Expr[] = [];
-    for (const value of expression.values) values.push(await resolveTextEmbeddingCalls(value, state, options));
+    for (const value of expression.values) values.push(await resolveInferenceCalls(value, state, options));
     return { ...expression, values };
   }
   if (expression.kind === "map") {
     const entries: Array<{ key: string; value: Expr }> = [];
-    for (const entry of expression.entries) entries.push({ key: entry.key, value: await resolveTextEmbeddingCalls(entry.value, state, options) });
+    for (const entry of expression.entries) entries.push({ key: entry.key, value: await resolveInferenceCalls(entry.value, state, options) });
     return { ...expression, entries };
   }
   if (expression.kind === "unary" || expression.kind === "cast" || expression.kind === "is_null") {
-    return { ...expression, value: await resolveTextEmbeddingCalls(expression.value, state, options) };
+    return { ...expression, value: await resolveInferenceCalls(expression.value, state, options) };
   }
   if (expression.kind === "binary") {
     return {
       ...expression,
-      left: await resolveTextEmbeddingCalls(expression.left, state, options),
-      right: await resolveTextEmbeddingCalls(expression.right, state, options),
+      left: await resolveInferenceCalls(expression.left, state, options),
+      right: await resolveInferenceCalls(expression.right, state, options),
     };
   }
   if (expression.kind === "between") {
     return {
       ...expression,
-      value: await resolveTextEmbeddingCalls(expression.value, state, options),
-      lower: await resolveTextEmbeddingCalls(expression.lower, state, options),
-      upper: await resolveTextEmbeddingCalls(expression.upper, state, options),
+      value: await resolveInferenceCalls(expression.value, state, options),
+      lower: await resolveInferenceCalls(expression.lower, state, options),
+      upper: await resolveInferenceCalls(expression.upper, state, options),
     };
   }
   if (expression.kind === "case") {
     const branches: Array<{ when: Expr; then: Expr }> = [];
     for (const branch of expression.branches) {
       branches.push({
-        when: await resolveTextEmbeddingCalls(branch.when, state, options),
-        then: await resolveTextEmbeddingCalls(branch.then, state, options),
+        when: await resolveInferenceCalls(branch.when, state, options),
+        then: await resolveInferenceCalls(branch.then, state, options),
       });
     }
     return {
       ...expression,
       branches,
-      ...(expression.otherwise ? { otherwise: await resolveTextEmbeddingCalls(expression.otherwise, state, options) } : {}),
+      ...(expression.otherwise ? { otherwise: await resolveInferenceCalls(expression.otherwise, state, options) } : {}),
     };
   }
   return expression;
@@ -2845,7 +5305,7 @@ async function resolveTextEmbeddingCalls(
 
 function validateMathCall(expression: Extract<Expr, { kind: "call" }>): void {
   const name = expression.name.toUpperCase();
-  const unary = ["ACOS", "ACOSH", "ASIN", "ASINH", "ATAN", "ATANH", "CBRT", "COS", "COSH", "EXP", "LOG10", "SIGNUM", "SIN", "SINH", "TAN", "TANH"];
+  const unary = ["ACOS", "ACOSH", "ASIN", "ASINH", "ATAN", "ATANH", "CBRT", "COS", "COSH", "EXP", "LOG10", "SIGNUM", "SIN", "SINH", "TAN", "TANH", "TO_DEGREES", "TO_RADIANS"];
   const binary = ["ATAN2", "COPY_SIGN", "HYPOT", "SCALB"];
   if (unary.includes(name) && expression.args.length !== 1) {
     throw badRequest(`ES|QL ${name} requires one argument`);
@@ -2864,6 +5324,268 @@ function validateMathCall(expression: Extract<Expr, { kind: "call" }>): void {
     if (expression.args.slice(1).some((point) => !isConstantExpression(point))) {
       throw badRequest("ES|QL ROUND_TO rounding points must be constant");
     }
+  }
+}
+
+const esqlDecayNumericTypes = new Set([
+  "byte", "short", "integer", "long", "unsigned_long", "half_float", "float", "double", "scaled_float",
+]);
+
+function validateEsqlDecayCallSyntax(expression: Extract<Expr, { kind: "call" }>): void {
+  if (expression.name.toUpperCase() !== "DECAY") return;
+  if (expression.args.length < 3 || expression.args.length > 4) {
+    throw badRequest("ES|QL DECAY requires a value, an origin, a scale, and optional options");
+  }
+  for (const [index, name] of [[1, "origin"], [2, "scale"]] as const) {
+    if (!isConstantExpression(expression.args[index]!)) throw badRequest(`ES|QL DECAY [${name}] must be constant`);
+  }
+  const optionsExpression = expression.args[3];
+  if (optionsExpression === undefined) return;
+  if (optionsExpression.kind !== "map") throw badRequest("ES|QL DECAY options must be a constant map");
+  if (!isConstantExpression(optionsExpression)) throw badRequest("ES|QL DECAY options must be a constant map");
+  const seen = new Set<string>();
+  for (const entry of optionsExpression.entries) {
+    if (!["decay", "offset", "type"].includes(entry.key)) {
+      throw badRequest(`ES|QL DECAY does not support option [${entry.key}]`);
+    }
+    if (seen.has(entry.key)) throw badRequest(`ES|QL DECAY option [${entry.key}] is specified more than once`);
+    seen.add(entry.key);
+  }
+}
+
+function validateEsqlScoreCallSyntax(expression: Extract<Expr, { kind: "call" }>): void {
+  if (expression.name.toUpperCase() !== "SCORE") return;
+  if (expression.args.length !== 1) throw badRequest("ES|QL SCORE requires one boolean expression");
+}
+
+function validateEsqlDecayTypes(expression: Extract<Expr, { kind: "call" }>, columns: EsqlColumn[]): string {
+  validateEsqlDecayCallSyntax(expression);
+  const valueType = inferredExpressionType(expression.args[0]!, columns);
+  if (!esqlDecayNumericTypes.has(valueType) && !["date", "datetime", "date_nanos", "geo_point", "cartesian_point"].includes(valueType)) {
+    throw badRequest(`ES|QL DECAY value must be numeric, a date, or a spatial point, found [${valueType}]`);
+  }
+  const originType = inferredExpressionType(expression.args[1]!, columns);
+  const scaleType = inferredExpressionType(expression.args[2]!, columns);
+  const options = expression.args[3]?.kind === "map" ? expression.args[3] : undefined;
+  const optionTypes = new Map(options?.entries.map((entry) => [entry.key, inferredExpressionType(entry.value, columns)]));
+  const numericOrigin = esqlDecayNumericTypes.has(originType);
+  if (esqlDecayNumericTypes.has(valueType)) {
+    if (!numericOrigin) throw badRequest(`ES|QL DECAY origin must be numeric, found [${originType}]`);
+    if (!esqlDecayNumericTypes.has(scaleType)) throw badRequest(`ES|QL DECAY scale must be numeric, found [${scaleType}]`);
+    const offsetType = optionTypes.get("offset");
+    if (offsetType !== undefined && offsetType !== "null" && !esqlDecayNumericTypes.has(offsetType)) {
+      throw badRequest(`ES|QL DECAY offset must be numeric, found [${offsetType}]`);
+    }
+  } else if (["date", "datetime", "date_nanos"].includes(valueType)) {
+    if (!["date", "datetime", "date_nanos"].includes(originType)) {
+      throw badRequest(`ES|QL DECAY origin must be a date, found [${originType}]`);
+    }
+    if (scaleType !== "time_duration") throw badRequest(`ES|QL DECAY scale must be a time_duration, found [${scaleType}]`);
+    const offsetType = optionTypes.get("offset");
+    if (offsetType !== undefined && offsetType !== "null" && offsetType !== "time_duration") {
+      throw badRequest(`ES|QL DECAY offset must be a time_duration, found [${offsetType}]`);
+    }
+  } else if (valueType === "geo_point") {
+    if (originType !== "geo_point") throw badRequest(`ES|QL DECAY origin must be a geo_point, found [${originType}]`);
+    if (!(["keyword", "text"].includes(scaleType))) throw badRequest(`ES|QL DECAY scale must be a distance string, found [${scaleType}]`);
+    const offsetType = optionTypes.get("offset");
+    if (offsetType !== undefined && offsetType !== "null" && !["keyword", "text"].includes(offsetType)) {
+      throw badRequest(`ES|QL DECAY offset must be a distance string, found [${offsetType}]`);
+    }
+  } else {
+    if (originType !== "cartesian_point") throw badRequest(`ES|QL DECAY origin must be a cartesian_point, found [${originType}]`);
+    if (!esqlDecayNumericTypes.has(scaleType)) throw badRequest(`ES|QL DECAY scale must be numeric, found [${scaleType}]`);
+    const offsetType = optionTypes.get("offset");
+    if (offsetType !== undefined && offsetType !== "null" && !esqlDecayNumericTypes.has(offsetType)) {
+      throw badRequest(`ES|QL DECAY offset must be numeric, found [${offsetType}]`);
+    }
+  }
+  const decayType = optionTypes.get("decay");
+  if (decayType !== undefined && decayType !== "null" && decayType !== "double") {
+    throw badRequest(`ES|QL DECAY [decay] must be a double, found [${decayType}]`);
+  }
+  const typeOption = options?.entries.find((entry) => entry.key === "type");
+  if (typeOption) {
+    const type = inferredExpressionType(typeOption.value, columns);
+    if (type !== "keyword" && type !== "null") throw badRequest(`ES|QL DECAY [type] must be a keyword, found [${type}]`);
+  }
+  return valueType;
+}
+
+function validateVectorFunctionCall(expression: Extract<Expr, { kind: "call" }>): void {
+  const name = expression.name.toUpperCase();
+  const arity = name === "V_MAGNITUDE" ? 1 : ["V_COSINE", "V_DOT_PRODUCT", "V_HAMMING", "V_L1_NORM", "V_L2_NORM"].includes(name) ? 2 : undefined;
+  if (arity !== undefined && expression.args.length !== arity) {
+    throw badRequest(`ES|QL ${name} requires ${arity} argument${arity === 1 ? "" : "s"}`);
+  }
+}
+
+function isDenseVectorArgument(expression: Expr, columns: EsqlColumn[]): boolean {
+  if (expression.kind === "literal" && expression.value == null) return true;
+  if (expression.kind === "list") {
+    return expression.values.length > 0 && expression.values.every((value) => {
+      const type = inferredExpressionType(value, columns);
+      return ["byte", "short", "integer", "long", "unsigned_long", "float", "double"].includes(type);
+    });
+  }
+  if (expression.kind === "literal" && Array.isArray(expression.value)) {
+    return expression.value.length > 0 && expression.value.every((value) => typeof value === "number" && Number.isFinite(value));
+  }
+  if (expression.kind === "call" && ["COALESCE", "IFNULL"].includes(expression.name.toUpperCase())) {
+    return expression.args.length > 0 && expression.args.every((argument) => isDenseVectorArgument(argument, columns));
+  }
+  return inferredExpressionType(expression, columns) === "dense_vector";
+}
+
+function validateVectorFunctionTypes(expression: Extract<Expr, { kind: "call" }>, columns: EsqlColumn[]): void {
+  validateVectorFunctionCall(expression);
+  const name = expression.name.toUpperCase();
+  if (name !== "V_MAGNITUDE" && !["V_COSINE", "V_DOT_PRODUCT", "V_HAMMING", "V_L1_NORM", "V_L2_NORM"].includes(name)) return;
+  for (const argument of expression.args) {
+    if (!isDenseVectorArgument(argument, columns)) {
+      throw badRequest(`ES|QL ${name} requires arguments of type [dense_vector]`);
+    }
+  }
+}
+
+function esqlDenseVector(value: unknown, name: string): number[] | null {
+  if (value === null || value === undefined) return null;
+  const vector = numericVector(value);
+  if (!vector) throw badRequest(`ES|QL ${name} requires a non-empty [dense_vector]`);
+  return vector;
+}
+
+function vectorFloatFma(accumulator: number, left: number, right: number): number {
+  return Math.fround(left * right + accumulator);
+}
+
+function vectorFloatSum(left: number[], right: number[], operation: "dot" | "l1" | "l2"): number {
+  let result = 0;
+  for (let index = 0; index < left.length; index += 1) {
+    const leftValue = left[index]!;
+    const rightValue = right[index]!;
+    if (operation === "dot") {
+      result = vectorFloatFma(result, leftValue, rightValue);
+    } else if (operation === "l1") {
+      result = Math.fround(result + Math.fround(Math.abs(Math.fround(leftValue - rightValue))));
+    } else {
+      const difference = Math.fround(leftValue - rightValue);
+      result = vectorFloatFma(result, difference, difference);
+    }
+  }
+  return result;
+}
+
+function javaByteValue(value: number): number {
+  const integer = value >= 2_147_483_647
+    ? 2_147_483_647
+    : value <= -2_147_483_648
+      ? -2_147_483_648
+      : Math.trunc(value);
+  return integer & 0xff;
+}
+
+function bitCount8(value: number): number {
+  let bits = value & 0xff;
+  bits -= (bits >>> 1) & 0x55;
+  bits = (bits & 0x33) + ((bits >>> 2) & 0x33);
+  return (bits + (bits >>> 4)) & 0x0f;
+}
+
+function indexedDenseVectorElementType(
+  expression: Extract<Expr, { kind: "call" }>,
+  row: Record<string, unknown>,
+): string | undefined {
+  if (expression.args.length !== 2) return undefined;
+  const mappings = (row as Record<PropertyKey, unknown>)[esqlDenseVectorMappingsKey] as Map<string, EsqlDenseVectorMapping> | undefined;
+  const isVectorLiteral = (argument: Expr): boolean => argument.kind === "list"
+    || argument.kind === "literal" && Array.isArray(argument.value);
+  for (const [fieldArgument, literalArgument] of [
+    [expression.args[0]!, expression.args[1]!],
+    [expression.args[1]!, expression.args[0]!],
+  ] as const) {
+    if (fieldArgument.kind !== "field" || !isVectorLiteral(literalArgument)) continue;
+    const mapping = mappings?.get(fieldArgument.name);
+    if (mapping?.indexed) return mapping.elementType;
+  }
+  return undefined;
+}
+
+function signedByteValue(value: number): number {
+  const byte = javaByteValue(value);
+  return byte > 127 ? byte - 256 : byte;
+}
+
+function vectorByteIntSum(left: number[], right: number[], operation: "dot" | "l1" | "l2"): number {
+  let result = 0;
+  for (let index = 0; index < left.length; index += 1) {
+    const leftValue = signedByteValue(left[index]!);
+    const rightValue = signedByteValue(right[index]!);
+    if (operation === "dot") result = (result + leftValue * rightValue) | 0;
+    else if (operation === "l1") result = Math.fround(result + Math.abs(leftValue - rightValue));
+    else {
+      const difference = leftValue - rightValue;
+      result = (result + difference * difference) | 0;
+    }
+  }
+  return result;
+}
+
+function vectorByteCosine(left: number[], right: number[]): number {
+  let dot = 0;
+  let leftMagnitude = 0;
+  let rightMagnitude = 0;
+  for (let index = 0; index < left.length; index += 1) {
+    const leftValue = signedByteValue(left[index]!);
+    const rightValue = signedByteValue(right[index]!);
+    dot = (dot + leftValue * rightValue) | 0;
+    leftMagnitude = (leftMagnitude + leftValue * leftValue) | 0;
+    rightMagnitude = (rightMagnitude + rightValue * rightValue) | 0;
+  }
+  return Math.fround(dot / Math.sqrt(leftMagnitude * rightMagnitude));
+}
+
+function evaluateVectorFunction(name: string, values: unknown[], indexedVectorElementType?: string): number | null {
+  if (values.some((value) => value === null || value === undefined)) return null;
+  const left = esqlDenseVector(values[0], name);
+  if (!left) return null;
+  if (name === "V_MAGNITUDE") {
+    return Math.fround(Math.sqrt(vectorFloatSum(left, left, "dot")));
+  }
+  const right = esqlDenseVector(values[1], name);
+  if (!right) return null;
+  if (left.length !== right.length) {
+    throw badRequest(`vector dimensions differ:${left.length}!=${right.length}`);
+  }
+  if (name === "V_HAMMING" && (indexedVectorElementType === "float" || indexedVectorElementType === "bfloat16")) {
+    throw new ApiError(500, "unsupported_operation_exception", "Hamming distance is not supported for float vectors");
+  }
+  const byteVectorPushdown = indexedVectorElementType === "byte" || indexedVectorElementType === "bit";
+  switch (name) {
+    case "V_COSINE": {
+      if (byteVectorPushdown) return vectorByteCosine(left, right);
+      const dot = vectorFloatSum(left, right, "dot");
+      const leftMagnitude = vectorFloatSum(left, left, "dot");
+      const rightMagnitude = vectorFloatSum(right, right, "dot");
+      return Math.fround(dot / Math.sqrt(leftMagnitude * rightMagnitude));
+    }
+    case "V_DOT_PRODUCT": return byteVectorPushdown
+      ? Math.fround(vectorByteIntSum(left, right, "dot"))
+      : vectorFloatSum(left, right, "dot");
+    case "V_HAMMING": {
+      let distance = 0;
+      for (let index = 0; index < left.length; index += 1) {
+        distance += bitCount8(javaByteValue(left[index]!) ^ javaByteValue(right[index]!));
+      }
+      return Math.fround(distance);
+    }
+    case "V_L1_NORM": return byteVectorPushdown
+      ? vectorByteIntSum(left, right, "l1")
+      : vectorFloatSum(left, right, "l1");
+    case "V_L2_NORM": return Math.fround(Math.sqrt(byteVectorPushdown
+      ? vectorByteIntSum(left, right, "l2")
+      : vectorFloatSum(left, right, "l2")));
+    default: return null;
   }
 }
 
@@ -2989,11 +5711,18 @@ function validateChunkCalls(expression: Expr): void {
   switch (expression.kind) {
     case "call":
       validateMatchCall(expression);
+      validateEsqlScoreCallSyntax(expression);
       validateToTextCall(expression);
+      validateMetricConversionCall(expression);
+      validateHistogramConversionCall(expression);
+      validateScalarConversionCall(expression);
+      validateSpatialConversionCall(expression);
       validateChunkCall(expression);
       validateTopSnippetsCall(expression);
       validateToVersionCall(expression);
       validateMathCall(expression);
+      validateEsqlDecayCallSyntax(expression);
+      validateVectorFunctionCall(expression);
       validateMultivalueCall(expression);
       validateConditionalCall(expression);
       validateDateCall(expression);
@@ -3002,6 +5731,7 @@ function validateChunkCalls(expression: Expr): void {
       expression.args.forEach(validateChunkCalls);
       break;
     case "list":
+    case "tuple":
       expression.values.forEach(validateChunkCalls);
       break;
     case "map":
@@ -3128,7 +5858,8 @@ function normalizeEqlOptionalFields(condition: string, optionalFields?: Map<stri
 function expressionHasEqlField(expression: Expr): boolean {
   switch (expression.kind) {
     case "field": return true;
-    case "list": return expression.values.some(expressionHasEqlField);
+    case "list":
+    case "tuple": return expression.values.some(expressionHasEqlField);
     case "map": return expression.entries.some((entry) => expressionHasEqlField(entry.value));
     case "unary":
     case "cast":
@@ -3140,7 +5871,8 @@ function expressionHasEqlField(expression: Expr): boolean {
       || Boolean(expression.otherwise && expressionHasEqlField(expression.otherwise));
     case "call": return expression.args.some(expressionHasEqlField);
     case "literal":
-    case "star": return false;
+    case "star":
+    case "subquery": return false;
   }
 }
 
@@ -3158,7 +5890,8 @@ function validateEqlFieldComparisons(expression: Expr): void {
       validateEqlFieldComparisons(expression.left);
       validateEqlFieldComparisons(expression.right);
       break;
-    case "list": expression.values.forEach(validateEqlFieldComparisons); break;
+    case "list":
+    case "tuple": expression.values.forEach(validateEqlFieldComparisons); break;
     case "map": expression.entries.forEach((entry) => validateEqlFieldComparisons(entry.value)); break;
     case "unary":
     case "cast":
@@ -3194,7 +5927,8 @@ function parseEqlCondition(condition: string): { expression: Expr; references: E
   const collect = (value: Expr): void => {
     switch (value.kind) {
       case "field": names.set(value.name, (names.get(value.name) ?? 0) + 1); break;
-      case "list": value.values.forEach(collect); break;
+      case "list":
+      case "tuple": value.values.forEach(collect); break;
       case "map": value.entries.forEach((entry) => collect(entry.value)); break;
       case "unary":
       case "cast":
@@ -3409,6 +6143,7 @@ function expressionName(expression: Expr): string {
 
 function inferredExpressionType(expression: Expr, columns: EsqlColumn[]): string {
   if (expression.kind === "field") return columns.find((column) => column.name === expression.name)?.type ?? "keyword";
+  if (expression.kind === "tuple" || expression.kind === "subquery") return "unsupported";
   if (expression.kind === "map") return "unsupported";
   if (expression.kind === "list") return expression.values.length === 0 ? "null" : inferredExpressionType(expression.values[0]!, columns);
   if (expression.kind === "literal") {
@@ -3419,7 +6154,14 @@ function inferredExpressionType(expression: Expr, columns: EsqlColumn[]): string
     if (typeof expression.value === "number") return Number.isInteger(expression.value) ? "long" : "double";
     return expression.value === null ? "null" : "keyword";
   }
-  if (expression.kind === "cast") return expression.target.toLowerCase();
+  if (expression.kind === "cast") {
+    const target = expression.target.toLowerCase();
+    if (target === "counter" || target === "gauge") {
+      return metricConversionResultType(target === "counter" ? "TO_COUNTER" : "TO_GAUGE", inferredExpressionType(expression.value, columns));
+    }
+    if (target === "tdigest" || target === "exponential_histogram") return target;
+    return target;
+  }
   if (expression.kind === "unary" || expression.kind === "binary") return expression.operator === "AND" || expression.operator === "OR"
     || ["==", "!=", "<>", "<", "<=", ">", ">=", "IN", "NOT IN", "LIKE", "NOT LIKE", "RLIKE", ":"].includes(expression.operator.toUpperCase())
     ? "boolean" : "double";
@@ -3427,8 +6169,27 @@ function inferredExpressionType(expression: Expr, columns: EsqlColumn[]): string
   if (expression.kind === "case") return expression.branches.length > 0 ? inferredExpressionType(expression.branches[0]!.then, columns) : "null";
   if (expression.kind === "call") {
     const upper = expression.name.toUpperCase();
+    if (upper === "CATEGORIZE") return "keyword";
+    if (upper === "DECAY" || upper === "SCORE") return "double";
+    if (["V_COSINE", "V_DOT_PRODUCT", "V_HAMMING", "V_L1_NORM", "V_L2_NORM", "V_MAGNITUDE"].includes(upper)) return "double";
+    if (upper === "TO_COUNTER" || upper === "TO_GAUGE") {
+      const inputType = expression.args[0] ? inferredExpressionType(expression.args[0], columns) : "null";
+      return metricConversionResultType(upper, inputType);
+    }
+    if (upper === "TO_TDIGEST") return "tdigest";
+    if (upper === "TO_EXPONENTIAL_HISTOGRAM") return "exponential_histogram";
+    const gridConversionType = esqlSpatialGridConversionType(upper);
+    if (gridConversionType) return gridConversionType;
+    if (scalarConversionName(upper) === "TO_UNSIGNED_LONG") return "unsigned_long";
+    if (scalarConversionName(upper) === "TO_AGGREGATE_METRIC_DOUBLE") return "aggregate_metric_double";
+    if (scalarConversionName(upper) === "TO_DENSE_VECTOR") return "dense_vector";
     if (upper === "KNN") return "boolean";
-    if (upper === "TEXT_EMBEDDING") return "dense_vector";
+    if (upper === "BUCKET") {
+      const inputType = expression.args[0] ? inferredExpressionType(expression.args[0], columns) : "keyword";
+      if (esqlBucketHistogramTypes.has(inputType)) return "double_range";
+      return inputType === "date" || inputType === "date_nanos" ? inputType : "double";
+    }
+    if (upper === "TEXT_EMBEDDING" || upper === "EMBEDDING") return "dense_vector";
     if (isEsqlMultivalueFunction(upper)) {
       if (["MV_GREATER", "MV_IN_RANGE", "MV_INTERSECTS", "MV_LESS", "MV_LIKE", "MV_RLIKE", "MV_CONTAINS"].includes(upper)) return "boolean";
       if (upper === "MV_COUNT") return "integer";
@@ -3442,12 +6203,52 @@ function inferredExpressionType(expression: Expr, columns: EsqlColumn[]): string
     if (["LENGTH", "STRLEN", "BYTE_LENGTH", "BIT_LENGTH", "LOCATE"].includes(upper)) return "integer";
     if (["COUNT", "COUNT_DISTINCT", "DATE_EXTRACT", "DAY", "HOUR", "MONTH", "YEAR", "TO_LONG"].includes(upper)) return "long";
     if (upper === "DATE_DIFF") return "integer";
+    if (upper === "DATE_UNIT_COUNT") return "long";
     if (upper === "TO_INTEGER") return "integer";
-    if (["ABS", "ACOS", "ACOSH", "ASIN", "ASINH", "ATAN", "ATAN2", "ATANH", "AVG", "CBRT", "COS", "COSH", "E", "EXP", "FLOOR", "CEIL", "CEILING", "HYPOT", "LOG", "LOG10", "PI", "POW", "POWER", "SCALB", "SIGNUM", "SIN", "SINH", "SQRT", "TAU", "TAN", "TANH", "SUM", "TO_DOUBLE", "TO_FLOAT"].includes(upper)) return "double";
+    if (["ST_X", "ST_Y", "ST_XMIN", "ST_XMAX", "ST_YMIN", "ST_YMAX"].includes(upper)) return "double";
+    if (upper === "ST_BUFFER") {
+      const inputType = expression.args[0] ? inferredExpressionType(expression.args[0], columns) : "geo_shape";
+      return inputType.startsWith("cartesian_") ? "cartesian_shape" : "geo_shape";
+    }
+    if (["ST_UNION", "ST_INTERSECTION", "ST_DIFFERENCE", "ST_SYMDIFFERENCE"].includes(upper)) {
+      const inputType = expression.args[0] ? inferredExpressionType(expression.args[0], columns) : "geo_shape";
+      return inputType.startsWith("cartesian_") ? "cartesian_shape" : "geo_shape";
+    }
+    if (upper === "ST_SIMPLIFY" || upper === "ST_SIMPLIFYPRESERVETOPOLOGY") {
+      const toleranceType = expression.args[1] ? inferredExpressionType(expression.args[1], columns) : "null";
+      return toleranceType === "null" ? "null"
+        : expression.args[0] ? inferredExpressionType(expression.args[0], columns) : "geo_shape";
+    }
+    if (upper === "ST_DISTANCE") return "double";
+    if (["ST_INTERSECTS", "ST_DISJOINT", "ST_CONTAINS", "ST_WITHIN"].includes(upper)) return "boolean";
+    if (upper === "ST_GEOHASH") return "geohash";
+    if (upper === "ST_GEOTILE") return "geotile";
+    if (upper === "ST_GEOHEX") return "geohex";
+    if (upper === "ST_GEOMETRYTYPE") return "keyword";
+    if (upper === "ST_ISEMPTY") return "boolean";
+    if (upper === "ST_DIMENSION" || upper === "ST_NPOINTS") return "integer";
+    if (upper === "ST_ENVELOPE") {
+      const inputType = expression.args[0] ? inferredExpressionType(expression.args[0], columns) : "geo_shape";
+      return inputType.startsWith("cartesian_") ? "cartesian_shape" : "geo_shape";
+    }
+    if (upper === "TO_STRING") return "keyword";
+    if (upper === "ST_CENTROID_AGG") {
+      const inputType = expression.args[0] ? inferredExpressionType(expression.args[0], columns) : "geo_point";
+      return inputType.startsWith("cartesian_") ? "cartesian_point" : "geo_point";
+    }
+    if (upper === "ST_EXTENT_AGG") {
+      const inputType = expression.args[0] ? inferredExpressionType(expression.args[0], columns) : "geo_point";
+      return inputType.startsWith("cartesian_") ? "cartesian_shape" : "geo_shape";
+    }
+    if (["ABS", "ACOS", "ACOSH", "ASIN", "ASINH", "ATAN", "ATAN2", "ATANH", "AVG", "CBRT", "COS", "COSH", "E", "EXP", "FLOOR", "CEIL", "CEILING", "HYPOT", "LOG", "LOG10", "PI", "POW", "POWER", "SCALB", "SIGNUM", "SIN", "SINH", "SQRT", "TAU", "TAN", "TANH", "TO_DEGREES", "TO_RADIANS", "SUM", "TO_DOUBLE", "TO_FLOAT"].includes(upper)) return "double";
     if (upper === "ROUND") return expression.args.length > 0 ? inferredExpressionType(expression.args[0]!, columns) : "double";
     if (upper === "COPY_SIGN") return expression.args.length > 0 ? inferredExpressionType(expression.args[0]!, columns) : "double";
     if (upper === "ROUND_TO") return expression.args.length > 0 ? inferredExpressionType(expression.args[0]!, columns) : "double";
     if (upper === "TO_DATE_NANOS") return "date_nanos";
+    if (upper === "TO_GEOPOINT") return "geo_point";
+    if (upper === "TO_GEOSHAPE") return "geo_shape";
+    if (upper === "TO_CARTESIANPOINT") return "cartesian_point";
+    if (upper === "TO_CARTESIANSHAPE") return "cartesian_shape";
     if (upper === "TO_TEXT") return "text";
     if (upper === "TO_VERSION" || upper === "TO_VER") return "version";
     if (["NOW", "TO_DATETIME", "TO_DATE", "DATE_TRUNC", "DATE_PARSE"].includes(upper)) return "date";
@@ -3469,7 +6270,7 @@ function inferredExpressionType(expression: Expr, columns: EsqlColumn[]): string
     }
     if (["RANGE_CONTAINS", "RANGE_INTERSECTS", "RANGE_WITHIN"].includes(upper)) return "boolean";
     if (["TO_IP", "IP_PREFIX"].includes(upper)) return "ip";
-    if (["STARTS_WITH", "ENDS_WITH", "CONTAINS", "MATCH", "MATCH_PHRASE", "CIDR_MATCH"].includes(upper)) return "boolean";
+    if (["STARTS_WITH", "ENDS_WITH", "CONTAINS", "MATCH", "MATCH_PHRASE", "QSTR", "KQL", "CIDR_MATCH"].includes(upper)) return "boolean";
     if (["CHUNK", "TOP_SNIPPETS", "DATE_FORMAT", "DAY_NAME", "MONTH_NAME", "LOWER", "UPPER", "TO_LOWER", "TO_UPPER", "TRIM", "LTRIM", "RTRIM", "LEFT", "RIGHT", "SUBSTRING", "REVERSE", "REPEAT", "SPACE", "SPLIT", "FIELD_EXTRACT", "JSON_EXTRACT", "JSON_STRING", "TO_BASE64", "FROM_BASE64", "URL_DECODE", "URL_ENCODE", "URL_ENCODE_COMPONENT", "HASH", "REPLACE", "MD5", "SHA1", "SHA256"].includes(upper)) return "keyword";
     if (["CONCAT", "TO_STRING", "COALESCE", "IFNULL"].includes(upper)) return expression.args.length > 0 ? inferredExpressionType(expression.args[0]!, columns) : "keyword";
     if (upper === "CASE") return expression.args.length > 1 ? inferredExpressionType(expression.args[1]!, columns) : "keyword";
@@ -3500,11 +6301,64 @@ function mappingFieldTypes(mappings: Record<string, unknown>): Map<string, strin
   return fields;
 }
 
+interface EsqlDenseVectorMapping {
+  elementType: string;
+  indexed: boolean;
+  dimensions?: number;
+}
+
+function mappingDenseVectorFields(mappings: Record<string, unknown>): Map<string, EsqlDenseVectorMapping> {
+  const vectors = new Map<string, EsqlDenseVectorMapping>();
+  const visit = (properties: Record<string, unknown>, prefix = ""): void => {
+    for (const [name, raw] of Object.entries(properties)) {
+      const definition = raw !== null && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+      const field = prefix ? prefix + "." + name : name;
+      if (definition.type === "dense_vector") {
+        const dimensions = Number(definition.dims);
+        vectors.set(field, {
+          elementType: String(definition.element_type ?? "float"),
+          indexed: definition.index !== false,
+          ...(Number.isSafeInteger(dimensions) && dimensions > 0 ? { dimensions } : {}),
+        });
+      }
+      const nested = definition.properties;
+      if (nested !== null && typeof nested === "object" && !Array.isArray(nested)) visit(nested as Record<string, unknown>, field);
+      const multiFields = definition.fields;
+      if (multiFields !== null && typeof multiFields === "object" && !Array.isArray(multiFields)) {
+        visit(multiFields as Record<string, unknown>, field);
+      }
+    }
+  };
+  const properties = mappings.properties;
+  if (properties !== null && typeof properties === "object" && !Array.isArray(properties)) visit(properties as Record<string, unknown>);
+  return vectors;
+}
+
 function normalizedFieldType(type: string): string {
   if (["byte", "short", "integer"].includes(type)) return "integer";
   if (["float", "half_float", "scaled_float"].includes(type)) return "double";
+  if (type === "point") return "cartesian_point";
+  if (type === "shape") return "cartesian_shape";
   if (["constant_keyword", "wildcard"].includes(type)) return "keyword";
   return type;
+}
+
+export function esqlColumnsForMappings(mappings: Record<string, unknown>): EsqlColumn[] {
+  return [...mappingFieldTypes(mappings)].map(([name, type]) => ({ name, type: normalizedFieldType(type) }));
+}
+
+function metricConversionResultType(name: "TO_COUNTER" | "TO_GAUGE", type: string): string {
+  const normalized = normalizedFieldType(type);
+  if (normalized === "null") return "null";
+  if (name === "TO_COUNTER") {
+    if (["counter_integer", "counter_long", "counter_double"].includes(normalized)) return normalized;
+    if (["integer", "long", "double"].includes(normalized)) return `counter_${normalized}`;
+    return normalized;
+  }
+  if (normalized === "counter_integer") return "integer";
+  if (normalized === "counter_long") return "long";
+  if (normalized === "counter_double") return "double";
+  return normalized;
 }
 
 function sourceField(source: Record<string, unknown>, name: string): unknown {
@@ -3563,7 +6417,7 @@ function parseFillNullStage(argument: string, params: unknown, state: Expression
 
   const expression = parseExpression(fillText, params, state);
   const constant = constantExpressionValue(expression);
-  if (!constant.constant || expression.kind === "list") {
+  if (!constant.constant || expression.kind === "list" || expression.kind === "tuple") {
     throw badRequest("ES|QL FILLNULL fill value must be a literal or query parameter");
   }
   if (constant.value === null) {
@@ -3695,6 +6549,14 @@ function warningLocation(query: string, position: number): string {
   return `Line ${line}:${column}: `;
 }
 
+function addEsqlKnnWarning(state: ExpressionParseState, detail: string): void {
+  const warnings = state.knnWarnings;
+  if (!warnings || warnings.size >= 20) return;
+  const query = state.knnWarningQuery ?? "";
+  const position = state.knnWarningPosition ?? 0;
+  warnings.add(`${warningLocation(query, position)}[KNN] ${detail}`);
+}
+
 function formatFillNullWarning(query: string, position: number, value: string): string {
   const location = warningLocation(query, position);
   if (value.startsWith("multi_value:")) {
@@ -3707,6 +6569,22 @@ function formatFillNullWarning(query: string, position: number, value: string): 
   return mode === "default"
     ? `${location}[FILLNULL] the following fields have no default fill value for their type and were left unchanged: [${shown.join(", ")}]; provide an explicit value${suffix}`
     : `${location}[FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [${shown.join(", ")}]${suffix}`;
+}
+
+function formatEsqlUriPartsWarning(query: string, position: number, detail: string): string {
+  return `${warningLocation(query, position)}[URI_PARTS] ${detail}; the component fields are null`;
+}
+
+function formatEsqlRegisteredDomainWarning(query: string, position: number, detail: string): string {
+  return `${warningLocation(query, position)}[REGISTERED_DOMAIN] ${detail}; the component fields are null`;
+}
+
+function formatEsqlUserAgentWarning(query: string, position: number, detail: string): string {
+  return `${warningLocation(query, position)}[USER_AGENT] ${detail}; the component fields are null`;
+}
+
+function formatEsqlIpLocationWarning(query: string, position: number, detail: string): string {
+  return `${warningLocation(query, position)}[IP_LOCATION] ${detail}; the component fields are null or use the database-unavailable marker`;
 }
 
 function parseExpressionAlias(value: string, params: unknown, state?: ExpressionParseState): { expression: Expr; name: string; type: string } {
@@ -3774,17 +6652,216 @@ function parseNamedExpression(value: string, params: unknown, state: ExpressionP
   return { name: expressionName(expression), expression };
 }
 
-function parseFromCommand(value: string): { indices: string[]; metadata: string[] } {
+function parenthesizedEsqlQuery(value: string): string | undefined {
+  const text = value.trim();
+  if (!text.startsWith("(")) return undefined;
+  let depth = 0;
+  let quote = "";
+  for (let position = 0; position < text.length; position += 1) {
+    const character = text[position]!;
+    if (quote) {
+      if (quote === '"""') {
+        if (text.startsWith('"""', position)) { quote = ""; position += 2; }
+      } else if (character === "\\") position += 1;
+      else if (character === quote) {
+        if (text[position + 1] === quote) position += 1;
+        else quote = "";
+      }
+      continue;
+    }
+    if (character === '"' && text.startsWith('"""', position)) { quote = '"""'; position += 2; }
+    else if (character === "'" || character === '"' || character === "`" ) quote = character;
+    else if (character === "(") depth += 1;
+    else if (character === ")") {
+      depth -= 1;
+      if (depth === 0) {
+        if (text.slice(position + 1).trim()) return undefined;
+        const query = text.slice(1, position).trim();
+        return /^(FROM|ROW|TS)\b/i.test(query) ? query : undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
+const ESQL_FROM_METADATA_FIELDS = new Set([
+  "_id", "_index", "_score", "_version", "_source", "_ignored", "_index_mode", "_tsid", "_size", "_class", "_name",
+  ...ESQL_FILE_METADATA_COLUMNS,
+]);
+const ESQL_FILE_METADATA_COLUMN_SET = new Set<string>(ESQL_FILE_METADATA_COLUMNS);
+
+function esqlMetadataFieldType(field: string): string {
+  if (field === "_score") return "double";
+  if (["_version", "_file.size", "_file.record_ref"].includes(field)) return "long";
+  if (field === "_source") return "_source";
+  if (field === "_tsid") return "_tsid";
+  if (field === "_size") return "integer";
+  if (field === "_file.modified") return "datetime";
+  return "keyword";
+}
+
+function parseFromCommand(value: string): { indices: string[]; metadata: string[]; sources: EsqlFromSource[] } {
   const metadataPosition = findTopLevelKeyword(value, "METADATA");
   const indexText = (metadataPosition < 0 ? value : value.slice(0, metadataPosition)).trim();
-  const indices = splitTopLevel(indexText, ",").map((index) => unquoteIdentifier(index.trim()));
-  if (indices.length === 0 || indices.some((index) => !index)) throw badRequest("ES|QL FROM requires at least one index pattern");
+  const entries = splitTopLevel(indexText, ",");
+  const sources = entries.map((entry): EsqlFromSource => {
+    const subquery = parenthesizedEsqlQuery(entry);
+    return subquery === undefined
+      ? { kind: "index", value: unquoteIdentifier(entry.trim()) }
+      : { kind: "subquery", value: subquery };
+  });
+  if (sources.length === 0 || sources.some(({ value: source }) => !source)) throw badRequest("ES|QL FROM requires at least one index pattern or subquery");
+  const indices = sources.filter((source) => source.kind === "index").map((source) => source.value);
   const metadata = metadataPosition < 0 ? [] : splitTopLevel(value.slice(metadataPosition + "METADATA".length), ",").map(unquoteIdentifier);
-  if (metadata.some((field) => !["_id", "_index", "_score", "_version", "_ignored"].includes(field))) {
-    const unsupported = metadata.find((field) => !["_id", "_index", "_score", "_version", "_ignored"].includes(field));
+  if (metadata.some((field) => !ESQL_FROM_METADATA_FIELDS.has(field))) {
+    const unsupported = metadata.find((field) => !ESQL_FROM_METADATA_FIELDS.has(field));
     throw badRequest(`ES|QL metadata field [${unsupported}] is not supported`);
   }
-  return { indices, metadata };
+  return { indices, metadata, sources };
+}
+
+function subqueriesInExpressionText(value: string): string[] {
+  const tokens = tokenizeExpression(value);
+  const queries: string[] = [];
+  for (let position = 0; position < tokens.length; position += 1) {
+    const token = tokens[position]!;
+    if (token.kind !== "word" || token.value.toUpperCase() !== "IN") continue;
+    const open = tokens[position + 1];
+    const source = tokens[position + 2];
+    if (open?.kind !== "symbol" || open.value !== "(" || source?.kind !== "word"
+      || !["FROM", "ROW", "TS"].includes(source.value.toUpperCase())) continue;
+    let depth = 0;
+    let closing = -1;
+    for (let index = position + 1; index < tokens.length; index += 1) {
+      const candidate = tokens[index]!;
+      if (candidate.kind !== "symbol") continue;
+      if (candidate.value === "(") depth += 1;
+      else if (candidate.value === ")") {
+        depth -= 1;
+        if (depth === 0) { closing = index; break; }
+      }
+    }
+    if (closing < 0) throw badRequest("ES|QL IN subquery is missing its closing parenthesis");
+    const query = value.slice(source.start, tokens[closing]!.start).trim();
+    if (!query) throw badRequest("ES|QL IN subquery requires a query");
+    queries.push(query);
+    position = closing;
+  }
+  return queries;
+}
+
+function esqlStageExpressions(
+  command: string,
+  argument: string,
+  params: unknown,
+  state: ExpressionParseState,
+): Expr[] {
+  if (command === "WHERE") return [parseExpression(argument, params, state)];
+  if (command === "EVAL") return splitTopLevel(argument, ",").map((part) => parseNamedExpression(part, params, state).expression);
+  if (command === "STATS" || command === "INLINE STATS") {
+    const byPosition = findTopLevelKeyword(argument, "BY");
+    const metricText = (byPosition < 0 ? argument : argument.slice(0, byPosition)).trim();
+    const groupText = byPosition < 0 ? "" : argument.slice(byPosition + 2).trim();
+    const expressions: Expr[] = [];
+    for (const part of splitTopLevel(metricText, ",")) {
+      const wherePosition = findTopLevelKeyword(part, "WHERE");
+      const projection = (wherePosition < 0 ? part : part.slice(0, wherePosition)).trim();
+      if (projection) expressions.push(parseNamedExpression(projection, params, state).expression);
+      if (wherePosition >= 0) expressions.push(parseExpression(part.slice(wherePosition + "WHERE".length), params, state));
+    }
+    if (groupText) {
+      for (const group of splitTopLevel(groupText, ",")) expressions.push(parseNamedExpression(group, params, state).expression);
+    }
+    return expressions;
+  }
+  return [];
+}
+
+function validatePreparedSubqueryExpressions(
+  expression: Expr,
+  columns: EsqlColumn[],
+  state: ExpressionParseState,
+): void {
+  if (expression.kind === "binary") {
+    if (["IN", "NOT IN"].includes(expression.operator.toUpperCase()) && expression.right.kind === "subquery") {
+      subqueryCandidates(expression, evaluationOptions(state, columns));
+    }
+    validatePreparedSubqueryExpressions(expression.left, columns, state);
+    if (expression.right.kind !== "subquery") validatePreparedSubqueryExpressions(expression.right, columns, state);
+  } else if (expression.kind === "list" || expression.kind === "tuple") {
+    expression.values.forEach((value) => validatePreparedSubqueryExpressions(value, columns, state));
+  } else if (expression.kind === "map") {
+    expression.entries.forEach((entry) => validatePreparedSubqueryExpressions(entry.value, columns, state));
+  } else if (expression.kind === "unary" || expression.kind === "cast" || expression.kind === "is_null") {
+    validatePreparedSubqueryExpressions(expression.value, columns, state);
+  } else if (expression.kind === "between") {
+    validatePreparedSubqueryExpressions(expression.value, columns, state);
+    validatePreparedSubqueryExpressions(expression.lower, columns, state);
+    validatePreparedSubqueryExpressions(expression.upper, columns, state);
+  } else if (expression.kind === "case") {
+    for (const branch of expression.branches) {
+      validatePreparedSubqueryExpressions(branch.when, columns, state);
+      validatePreparedSubqueryExpressions(branch.then, columns, state);
+    }
+    if (expression.otherwise) validatePreparedSubqueryExpressions(expression.otherwise, columns, state);
+  } else if (expression.kind === "call") {
+    expression.args.forEach((argument) => validatePreparedSubqueryExpressions(argument, columns, state));
+  }
+}
+
+function validateEsqlStageSubqueries(
+  command: string,
+  argument: string,
+  params: unknown,
+  columns: EsqlColumn[],
+  state: ExpressionParseState,
+): void {
+  const validationState = { ...state };
+  if (command === "EVAL") {
+    const availableColumns = columns.map((column) => ({ ...column }));
+    for (const part of splitTopLevel(argument, ",")) {
+      const item = parseNamedExpression(part, params, validationState);
+      validatePreparedSubqueryExpressions(item.expression, availableColumns, validationState);
+      const type = inferredExpressionType(item.expression, availableColumns);
+      const existing = availableColumns.find((column) => column.name === item.name);
+      if (existing) existing.type = type;
+      else availableColumns.push({ name: item.name, type });
+    }
+    return;
+  }
+  for (const expression of esqlStageExpressions(command, argument, params, validationState)) {
+    validatePreparedSubqueryExpressions(expression, columns, validationState);
+  }
+}
+
+async function prepareEsqlSubqueries(
+  engine: ElasticsearchEngine,
+  queryTexts: string[],
+  state: ExpressionParseState,
+  options: EsqlExecutionOptions,
+  depth: number,
+): Promise<void> {
+  const results = state.subqueryResults ??= new Map<string, EsqlSubqueryResult>();
+  for (const query of queryTexts) {
+    if (results.has(query)) continue;
+    if (depth >= 16) throw badRequest("ES|QL subqueries exceed the maximum nesting depth [16]");
+    const nestedOptions: InternalEsqlExecutionOptions = {
+      ...options,
+      profile: false,
+      includeExecutionMetadata: false,
+      [esqlSubqueryDepthKey]: depth + 1,
+      ...(state.queryNow === undefined ? {} : { [esqlQueryNowKey]: state.queryNow }),
+    };
+    const result = await executeEsql(engine, query, nestedOptions);
+    if (result.values.length > (options.maxRows ?? 1_000_000)) {
+      throw badRequest(`ES|QL subquery exceeds the maximum row count [${options.maxRows ?? 1_000_000}]`);
+    }
+    results.set(query, {
+      columns: result.columns.map((column) => ({ ...column })),
+      values: result.values.map((row) => [...row]),
+      ...(result._shards ? { shards: { ...result._shards } } : {}),
+    });
+  }
 }
 
 const timeSeriesPromQLFunctions = new Map([
@@ -3810,7 +6887,12 @@ interface ParsedTimeSeriesMetric {
 
 interface ParsedTimeSeriesStats {
   metrics: ParsedTimeSeriesMetric[];
-  groups: Array<{ name: string; expression: Expr; type: string }>;
+  groups: Array<{
+    name: string;
+    expression: Expr;
+    type: string;
+    without?: { excludedFields: string[] };
+  }>;
   bucketExpression?: Expr;
   bucketMs?: number;
 }
@@ -3832,7 +6914,27 @@ function parseTimeSeriesStats(argument: string, params: unknown, state: Expressi
   const groupText = byPosition < 0 ? "" : argument.slice(byPosition + 2).trim();
   const groups = groupText ? splitTopLevel(groupText, ",").map((part) => {
     const named = parseNamedExpression(part, params, state);
-    return { name: named.name, expression: named.expression, type: inferredExpressionType(named.expression, []) };
+    const expression = named.expression;
+    const withoutCalls = expressionCalls(expression, "WITHOUT");
+    if (withoutCalls.length > 0 && (expression.kind !== "call" || expression.name.toUpperCase() !== "WITHOUT")) {
+      throw badRequest("ES|QL WITHOUT must be used directly as a TS STATS grouping expression");
+    }
+    if (expression.kind !== "call" || expression.name.toUpperCase() !== "WITHOUT") {
+      return { name: named.name, expression, type: inferredExpressionType(expression, []) };
+    }
+    const excludedFields = expression.args.map((field): string => {
+      if (field.kind !== "field") throw badRequest("ES|QL WITHOUT requires field names as arguments");
+      return field.name;
+    });
+    const assignment = findTopLevelKeyword(part, "=");
+    const hasAlias = Boolean(splitAlias(part).alias)
+      || assignment > 0 && part[assignment - 1] !== "=" && part[assignment + 1] !== "=";
+    return {
+      name: hasAlias ? named.name : "_timeseries",
+      expression,
+      type: "keyword",
+      without: { excludedFields: [...new Set(excludedFields)] },
+    };
   }) : [];
   const bucketGroups = groups.filter(({ expression }) => expression.kind === "call" && expression.name.toUpperCase() === "TBUCKET");
   if (bucketGroups.length > 1) throw badRequest("ES|QL TS STATS supports one TBUCKET grouping expression");
@@ -3889,7 +6991,8 @@ function parseTimeSeriesStats(argument: string, params: unknown, state: Expressi
       const window = timeSeriesDurationMilliseconds(evaluate(expression.args[1], {}, evaluationOptions(state, [])));
       if (window === undefined) throw badRequest(`ES|QL TS ${timeSeriesFunction} window must be a positive time duration`);
     }
-    if (!outerAggregation && groups.some(({ expression: group }) => group.kind !== "call" || group.name.toUpperCase() !== "TBUCKET")) {
+    if (!outerAggregation && groups.some(({ expression: group }) =>
+      group.kind !== "call" || !["TBUCKET", "WITHOUT"].includes(group.name.toUpperCase()))) {
       throw badRequest("ES|QL TS bare time-series aggregations group by dimensions automatically");
     }
     return {
@@ -4148,6 +7251,40 @@ function sourceDocumentForEsqlRow(row: Record<string, unknown>): Record<string, 
   return (row as Record<PropertyKey, unknown>)[esqlSourceDocument] as Record<string, unknown> | undefined;
 }
 
+function sourceMetadataForEsqlRow(row: Record<string, unknown>): { mappings: Record<string, unknown>; settings: Record<string, unknown> } | undefined {
+  return (row as Record<PropertyKey, unknown>)[esqlSourceMetadata] as { mappings: Record<string, unknown>; settings: Record<string, unknown> } | undefined;
+}
+
+export function attachEsqlFederationSourceContext(
+  row: Record<string, unknown>,
+  index: string,
+  id: string,
+  metadata: { mappings: Record<string, unknown>; settings: Record<string, unknown> },
+): void {
+  Object.defineProperty(row, esqlSourceIndex, { value: index, enumerable: true });
+  Object.defineProperty(row, esqlSourceId, { value: id, enumerable: true });
+  Object.defineProperty(row, esqlSourceMetadata, { value: metadata, enumerable: true });
+}
+
+function metadataFieldsForEsqlRow(row: Record<string, unknown>): ReadonlySet<string> | undefined {
+  return (row as Record<PropertyKey, unknown>)[esqlMetadataFields] as ReadonlySet<string> | undefined;
+}
+
+function rowWithEsqlSourceContext(row: Record<string, unknown>, source: Record<string, unknown>): Record<string, unknown> {
+  const contextual = structuredClone(row);
+  const sourceIndex = sourceIndexForEsqlRow(source);
+  const sourceId = sourceIdForEsqlRow(source);
+  const sourceDocument = sourceDocumentForEsqlRow(source);
+  const sourceMetadata = sourceMetadataForEsqlRow(source);
+  const metadataFields = metadataFieldsForEsqlRow(source);
+  if (sourceIndex !== undefined) Object.defineProperty(contextual, esqlSourceIndex, { value: sourceIndex, enumerable: true });
+  if (sourceId !== undefined) Object.defineProperty(contextual, esqlSourceId, { value: sourceId, enumerable: true });
+  if (sourceDocument !== undefined) Object.defineProperty(contextual, esqlSourceDocument, { value: structuredClone(sourceDocument), enumerable: true });
+  if (sourceMetadata !== undefined) Object.defineProperty(contextual, esqlSourceMetadata, { value: sourceMetadata, enumerable: true });
+  if (metadataFields !== undefined) Object.defineProperty(contextual, esqlMetadataFields, { value: metadataFields, enumerable: true });
+  return contextual;
+}
+
 function esqlRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
@@ -4162,6 +7299,11 @@ function createEsqlFullTextMatcher(
   const metadataForRow = (row: Record<string, unknown>): { mappings: Record<string, unknown>; settings: Record<string, unknown> } | undefined => {
     const indexName = sourceIndexForEsqlRow(row) ?? (typeof row._index === "string" ? row._index : undefined);
     if (!indexName) return undefined;
+    const sourceMetadata = sourceMetadataForEsqlRow(row);
+    if (sourceMetadata) {
+      metadataByIndex.set(indexName, sourceMetadata);
+      return sourceMetadata;
+    }
     if (!metadataByIndex.has(indexName)) {
       const index = engine.listReadableIndices(indexName).find((item) => item.name === indexName);
       metadataByIndex.set(indexName, index ? { mappings: index.mappings, settings: index.settings } : undefined);
@@ -4305,14 +7447,201 @@ function createEsqlFullTextMatcher(
   };
 }
 
+function createEsqlFullTextScorer(
+  engine: ElasticsearchEngine,
+  state: ExpressionParseState,
+  columns: EsqlColumn[],
+): (expression: Expr, row: Record<string, unknown>) => number {
+  const metadataByIndex = new Map<string, { mappings: Record<string, unknown>; settings: Record<string, unknown> } | undefined>();
+  const fieldTypesByIndex = new Map<string, Map<string, string>>();
+  const scoresByQuery = new Map<string, Map<string, number>>();
+  const evaluation = evaluationOptions(state, columns);
+  const metadataForRow = (row: Record<string, unknown>) => {
+    const indexName = sourceIndexForEsqlRow(row) ?? (typeof row._index === "string" ? row._index : undefined);
+    if (!indexName) return undefined;
+    const sourceMetadata = sourceMetadataForEsqlRow(row);
+    if (sourceMetadata) {
+      metadataByIndex.set(indexName, sourceMetadata);
+      return sourceMetadata;
+    }
+    if (!metadataByIndex.has(indexName)) {
+      const index = engine.listReadableIndices(indexName).find((item) => item.name === indexName);
+      metadataByIndex.set(indexName, index ? { mappings: index.mappings, settings: index.settings } : undefined);
+    }
+    return metadataByIndex.get(indexName);
+  };
+  const searchScores = (indexName: string, query: unknown): Map<string, number> => {
+    const cacheKey = `${indexName}\u0000${stableEsqlValue(query)}`;
+    const cached = scoresByQuery.get(cacheKey);
+    if (cached) return cached;
+    const scores = new Map<string, number>();
+    const pageSize = 10_000;
+    let searchAfter: unknown[] | undefined;
+    while (true) {
+      const result = engine.search(indexName, {
+        query,
+        size: pageSize,
+        sort: [{ _shard_doc: { order: "asc" } }],
+        track_total_hits: true,
+        _source: false,
+        ...(searchAfter ? { search_after: searchAfter } : {}),
+      });
+      const hits = result.hits.hits;
+      for (const hit of hits) {
+        if (typeof hit._score === "number") scores.set(hit._id, hit._score);
+      }
+      if (hits.length < pageSize) break;
+      const next = hits.at(-1)?.sort;
+      if (!next || JSON.stringify(next) === JSON.stringify(searchAfter)) break;
+      searchAfter = next;
+    }
+    scoresByQuery.set(cacheKey, scores);
+    return scores;
+  };
+  const rowScore = (indexName: string, query: unknown, row: Record<string, unknown>): number => {
+    const id = sourceIdForEsqlRow(row) ?? (typeof row._id === "string" ? row._id : undefined);
+    if (!id) return 0;
+    return searchScores(indexName, query).get(id) ?? 0;
+  };
+  const runtimeMatchScore = (
+    target: unknown,
+    queryValue: unknown,
+    options: Record<string, unknown>,
+    expression: Expr,
+    metadata: { mappings: Record<string, unknown>; settings: Record<string, unknown> } | undefined,
+  ): number => {
+    const fieldExpression = expression.kind === "call" ? expression.args[0] : undefined;
+    const analyzer = typeof options.analyzer === "string"
+      ? options.analyzer
+      : matchExpressionAnalyzer(fieldExpression, state) ?? "standard";
+    const tokensFor = (value: unknown): string[] => {
+      const values = Array.isArray(value) ? value.flat(Infinity) : [value];
+      return values.flatMap((entry) => {
+        if (entry === null || entry === undefined) return [];
+        try {
+          return analyzedTokens(String(entry), analyzer, [], metadata?.settings ?? {}).map(({ token }) => token);
+        } catch {
+          return standardTextTokens(String(entry));
+        }
+      });
+    };
+    const queryTokens = tokensFor(queryValue);
+    if (queryTokens.length === 0) return 0;
+    const actualTokens = new Set(tokensFor(target));
+    const queryWeights = new Map<string, number>();
+    for (const token of queryTokens) queryWeights.set(token, (queryWeights.get(token) ?? 0) + 1);
+    const score = [...queryWeights].reduce((total, [token, weight]) => total + (actualTokens.has(token) ? weight : 0), 0);
+    const boost = typeof options.boost === "number" ? options.boost : 1;
+    return (score || 1) * boost;
+  };
+  const fullTextCallScore = (expression: Extract<Expr, { kind: "call" }>, row: Record<string, unknown>): number => {
+    const name = expression.name.toUpperCase();
+    const matcher = state.fullTextMatcher;
+    const values = expression.args.map((argument) => evaluate(argument, row, evaluation));
+    const indexName = sourceIndexForEsqlRow(row) ?? (typeof row._index === "string" ? row._index : undefined);
+    const metadata = metadataForRow(row);
+    const id = sourceIdForEsqlRow(row) ?? (typeof row._id === "string" ? row._id : undefined);
+
+    if (name === "MATCH") {
+      if (!matcher || !matcher("MATCH", values, row, expression)) return 0;
+      const target = values[0];
+      const queryValue = values[1];
+      if (target === null || target === undefined || queryValue === null || queryValue === undefined) return 0;
+      const options = values[2] === undefined ? {} : esqlRecord(values[2]);
+      if (!options) throw badRequest("ES|QL MATCH options must be an object");
+      const fieldExpression = expression.args[0];
+      const requestedFieldName = fieldExpression?.kind === "field" ? fieldExpression.name : undefined;
+      const mappedFieldTypes = metadata && indexName
+        ? (fieldTypesByIndex.get(indexName) ?? (() => {
+          const types = mappingFieldTypes(metadata.mappings);
+          fieldTypesByIndex.set(indexName, types);
+          return types;
+        })())
+        : undefined;
+      const mappedType = requestedFieldName ? mappedFieldTypes?.get(requestedFieldName) : undefined;
+      const sourceDocument = sourceDocumentForEsqlRow(row) ?? row;
+      const useMappedField = requestedFieldName !== undefined
+        && state.computedFields?.has(requestedFieldName) !== true
+        && mappedType !== undefined
+        && fieldValue(sourceDocument, requestedFieldName) !== undefined
+        && matchExpressionAnalyzer(fieldExpression, state) === undefined;
+      if (useMappedField && indexName && id) {
+        const query = { match: { [requestedFieldName!]: { query: queryValue, lenient: true, ...options } } };
+        return rowScore(indexName, query, row);
+      }
+      return runtimeMatchScore(target, queryValue, { lenient: true, ...options }, expression, metadata);
+    }
+
+    if (name === "MATCH_PHRASE") {
+      if (!truth(evaluate(expression, row, evaluation))) return 0;
+      const target = values[0];
+      const queryValue = values[1];
+      const fieldExpression = expression.args[0];
+      const requestedFieldName = fieldExpression?.kind === "field" ? fieldExpression.name : undefined;
+      const mappedFieldTypes = metadata && indexName
+        ? (fieldTypesByIndex.get(indexName) ?? (() => {
+          const types = mappingFieldTypes(metadata.mappings);
+          fieldTypesByIndex.set(indexName, types);
+          return types;
+        })())
+        : undefined;
+      const sourceDocument = sourceDocumentForEsqlRow(row) ?? row;
+      const useMappedField = requestedFieldName !== undefined
+        && state.computedFields?.has(requestedFieldName) !== true
+        && mappedFieldTypes?.has(requestedFieldName) === true
+        && fieldValue(sourceDocument, requestedFieldName) !== undefined
+        && matchExpressionAnalyzer(fieldExpression, state) === undefined;
+      if (useMappedField && indexName && id) {
+        return rowScore(indexName, { match_phrase: { [requestedFieldName!]: queryValue } }, row);
+      }
+      return runtimeMatchScore(target, queryValue, {}, expression, metadata);
+    }
+
+    if (name === "QSTR" || name === "KQL") {
+      if (!matcher || !matcher(name, values, row)) return 0;
+      const queryText = values[0];
+      if (typeof queryText !== "string") return 0;
+      const options = values[1] === undefined ? {} : esqlRecord(values[1]);
+      if (!options) throw badRequest(`ES|QL ${name} options must be an object`);
+      const query = name === "KQL"
+        ? compileEsqlKqlQuery(queryText, options, metadata?.mappings, row, columns)
+        : { query_string: { query: queryText, ...options } };
+      if (indexName && id) return rowScore(indexName, query, row);
+      return (typeof options.boost === "number" ? options.boost : 1);
+    }
+    return 0;
+  };
+  const scoreExpression = (expression: Expr, row: Record<string, unknown>): number => {
+    if (expression.kind === "binary") return scoreExpression(expression.left, row) + scoreExpression(expression.right, row);
+    if (expression.kind === "unary" || expression.kind === "cast") return scoreExpression(expression.value, row);
+    if (expression.kind === "case") {
+      for (const branch of expression.branches) {
+        if (truth(evaluate(branch.when, row, evaluation))) return scoreExpression(branch.then, row);
+      }
+      return expression.otherwise ? scoreExpression(expression.otherwise, row) : 0;
+    }
+    if (expression.kind !== "call") return 0;
+    const name = expression.name.toUpperCase();
+    if (name === "SCORE") return expression.args.length === 1 ? scoreExpression(expression.args[0]!, row) : 0;
+    if (name === "KNN") return state.knnScoresByCall?.get(expression)?.get(row) ?? 0;
+    if (["MATCH", "MATCH_PHRASE", "QSTR", "KQL"].includes(name)) return fullTextCallScore(expression, row);
+    return 0;
+  };
+  return scoreExpression;
+}
+
 function cloneEsqlRow(row: Record<string, unknown>): Record<string, unknown> {
   const cloned = structuredClone(row);
   const sourceIndex = sourceIndexForEsqlRow(row);
   const sourceId = sourceIdForEsqlRow(row);
   const sourceDocument = sourceDocumentForEsqlRow(row);
+  const sourceMetadata = sourceMetadataForEsqlRow(row);
+  const metadataFields = metadataFieldsForEsqlRow(row);
   if (sourceIndex !== undefined) Object.defineProperty(cloned, esqlSourceIndex, { value: sourceIndex, enumerable: true });
   if (sourceId !== undefined) Object.defineProperty(cloned, esqlSourceId, { value: sourceId, enumerable: true });
   if (sourceDocument !== undefined) Object.defineProperty(cloned, esqlSourceDocument, { value: structuredClone(sourceDocument), enumerable: true });
+  if (sourceMetadata !== undefined) Object.defineProperty(cloned, esqlSourceMetadata, { value: sourceMetadata, enumerable: true });
+  if (metadataFields !== undefined) Object.defineProperty(cloned, esqlMetadataFields, { value: metadataFields, enumerable: true });
   return cloned;
 }
 
@@ -4547,6 +7876,7 @@ function executeTimeSeriesStatsStage(
   }
   const outputGroups = new Map<string, { keys: unknown[]; dimensions?: Record<string, unknown>; values: Map<string, number | null> }>();
   const evaluation = evaluationOptions(state, table.columns);
+  const hasWithoutGrouping = parsed.groups.some((group) => group.without !== undefined);
 
   for (const metric of parsed.metrics) {
     assertColumnExists(table.columns, metric.field);
@@ -4591,13 +7921,21 @@ function executeTimeSeriesStatsStage(
         const windowMs = explicitWindow ?? parsed.bucketMs ?? Math.max(1, lastTimestamp - firstTimestamp + 1);
         const value = evaluateTimeSeriesFunction(metric.timeSeriesFunction, selected.points, timestamp, windowMs, metric.parameter);
         if (value === null) continue;
-        const keys = parsed.groups.map(({ expression }) => expression.kind === "call" && expression.name.toUpperCase() === "TBUCKET"
-          ? bucketStart === undefined ? null : new Date(bucketStart)
-          : evaluate(expression, selected.firstRow, evaluation));
+        const keys = parsed.groups.map(({ expression, without }) => {
+          if (without) {
+            const excludedFields = new Set(without.excludedFields);
+            return Object.fromEntries(Object.entries(selected.dimensions)
+              .filter(([field]) => !excludedFields.has(field))
+              .sort(([left], [right]) => left.localeCompare(right)));
+          }
+          return expression.kind === "call" && expression.name.toUpperCase() === "TBUCKET"
+            ? bucketStart === undefined ? null : new Date(bucketStart)
+            : evaluate(expression, selected.firstRow, evaluation);
+        });
         const key = JSON.stringify(keys.map((entry) => entry === undefined ? { __undefined: true } : entry));
         const grouped = groupedValues.get(key) ?? {
           keys,
-          ...(hasOuterAggregation ? {} : { dimensions: selected.dimensions }),
+          ...(hasOuterAggregation || hasWithoutGrouping ? {} : { dimensions: selected.dimensions }),
           values: [],
         };
         grouped.values.push(value);
@@ -4608,7 +7946,7 @@ function executeTimeSeriesStatsStage(
       groupedValues.set("[]", { keys: [], values: [] });
     }
     for (const [key, grouped] of groupedValues) {
-      const outputKey = hasOuterAggregation
+      const outputKey = hasOuterAggregation || hasWithoutGrouping
         ? key
         : JSON.stringify([Object.entries(grouped.dimensions ?? {}).sort(([left], [right]) => left.localeCompare(right)), grouped.keys]);
       const output = outputGroups.get(outputKey) ?? {
@@ -4624,19 +7962,26 @@ function executeTimeSeriesStatsStage(
   }
 
   const bareAggregation = !hasOuterAggregation;
+  const includeImplicitTimeSeries = bareAggregation && !hasWithoutGrouping;
   const columns: EsqlColumn[] = [
     ...parsed.metrics.map(({ name, timeSeriesFunction }) => ({
       name,
       type: ["COUNT_DISTINCT_OVER_TIME", "COUNT_OVER_TIME", "CHANGES", "RESETS"].includes(timeSeriesFunction) ? "long" : "double",
     })),
-    ...parsed.groups.map((group) => ({ name: group.name, type: group.expression.kind === "call" ? "date" : group.type })),
-    ...(bareAggregation ? [{ name: "_timeseries", type: "keyword" }] : []),
+    ...parsed.groups.map((group) => ({
+      name: group.name,
+      type: group.without ? "keyword" : group.expression.kind === "call" ? "date" : group.type,
+    })),
+    ...(includeImplicitTimeSeries ? [{ name: "_timeseries", type: "keyword" }] : []),
   ];
   const rows = [...outputGroups.values()].map((output) => {
     const row: Record<string, unknown> = {};
     for (const metric of parsed.metrics) row[metric.name] = output.values.get(metric.name) ?? null;
-    parsed.groups.forEach((group, position) => { row[group.name] = output.keys[position] ?? null; });
-    if (bareAggregation) row._timeseries = JSON.stringify(output.dimensions ?? {});
+    parsed.groups.forEach((group, position) => {
+      const value = output.keys[position];
+      row[group.name] = group.without ? JSON.stringify(value ?? {}) : value ?? null;
+    });
+    if (includeImplicitTimeSeries) row._timeseries = JSON.stringify(output.dimensions ?? {});
     return row;
   });
   return { columns, rows, ...(table.shards ? { shards: table.shards } : {}), totalRows: rows.length };
@@ -4950,6 +8295,18 @@ function fetchFromTable(
 ): EsqlTable {
   const pattern = indices.join(",");
   const indexMetadata = engine.listReadableIndices(pattern);
+  const indexMetadataByName = new Map(indexMetadata.map((metadata) => [metadata.name, metadata]));
+  const denseVectorFieldsByIndex = new Map(indexMetadata.map((metadata) => [metadata.name, mappingDenseVectorFields(metadata.mappings)]));
+  const loadDenseVectorFields = includeVectors || [...denseVectorFieldsByIndex.values()].some((fields) => fields.size > 0);
+  const indexModes = new Map(indexMetadata.map(({ name, settings }) => {
+    const flatMode = settings["index.mode"];
+    const nestedSettings = settings.index;
+    const nestedMode = nestedSettings !== null && typeof nestedSettings === "object" && Object.hasOwn(nestedSettings, "mode")
+      ? (nestedSettings as Record<string, unknown>).mode
+      : undefined;
+    const mode = typeof flatMode === "string" ? flatMode : typeof nestedMode === "string" ? nestedMode : "standard";
+    return [name, mode] as const;
+  }));
   const infoSourceFieldsByIndex = includeTimeSeriesInfoSource
     ? new Map(indexMetadata.map((metadata) => {
       const timeSeriesMetadata = timeSeriesMetricMetadata(metadata);
@@ -4965,7 +8322,7 @@ function fetchFromTable(
   }
   const columns: EsqlColumn[] = [...fieldTypes].map(([name, type]) => ({ name, type }));
   for (const field of metadataFields) {
-    const type = field === "_score" ? "double" : field === "_version" ? "long" : "keyword";
+    const type = esqlMetadataFieldType(field);
     if (!columns.some((column) => column.name === field)) columns.push({ name: field, type });
   }
   const rows: Array<Record<string, unknown>> = [];
@@ -4979,7 +8336,8 @@ function fetchFromTable(
       size: pageSize,
       sort: [{ _shard_doc: { order: "asc" } }],
       track_total_hits: true,
-      ...(includeVectors ? { _source: { exclude_vectors: false } } : {}),
+      ...(metadataFields.includes("_tsid") ? { fields: ["_tsid"] } : {}),
+      ...(loadDenseVectorFields ? { _source: { exclude_vectors: false } } : {}),
       ...(searchAfter ? { search_after: searchAfter } : {}),
     });
     shards ??= result._shards;
@@ -4987,6 +8345,16 @@ function fetchFromTable(
     if (total > maxRows) throw badRequest(`ES|QL source [${pattern}] exceeds the maximum row count [${maxRows}]`);
     for (const hit of result.hits.hits) {
       const row: Record<string, unknown> = { ...(hit._source ?? {}) };
+      const denseVectorFields = denseVectorFieldsByIndex.get(hit._index);
+      if (denseVectorFields) {
+        Object.defineProperty(row, esqlDenseVectorMappingsKey, { value: denseVectorFields, enumerable: true });
+      }
+      for (const [field, mapping] of denseVectorFields ?? []) {
+        const value = sourceField(row, field);
+        if (value === null || value === undefined) continue;
+        const vector = storedDenseVector(value, mapping.elementType, mapping.dimensions);
+        if (vector) assignFieldValue(row, field, vector);
+      }
       for (const column of columns) {
         if (column.type === "date_range" || column.type === "double_range") {
           const value = sourceField(row, column.name);
@@ -4997,7 +8365,21 @@ function fetchFromTable(
       if (metadataFields.includes("_index")) row._index = hit._index;
       if (metadataFields.includes("_score")) row._score = hit._score;
       if (metadataFields.includes("_version")) row._version = hit._version;
+      if (metadataFields.includes("_source")) {
+        const metadata = indexMetadataByName.get(hit._index);
+        row._source = metadata
+          ? sourceForHit(hit._source ?? {}, undefined, metadata.mappings, shouldExcludeVectorSource(metadata.settings)) ?? null
+          : hit._source ?? null;
+      }
       if (metadataFields.includes("_ignored")) row._ignored = [];
+      if (metadataFields.includes("_index_mode")) row._index_mode = indexModes.get(hit._index) ?? "standard";
+      if (metadataFields.includes("_tsid")) row._tsid = hit.fields?._tsid?.[0] ?? null;
+      if (metadataFields.includes("_size")) row._size = hit.fields?._size?.[0] ?? null;
+      if (metadataFields.includes("_class")) row._class = "index";
+      if (metadataFields.includes("_name")) row._name = hit._index;
+      for (const field of metadataFields) {
+        if (ESQL_FILE_METADATA_COLUMN_SET.has(field)) row[field] = null;
+      }
       if (includeSourceIndex) {
         Object.defineProperty(row, esqlSourceIndex, { value: hit._index, enumerable: true });
         Object.defineProperty(row, esqlSourceId, { value: hit._id, enumerable: true });
@@ -5021,6 +8403,316 @@ function fetchFromTable(
   return { columns, rows, ...(shards ? { shards } : {}), totalRows: Number.isFinite(total) ? total : rows.length };
 }
 
+const unknownPartitionPredicateValue = Symbol("unknown-partition-predicate-value");
+
+interface EsqlPartitionDateRange {
+  __esqlPartitionDateRange: true;
+  from: number;
+  to: number;
+  unit: "epoch_second" | "epoch_millis";
+  beforeMilliseconds: number;
+  afterMilliseconds: number;
+}
+
+function partitionDateRangeForColumn(
+  column: string,
+  values: Record<string, unknown>,
+  columns: ReadonlySet<string>,
+  spec: EsqlFederationPartitionSpec | undefined,
+): EsqlPartitionDateRange | undefined {
+  if (!spec) return undefined;
+  const bindings = spec.bindings.filter((binding) => binding.column === column && binding.transform !== "identity"
+    && columns.has(binding.key) && Object.hasOwn(values, binding.key));
+  const yearBinding = bindings.find((binding) => binding.transform === "year");
+  if (!yearBinding) return undefined;
+  const numericPart = (transform: "year" | "month" | "day" | "hour"): number | undefined => {
+    const binding = bindings.find((candidate) => candidate.transform === transform);
+    if (!binding) return undefined;
+    const value = values[binding.key];
+    if (typeof value === "number" && Number.isSafeInteger(value)) return value;
+    if (typeof value === "string" && /^\d+$/.test(value)) {
+      const parsed = Number(value);
+      return Number.isSafeInteger(parsed) ? parsed : undefined;
+    }
+    return undefined;
+  };
+  const year = numericPart("year");
+  if (year === undefined) return undefined;
+  const monthValue = numericPart("month");
+  const dayValue = monthValue === undefined ? undefined : numericPart("day");
+  const hourValue = dayValue === undefined ? undefined : numericPart("hour");
+  const month = monthValue === undefined ? 1 : monthValue;
+  const day = dayValue === undefined ? 1 : dayValue;
+  const hour = hourValue ?? 0;
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 || hour > 23) return undefined;
+  const fromDate = new Date(0);
+  fromDate.setUTCFullYear(year, month - 1, day);
+  fromDate.setUTCHours(hour, 0, 0, 0);
+  if (fromDate.getUTCFullYear() !== year || fromDate.getUTCMonth() !== month - 1 || fromDate.getUTCDate() !== day) return undefined;
+  const toDate = new Date(fromDate);
+  if (hourValue !== undefined) toDate.setUTCHours(toDate.getUTCHours() + 1);
+  else if (dayValue !== undefined) toDate.setUTCDate(toDate.getUTCDate() + 1);
+  else if (monthValue !== undefined) toDate.setUTCMonth(toDate.getUTCMonth() + 1);
+  else toDate.setUTCFullYear(toDate.getUTCFullYear() + 1);
+  const unit = yearBinding.unit ?? "epoch_millis";
+  const divisor = unit === "epoch_second" ? 1_000 : 1;
+  const window = spec.windows.find((candidate) => candidate.column === column);
+  return {
+    __esqlPartitionDateRange: true,
+    from: fromDate.getTime() / divisor,
+    to: toDate.getTime() / divisor,
+    unit,
+    beforeMilliseconds: window?.beforeMilliseconds ?? 0,
+    afterMilliseconds: window?.afterMilliseconds ?? 0,
+  };
+}
+
+function isEsqlPartitionDateRange(value: unknown): value is EsqlPartitionDateRange {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    && (value as Partial<EsqlPartitionDateRange>).__esqlPartitionDateRange === true;
+}
+
+function partitionRangeLiteral(value: unknown, unit: EsqlPartitionDateRange["unit"]): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  const timestamp = value instanceof Date ? value.getTime()
+    : typeof value === "string" ? parseRangeDate(value)
+      : null;
+  if (timestamp === null || timestamp === undefined) return undefined;
+  return unit === "epoch_second" ? timestamp / 1_000 : timestamp;
+}
+
+function partitionRangeCanMatch(
+  range: EsqlPartitionDateRange,
+  operator: string,
+  value: unknown,
+): boolean | typeof unknownPartitionPredicateValue {
+  if (operator.toUpperCase() === "IN") {
+    if (!Array.isArray(value)) return unknownPartitionPredicateValue;
+    const after = range.afterMilliseconds / (range.unit === "epoch_second" ? 1_000 : 1);
+    const before = range.beforeMilliseconds / (range.unit === "epoch_second" ? 1_000 : 1);
+    return value.some((candidate) => {
+      const candidatePoint = partitionRangeLiteral(candidate, range.unit);
+      return candidatePoint !== undefined && candidatePoint >= range.from - after && candidatePoint < range.to + before;
+    });
+  }
+  if (operator.toUpperCase() === "NOT IN") return true;
+  const point = partitionRangeLiteral(value, range.unit);
+  if (point === undefined) return unknownPartitionPredicateValue;
+  const before = range.beforeMilliseconds / (range.unit === "epoch_second" ? 1_000 : 1);
+  const after = range.afterMilliseconds / (range.unit === "epoch_second" ? 1_000 : 1);
+  switch (operator.toUpperCase()) {
+    case "==":
+    case "=": return point >= range.from - after && point < range.to + before;
+    case "!=":
+    case "<>": return point < range.from - after || point >= range.to + before || range.to - range.from > 1;
+    case ">":
+    case ">=": return range.to + before > point;
+    case "<": return range.from - after < point;
+    case "<=": return range.from - after <= point;
+    default: return unknownPartitionPredicateValue;
+  }
+}
+
+function partitionRangeBetween(
+  range: EsqlPartitionDateRange,
+  lower: unknown,
+  upper: unknown,
+  not: boolean,
+): boolean | typeof unknownPartitionPredicateValue {
+  if (not) return unknownPartitionPredicateValue;
+  const lowerPoint = partitionRangeLiteral(lower, range.unit);
+  const upperPoint = partitionRangeLiteral(upper, range.unit);
+  if (lowerPoint === undefined || upperPoint === undefined || lowerPoint > upperPoint) return unknownPartitionPredicateValue;
+  const before = range.beforeMilliseconds / (range.unit === "epoch_second" ? 1_000 : 1);
+  const after = range.afterMilliseconds / (range.unit === "epoch_second" ? 1_000 : 1);
+  return range.to + before > lowerPoint && range.from - after <= upperPoint;
+}
+
+function partitionTransformValue(
+  expression: Extract<Expr, { kind: "call" }>,
+  row: Record<string, unknown>,
+  columns: ReadonlySet<string>,
+  spec: EsqlFederationPartitionSpec | undefined,
+): unknown | typeof unknownPartitionPredicateValue {
+  if (!spec) return unknownPartitionPredicateValue;
+  let transform: "year" | undefined;
+  let column: string | undefined;
+  const name = expression.name.toUpperCase();
+  if (name === "YEAR" && expression.args[0]?.kind === "field") {
+    transform = "year";
+    column = expression.args[0].name;
+  } else if (name === "DATE_EXTRACT" && expression.args.length === 2
+    && expression.args[0]?.kind === "literal" && String(expression.args[0].value).toLowerCase() === "year"
+    && expression.args[1]?.kind === "field") {
+    transform = "year";
+    column = expression.args[1].name;
+  }
+  if (!transform || !column) return unknownPartitionPredicateValue;
+  const binding = spec.bindings.find((candidate) => candidate.column === column && candidate.transform === transform
+    && columns.has(candidate.key) && Object.hasOwn(row, candidate.key));
+  if (!binding || typeof row[binding.key] !== "number") return unknownPartitionPredicateValue;
+  return row[binding.key];
+}
+
+function evaluatePartitionPredicateExpression(
+  expression: Expr,
+  row: Record<string, unknown>,
+  partitionColumns: ReadonlySet<string>,
+  options: ExpressionEvaluationOptions,
+  partitionSpec?: EsqlFederationPartitionSpec,
+): unknown | typeof unknownPartitionPredicateValue {
+  switch (expression.kind) {
+    case "literal": return expression.value;
+    case "field": {
+      if (partitionColumns.has(expression.name)) {
+        return Object.hasOwn(row, expression.name) ? fieldValue(row, expression.name) ?? null : unknownPartitionPredicateValue;
+      }
+      const identityBinding = partitionSpec?.bindings.find((binding) => binding.column === expression.name
+        && binding.transform === "identity" && partitionColumns.has(binding.key) && Object.hasOwn(row, binding.key));
+      if (identityBinding) return row[identityBinding.key] ?? null;
+      return partitionDateRangeForColumn(expression.name, row, partitionColumns, partitionSpec) ?? unknownPartitionPredicateValue;
+    }
+    case "unary": {
+      const value = evaluatePartitionPredicateExpression(expression.value, row, partitionColumns, options, partitionSpec);
+      if (value === unknownPartitionPredicateValue || isEsqlPartitionDateRange(value)) return unknownPartitionPredicateValue;
+      if (expression.operator === "NOT") return value === null || value === undefined ? null : !truth(value);
+      if (value === null || value === undefined) return null;
+      return expression.operator === "-" ? -Number(value) : Number(value);
+    }
+    case "binary": {
+      const left = evaluatePartitionPredicateExpression(expression.left, row, partitionColumns, options, partitionSpec);
+      const right = evaluatePartitionPredicateExpression(expression.right, row, partitionColumns, options, partitionSpec);
+      const operator = expression.operator.toUpperCase();
+      if (operator === "AND") {
+        if (left === false || right === false) return false;
+        if (left === unknownPartitionPredicateValue || right === unknownPartitionPredicateValue) {
+          return left === null || right === null ? null : unknownPartitionPredicateValue;
+        }
+        if (left === null || right === null) return null;
+        return truth(left) && truth(right);
+      } else if (operator === "OR") {
+        if (left === true || right === true) return true;
+        if (left === unknownPartitionPredicateValue || right === unknownPartitionPredicateValue) return unknownPartitionPredicateValue;
+        if (left === null || right === null) return null;
+        return truth(left) || truth(right);
+      } else {
+        if (isEsqlPartitionDateRange(left)) return partitionRangeCanMatch(left, operator, right);
+        if (isEsqlPartitionDateRange(right)) {
+          const reversed = operator === ">" ? "<" : operator === ">=" ? "<=" : operator === "<" ? ">"
+            : operator === "<=" ? ">=" : operator;
+          return partitionRangeCanMatch(right, reversed, left);
+        }
+        if (left === unknownPartitionPredicateValue || right === unknownPartitionPredicateValue) return unknownPartitionPredicateValue;
+      }
+      if (["==", "=", "!=", "<>", "<", "<=", ">", ">="].includes(operator)) {
+        if (left === null || left === undefined || right === null || right === undefined) return null;
+        const comparison = compare(left, right);
+        if (operator === "==" || operator === "=") return comparison === 0;
+        if (operator === "!=" || operator === "<>") return comparison !== 0;
+        if (operator === "<") return comparison < 0;
+        if (operator === "<=") return comparison <= 0;
+        if (operator === ">") return comparison > 0;
+        return comparison >= 0;
+      }
+      if (operator === "IN" || operator === "NOT IN") {
+        if (left === null || left === undefined) return null;
+        const candidates = Array.isArray(right) ? right : [right];
+        const found = candidates.some((candidate) => candidate !== null && candidate !== undefined && compare(left, candidate) === 0);
+        return operator === "NOT IN" ? !found : found;
+      }
+      if (["+", "-", "*", "/", "%"].includes(operator)) {
+        if (left === null || right === null || left === undefined || right === undefined) return null;
+        if (operator === "+") return typeof left === "string" || typeof right === "string" ? String(left) + String(right) : Number(left) + Number(right);
+        if (operator === "-") return Number(left) - Number(right);
+        if (operator === "*") return Number(left) * Number(right);
+        if (operator === "/") return Number(right) === 0 ? null : Number(left) / Number(right);
+        return Number(right) === 0 ? null : Number(left) % Number(right);
+      }
+      return unknownPartitionPredicateValue;
+    }
+    case "between": {
+      const value = evaluatePartitionPredicateExpression(expression.value, row, partitionColumns, options, partitionSpec);
+      const lower = evaluatePartitionPredicateExpression(expression.lower, row, partitionColumns, options, partitionSpec);
+      const upper = evaluatePartitionPredicateExpression(expression.upper, row, partitionColumns, options, partitionSpec);
+      if (isEsqlPartitionDateRange(value) && lower !== unknownPartitionPredicateValue && upper !== unknownPartitionPredicateValue) {
+        return partitionRangeBetween(value, lower, upper, expression.not);
+      }
+      if (value === unknownPartitionPredicateValue || lower === unknownPartitionPredicateValue || upper === unknownPartitionPredicateValue) {
+        return unknownPartitionPredicateValue;
+      }
+      if ([value, lower, upper].some((entry) => entry === null || entry === undefined)) return null;
+      const inside = compare(value, lower) >= 0 && compare(value, upper) <= 0;
+      return expression.not ? !inside : inside;
+    }
+    case "is_null": {
+      const value = evaluatePartitionPredicateExpression(expression.value, row, partitionColumns, options, partitionSpec);
+      if (value === unknownPartitionPredicateValue) return value;
+      if (isEsqlPartitionDateRange(value)) return unknownPartitionPredicateValue;
+      return expression.not ? value !== null && value !== undefined : value === null || value === undefined;
+    }
+    case "cast": {
+      const value = evaluatePartitionPredicateExpression(expression.value, row, partitionColumns, options, partitionSpec);
+      if (value === unknownPartitionPredicateValue) return value;
+      if (isEsqlPartitionDateRange(value)) return unknownPartitionPredicateValue;
+      const target = expression.target.toLowerCase();
+      if (target === "date" || target === "datetime") return toDateTimeValue(value, options.timeZone ?? "UTC");
+      if (target === "date_nanos") return toDateNanosValue(value, options.timeZone ?? "UTC");
+      return castValue(value, expression.target);
+    }
+    case "list":
+    case "tuple": {
+      const values: unknown[] = [];
+      for (const value of expression.values) {
+        const evaluated = evaluatePartitionPredicateExpression(value, row, partitionColumns, options, partitionSpec);
+        if (evaluated === unknownPartitionPredicateValue || isEsqlPartitionDateRange(evaluated)) {
+          return unknownPartitionPredicateValue;
+        }
+        values.push(evaluated);
+      }
+      return values;
+    }
+    case "call": {
+      const transformed = partitionTransformValue(expression, row, partitionColumns, partitionSpec);
+      if (transformed !== unknownPartitionPredicateValue) return transformed;
+      for (const argument of expression.args) {
+        const evaluated = evaluatePartitionPredicateExpression(argument, row, partitionColumns, options, partitionSpec);
+        if (evaluated === unknownPartitionPredicateValue || isEsqlPartitionDateRange(evaluated)) return unknownPartitionPredicateValue;
+      }
+      return expression.args.every(isConstantExpression)
+        || expression.args.every((argument) => argument.kind === "field" && partitionColumns.has(argument.name))
+        ? evaluate(expression, row, options)
+        : unknownPartitionPredicateValue;
+    }
+    case "star":
+    case "subquery":
+    case "map":
+    case "case":
+      return unknownPartitionPredicateValue;
+  }
+}
+
+function initialPartitionPredicate(
+  stages: EsqlPipelineStage[],
+  params: unknown,
+  state: ExpressionParseState,
+): EsqlFederationPartitionPredicate | undefined {
+  const expressions: Expr[] = [];
+  for (const stage of stages) {
+    if (stage.command !== "WHERE") break;
+    expressions.push(parseExpression(stage.argument, params, { ...state }));
+  }
+  if (expressions.length === 0) return undefined;
+  const options = evaluationOptions(state);
+  return (values, columns, partitionSpec) => expressions.every((expression) => {
+    try {
+      const result = evaluatePartitionPredicateExpression(expression, values, columns, options, partitionSpec);
+      return result === unknownPartitionPredicateValue || truth(result);
+    } catch {
+      return true;
+    }
+  });
+}
+
 async function fetchFromSources(
   engine: ElasticsearchEngine,
   indices: string[],
@@ -5029,22 +8721,38 @@ async function fetchFromSources(
   maxRows: number,
   loadDataset?: EsqlExecutionOptions["loadDataset"],
   includeVectors = false,
+  partitionPredicate?: EsqlFederationPartitionPredicate,
+  sourceWarnings: string[] = [],
 ): Promise<EsqlTable> {
   const sources: EsqlTable[] = [];
+  const requestedMetadataFields = new Set(metadataFields);
   for (const index of indices) {
-    const dataset = await loadDataset?.(index, maxRows);
+    const dataset = await loadDataset?.(index, maxRows, partitionPredicate, metadataFields);
     if (!dataset) {
       sources.push(fetchFromTable(engine, [index], metadataFields, filter, maxRows, true, false, includeVectors));
       continue;
     }
+    sourceWarnings.push(...(dataset.warnings ?? []));
     if (dataset.rows.length > maxRows) throw badRequest(`ES|QL source [${index}] exceeds the maximum row count [${maxRows}]`);
     const columns = new Map(dataset.columns.map((column) => [column.name, column.type]));
+    const datasetMetadataFields = new Set(dataset.metadataFields ?? []);
+    const datasetFileMetadata = new Set(dataset.columns.map(({ name }) => name).filter((name) => ESQL_FILE_METADATA_COLUMN_SET.has(name)));
     for (const field of metadataFields) {
-      columns.set(field, field === "_score" ? "double" : field === "_version" ? "long" : "keyword");
+      columns.set(field, esqlMetadataFieldType(field));
     }
     const rows = dataset.rows.slice(0, maxRows).map((source) => {
       const row = { ...source };
-      for (const field of metadataFields) row[field] = field === "_index" ? index : null;
+      for (const field of metadataFields) {
+        if (datasetMetadataFields.has(field)) row[field] = source[field] ?? null;
+        else if (field === "_name") row[field] = index;
+        else if (field === "_class") row[field] = "index";
+        else if (field === "_score") row[field] = 0.0;
+        else if (ESQL_FILE_METADATA_COLUMN_SET.has(field) && datasetFileMetadata.has(field)) row[field] = source[field] ?? null;
+        else row[field] = null;
+      }
+      if (requestedMetadataFields.size > 0) {
+        Object.defineProperty(row, esqlMetadataFields, { value: requestedMetadataFields, enumerable: true });
+      }
       return row;
     });
     sources.push({
@@ -5074,6 +8782,91 @@ async function fetchFromSources(
     ...(shards ? { shards } : {}),
     totalRows: Math.min(totalRows, maxRows),
   };
+}
+
+function esqlResultTable(result: EsqlResult): EsqlTable {
+  return {
+    columns: result.columns.map((column) => ({ ...column })),
+    rows: result.values.map((values) => Object.fromEntries(result.columns.map((column, index) => [column.name, values[index] ?? null]))),
+    ...(result._shards ? { shards: { ...result._shards } } : {}),
+    totalRows: result.values.length,
+  };
+}
+
+function mergeEsqlSourceTables(tables: EsqlTable[], maxRows: number): EsqlTable {
+  const columns = new Map<string, string>();
+  const rows: Array<Record<string, unknown>> = [];
+  let totalRows = 0;
+  let shards: EsqlTable["shards"];
+  for (const table of tables) {
+    for (const column of table.columns) if (!columns.has(column.name)) columns.set(column.name, column.type);
+    totalRows += table.totalRows ?? table.rows.length;
+    if (totalRows > maxRows) throw badRequest(`ES|QL sources exceed the maximum row count [${maxRows}]`);
+    for (const row of table.rows) rows.push(row);
+    if (table.shards) {
+      shards = shards
+        ? {
+          total: shards.total + table.shards.total,
+          successful: shards.successful + table.shards.successful,
+          skipped: shards.skipped + table.shards.skipped,
+          failed: shards.failed + table.shards.failed,
+        }
+        : { ...table.shards };
+    }
+  }
+  return {
+    columns: [...columns].map(([name, type]) => ({ name, type })),
+    rows,
+    ...(shards ? { shards } : {}),
+    totalRows,
+  };
+}
+
+function setSubqueryMetadata(table: EsqlTable, metadata: string[]): void {
+  for (const name of metadata) {
+    if (!table.columns.some((column) => column.name === name)) table.columns.push({ name, type: "keyword" });
+    for (const row of table.rows) {
+      if (name === "_class") row[name] = "subquery";
+      else if (name === "_name") row[name] = null;
+      else if (!Object.hasOwn(row, name)) row[name] = null;
+    }
+  }
+}
+
+async function fetchFromQuerySources(
+  engine: ElasticsearchEngine,
+  sources: EsqlFromSource[],
+  metadata: string[],
+  filter: unknown,
+  maxRows: number,
+  options: EsqlExecutionOptions,
+  depth: number,
+  loadDataset?: EsqlExecutionOptions["loadDataset"],
+  includeVectors = false,
+  partitionPredicate?: EsqlFederationPartitionPredicate,
+  sourceWarnings: string[] = [],
+): Promise<EsqlTable> {
+  const tables: EsqlTable[] = [];
+  for (const source of sources) {
+    if (source.kind === "index") {
+      tables.push(await fetchFromSources(engine, [source.value], metadata, filter, maxRows, loadDataset, includeVectors, partitionPredicate, sourceWarnings));
+      continue;
+    }
+    if (depth >= 16) throw badRequest("ES|QL subqueries exceed the maximum nesting depth [16]");
+    const nestedOptions: InternalEsqlExecutionOptions = {
+      ...options,
+      profile: false,
+      includeExecutionMetadata: false,
+      [esqlSubqueryDepthKey]: depth + 1,
+      [esqlIncludeVectorFieldsKey]: includeVectors || (options as InternalEsqlExecutionOptions)[esqlIncludeVectorFieldsKey] === true,
+    };
+    const nestedResult = await executeEsql(engine, source.value, nestedOptions);
+    sourceWarnings.push(...(nestedResult.warnings ?? []));
+    const table = esqlResultTable(nestedResult);
+    setSubqueryMetadata(table, metadata);
+    tables.push(table);
+  }
+  return mergeEsqlSourceTables(tables, maxRows);
 }
 
 interface ParsedLookupJoin {
@@ -5116,7 +8909,7 @@ function lookupTypesCompatible(left: string, right: string): boolean {
 function rowJoinKey(row: Record<string, unknown>, fields: string[]): string | undefined {
   const values = fields.map((field) => sourceField(row, field));
   if (values.some((value) => value === null || value === undefined || Array.isArray(value) || typeof value === "object")) return undefined;
-  return JSON.stringify(values);
+  return JSON.stringify(values.map(stableEsqlValue));
 }
 
 function assignFieldValue(row: Record<string, unknown>, name: string, value: unknown): void {
@@ -5133,7 +8926,8 @@ function expressionFieldNames(expression: Expr): Set<string> {
   const visit = (item: Expr): void => {
     switch (item.kind) {
       case "field": fields.add(item.name); break;
-      case "list": item.values.forEach(visit); break;
+      case "list":
+      case "tuple": item.values.forEach(visit); break;
       case "map": item.entries.forEach((entry) => visit(entry.value)); break;
       case "unary":
       case "cast":
@@ -5154,7 +8948,7 @@ function expressionFieldNames(expression: Expr): Set<string> {
 }
 
 function mergedLookupRow(left: Record<string, unknown>, right: Record<string, unknown>, columns: EsqlColumn[]): Record<string, unknown> {
-  const merged = structuredClone(left);
+  const merged = cloneEsqlRow(left);
   for (const column of columns) assignFieldValue(merged, column.name, sourceField(right, column.name) ?? null);
   return merged;
 }
@@ -5164,6 +8958,7 @@ function applyLookupJoin(
   table: EsqlTable,
   parsed: ParsedLookupJoin,
   maxRows: number,
+  state: ExpressionParseState,
   options: ExpressionEvaluationOptions = {},
 ): EsqlTable {
   const { index, fields, condition } = parsed;
@@ -5171,7 +8966,7 @@ function applyLookupJoin(
   if (lookupIndices.some((metadata) => lookupIndexMode(metadata.settings) !== "lookup")) {
     throw badRequest(`ES|QL LOOKUP JOIN index [${index}] must use [index.mode=lookup]`);
   }
-  const lookup = fetchFromTable(engine, [index], [], undefined, maxRows);
+  const lookup = fetchFromTable(engine, [index], [], undefined, maxRows, true);
   if ((lookup.totalRows ?? lookup.rows.length) > lookup.rows.length) {
     throw badRequest(`ES|QL LOOKUP JOIN index [${index}] exceeds the maximum row count [${maxRows}]`);
   }
@@ -5227,15 +9022,33 @@ function applyLookupJoin(
     if (![...conditionFields].some((field) => leftFields.has(field)) || ![...conditionFields].some((field) => rightFields.has(field))) {
       throw badRequest("ES|QL LOOKUP JOIN condition must relate fields from both tables");
     }
+    const lookupMatcher = createEsqlFullTextMatcher(engine, state, lookup.columns);
+    let activeLookupRow: Record<string, unknown> | undefined;
+    const conditionOptions: ExpressionEvaluationOptions = {
+      ...options,
+      fullTextMatcher: (name, args, conditionRow, expression) => {
+        if (name === "MATCH") {
+          const fieldExpression = expression?.kind === "call" ? expression.args[0] : undefined;
+          const matchFields = fieldExpression ? expressionFieldNames(fieldExpression) : new Set<string>();
+          if (![...matchFields].some((field) => rightFields.has(field))) {
+            if (options.fullTextMatcher) return options.fullTextMatcher(name, args, conditionRow, expression);
+            throw badRequest("ES|QL MATCH requires a row-level full-text search context");
+          }
+        }
+        if (!activeLookupRow) throw badRequest("ES|QL LOOKUP JOIN full-text condition requires a lookup row");
+        return lookupMatcher(name, args, rowWithEsqlSourceContext(conditionRow, activeLookupRow), expression);
+      },
+    };
     let comparisons = 0;
     const maxComparisons = Math.max(maxRows, Math.min(10_000_000, maxRows * 100));
     for (const row of table.rows) {
       let matched = false;
       for (const lookupRow of lookup.rows) {
+        activeLookupRow = lookupRow;
         comparisons += 1;
         if (comparisons > maxComparisons) throw badRequest(`ES|QL LOOKUP JOIN condition exceeds the comparison limit [${maxComparisons}]`);
         const combined = mergedLookupRow(row, lookupRow, lookup.columns);
-        if (!truth(evaluate(condition, combined, options))) continue;
+        if (!truth(evaluate(condition, combined, conditionOptions))) continue;
         if (rows.length >= maxRows) throw badRequest(`ES|QL LOOKUP JOIN result exceeds the maximum row count [${maxRows}]`);
         rows.push(combined);
         matched = true;
@@ -5482,6 +9295,14 @@ interface ParsedCompletionStage {
   timeoutMs: number;
 }
 
+interface ParsedDenseVectorStage {
+  fields: string[];
+  outputColumns: string[];
+  inferenceId?: string;
+  inputType: "text" | "image";
+  timeoutMs: number;
+}
+
 interface ParsedMmrStage {
   field: string;
   queryVector?: Expr;
@@ -5489,7 +9310,7 @@ interface ParsedMmrStage {
   lambda: number;
 }
 
-function parseRerankTimeout(value: unknown, command: "RERANK" | "COMPLETION" = "RERANK"): number {
+function parseRerankTimeout(value: unknown, command: "RERANK" | "COMPLETION" | "DENSE_VECTOR" = "RERANK"): number {
   if (typeof value !== "string") throw badRequest(`ES|QL ${command} [timeout] must be a duration string`);
   const match = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)$/i.exec(value.trim());
   if (!match) throw badRequest(`ES|QL ${command} [timeout] must be a duration such as [30s] or [1m]`);
@@ -5499,6 +9320,94 @@ function parseRerankTimeout(value: unknown, command: "RERANK" | "COMPLETION" = "
     throw badRequest(`ES|QL ${command} [timeout] must be between [1ms] and [2147483647ms]`);
   }
   return Math.ceil(timeoutMs);
+}
+
+function parseDenseVectorStage(argument: string, params: unknown, state: ExpressionParseState): ParsedDenseVectorStage {
+  let source = argument.trim();
+  const withPosition = findTopLevelKeyword(source, "WITH");
+  const withText = withPosition < 0 ? undefined : source.slice(withPosition + "WITH".length).trim();
+  if (withPosition >= 0) source = source.slice(0, withPosition).trim();
+
+  let outputName: string | undefined;
+  let suffix: string | undefined;
+  let fieldsText = source;
+  const onPosition = findTopLevelKeyword(source, "ON");
+  if (onPosition >= 0) {
+    const namingClause = source.slice(0, onPosition).trim();
+    const assignment = findTopLevelKeyword(namingClause, "=");
+    if (assignment < 0) throw badRequest("ES|QL DENSE_VECTOR suffix naming requires [suffix = \"<suffix>\" ON fields]");
+    const namingKeyword = unquoteIdentifier(namingClause.slice(0, assignment)).toLocaleLowerCase("en-US");
+    if (namingKeyword !== "suffix") {
+      throw badRequest(`ES|QL DENSE_VECTOR does not support naming modifier [${namingKeyword}], expected [suffix]`);
+    }
+    const suffixExpression = parseExpression(namingClause.slice(assignment + 1), params, state);
+    const suffixValue = constantExpressionValue(suffixExpression);
+    if (!suffixValue.constant || typeof suffixValue.value !== "string") {
+      throw badRequest("ES|QL DENSE_VECTOR [suffix] must be a string literal");
+    }
+    if (suffixValue.value.trim().length === 0) throw badRequest("ES|QL DENSE_VECTOR [suffix] must not be blank");
+    suffix = suffixValue.value;
+    fieldsText = source.slice(onPosition + "ON".length).trim();
+  } else {
+    const assignment = findTopLevelKeyword(source, "=");
+    if (assignment > 0) {
+      const targetText = source.slice(0, assignment).trim();
+      const targetExpression = parseExpression(targetText, params, state);
+      if (targetExpression.kind !== "field") throw badRequest("ES|QL DENSE_VECTOR output name must be a field name");
+      if (targetExpression.name.toLocaleLowerCase("en-US") === "suffix") {
+        throw badRequest("ES|QL DENSE_VECTOR [suffix] naming requires [ON <field>, ...]");
+      }
+      outputName = targetExpression.name;
+      fieldsText = source.slice(assignment + 1).trim();
+    }
+  }
+
+  if (!fieldsText) throw badRequest("ES|QL DENSE_VECTOR requires at least one input field");
+  const fields = splitTopLevel(fieldsText, ",").map((fieldText) => {
+    const expression = parseExpression(fieldText, params, state);
+    if (expression.kind !== "field") throw badRequest(`ES|QL DENSE_VECTOR input must be a field name, found [${fieldText.trim()}]`);
+    return expression.name;
+  });
+  if (fields.length === 0 || fields.some((field) => !field)) throw badRequest("ES|QL DENSE_VECTOR requires at least one input field");
+  const uniqueFields = [...new Set(fields)];
+  if (outputName !== undefined && uniqueFields.length !== 1) {
+    throw badRequest("ES|QL DENSE_VECTOR can name one output column only when embedding one input field; use [suffix = \"...\" ON ...] for multiple fields");
+  }
+  const outputColumns = outputName !== undefined ? [outputName]
+    : uniqueFields.map((field) => `${field}${suffix ?? "_dense_vector"}`);
+
+  let options: Record<string, unknown> = {};
+  if (withText !== undefined) {
+    if (!withText) throw badRequest("ES|QL DENSE_VECTOR [WITH] requires a constant options object");
+    const expression = parseExpression(withText, params, state);
+    if (expression.kind !== "map" || !isConstantExpression(expression)) {
+      throw badRequest("ES|QL DENSE_VECTOR [WITH] requires a constant options object");
+    }
+    const value = evaluate(expression, {}, evaluationOptions(state, []));
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+      throw badRequest("ES|QL DENSE_VECTOR [WITH] requires an object");
+    }
+    options = Object.fromEntries(Object.entries(value as Record<string, unknown>)
+      .map(([name, optionValue]) => [name.toLocaleLowerCase("en-US"), optionValue]));
+  }
+  const unsupportedOption = Object.keys(options).find((name) => !["inference_id", "timeout", "type"].includes(name));
+  if (unsupportedOption) throw badRequest(`ES|QL DENSE_VECTOR does not support option [${unsupportedOption}]`);
+  const inferenceId = options.inference_id;
+  if (inferenceId !== undefined && (typeof inferenceId !== "string" || inferenceId.trim().length === 0)) {
+    throw badRequest("ES|QL DENSE_VECTOR [inference_id] must be a non-empty string");
+  }
+  const inputTypeValue = options.type === undefined ? "text" : options.type;
+  if (typeof inputTypeValue !== "string" || !["text", "image"].includes(inputTypeValue.toLocaleLowerCase("en-US"))) {
+    throw badRequest("ES|QL DENSE_VECTOR [type] must be [text] or [image]");
+  }
+  const inputType = inputTypeValue.toLocaleLowerCase("en-US") as "text" | "image";
+  return {
+    fields: uniqueFields,
+    outputColumns,
+    ...(typeof inferenceId === "string" ? { inferenceId } : {}),
+    inputType,
+    timeoutMs: options.timeout === undefined ? 30_000 : parseRerankTimeout(options.timeout, "DENSE_VECTOR"),
+  };
 }
 
 function parseRerankStage(argument: string, params: unknown, state: ExpressionParseState): ParsedRerankStage {
@@ -5756,6 +9665,184 @@ interface EsqlEnrichField {
   target: string;
 }
 
+interface ParsedEsqlUriPartsStage {
+  prefix: string;
+  expression: Expr;
+}
+
+function parseEsqlUriPartsStage(argument: string, params: unknown, state: ExpressionParseState): ParsedEsqlUriPartsStage {
+  const assignment = findTopLevelKeyword(argument, "=");
+  if (assignment < 1) throw badRequest("ES|QL URI_PARTS requires [prefix = expression]");
+  const prefixExpression = parseExpression(argument.slice(0, assignment), params, state);
+  if (prefixExpression.kind !== "field") throw badRequest("ES|QL URI_PARTS prefix must be a field name");
+  const expression = parseExpression(argument.slice(assignment + 1), params, state);
+  return { prefix: prefixExpression.name, expression };
+}
+
+interface ParsedEsqlRegisteredDomainStage {
+  prefix: string;
+  expression: Expr;
+}
+
+function parseEsqlRegisteredDomainStage(
+  argument: string,
+  params: unknown,
+  state: ExpressionParseState,
+): ParsedEsqlRegisteredDomainStage {
+  const assignment = findTopLevelKeyword(argument, "=");
+  if (assignment < 1) throw badRequest("ES|QL REGISTERED_DOMAIN requires [prefix = expression]");
+  const prefixExpression = parseExpression(argument.slice(0, assignment), params, state);
+  if (prefixExpression.kind !== "field") throw badRequest("ES|QL REGISTERED_DOMAIN prefix must be a field name");
+  const expression = parseExpression(argument.slice(assignment + 1), params, state);
+  return { prefix: prefixExpression.name, expression };
+}
+
+interface ParsedEsqlUserAgentStage {
+  prefix: string;
+  expression: Expr;
+  regexFile: string;
+  extractDeviceType: boolean;
+  outputFields: ReturnType<typeof esqlUserAgentOutputFields>;
+}
+
+interface ParsedEsqlIpLocationStage {
+  prefix: string;
+  expression: Expr;
+  databaseFile: string;
+  firstOnly: boolean;
+  properties?: string[];
+}
+
+function parseEsqlIpLocationStage(argument: string, params: unknown, state: ExpressionParseState): ParsedEsqlIpLocationStage {
+  let source = argument.trim();
+  const withPosition = findTopLevelKeyword(source, "WITH");
+  const optionsText = withPosition < 0 ? undefined : source.slice(withPosition + "WITH".length).trim();
+  if (withPosition >= 0) source = source.slice(0, withPosition).trim();
+
+  const assignment = findTopLevelKeyword(source, "=");
+  if (assignment < 1) throw badRequest("ES|QL IP_LOCATION requires [prefix = expression]");
+  const prefixExpression = parseExpression(source.slice(0, assignment), params, state);
+  if (prefixExpression.kind !== "field") throw badRequest("ES|QL IP_LOCATION prefix must be a field name");
+  const expression = parseExpression(source.slice(assignment + 1), params, state);
+
+  let databaseFile = "GeoLite2-City.mmdb";
+  let firstOnly = true;
+  let properties: string[] | undefined;
+  if (optionsText !== undefined) {
+    if (!optionsText) throw badRequest("ES|QL IP_LOCATION [WITH] requires an options object");
+    const optionsExpression = parseExpression(optionsText, params, state);
+    if (optionsExpression.kind !== "map" || !isConstantExpression(optionsExpression)) {
+      throw badRequest("ES|QL IP_LOCATION [WITH] requires a constant object");
+    }
+    const optionValues = new Map<string, unknown>();
+    for (const entry of optionsExpression.entries) {
+      const optionName = entry.key.toLocaleLowerCase("en-US");
+      const value = constantExpressionValue(entry.value);
+      if (!value.constant) throw badRequest(`IP_LOCATION option [${optionName}] must be a literal`);
+      optionValues.set(optionName, value.value);
+    }
+
+    const unknownOptions = [...optionValues.keys()].filter((name) => !["database_file", "first_only", "properties"].includes(name));
+    if (unknownOptions.length > 0) {
+      throw badRequest(`Invalid option${unknownOptions.length > 1 ? "s" : ""} ${unknownOptions.join(", ")} in IP_LOCATION, expected one of [database_file, first_only, properties]`);
+    }
+    if (optionValues.has("database_file")) {
+      const value = optionValues.get("database_file");
+      if (typeof value !== "string") throw badRequest("Option [database_file] must be a string literal");
+      databaseFile = value;
+    }
+    if (optionValues.has("first_only")) {
+      const value = optionValues.get("first_only");
+      if (typeof value !== "boolean") throw badRequest("Option [first_only] must be a boolean literal");
+      firstOnly = value;
+    }
+    if (optionValues.has("properties")) {
+      const value = optionValues.get("properties");
+      if (!Array.isArray(value) || value.some((property) => typeof property !== "string")) {
+        throw badRequest("Option [properties] must be a list of string literals");
+      }
+      properties = value;
+    }
+  }
+
+  return {
+    prefix: prefixExpression.name,
+    expression,
+    databaseFile,
+    firstOnly,
+    ...(properties === undefined ? {} : { properties }),
+  };
+}
+
+function parseEsqlUserAgentStage(argument: string, params: unknown, state: ExpressionParseState): ParsedEsqlUserAgentStage {
+  let source = argument.trim();
+  const withPosition = findTopLevelKeyword(source, "WITH");
+  const optionsText = withPosition < 0 ? undefined : source.slice(withPosition + "WITH".length).trim();
+  if (withPosition >= 0) source = source.slice(0, withPosition).trim();
+
+  const assignment = findTopLevelKeyword(source, "=");
+  if (assignment < 1) throw badRequest("ES|QL USER_AGENT requires [prefix = expression]");
+  const prefixExpression = parseExpression(source.slice(0, assignment), params, state);
+  if (prefixExpression.kind !== "field") throw badRequest("ES|QL USER_AGENT prefix must be a field name");
+  const expression = parseExpression(source.slice(assignment + 1), params, state);
+
+  let regexFile = esqlUserAgentDefaultParserName;
+  let extractDeviceType = false;
+  let properties = ["name", "version", "os", "device"];
+  if (optionsText !== undefined) {
+    if (!optionsText) throw badRequest("ES|QL USER_AGENT [WITH] requires an options object");
+    const optionsExpression = parseExpression(optionsText, params, state);
+    if (optionsExpression.kind !== "map" || !isConstantExpression(optionsExpression)) {
+      throw badRequest("ES|QL USER_AGENT [WITH] requires a constant object");
+    }
+    const optionValues = new Map<string, unknown>();
+    for (const entry of optionsExpression.entries) {
+      const optionName = entry.key.toLocaleLowerCase("en-US");
+      if (optionName === "original") continue;
+      const value = constantExpressionValue(entry.value);
+      if (!value.constant) throw badRequest(`USER_AGENT option [${optionName}] must be a literal`);
+      optionValues.set(optionName, value.value);
+    }
+
+    const unknownOptions = [...optionValues.keys()].filter((name) => !["regex_file", "extract_device_type", "properties"].includes(name));
+    if (unknownOptions.length > 0) {
+      throw badRequest(`Invalid option${unknownOptions.length > 1 ? "s" : ""} ${unknownOptions.join(", ")} in USER_AGENT, expected one of [regex_file, extract_device_type, properties]`);
+    }
+
+    if (optionValues.has("regex_file")) {
+      const value = optionValues.get("regex_file");
+      if (typeof value !== "string") throw badRequest("Option [regex_file] must be a string literal");
+      regexFile = value;
+    }
+    if (optionValues.has("extract_device_type")) {
+      const value = optionValues.get("extract_device_type");
+      if (typeof value !== "boolean") throw badRequest("Option [extract_device_type] must be a boolean literal");
+      extractDeviceType = value;
+    }
+    if (optionValues.has("properties")) {
+      const value = optionValues.get("properties");
+      if (!Array.isArray(value) || value.some((property) => typeof property !== "string")) {
+        throw badRequest("Option [properties] must be a list of string literals");
+      }
+      properties = value;
+    }
+  }
+
+  for (const property of properties) {
+    if (!["name", "version", "os", "device"].includes(property)) {
+      throw badRequest(`Unknown property [${property}] in USER_AGENT, expected one of [name, version, os, device]`);
+    }
+  }
+
+  return {
+    prefix: prefixExpression.name,
+    expression,
+    regexFile,
+    extractDeviceType,
+    outputFields: esqlUserAgentOutputFields(properties, extractDeviceType),
+  };
+}
+
 interface EsqlEnrichStage {
   policy: string;
   matchField?: string;
@@ -5808,13 +9895,20 @@ function assertExpressionFields(expression: Expr, columns: EsqlColumn[]): void {
       assertColumnExists(columns, expression.name);
       break;
     case "list":
+    case "tuple":
       expression.values.forEach((value) => assertExpressionFields(value, columns));
       break;
     case "map":
       expression.entries.forEach((entry) => assertExpressionFields(entry.value, columns));
       break;
     case "unary":
+      assertExpressionFields(expression.value, columns);
+      break;
     case "cast":
+      validateMetricConversionCast(expression, columns);
+      validateHistogramConversionCast(expression, columns);
+      validateScalarConversionCast(expression, columns);
+      validateSpatialConversionCast(expression, columns);
       assertExpressionFields(expression.value, columns);
       break;
     case "binary":
@@ -5831,6 +9925,20 @@ function assertExpressionFields(expression: Expr, columns: EsqlColumn[]): void {
       break;
     case "call":
       validateChunkCall(expression);
+      validateDateUnitCountTypes(expression, columns);
+      if (expression.name.toUpperCase() === "DECAY") validateEsqlDecayTypes(expression, columns);
+      if (expression.name.toUpperCase() === "SCORE") {
+        const queryType = inferredExpressionType(expression.args[0]!, columns);
+        if (queryType !== "boolean" && queryType !== "null") {
+          throw badRequest(`ES|QL SCORE requires a boolean expression, found [${queryType}]`);
+        }
+      }
+      validateVectorFunctionTypes(expression, columns);
+      validateMetricConversionCall(expression, columns);
+      validateHistogramConversionCall(expression, columns);
+      validateScalarConversionCall(expression, columns);
+      validateAngleConversionCall(expression, columns);
+      validateSpatialConversionCall(expression, columns);
       validateRangeCall(expression, columns);
       validateToVersionCall(expression, columns);
       expression.args.forEach((value) => assertExpressionFields(value, columns));
@@ -5844,6 +9952,7 @@ function assertExpressionFields(expression: Expr, columns: EsqlColumn[]): void {
       break;
     case "literal":
     case "star":
+    case "subquery":
       break;
   }
 }
@@ -6269,7 +10378,10 @@ function applySimpleStage(table: EsqlTable, command: string, argument: string, p
       table.columns = table.columns.filter((column) => !removed.has(column.name));
     }
     for (const row of table.rows) {
-      for (const name of Object.keys(row)) if (!table.columns.some((column) => column.name === name)) delete row[name];
+      for (const name of Object.keys(row)) {
+        const retainsFieldOrChild = table.columns.some((column) => column.name === name || column.name.startsWith(`${name}.`));
+        if (!retainsFieldOrChild) delete row[name];
+      }
     }
     const retained = new Set(table.columns.map(({ name }) => name));
     for (const name of state.computedFields ?? []) if (!retained.has(name)) state.computedFields!.delete(name);
@@ -6431,6 +10543,7 @@ function applyChangePointStage(table: EsqlTable, argument: string, params: unkno
 }
 
 async function applyExpressionStage(
+  engine: ElasticsearchEngine,
   table: EsqlTable,
   command: "EVAL" | "ROW",
   argument: string,
@@ -6445,18 +10558,37 @@ async function applyExpressionStage(
     const columns: EsqlColumn[] = [];
     for (const item of expressions) {
       validateRangeExpressionTypes(item.expression, columns);
-      const expression = await resolveTextEmbeddingCalls(item.expression, state, executionOptions);
-      const type = inferredExpressionType(expression, columns);
+      const originalType = inferredExpressionType(item.expression, columns);
+      const expression = await resolveInferenceCalls(item.expression, state, executionOptions);
+      const type = originalType === "dense_vector" ? originalType : inferredExpressionType(expression, columns);
+      rememberEsqlVectorInferenceIds(item.name, expression, state);
       row[item.name] = evaluate(expression, row, evaluationOptions(state, columns));
       columns.push({ name: item.name, type });
       trackComputedTextField(item.name, expression, type, state);
     }
     return { columns, rows: [row] };
   }
+  const hasScoredKnn = expressions.some((item) => expressionCalls(item.expression, "SCORE")
+    .some((scoreCall) => scoreCall.args.length > 0 && esqlKnnCalls(scoreCall.args[0]!).length > 0));
+  if (hasScoredKnn) state.knnScoresByCall = new Map();
   for (const item of expressions) {
     assertExpressionFields(item.expression, table.columns);
-    const expression = await resolveTextEmbeddingCalls(item.expression, state, executionOptions);
-    const type = inferredExpressionType(expression, table.columns);
+    const originalType = inferredExpressionType(item.expression, table.columns);
+    const expression = await resolveInferenceCalls(item.expression, state, executionOptions);
+    const scoreCalls = expressionCalls(expression, "SCORE");
+    for (const scoreCall of scoreCalls) {
+      const knnCalls = scoreCall.args.length > 0 ? esqlKnnCalls(scoreCall.args[0]!) : [];
+      for (const call of knnCalls) {
+        if (state.knnScoresByCall?.has(call)) continue;
+        const result = await evaluateEsqlKnnCall(engine, table, call, state, executionOptions, 10);
+        const scoresByRow = new WeakMap<Record<string, unknown>, number>();
+        const scoreValues = result.allScores ?? result.scores;
+        table.rows.forEach((row, rowIndex) => scoresByRow.set(row, scoreValues.get(rowIndex) ?? 0));
+        state.knnScoresByCall?.set(call, scoresByRow);
+      }
+    }
+    const type = originalType === "dense_vector" ? originalType : inferredExpressionType(expression, table.columns);
+    rememberEsqlVectorInferenceIds(item.name, expression, state);
     const evaluation = evaluationOptions(state, table.columns);
     for (const row of table.rows) row[item.name] = evaluate(expression, row, evaluation);
     const existing = table.columns.find((column) => column.name === item.name);
@@ -6495,6 +10627,8 @@ function esqlEnrichType(mappingType: string | undefined, sample: unknown): strin
     if (mappingType === "ip") return "ip";
     if (mappingType === "geo_point") return "geo_point";
     if (mappingType === "geo_shape") return "geo_shape";
+    if (mappingType === "point" || mappingType === "cartesian_point") return "cartesian_point";
+    if (mappingType === "shape" || mappingType === "cartesian_shape") return "cartesian_shape";
     return "keyword";
   }
   if (typeof sample === "number") return Number.isInteger(sample) ? "long" : "double";
@@ -6543,6 +10677,228 @@ function applyEnrichStage(engine: ElasticsearchEngine, table: EsqlTable, argumen
   return table;
 }
 
+function applyEsqlUriPartsStage(
+  table: EsqlTable,
+  argument: string,
+  params: unknown,
+  state: ExpressionParseState,
+): { table: EsqlTable; warnings: string[] } {
+  const stage = parseEsqlUriPartsStage(argument, params, state);
+  assertExpressionFields(stage.expression, table.columns);
+  const inputType = inferredExpressionType(stage.expression, table.columns);
+  if (inputType !== "null" && inputType !== "keyword" && inputType !== "text") {
+    throw badRequest(`Input for URI_PARTS must be of type [string] but is [${inputType}]`);
+  }
+  const options = evaluationOptions(state, table.columns);
+  const warningDetails = new Set<string>();
+  const recordWarning = (detail: string): void => {
+    if (warningDetails.size < 20) warningDetails.add(detail);
+  };
+  for (const row of table.rows) {
+    const input = evaluate(stage.expression, row, options);
+    let parts: ReturnType<typeof parseEsqlUriParts> | undefined;
+    if (input === null || input === undefined) {
+      parts = undefined;
+    } else if (Array.isArray(input)) {
+      recordWarning("This command doesn't support multi-value input");
+    } else if (typeof input !== "string") {
+      recordWarning(`Input for URI_PARTS must be a string, found [${typeof input}]`);
+    } else {
+      try {
+        parts = parseEsqlUriParts(input);
+      } catch (error) {
+        recordWarning(error instanceof Error ? error.message : String(error));
+      }
+    }
+
+    for (const field of esqlUriPartFields) {
+      assignFieldValue(row, `${stage.prefix}.${field.name}`, parts?.[field.name] ?? null);
+    }
+  }
+
+  for (const field of esqlUriPartFields) {
+    const name = `${stage.prefix}.${field.name}`;
+    const column = table.columns.find((candidate) => candidate.name === name);
+    if (column) column.type = field.type;
+    else table.columns.push({ name, type: field.type });
+    trackComputedTextField(name, stage.expression, field.type, state);
+  }
+
+  return { table, warnings: [...warningDetails] };
+}
+
+function applyEsqlRegisteredDomainStage(
+  table: EsqlTable,
+  argument: string,
+  params: unknown,
+  state: ExpressionParseState,
+): { table: EsqlTable; warnings: string[] } {
+  const stage = parseEsqlRegisteredDomainStage(argument, params, state);
+  assertExpressionFields(stage.expression, table.columns);
+  const inputType = inferredExpressionType(stage.expression, table.columns);
+  if (inputType !== "null" && inputType !== "keyword" && inputType !== "text") {
+    throw badRequest(`Input for REGISTERED_DOMAIN must be of type [string] but is [${inputType}]`);
+  }
+
+  const options = evaluationOptions(state, table.columns);
+  const warningDetails = new Set<string>();
+  const recordWarning = (detail: string): void => {
+    if (warningDetails.size < 20) warningDetails.add(detail);
+  };
+  for (const row of table.rows) {
+    const input = evaluate(stage.expression, row, options);
+    let parts: ReturnType<typeof parseEsqlRegisteredDomain> | undefined;
+    if (input === null || input === undefined) {
+      parts = undefined;
+    } else if (Array.isArray(input)) {
+      recordWarning("This command doesn't support multi-value input");
+    } else if (typeof input !== "string") {
+      recordWarning(`Input for REGISTERED_DOMAIN must be a string, found [${typeof input}]`);
+    } else {
+      parts = parseEsqlRegisteredDomain(input) ?? undefined;
+      if (!parts && input.trim() !== "") recordWarning(`Invalid domain [${input}]`);
+    }
+
+    for (const field of esqlRegisteredDomainFields) {
+      assignFieldValue(row, `${stage.prefix}.${field.name}`, parts?.[field.name] ?? null);
+    }
+  }
+
+  for (const field of esqlRegisteredDomainFields) {
+    const name = `${stage.prefix}.${field.name}`;
+    const column = table.columns.find((candidate) => candidate.name === name);
+    if (column) column.type = field.type;
+    else table.columns.push({ name, type: field.type });
+    trackComputedTextField(name, stage.expression, field.type, state);
+  }
+
+  return { table, warnings: [...warningDetails] };
+}
+
+function applyEsqlIpLocationStage(
+  engine: ElasticsearchEngine,
+  table: EsqlTable,
+  argument: string,
+  params: unknown,
+  state: ExpressionParseState,
+): { table: EsqlTable; warnings: string[] } {
+  const stage = parseEsqlIpLocationStage(argument, params, state);
+  assertExpressionFields(stage.expression, table.columns);
+  const inputType = inferredExpressionType(stage.expression, table.columns);
+  if (inputType !== "null" && inputType !== "keyword" && inputType !== "text" && inputType !== "ip") {
+    throw badRequest(`Input for IP_LOCATION must be of type [string] or [ip] but is [${inputType}]`);
+  }
+
+  let outputFields: ReturnType<typeof geoIpOutputFields>;
+  try {
+    outputFields = engine.getGeoIpLocationOutputFields(stage.databaseFile, stage.properties);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    if (reason.startsWith("unsupported database type")) {
+      throw badRequest(`IP location database [${stage.databaseFile}] is not recognized. Use a bundled MaxMind/ipinfo filename (e.g. GeoLite2-City.mmdb, GeoIP2-City.mmdb, asn.mmdb) or register the file via the Manage IP Geolocation Database API.`);
+    }
+    throw badRequest(reason);
+  }
+
+  const options = evaluationOptions(state, table.columns);
+  const warningDetails = new Set<string>();
+  const recordWarning = (detail: string): void => {
+    if (warningDetails.size < 20) warningDetails.add(detail);
+  };
+  for (const row of table.rows) {
+    let input = evaluate(stage.expression, row, options);
+    if (Array.isArray(input)) {
+      if (input.length === 0) input = null;
+      else if (stage.firstOnly) input = input[0];
+      else if (input.length > 1) {
+        recordWarning("This command doesn't support multi-value input");
+        input = undefined;
+      } else input = input[0];
+    }
+
+    let data: Record<string, unknown> | null | undefined;
+    let databaseUnavailable = false;
+    if (typeof input === "string") {
+      try {
+        data = engine.getGeoIpLocationData(stage.databaseFile, input, stage.properties);
+        databaseUnavailable = data === undefined;
+        if (databaseUnavailable) recordWarning(`IP location database [${stage.databaseFile}] is not available on this node`);
+      } catch (error) {
+        recordWarning(error instanceof Error ? error.message : String(error));
+      }
+    } else if (input !== null && input !== undefined) {
+      recordWarning(`Input for IP_LOCATION must be a string or IP address, found [${typeof input}]`);
+    }
+
+    for (const field of outputFields) {
+      const value = data?.[field.name] ?? (databaseUnavailable && field.type === "keyword"
+        ? `_ip_location_database_unavailable_${stage.databaseFile}`
+        : null);
+      assignFieldValue(row, `${stage.prefix}.${field.name}`, value);
+    }
+  }
+
+  for (const field of outputFields) {
+    const name = `${stage.prefix}.${field.name}`;
+    const column = table.columns.find((candidate) => candidate.name === name);
+    if (column) column.type = field.type;
+    else table.columns.push({ name, type: field.type });
+    trackComputedTextField(name, stage.expression, field.type, state);
+  }
+
+  return { table, warnings: [...warningDetails] };
+}
+
+function applyEsqlUserAgentStage(
+  engine: ElasticsearchEngine,
+  table: EsqlTable,
+  argument: string,
+  params: unknown,
+  state: ExpressionParseState,
+): { table: EsqlTable; warnings: string[] } {
+  const stage = parseEsqlUserAgentStage(argument, params, state);
+  assertExpressionFields(stage.expression, table.columns);
+  const inputType = inferredExpressionType(stage.expression, table.columns);
+  if (inputType !== "null" && inputType !== "keyword" && inputType !== "text") {
+    throw badRequest(`Input for USER_AGENT must be of type [string] but is [${inputType}]`);
+  }
+  const parser = engine.getUserAgentParser(stage.regexFile);
+  if (!parser) throw badRequest(`USER_AGENT regex file [${stage.regexFile}] is not available on this node`);
+
+  const options = evaluationOptions(state, table.columns);
+  const warningDetails = new Set<string>();
+  const recordWarning = (detail: string): void => {
+    if (warningDetails.size < 20) warningDetails.add(detail);
+  };
+  for (const row of table.rows) {
+    const input = evaluate(stage.expression, row, options);
+    let details: ReturnType<typeof parser.parseUserAgentInfo> | undefined;
+    if (input === null || input === undefined || (typeof input === "string" && input.trim() === "")) {
+      details = undefined;
+    } else if (Array.isArray(input)) {
+      recordWarning("This command doesn't support multi-value input");
+    } else if (typeof input !== "string") {
+      recordWarning(`Input for USER_AGENT must be a string, found [${typeof input}]`);
+    } else {
+      details = parser.parseUserAgentInfo(input, stage.extractDeviceType);
+    }
+
+    for (const field of stage.outputFields) {
+      assignFieldValue(row, `${stage.prefix}.${field.name}`, details?.[field.name] ?? null);
+    }
+  }
+
+  for (const field of stage.outputFields) {
+    const name = `${stage.prefix}.${field.name}`;
+    const column = table.columns.find((candidate) => candidate.name === name);
+    if (column) column.type = field.type;
+    else table.columns.push({ name, type: field.type });
+    trackComputedTextField(name, stage.expression, field.type, state);
+  }
+
+  return { table, warnings: [...warningDetails] };
+}
+
 interface AggregateProjection {
   name: string;
   expression: Expr;
@@ -6552,15 +10908,192 @@ interface AggregateProjection {
   type: string;
 }
 
-function parseStatsStage(table: EsqlTable, argument: string, params: unknown, state: ExpressionParseState, validateFields = true): EsqlTable {
-  return parseInlineStatsStage(table, argument, params, state, validateFields, "stats");
+interface InlineStatsGroup {
+  name: string;
+  expression: Expr;
+  type: string;
+  categorize?: { field: Expr; options: EsqlCategorizeOptions };
+}
+
+function parseEsqlCategorizeGroup(
+  expression: Extract<Expr, { kind: "call" }>,
+  params: unknown,
+  state: ExpressionParseState,
+  columns: EsqlColumn[],
+): { field: Expr; options: EsqlCategorizeOptions } {
+  if (expression.args.length < 1 || expression.args.length > 2) {
+    throw badRequest("ES|QL CATEGORIZE requires a string field and optional options");
+  }
+  const field = expression.args[0]!;
+  const fieldType = inferredExpressionType(field, columns);
+  if (!["keyword", "text", "null"].includes(fieldType)) {
+    throw badRequest(`ES|QL CATEGORIZE requires a [keyword] or [text] field, found [${fieldType}]`);
+  }
+
+  let analyzer: string | undefined;
+  let outputFormat: "regex" | "tokens" = "regex";
+  let similarityThreshold = 70;
+  const optionsExpression = expression.args[1];
+  if (optionsExpression) {
+    if (optionsExpression.kind !== "map" || !isConstantExpression(optionsExpression)) {
+      throw badRequest("ES|QL CATEGORIZE options must be a constant map");
+    }
+    const allowed = new Set(["analyzer", "output_format", "similarity_threshold"]);
+    for (const entry of optionsExpression.entries) {
+      if (!allowed.has(entry.key)) throw badRequest(`ES|QL CATEGORIZE does not support option [${entry.key}]`);
+      if (!isConstantExpression(entry.value)) throw badRequest(`ES|QL CATEGORIZE option [${entry.key}] must be constant`);
+      const value = evaluate(entry.value, {}, evaluationOptions(state, columns));
+      if (entry.key === "analyzer") {
+        if (typeof value !== "string" || value.length === 0) {
+          throw badRequest("ES|QL CATEGORIZE [analyzer] must be a non-empty keyword");
+        }
+        analyzer = value;
+      } else if (entry.key === "output_format") {
+        if (typeof value !== "string") throw badRequest("ES|QL CATEGORIZE [output_format] must be a keyword");
+        const normalized = value.toLowerCase();
+        if (normalized !== "regex" && normalized !== "tokens") {
+          throw badRequest(`invalid output format [${value}], expecting one of [REGEX, TOKENS]`);
+        }
+        outputFormat = normalized;
+      } else {
+        if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+          throw badRequest("ES|QL CATEGORIZE [similarity_threshold] must be an integer");
+        }
+        if (value <= 0 || value > 100) {
+          throw badRequest(`invalid similarity threshold [${value}], expecting a number between 1 and 100, inclusive`);
+        }
+        similarityThreshold = value;
+      }
+    }
+  }
+
+  return {
+    field,
+    options: {
+      ...(analyzer === undefined ? {} : { analyzer }),
+      outputFormat,
+      similarityThreshold,
+    },
+  };
+}
+
+function parseStatsStage(
+  table: EsqlTable,
+  argument: string,
+  params: unknown,
+  state: ExpressionParseState,
+  validateFields = true,
+  maxRows = 1_000_000,
+): EsqlTable {
+  return parseInlineStatsStage(table, argument, params, state, validateFields, "stats", maxRows);
 }
 
 interface InlineStatsAggregate {
   expression: Extract<Expr, { kind: "call" }>;
   operation: string;
   argument?: Expr;
+  weightArgument?: Expr;
+  sortArgument?: Expr;
+  bucket?: Expr;
+  parameter?: number;
+  limit?: number;
+  order?: "asc" | "desc";
+  sparkline?: EsqlSparklineSpec;
   type: string;
+}
+
+type EsqlSparklineInterval =
+  | { kind: "fixed"; nanoseconds: bigint; origin?: bigint }
+  | { kind: "calendar_day"; days: number }
+  | { kind: "calendar_month"; months: number };
+
+interface EsqlSparklineSpec {
+  key: Expr;
+  configurationKey: string;
+  from: bigint;
+  to: bigint;
+  interval: EsqlSparklineInterval;
+  firstBucket: bigint;
+  lastBucket: bigint;
+  inner: InlineStatsAggregate;
+}
+
+function sparklineCalendarMonth(value: bigint, timeZone: string): bigint {
+  const milliseconds = Number(floorDivide(value, 1_000_000n));
+  const date = new Date(milliseconds);
+  if (!Number.isFinite(date.getTime())) throw badRequest("ES|QL SPARKLINE date range is outside the supported range");
+  const parts = Object.fromEntries(dateTimePartsFormatter(timeZone).formatToParts(date).map((part) => [part.type, part.value]));
+  const year = Number(parts.year);
+  const month = Number(parts.month);
+  return BigInt(year * 12 + month - 1);
+}
+
+function sparklineCalendarDay(value: bigint, timeZone: string): bigint {
+  const milliseconds = Number(floorDivide(value, 1_000_000n));
+  const date = new Date(milliseconds);
+  if (!Number.isFinite(date.getTime())) throw badRequest("ES|QL SPARKLINE date range is outside the supported range");
+  const parts = Object.fromEntries(dateTimePartsFormatter(timeZone).formatToParts(date).map((part) => [part.type, part.value]));
+  const calendarDate = new Date(0);
+  calendarDate.setUTCFullYear(Number(parts.year), Number(parts.month) - 1, Number(parts.day));
+  calendarDate.setUTCHours(0, 0, 0, 0);
+  return BigInt(Math.floor(calendarDate.getTime() / 86_400_000));
+}
+
+function sparklineBucketIndex(value: bigint, interval: EsqlSparklineInterval, timeZone: string): bigint {
+  if (interval.kind === "calendar_month") {
+    return floorDivide(sparklineCalendarMonth(value, timeZone), BigInt(interval.months));
+  }
+  if (interval.kind === "calendar_day") {
+    const day = sparklineCalendarDay(value, timeZone);
+    return floorDivide(day + BigInt(interval.days === 7 ? 3 : 0), BigInt(interval.days));
+  }
+  return floorDivide(value - (interval.origin ?? 0n), interval.nanoseconds);
+}
+
+function sparklineBucketBounds(
+  from: bigint,
+  to: bigint,
+  interval: EsqlSparklineInterval,
+  timeZone: string,
+): { first: bigint; last: bigint } {
+  return {
+    first: sparklineBucketIndex(from, interval, timeZone),
+    last: sparklineBucketIndex(to - 1n, interval, timeZone),
+  };
+}
+
+function chooseSparklineInterval(from: bigint, to: bigint, targetBuckets: number, timeZone: string): {
+  interval: EsqlSparklineInterval;
+  firstBucket: bigint;
+  lastBucket: bigint;
+} {
+  const millisecond = 1_000_000n;
+  const second = 1_000_000_000n;
+  const minute = 60n * second;
+  const hour = 60n * minute;
+  const candidates: EsqlSparklineInterval[] = [
+    ...[1, 10, 100].map((value) => ({ kind: "fixed" as const, nanoseconds: BigInt(value) * millisecond })),
+    ...[1, 5, 10, 30].map((value) => ({ kind: "fixed" as const, nanoseconds: BigInt(value) * second })),
+    ...[1, 5, 10, 30].map((value) => ({ kind: "fixed" as const, nanoseconds: BigInt(value) * minute })),
+    ...[1, 3, 12].map((value) => ({ kind: "fixed" as const, nanoseconds: BigInt(value) * hour })),
+    { kind: "calendar_day", days: 1 },
+    { kind: "calendar_day", days: 7 },
+    ...[1, 3, 6, 12].map((months) => ({ kind: "calendar_month" as const, months })),
+  ];
+  const target = BigInt(targetBuckets);
+  for (const interval of candidates) {
+    const { first, last } = sparklineBucketBounds(from, to, interval, timeZone);
+    if (last - first + 1n <= target) return { interval, firstBucket: first, lastBucket: last };
+  }
+
+  const span = to - from;
+  const interval: EsqlSparklineInterval = {
+    kind: "fixed",
+    nanoseconds: (span + target - 1n) / target,
+    origin: from,
+  };
+  const { first, last } = sparklineBucketBounds(from, to, interval, timeZone);
+  return { interval, firstBucket: first, lastBucket: last };
 }
 
 interface InlineStatsMetric {
@@ -6569,6 +11102,41 @@ interface InlineStatsMetric {
   filter?: Expr;
   aggregates: InlineStatsAggregate[];
   type: string;
+}
+
+function aggregateEsqlHistogramCount(
+  aggregate: InlineStatsAggregate,
+  rows: Array<Record<string, unknown>>,
+  groups: Array<{ expression: Expr }>,
+  keys: unknown[],
+  options: ExpressionEvaluationOptions,
+  columns: EsqlColumn[],
+): number | null {
+  if (!aggregate.argument) return rows.length;
+  const fieldType = inferredExpressionType(aggregate.argument, columns);
+  if (!aggregate.bucket) {
+    return Math.trunc(rows.reduce((total, row) => total + esqlHistogramCount(evaluate(aggregate.argument!, row, options), fieldType), 0));
+  }
+  const bucketPosition = groups.findIndex((group) => group.expression === aggregate.bucket);
+  let lowerRank = 0;
+  let upperRank = 0;
+  let foundRange = false;
+  for (const row of rows) {
+    const bucketValue = bucketPosition >= 0 ? keys[bucketPosition] : evaluate(aggregate.bucket, row, options);
+    const ranges = (Array.isArray(bucketValue) ? bucketValue : [bucketValue])
+      .map((value) => rangeValue(value, "double_range"))
+      .filter((range): range is EsqlRangeValue => range !== null);
+    if (ranges.length === 0) continue;
+    foundRange = true;
+    const histogramValue = evaluate(aggregate.argument, row, options);
+    for (const range of ranges) {
+      const ranks = histogramRangeRanks(histogramValue, fieldType, range);
+      lowerRank += ranks.lower;
+      upperRank += ranks.upper;
+    }
+  }
+  if (!foundRange) return null;
+  return Math.max(0, Math.round(upperRank) - Math.round(lowerRank));
 }
 
 function inlineStatsMetricType(expression: Expr, columns: EsqlColumn[], aggregates: Map<Expr, InlineStatsAggregate>): string {
@@ -6590,6 +11158,384 @@ function inlineStatsMetricType(expression: Expr, columns: EsqlColumn[], aggregat
   return inferredExpressionType(expression, columns);
 }
 
+function expressionCalls(expression: Expr, functionName: string, result: Array<Extract<Expr, { kind: "call" }>> = []): Array<Extract<Expr, { kind: "call" }>> {
+  if (expression.kind === "call") {
+    if (expression.name.toUpperCase() === functionName) result.push(expression);
+    expression.args.forEach((argument) => expressionCalls(argument, functionName, result));
+  } else if (expression.kind === "list" || expression.kind === "tuple") {
+    expression.values.forEach((value) => expressionCalls(value, functionName, result));
+  } else if (expression.kind === "map") {
+    expression.entries.forEach((entry) => expressionCalls(entry.value, functionName, result));
+  } else if (expression.kind === "unary" || expression.kind === "cast" || expression.kind === "is_null") {
+    expressionCalls(expression.value, functionName, result);
+  } else if (expression.kind === "binary") {
+    expressionCalls(expression.left, functionName, result);
+    expressionCalls(expression.right, functionName, result);
+  } else if (expression.kind === "between") {
+    expressionCalls(expression.value, functionName, result);
+    expressionCalls(expression.lower, functionName, result);
+    expressionCalls(expression.upper, functionName, result);
+  } else if (expression.kind === "case") {
+    for (const branch of expression.branches) {
+      expressionCalls(branch.when, functionName, result);
+      expressionCalls(branch.then, functionName, result);
+    }
+    if (expression.otherwise) expressionCalls(expression.otherwise, functionName, result);
+  }
+  return result;
+}
+
+function esqlExpressionKey(expression: Expr): string {
+  return JSON.stringify(expression, (_key, value: unknown) => typeof value === "bigint" ? { __esqlBigInt: value.toString() } : value);
+}
+
+function resolveHistogramCountBuckets(expression: Expr, groups: Array<{ name: string; expression: Expr }>): Expr {
+  if (expression.kind === "call") {
+    const args = expression.args.map((argument) => resolveHistogramCountBuckets(argument, groups));
+    if (expression.name.toUpperCase() === "COUNT" && args[1]) {
+      const bucketArgument = args[1];
+      const matchingGroup = groups.find((group) => bucketArgument.kind === "field" && group.name === bucketArgument.name)
+        ?? groups.find((group) => esqlExpressionKey(group.expression) === esqlExpressionKey(bucketArgument));
+      if (matchingGroup) args[1] = matchingGroup.expression;
+    }
+    return { ...expression, args };
+  }
+  if (expression.kind === "list" || expression.kind === "tuple") {
+    return { ...expression, values: expression.values.map((value) => resolveHistogramCountBuckets(value, groups)) };
+  }
+  if (expression.kind === "map") {
+    return { ...expression, entries: expression.entries.map((entry) => ({ ...entry, value: resolveHistogramCountBuckets(entry.value, groups) })) };
+  }
+  if (expression.kind === "unary" || expression.kind === "cast" || expression.kind === "is_null") {
+    return { ...expression, value: resolveHistogramCountBuckets(expression.value, groups) };
+  }
+  if (expression.kind === "binary") {
+    return {
+      ...expression,
+      left: resolveHistogramCountBuckets(expression.left, groups),
+      right: resolveHistogramCountBuckets(expression.right, groups),
+    };
+  }
+  if (expression.kind === "between") {
+    return {
+      ...expression,
+      value: resolveHistogramCountBuckets(expression.value, groups),
+      lower: resolveHistogramCountBuckets(expression.lower, groups),
+      upper: resolveHistogramCountBuckets(expression.upper, groups),
+    };
+  }
+  if (expression.kind === "case") {
+    return {
+      ...expression,
+      branches: expression.branches.map((branch) => ({
+        when: resolveHistogramCountBuckets(branch.when, groups),
+        then: resolveHistogramCountBuckets(branch.then, groups),
+      })),
+      ...(expression.otherwise ? { otherwise: resolveHistogramCountBuckets(expression.otherwise, groups) } : {}),
+    };
+  }
+  return expression;
+}
+
+const esqlCategorizeGroupKeyBrand = Symbol("esql_categorize_group_key");
+
+interface EsqlCategorizeGroupKey {
+  [esqlCategorizeGroupKeyBrand]: number | null;
+}
+
+function esqlCategorizeGroupKey(categoryId: number | null): EsqlCategorizeGroupKey {
+  return { [esqlCategorizeGroupKeyBrand]: categoryId };
+}
+
+function isEsqlCategorizeGroupKey(value: unknown): value is EsqlCategorizeGroupKey {
+  return value !== null && typeof value === "object" && esqlCategorizeGroupKeyBrand in value;
+}
+
+function esqlGroupKey(values: unknown[]): string {
+  return JSON.stringify(values.map((value) => isEsqlCategorizeGroupKey(value)
+    ? { __esqlCategorizeGroupKey: value[esqlCategorizeGroupKeyBrand] }
+    : value === undefined ? { __undefined: true } : value), (_key, value: unknown) =>
+    typeof value === "bigint" ? { __esqlBigInt: value.toString() } : value);
+}
+
+function numericMedian(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((left, right) => left - right);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[middle - 1]! + sorted[middle]!) / 2 : sorted[middle]!;
+}
+
+function populationVariance(values: number[]): number | null {
+  if (values.length === 0) return null;
+  let mean = 0;
+  let sumSquaredDeltas = 0;
+  for (let position = 0; position < values.length; position += 1) {
+    const value = values[position]!;
+    const delta = value - mean;
+    mean += delta / (position + 1);
+    sumSquaredDeltas += delta * (value - mean);
+  }
+  const variance = Math.max(0, sumSquaredDeltas / values.length);
+  return Number.isFinite(variance) ? variance : null;
+}
+
+function aggregateSparklineBucket(
+  aggregate: InlineStatsAggregate,
+  rows: Array<Record<string, unknown>>,
+  options: ExpressionEvaluationOptions,
+  columns: EsqlColumn[],
+): number | null {
+  if (rows.length === 0) return 0;
+  const rawValues = aggregate.operation === "COUNT" && aggregate.argument?.kind === "star"
+    ? rows.map(() => 1)
+    : rows.map((row) => aggregate.argument ? evaluate(aggregate.argument, row, options) : 1)
+      .filter((value) => value !== null && value !== undefined);
+  const values = rawValues.flatMap((value) => Array.isArray(value) ? value.flat(Infinity) : [value])
+    .filter((value) => value !== null && value !== undefined);
+  const numeric = values.map(Number).filter(Number.isFinite);
+  if (aggregate.operation === "COUNT") return values.length;
+  if (aggregate.operation === "COUNT_DISTINCT") return new Set(values.map(stableEsqlValue)).size;
+  if (aggregate.operation === "SUM") return numeric.length > 0 ? numeric.reduce((sum, value) => sum + value, 0) : null;
+  if (aggregate.operation === "AVG") return numeric.length > 0 ? numeric.reduce((sum, value) => sum + value, 0) / numeric.length : null;
+  if (aggregate.operation === "MIN") return numeric.length > 0 ? numeric.reduce((left, right) => Math.min(left, right)) : null;
+  if (aggregate.operation === "MAX") return numeric.length > 0 ? numeric.reduce((left, right) => Math.max(left, right)) : null;
+  if (aggregate.operation === "MEDIAN") return numericMedian(numeric);
+  if (aggregate.operation === "MEDIAN_ABSOLUTE_DEVIATION") {
+    const median = numericMedian(numeric);
+    return median === null ? null : numericMedian(numeric.map((value) => Math.abs(value - median)));
+  }
+  if (aggregate.operation === "VARIANCE" || aggregate.operation === "STD_DEV") {
+    const variance = populationVariance(numeric);
+    return variance === null ? null : aggregate.operation === "STD_DEV" ? Math.sqrt(variance) : variance;
+  }
+  if (aggregate.operation === "PERCENTILE") {
+    numeric.sort((left, right) => left - right);
+    if (numeric.length === 0 || aggregate.parameter === undefined) return null;
+    const centroids: EsqlHistogramCentroid[] = [];
+    for (const mean of numeric) {
+      const previous = centroids.at(-1);
+      if (previous?.mean === mean) previous.count += 1;
+      else centroids.push({ mean, count: 1 });
+    }
+    return tdigestQuantile(aggregate.parameter, centroids, numeric[0]!, numeric.at(-1)!);
+  }
+  if (aggregate.operation === "WEIGHTED_AVG") {
+    let totalWeight = 0;
+    let weightedTotal = 0;
+    for (const row of rows) {
+      const rawValue = aggregate.argument ? evaluate(aggregate.argument, row, options) : null;
+      const rawWeight = aggregate.weightArgument ? evaluate(aggregate.weightArgument, row, options) : null;
+      if (rawValue === null || rawValue === undefined || rawWeight === null || rawWeight === undefined) continue;
+      const value = Number(rawValue);
+      const weight = Number(rawWeight);
+      if (!Number.isFinite(value) || !Number.isFinite(weight)) continue;
+      weightedTotal += value * weight;
+      totalWeight += weight;
+    }
+    const average = totalWeight === 0 ? null : weightedTotal / totalWeight;
+    return average !== null && Number.isFinite(average) ? average : null;
+  }
+  if (["EARLIEST", "FIRST", "LAST", "LATEST"].includes(aggregate.operation)) {
+    const sortFieldType = aggregate.sortArgument
+      ? inferredExpressionType(aggregate.sortArgument, columns)
+      : "keyword";
+    let selected: { sortValue: unknown; outputValue: number } | undefined;
+    for (const row of rows) {
+      const rawOutput = aggregate.argument ? evaluate(aggregate.argument, row, options) : null;
+      const present = Array.isArray(rawOutput) ? rawOutput.flat(Infinity) : [rawOutput];
+      const output = present.map(Number).find(Number.isFinite);
+      if (output === undefined) continue;
+      const rawSort = aggregate.sortArgument ? evaluate(aggregate.sortArgument, row, options) : null;
+      const sortValues = (Array.isArray(rawSort) ? rawSort.flat(Infinity) : [rawSort])
+        .filter((value) => value !== null && value !== undefined);
+      const sortValue = sortValues.length === 0 ? null : sortValues.reduce((left, right) =>
+        compareEsqlSortValues(left, right, sortFieldType) <= 0 ? left : right);
+      const comparison = selected ? compareEsqlSortValues(sortValue, selected.sortValue, sortFieldType) : 0;
+      const first = aggregate.operation === "FIRST" || aggregate.operation === "EARLIEST";
+      if (!selected || (first ? comparison < 0 : comparison >= 0)) selected = { sortValue, outputValue: output };
+    }
+    return selected?.outputValue ?? null;
+  }
+  return null;
+}
+
+export interface EsqlCentroidTerm {
+  dimension: 0 | 1 | 2;
+  x: number;
+  y: number;
+  weight: number;
+}
+
+function esqlLineCentroidTerms(points: GeoPoint[]): EsqlCentroidTerm[] {
+  const terms: EsqlCentroidTerm[] = [];
+  for (let position = 0; position < points.length - 1; position += 1) {
+    const left = points[position]!;
+    const right = points[position + 1]!;
+    const weight = Math.hypot(left.lon - right.lon, left.lat - right.lat);
+    if (weight === 0) terms.push({ dimension: 0, x: left.lon, y: left.lat, weight: 1 });
+    else terms.push({ dimension: 1, x: (left.lon + right.lon) / 2, y: (left.lat + right.lat) / 2, weight });
+  }
+  return terms;
+}
+
+function esqlRingCentroidTerm(points: GeoPoint[], hole: boolean): EsqlCentroidTerm | null {
+  if (points.length < 4) return null;
+  let twiceArea = 0;
+  let sumX = 0;
+  let sumY = 0;
+  for (let position = 0; position < points.length - 1; position += 1) {
+    const left = points[position]!;
+    const right = points[position + 1]!;
+    const cross = left.lon * right.lat - right.lon * left.lat;
+    twiceArea += cross;
+    sumX += cross * (left.lon + right.lon);
+    sumY += cross * (left.lat + right.lat);
+  }
+  if (twiceArea === 0) return null;
+  const x = sumX / (3 * twiceArea);
+  const y = sumY / (3 * twiceArea);
+  const area = Math.abs(twiceArea / 2) * (hole ? -1 : 1);
+  return Number.isFinite(x) && Number.isFinite(y) ? { dimension: 2, x, y, weight: area } : null;
+}
+
+function esqlPolygonCentroidTerms(rings: GeoPoint[][]): EsqlCentroidTerm[] {
+  const ringTerms = rings.flatMap((ring, index) => {
+    const term = esqlRingCentroidTerm(ring, index > 0);
+    return term ? [term] : [];
+  });
+  if (ringTerms.reduce((total, term) => total + term.weight, 0) === 0) {
+    return esqlLineCentroidTerms(rings[0] ?? []);
+  }
+  return ringTerms;
+}
+
+function esqlShapeCentroidTerms(geometry: GeoShapeGeometry): EsqlCentroidTerm[] {
+  switch (geometry.type) {
+    case "Point": return geometry.coordinates
+      ? [{ dimension: 0, x: geometry.coordinates.lon, y: geometry.coordinates.lat, weight: 1 }]
+      : [];
+    case "MultiPoint": return geometry.coordinates.map((point) => ({ dimension: 0, x: point.lon, y: point.lat, weight: 1 }));
+    case "LineString": return esqlLineCentroidTerms(geometry.coordinates);
+    case "MultiLineString": return geometry.coordinates.flatMap(esqlLineCentroidTerms);
+    case "Polygon": return esqlPolygonCentroidTerms(geometry.coordinates);
+    case "MultiPolygon": return geometry.coordinates.flatMap(esqlPolygonCentroidTerms);
+    case "GeometryCollection": return geometry.geometries.flatMap(esqlShapeCentroidTerms);
+  }
+}
+
+export function esqlShapeCentroidTerm(geometry: GeoShapeGeometry, cartesian: boolean): EsqlCentroidTerm | null {
+  const terms = esqlShapeCentroidTerms(geometry);
+  if (terms.length === 0) return null;
+  const dimension = Math.max(...terms.map((term) => term.dimension)) as EsqlCentroidTerm["dimension"];
+  const selected = terms.filter((term) => term.dimension === dimension);
+  const weight = selected.reduce((total, term) => total + term.weight, 0);
+  if (weight <= 0) return null;
+  const x = selected.reduce((total, term) => total + term.x * term.weight, 0) / weight;
+  const y = selected.reduce((total, term) => total + term.y * term.weight, 0) / weight;
+  return Number.isFinite(x) && Number.isFinite(y) ? {
+    dimension,
+    x: esqlSpatialCoordinate(x, cartesian, true),
+    y: esqlSpatialCoordinate(y, cartesian, false),
+    weight,
+  } : null;
+}
+
+function esqlSpatialAggregate(
+  operation: "ST_CENTROID_AGG" | "ST_EXTENT_AGG",
+  argument: Expr,
+  rows: Array<Record<string, unknown>>,
+  options: ExpressionEvaluationOptions,
+  columns: EsqlColumn[],
+): Record<string, unknown> | null {
+  if (rows.length === 0) return null;
+  const fieldType = inferredExpressionType(argument, columns);
+  const cartesian = fieldType.startsWith("cartesian_");
+  const pointField = fieldType === "geo_point" || fieldType === "cartesian_point";
+  if (operation === "ST_CENTROID_AGG") {
+    const terms = rows.flatMap((row) => {
+      const value = evaluate(argument, row, options);
+      if (value === null || value === undefined) return [];
+      if (pointField) {
+        const points = cartesian ? esqlCartesianPoints(value)
+          : parseGeoPoints(value, { ignoreMalformed: true }).map((point) => esqlQuantizeSpatialPoint(point, false));
+        return points.map((point) => ({
+          dimension: 0 as const,
+          x: point.lon,
+          y: point.lat,
+          weight: 1,
+        }));
+      }
+      try {
+        const term = esqlShapeCentroidTerm(cartesian ? parseCartesianShape(value) : parseGeoShape(value), cartesian);
+        return term ? [term] : [];
+      } catch {
+        return [];
+      }
+    });
+    if (terms.length === 0) return null;
+    const dimension = Math.max(...terms.map((term) => term.dimension));
+    const selected = terms.filter((term) => term.dimension === dimension);
+    const totalWeight = selected.reduce((total, term) => total + term.weight, 0);
+    if (totalWeight <= 0) return null;
+    const x = selected.reduce((total, term) => total + term.x * term.weight, 0) / totalWeight;
+    const y = selected.reduce((total, term) => total + term.y * term.weight, 0) / totalWeight;
+    return Number.isFinite(x) && Number.isFinite(y) ? cartesian ? { x, y } : { lon: x, lat: y } : null;
+  }
+
+  const points = rows.flatMap((row) => {
+    const value = evaluate(argument, row, options);
+    if (value === null || value === undefined) return [];
+    if (pointField) return cartesian ? esqlCartesianPoints(value) : parseGeoPoints(value, { ignoreMalformed: true });
+    try {
+      return esqlGeometryPoints(cartesian ? parseCartesianShape(value) : parseGeoShape(value));
+    } catch {
+      return [];
+    }
+  });
+  const bounds = esqlBoundsForPoints(points, !cartesian, cartesian);
+  return bounds ? esqlSpatialEnvelope(bounds) : null;
+}
+
+function evaluateSparkline(
+  spec: EsqlSparklineSpec,
+  rows: Array<Record<string, unknown>>,
+  options: ExpressionEvaluationOptions,
+  columns: EsqlColumn[],
+): Array<number | null> {
+  const timeZone = options.timeZone ?? "UTC";
+  const bucketRows = new Map<bigint, Set<Record<string, unknown>>>();
+  for (let bucket = spec.firstBucket; bucket <= spec.lastBucket; bucket += 1n) bucketRows.set(bucket, new Set());
+  for (const row of rows) {
+    const rawKey = evaluate(spec.key, row, options);
+    const keyValues = Array.isArray(rawKey) ? rawKey.flat(Infinity) : [rawKey];
+    const rowBuckets = new Set<bigint>();
+    for (const keyValue of keyValues) {
+      const timestamp = epochNanoseconds(keyValue, timeZone);
+      if (timestamp === null || timestamp < spec.from || timestamp >= spec.to) continue;
+      const bucket = sparklineBucketIndex(timestamp, spec.interval, timeZone);
+      if (bucketRows.has(bucket)) rowBuckets.add(bucket);
+    }
+    for (const bucket of rowBuckets) bucketRows.get(bucket)!.add(row);
+  }
+  const values: Array<number | null> = [];
+  for (let bucket = spec.firstBucket; bucket <= spec.lastBucket; bucket += 1n) {
+    const entries = [...(bucketRows.get(bucket) ?? [])];
+    values.push(entries.length === 0 ? 0 : aggregateSparklineBucket(spec.inner, entries, options, columns));
+  }
+  return values;
+}
+
+function compareBucketKeyValues(left: unknown, right: unknown, spec: EsqlBucketSpec, timeZone: string): number {
+  if (spec.fieldType === "date" || spec.fieldType === "date_nanos") {
+    const leftDate = epochNanoseconds(left, timeZone);
+    const rightDate = epochNanoseconds(right, timeZone);
+    if (leftDate !== null && rightDate !== null) return leftDate < rightDate ? -1 : leftDate > rightDate ? 1 : 0;
+  }
+  const leftNumber = Number(left);
+  const rightNumber = Number(right);
+  return leftNumber < rightNumber ? -1 : leftNumber > rightNumber ? 1 : 0;
+}
+
 function parseInlineStatsStage(
   table: EsqlTable,
   argument: string,
@@ -6597,25 +11543,83 @@ function parseInlineStatsStage(
   state: ExpressionParseState,
   validateFields = true,
   outputMode: "inline" | "stats" = "inline",
+  maxRows = 1_000_000,
 ): EsqlTable {
   const byPosition = findTopLevelKeyword(argument, "BY");
   const metricText = (byPosition < 0 ? argument : argument.slice(0, byPosition)).trim();
   const groupText = byPosition < 0 ? "" : argument.slice(byPosition + 2).trim();
-  const groups = groupText ? splitTopLevel(groupText, ",").map((part) => {
+  const groups: InlineStatsGroup[] = groupText ? splitTopLevel(groupText, ",").map((part) => {
     const named = parseNamedExpression(part, params, state);
     const expression = named.expression;
+    if (expressionCalls(expression, "WITHOUT").length > 0) {
+      throw badRequest("ES|QL WITHOUT is only supported in time-series queries (i.e. TS | ...) at the moment");
+    }
     if (validateFields) assertExpressionFields(expression, table.columns);
-    return { expression, name: named.name, type: inferredExpressionType(expression, table.columns) };
+    return {
+      expression,
+      name: named.name,
+      type: expression.kind === "call" && expression.name.toUpperCase() === "CATEGORIZE"
+        ? "keyword"
+        : inferredExpressionType(expression, table.columns),
+    };
   }) : [];
-  const supportedAggregates = new Set(["COUNT", "COUNT_DISTINCT", "SUM", "AVG", "MIN", "MAX", "MEDIAN", "VALUES"]);
+  const categorizeCalls = groups.flatMap((group) => expressionCalls(group.expression, "CATEGORIZE"));
+  if (categorizeCalls.length > 0) {
+    if (outputMode === "inline") {
+      throw badRequest("ES|QL CATEGORIZE is not yet supported with INLINE STATS");
+    }
+    if (categorizeCalls.length > 1) throw badRequest("ES|QL CATEGORIZE can only be used once in STATS BY");
+    const categorizeGroup = groups[0];
+    if (!categorizeGroup || categorizeGroup.expression !== categorizeCalls[0]) {
+      throw badRequest("ES|QL CATEGORIZE must be the first STATS grouping expression and cannot be nested");
+    }
+    categorizeGroup.categorize = parseEsqlCategorizeGroup(categorizeCalls[0]!, params, state, table.columns);
+  }
+  const bucketSpecs = new Map<Expr, EsqlBucketSpec>();
+  let emptyBucketPosition = -1;
+  let emptyBucketSpec: EsqlBucketSpec | undefined;
+  let emptyBucketCount = 0;
+  for (let position = 0; position < groups.length; position += 1) {
+    const group = groups[position]!;
+    const bucketCalls = expressionCalls(group.expression, "BUCKET");
+    for (const bucketCall of bucketCalls) {
+      if (group.expression !== bucketCall) throw badRequest("ES|QL BUCKET must be a direct STATS grouping expression");
+      const includeEmpty = bucketCall.args.length === 5
+        ? bucketOptions(bucketCall.args[4], evaluationOptions(state, table.columns))
+        : false;
+      if (includeEmpty) {
+        if (outputMode !== "stats") throw badRequest("ES|QL BUCKET [include_empty_buckets] is only supported in STATS BY");
+        emptyBucketCount += 1;
+        if (emptyBucketCount > 1) throw badRequest("ES|QL STATS supports one BUCKET with [include_empty_buckets]");
+        emptyBucketPosition = position;
+      }
+      if (table.columns.length > 0) {
+        const spec = buildEsqlBucketSpec(bucketCall, table.columns, evaluationOptions(state, table.columns));
+        bucketSpecs.set(bucketCall, spec);
+        if (includeEmpty) emptyBucketSpec = spec;
+      }
+    }
+  }
+  const supportedAggregates = new Set([
+    "ABSENT", "AVG", "COUNT", "COUNT_DISTINCT", "EARLIEST", "FIRST", "LAST", "LATEST", "MAX", "MEDIAN",
+    "MEDIAN_ABSOLUTE_DEVIATION", "MIN", "PERCENTILE", "PRESENT", "SAMPLE", "STD_DEV", "SUM", "TOP", "VALUES",
+    "ST_CENTROID_AGG", "ST_EXTENT_AGG", "VARIANCE", "WEIGHTED_AVG",
+  ]);
   const metrics: InlineStatsMetric[] = splitTopLevel(metricText, ",").map((part) => {
     const wherePosition = findTopLevelKeyword(part, "WHERE");
     const projectionText = (wherePosition < 0 ? part : part.slice(0, wherePosition)).trim();
     const filterText = wherePosition < 0 ? "" : part.slice(wherePosition + "WHERE".length).trim();
     if (!projectionText) throw badRequest("ES|QL INLINE STATS requires an aggregate expression");
     if (wherePosition >= 0 && !filterText) throw badRequest("ES|QL INLINE STATS aggregate WHERE requires a condition");
-    const named = parseNamedExpression(projectionText, params, state);
+    const parsedNamed = parseNamedExpression(projectionText, params, state);
+    const named = { ...parsedNamed, expression: resolveHistogramCountBuckets(parsedNamed.expression, groups) };
+    if (expressionCalls(named.expression, "CATEGORIZE").length > 0) {
+      throw badRequest("ES|QL CATEGORIZE cannot be used within STATS aggregate expressions");
+    }
     const filter = filterText ? parseExpression(filterText, params, state) : undefined;
+    if (filter && expressionCalls(filter, "CATEGORIZE").length > 0) {
+      throw badRequest("ES|QL CATEGORIZE cannot be used within STATS aggregate filters");
+    }
     if (validateFields) {
       assertExpressionFields(named.expression, table.columns);
       if (filter) assertExpressionFields(filter, table.columns);
@@ -6624,27 +11628,233 @@ function parseInlineStatsStage(
     const visit = (expression: Expr, insideAggregate = false): void => {
       if (expression.kind === "call") {
         const operation = expression.name.toUpperCase();
+        if (operation === "BUCKET") throw badRequest("ES|QL BUCKET can only be used in STATS BY");
+        if (operation === "SPARKLINE") {
+          if (insideAggregate) throw badRequest("ES|QL SPARKLINE does not allow nested aggregate functions");
+          if (expression.args.length !== 5) {
+            throw badRequest("ES|QL aggregate [SPARKLINE] requires an aggregation, date key, bucket count, start, and end");
+          }
+          const innerExpression = expression.args[0]!;
+          if (innerExpression.kind !== "call" || !supportedAggregates.has(innerExpression.name.toUpperCase())) {
+            throw badRequest("ES|QL aggregate [SPARKLINE] requires a supported aggregation as its first argument");
+          }
+          const previousAggregateCount = aggregates.length;
+          visit(innerExpression);
+          const inner = aggregates.pop();
+          if (!inner || aggregates.length !== previousAggregateCount) {
+            throw badRequest("ES|QL aggregate [SPARKLINE] requires one aggregation as its first argument");
+          }
+
+          const keyExpression = expression.args[1]!;
+          const bucketCountExpression = expression.args[2]!;
+          const fromExpression = expression.args[3]!;
+          const toExpression = expression.args[4]!;
+          for (const child of [keyExpression, bucketCountExpression, fromExpression, toExpression]) visit(child, true);
+          const keyType = inferredExpressionType(keyExpression, table.columns);
+          if (validateFields && !["date", "date_nanos"].includes(keyType)) {
+            throw badRequest("ES|QL aggregate [SPARKLINE] requires a [date] key");
+          }
+          const sparklineAggregations = new Set([
+            "AVG", "COUNT", "COUNT_DISTINCT", "EARLIEST", "FIRST", "LAST", "LATEST", "MAX", "MEDIAN",
+            "MEDIAN_ABSOLUTE_DEVIATION", "MIN", "PERCENTILE", "STD_DEV", "SUM", "VARIANCE", "WEIGHTED_AVG",
+          ]);
+          if (validateFields && (!sparklineAggregations.has(inner.operation) || !["double", "integer", "long"].includes(inner.type))) {
+            throw badRequest("ES|QL aggregate [SPARKLINE] requires a numeric aggregation");
+          }
+          if (!isConstantExpression(bucketCountExpression)) {
+            throw badRequest("ES|QL aggregate [SPARKLINE] bucket count must be constant");
+          }
+          const bucketCountValue = evaluate(bucketCountExpression, {}, evaluationOptions(state, table.columns));
+          if (typeof bucketCountValue !== "number" || !Number.isSafeInteger(bucketCountValue) || bucketCountValue <= 0) {
+            throw badRequest("ES|QL aggregate [SPARKLINE] bucket count must be a positive integer");
+          }
+          if (bucketCountValue > 100) {
+            throw badRequest("The buckets argument of SPARKLINE must not exceed 100");
+          }
+          if (!isSparklineTimeExpression(fromExpression) || !isSparklineTimeExpression(toExpression)) {
+            throw badRequest("ES|QL aggregate [SPARKLINE] start and end values must be date expressions or constants");
+          }
+          const boundTypes = [inferredExpressionType(fromExpression, table.columns), inferredExpressionType(toExpression, table.columns)];
+          if (boundTypes.some((type) => !["date", "date_nanos", "keyword", "text"].includes(type))) {
+            throw badRequest("ES|QL aggregate [SPARKLINE] start and end values must be dates or strings");
+          }
+          const boundsOptions = evaluationOptions(state, table.columns);
+          const fromValue = evaluate(fromExpression, {}, boundsOptions);
+          const toValue = evaluate(toExpression, {}, boundsOptions);
+          const timeZone = state.timeZone ?? "UTC";
+          const from = epochNanoseconds(fromValue, timeZone);
+          const to = epochNanoseconds(toValue, timeZone);
+          if (from === null || to === null) {
+            throw badRequest("ES|QL aggregate [SPARKLINE] start and end values must be valid dates");
+          }
+          if (from >= to) throw badRequest("ES|QL aggregate [SPARKLINE] start must be earlier than its end");
+          const interval = chooseSparklineInterval(from, to, bucketCountValue, timeZone);
+          aggregates.push({
+            expression,
+            operation,
+            sparkline: {
+              key: keyExpression,
+              configurationKey: JSON.stringify([
+                esqlExpressionKey(keyExpression),
+                bucketCountValue,
+                esqlExpressionKey(fromExpression),
+                esqlExpressionKey(toExpression),
+              ]),
+              from,
+              to,
+              interval: interval.interval,
+              firstBucket: interval.firstBucket,
+              lastBucket: interval.lastBucket,
+              inner,
+            },
+            type: inner.type,
+          });
+          return;
+        }
         if (supportedAggregates.has(operation)) {
           if (insideAggregate) throw badRequest("ES|QL INLINE STATS does not allow nested aggregate functions");
-          const valueExpression = expression.args[0];
+          const sortExpression = operation === "TOP" ? expression.args[0]
+            : operation === "FIRST" || operation === "LAST" ? expression.args[1]
+              : operation === "EARLIEST" || operation === "LATEST" ? { kind: "field", name: "@timestamp" } as Expr
+                : undefined;
+          const outputExpression = operation === "TOP" ? expression.args[3] : undefined;
+          const valueExpression = outputExpression ?? expression.args[0];
           if (operation !== "COUNT" && (!valueExpression || valueExpression.kind === "star")) {
             throw badRequest(`ES|QL aggregate [${operation}] requires a field`);
           }
-          if (expression.args.length > 1) throw badRequest(`ES|QL aggregate [${operation}] accepts one argument`);
+          const weightExpression = operation === "WEIGHTED_AVG" ? expression.args[1] : undefined;
+          const limitExpression = operation === "SAMPLE" || operation === "TOP" ? expression.args[1] : undefined;
+          const orderExpression = operation === "TOP" ? expression.args[2] : undefined;
+          const percentileExpression = operation === "PERCENTILE" ? expression.args[1] : undefined;
+          if (operation === "PERCENTILE" && !percentileExpression) {
+            throw badRequest("ES|QL aggregate [PERCENTILE] requires a field and a constant percentile");
+          }
+          const bucketExpression = operation === "COUNT" ? expression.args[1] : undefined;
+          const validArgumentCount = operation === "COUNT" ? expression.args.length <= 2
+            : operation === "PERCENTILE" || operation === "SAMPLE" || operation === "WEIGHTED_AVG" ? expression.args.length === 2
+              : operation === "FIRST" || operation === "LAST" ? expression.args.length === 2
+                : operation === "EARLIEST" || operation === "LATEST" ? expression.args.length === 1
+              : operation === "TOP" ? [2, 3, 4].includes(expression.args.length)
+              : expression.args.length === 1;
+          if (!validArgumentCount) {
+            throw badRequest(`ES|QL aggregate [${operation}] has an invalid number of arguments`);
+          }
           if (valueExpression?.kind === "star" && operation !== "COUNT") throw badRequest(`ES|QL aggregate [${operation}] requires a field`);
-          const type = operation === "COUNT" || operation === "COUNT_DISTINCT" ? "long"
-            : operation === "AVG" || operation === "SUM" ? "double"
+          let parameter: number | undefined;
+          if (operation === "PERCENTILE") {
+            const fieldType = valueExpression ? inferredExpressionType(valueExpression, table.columns) : "null";
+            if ((!esqlBucketNumericTypes.has(fieldType) || fieldType === "unsigned_long") && !esqlBucketHistogramTypes.has(fieldType)) {
+              throw badRequest("ES|QL aggregate [PERCENTILE] requires a numeric, [tdigest], or [exponential_histogram] field");
+            }
+            if (!percentileExpression || !isConstantExpression(percentileExpression)) {
+              throw badRequest("ES|QL aggregate [PERCENTILE] percentile must be constant");
+            }
+            const rawPercentile = evaluate(percentileExpression, {}, evaluationOptions(state, table.columns));
+            if (typeof rawPercentile !== "number" || !Number.isFinite(rawPercentile) || rawPercentile < 0 || rawPercentile > 100) {
+              throw badRequest("ES|QL aggregate [PERCENTILE] percentile must be between 0 and 100");
+            }
+            parameter = rawPercentile;
+          }
+          if (["ST_CENTROID_AGG", "ST_EXTENT_AGG"].includes(operation) && validateFields) {
+            const fieldType = valueExpression ? inferredExpressionType(valueExpression, table.columns) : "null";
+            if (!["geo_point", "geo_shape", "cartesian_point", "cartesian_shape"].includes(fieldType)) {
+              throw badRequest(`ES|QL aggregate [${operation}] requires a spatial field, found [${fieldType}]`);
+            }
+            if (["geo_shape", "cartesian_shape"].includes(fieldType) && !state.spatialShapeLicenseAllowed) {
+              throw new ApiError(403, "security_exception", `current license is non-compliant for [${operation}(${expressionName(valueExpression!)})]`);
+            }
+          }
+          if (sortExpression && ["FIRST", "LAST", "EARLIEST", "LATEST"].includes(operation) && validateFields) {
+            assertExpressionFields(sortExpression, table.columns);
+            const sortFieldType = inferredExpressionType(sortExpression, table.columns);
+            if (!["date", "date_nanos", "integer", "long"].includes(sortFieldType)) {
+              throw badRequest(`ES|QL aggregate [${operation}] requires a [date], [date_nanos], [integer], or [long] sort field`);
+            }
+          }
+          let limit: number | undefined;
+          if (limitExpression) {
+            if (!isConstantExpression(limitExpression)) {
+              throw badRequest(`ES|QL aggregate [${operation}] limit must be constant`);
+            }
+            const rawLimit = evaluate(limitExpression, {}, evaluationOptions(state, table.columns));
+            if (typeof rawLimit !== "number" || !Number.isSafeInteger(rawLimit) || rawLimit < 0) {
+              throw badRequest(`ES|QL aggregate [${operation}] limit must be a non-negative integer`);
+            }
+            limit = rawLimit;
+          }
+          let order: "asc" | "desc" = "asc";
+          if (orderExpression) {
+            if (!isConstantExpression(orderExpression)) {
+              throw badRequest("ES|QL aggregate [TOP] order must be constant");
+            }
+            const rawOrder = evaluate(orderExpression, {}, evaluationOptions(state, table.columns));
+            if (typeof rawOrder !== "string" || !["asc", "desc"].includes(rawOrder.toLowerCase())) {
+              throw badRequest("ES|QL aggregate [TOP] order must be [asc] or [desc]");
+            }
+            order = rawOrder.toLowerCase() as "asc" | "desc";
+          }
+          if (["MEDIAN_ABSOLUTE_DEVIATION", "STD_DEV", "VARIANCE", "WEIGHTED_AVG"].includes(operation)) {
+            const fieldType = valueExpression ? inferredExpressionType(valueExpression, table.columns) : "null";
+            if (!esqlBucketNumericTypes.has(fieldType)) {
+              throw badRequest(`ES|QL aggregate [${operation}] requires a numeric field`);
+            }
+          }
+          if (weightExpression) {
+            const weightType = inferredExpressionType(weightExpression, table.columns);
+            if (!esqlBucketNumericTypes.has(weightType)) {
+              throw badRequest("ES|QL aggregate [WEIGHTED_AVG] weight must be numeric");
+            }
+          }
+          if (bucketExpression) {
+            const fieldType = valueExpression ? inferredExpressionType(valueExpression, table.columns) : "null";
+            if (!esqlBucketHistogramTypes.has(fieldType)) {
+              throw badRequest("ES|QL COUNT with a bucket requires a [tdigest] or [exponential_histogram] field");
+            }
+            if (inferredExpressionType(bucketExpression, table.columns) !== "double_range") {
+              throw badRequest("ES|QL COUNT bucket argument must be a [double_range]");
+            }
+          }
+          const spatialInputType = valueExpression ? inferredExpressionType(valueExpression, table.columns) : "geo_point";
+          const spatialOutputType = spatialInputType.startsWith("cartesian_") ? "cartesian" : "geo";
+          const type = operation === "ST_CENTROID_AGG" ? `${spatialOutputType}_point`
+            : operation === "ST_EXTENT_AGG" ? `${spatialOutputType}_shape`
+            : operation === "COUNT" || operation === "COUNT_DISTINCT" ? "long"
+            : operation === "ABSENT" || operation === "PRESENT" ? "boolean"
+            : operation === "AVG" || operation === "MEDIAN" || operation === "MEDIAN_ABSOLUTE_DEVIATION" || operation === "PERCENTILE"
+              || operation === "STD_DEV" || operation === "SUM" || operation === "VARIANCE" || operation === "WEIGHTED_AVG"
+              || (esqlBucketHistogramTypes.has(valueExpression ? inferredExpressionType(valueExpression, table.columns) : "")
+                && (operation === "MIN" || operation === "MAX")) ? "double"
+              : operation === "SAMPLE" || operation === "TOP"
+                ? inferredExpressionType(valueExpression!, table.columns) === "text" ? "keyword" : inferredExpressionType(valueExpression!, table.columns)
+              : ["EARLIEST", "FIRST", "LAST", "LATEST"].includes(operation)
+                ? inferredExpressionType(valueExpression!, table.columns) === "text" ? "keyword" : inferredExpressionType(valueExpression!, table.columns)
               : operation === "VALUES" ? "keyword"
                 : valueExpression ? inferredExpressionType(valueExpression, table.columns) : "long";
-          aggregates.push({ expression, operation, ...(valueExpression ? { argument: valueExpression } : {}), type });
-          for (const child of expression.args) visit(child, true);
+          aggregates.push({
+            expression,
+            operation,
+            ...(valueExpression ? { argument: valueExpression } : {}),
+            ...(weightExpression ? { weightArgument: weightExpression } : {}),
+            ...(sortExpression ? { sortArgument: sortExpression } : {}),
+            ...(bucketExpression ? { bucket: bucketExpression } : {}),
+            ...(parameter === undefined ? {} : { parameter }),
+            ...(limit === undefined ? {} : { limit }),
+            ...(operation === "TOP" ? { order } : {}),
+            type,
+          });
+          expression.args.forEach((child, position) => {
+            if (operation === "COUNT" && position === 1) return;
+            if (operation === "PERCENTILE" && position === 1) return;
+            visit(child, true);
+          });
           return;
         }
         expression.args.forEach((child) => visit(child, insideAggregate));
         return;
       }
       switch (expression.kind) {
-        case "list": expression.values.forEach((child) => visit(child, insideAggregate)); break;
+        case "list":
+        case "tuple": expression.values.forEach((child) => visit(child, insideAggregate)); break;
         case "map": expression.entries.forEach((entry) => visit(entry.value, insideAggregate)); break;
         case "unary":
         case "cast":
@@ -6673,15 +11883,102 @@ function parseInlineStatsStage(
   });
   if (metrics.length === 0) throw badRequest(`ES|QL ${outputMode === "stats" ? "STATS" : "INLINE STATS"} requires at least one aggregate`);
 
-  const options = evaluationOptions(state, table.columns);
+  let sparklineConfigurationKey: string | undefined;
+  for (const metric of metrics) {
+    for (const aggregate of metric.aggregates) {
+      const configurationKey = aggregate.sparkline?.configurationKey;
+      if (configurationKey === undefined) continue;
+      if (sparklineConfigurationKey !== undefined && configurationKey !== sparklineConfigurationKey) {
+        throw badRequest("All SPARKLINE functions in a single STATS command must share the same timestamp, buckets, from, and to values");
+      }
+      sparklineConfigurationKey = configurationKey;
+    }
+  }
+
+  const options: ExpressionEvaluationOptions = { ...evaluationOptions(state, table.columns), bucketSpecs };
+  const categorizeGroup = groups.find((group) => group.categorize !== undefined);
+  const categorizer = categorizeGroup?.categorize ? new EsqlCategorizer(categorizeGroup.categorize.options) : undefined;
+  const validatedAnalysisSettings = new WeakSet<Record<string, unknown>>();
+  const queryAnalysisSettings = categorizer ? state.analysisSettingsForQuery?.() ?? {} : {};
+  if (categorizer) {
+    categorizer.validateAnalyzer(queryAnalysisSettings);
+    validatedAnalysisSettings.add(queryAnalysisSettings);
+  }
+  const categorizedValuesByRow: EsqlCategorizeGroupKey[][] = categorizer && categorizeGroup?.categorize
+    ? table.rows.map((row) => {
+      const input = evaluate(categorizeGroup.categorize!.field, row, options);
+      const inputValues = Array.isArray(input) ? input.flat(Infinity) : [input];
+      const settings = state.analysisSettingsForRow?.(row) ?? queryAnalysisSettings;
+      if (!validatedAnalysisSettings.has(settings)) {
+        categorizer.validateAnalyzer(settings);
+        validatedAnalysisSettings.add(settings);
+      }
+      const categoryIds = inputValues.map((value) => categorizer.categorize(value, settings));
+      return [...new Set(categoryIds)].map(esqlCategorizeGroupKey);
+    })
+    : [];
+  const visibleGroupKey = (value: unknown): unknown => isEsqlCategorizeGroupKey(value)
+    ? categorizer?.label(value[esqlCategorizeGroupKeyBrand]) ?? null
+    : value;
   const grouped = new Map<string, { keys: unknown[]; rows: Array<Record<string, unknown>> }>();
   if (groups.length === 0) grouped.set("[]", { keys: [], rows: [] });
-  for (const row of table.rows) {
-    const keys = groups.map((group) => evaluate(group.expression, row, options));
-    const key = JSON.stringify(keys.map((value) => value === undefined ? { __undefined: true } : value));
-    const bucket = grouped.get(key) ?? { keys, rows: [] };
-    bucket.rows.push(row);
-    grouped.set(key, bucket);
+  const histogramBucketPositions = groups.flatMap((group, position) => {
+    const spec = group.expression.kind === "call" ? bucketSpecs.get(group.expression) : undefined;
+    return spec && esqlBucketHistogramTypes.has(spec.fieldType) ? [position] : [];
+  });
+  for (const [rowPosition, row] of table.rows.entries()) {
+    let keyCombinations: unknown[][] = [[]];
+    for (let position = 0; position < groups.length; position += 1) {
+      const group = groups[position]!;
+      const value = group.categorize
+        ? categorizedValuesByRow[rowPosition] ?? []
+        : evaluate(group.expression, row, options);
+      const alternatives = group.categorize
+        ? value as unknown[]
+        : histogramBucketPositions.includes(position) && Array.isArray(value) ? value : [value];
+      keyCombinations = keyCombinations.flatMap((keys) => alternatives.map((alternative) => [...keys, alternative]));
+      if (keyCombinations.length > maxRows) {
+        throw badRequest(`ES|QL BUCKET histogram expansion exceeds the maximum row count [${maxRows}]`);
+      }
+    }
+    for (const keys of keyCombinations) {
+      const key = esqlGroupKey(keys);
+      let bucket = grouped.get(key);
+      if (!bucket) {
+        if (histogramBucketPositions.length > 0 && grouped.size >= maxRows) {
+          throw badRequest(`ES|QL BUCKET histogram expansion exceeds the maximum row count [${maxRows}]`);
+        }
+        bucket = { keys, rows: [] };
+        grouped.set(key, bucket);
+      }
+      bucket.rows.push(row);
+    }
+  }
+
+  if (emptyBucketSpec && emptyBucketPosition >= 0) {
+    const combinations = new Map<string, unknown[]>();
+    if (groups.length === 1) combinations.set("[]", []);
+    else {
+      for (const { keys } of grouped.values()) {
+        const otherKeys = keys.filter((_value, position) => position !== emptyBucketPosition);
+        combinations.set(esqlGroupKey(otherKeys), otherKeys);
+      }
+    }
+    const values = emptyBucketValues(emptyBucketSpec, state.timeZone ?? "UTC", maxRows);
+    for (const otherKeys of combinations.values()) {
+      for (const bucketValue of values) {
+        const keys: unknown[] = [];
+        let otherPosition = 0;
+        for (let position = 0; position < groups.length; position += 1) {
+          keys.push(position === emptyBucketPosition ? bucketValue : otherKeys[otherPosition++]);
+        }
+        const key = esqlGroupKey(keys);
+        if (!grouped.has(key)) {
+          if (grouped.size >= maxRows) throw badRequest(`ES|QL BUCKET empty buckets exceed the maximum row count [${maxRows}]`);
+          grouped.set(key, { keys, rows: [] });
+        }
+      }
+    }
   }
 
   const columns = outputMode === "stats" ? [] : table.columns.map((column) => ({ ...column }));
@@ -6691,41 +11988,168 @@ function parseInlineStatsStage(
     else columns.push({ name, type });
   };
   if (outputMode === "stats") {
-    for (const group of groups) addOrReplaceColumn(group.name, group.type);
     for (const metric of metrics) addOrReplaceColumn(metric.name, metric.type);
+    for (const group of groups) addOrReplaceColumn(group.name, group.type);
   } else {
     for (const metric of metrics) addOrReplaceColumn(metric.name, metric.type);
     for (const group of groups) addOrReplaceColumn(group.name, group.type);
   }
 
   const outputRows: Array<Record<string, unknown>> = [];
-  for (const { keys, rows } of grouped.values()) {
+  const groupedRows = [...grouped.values()];
+  if (emptyBucketSpec && emptyBucketPosition >= 0) {
+    groupedRows.sort((left, right) => {
+      for (let position = 0; position < groups.length; position += 1) {
+        if (position === emptyBucketPosition) continue;
+        const comparison = compareEsqlSortValues(visibleGroupKey(left.keys[position]), visibleGroupKey(right.keys[position]), groups[position]!.type);
+        if (comparison !== 0) return comparison;
+      }
+      return compareBucketKeyValues(left.keys[emptyBucketPosition], right.keys[emptyBucketPosition], emptyBucketSpec!, state.timeZone ?? "UTC");
+    });
+  }
+  for (const { keys, rows } of groupedRows) {
+    const outputKeys = keys.map(visibleGroupKey);
     const metricResults = new Map<string, unknown>();
     for (const metric of metrics) {
       const aggregateRows = metric.filter ? rows.filter((row) => truth(evaluate(metric.filter!, row, options))) : rows;
       const aggregateValues = new Map<Expr, unknown>();
       for (const aggregate of metric.aggregates) {
-        const values = aggregate.operation === "COUNT" && aggregate.argument?.kind === "star"
-          ? aggregateRows.map(() => 1)
-          : aggregateRows.map((row) => aggregate.argument ? evaluate(aggregate.argument, row, options) : 1)
-            .filter((value) => value !== null && value !== undefined);
-        const numeric = values.map(Number).filter(Number.isFinite);
         let value: unknown;
-        if (aggregate.operation === "COUNT") value = values.length;
-        else if (aggregate.operation === "COUNT_DISTINCT") value = new Set(values.map((item) => JSON.stringify(item))).size;
-        else if (aggregate.operation === "SUM") value = numeric.length ? numeric.reduce((sum, item) => sum + item, 0) : null;
-        else if (aggregate.operation === "AVG") value = numeric.length ? numeric.reduce((sum, item) => sum + item, 0) / numeric.length : null;
-        else if (aggregate.operation === "MIN") value = values.length ? values.reduce((left, right) => compare(left, right) <= 0 ? left : right) : null;
-        else if (aggregate.operation === "MAX") value = values.length ? values.reduce((left, right) => compare(left, right) >= 0 ? left : right) : null;
-        else if (aggregate.operation === "MEDIAN") {
-          numeric.sort((left, right) => left - right);
-          const middle = Math.floor(numeric.length / 2);
-          value = numeric.length === 0 ? null : numeric.length % 2 === 0
-            ? (numeric[middle - 1]! + numeric[middle]!) / 2
-            : numeric[middle];
+        const histogramFieldType = aggregate.argument ? inferredExpressionType(aggregate.argument, table.columns) : "";
+        if (aggregate.operation === "SPARKLINE" && aggregate.sparkline) {
+          value = evaluateSparkline(aggregate.sparkline, aggregateRows, options, table.columns);
+        } else if ((aggregate.operation === "ST_CENTROID_AGG" || aggregate.operation === "ST_EXTENT_AGG") && aggregate.argument) {
+          value = esqlSpatialAggregate(aggregate.operation, aggregate.argument, aggregateRows, options, table.columns);
+        } else if (aggregate.operation === "COUNT" && aggregate.argument && esqlBucketHistogramTypes.has(histogramFieldType)) {
+          value = rows.length === 0 || aggregateRows.length === 0
+            ? 0
+            : aggregateEsqlHistogramCount(aggregate, aggregateRows, groups, keys, options, table.columns);
+        } else if (aggregate.argument && esqlBucketHistogramTypes.has(histogramFieldType)
+          && ["SUM", "AVG", "MIN", "MAX", "MEDIAN", "PERCENTILE"].includes(aggregate.operation)) {
+          value = aggregateEsqlHistogramMetric(aggregate, aggregateRows, options, table.columns);
         } else {
-          const unique = new Map(values.map((item) => [JSON.stringify(item), item]));
-          value = [...unique.values()];
+          const rawValues = aggregate.operation === "COUNT" && aggregate.argument?.kind === "star"
+            ? aggregateRows.map(() => 1)
+            : aggregateRows.map((row) => aggregate.argument ? evaluate(aggregate.argument, row, options) : 1)
+              .filter((item) => item !== null && item !== undefined);
+          const values = rawValues.flatMap((item) => Array.isArray(item) ? item.flat(Infinity) : [item])
+            .filter((item) => item !== null && item !== undefined);
+          const numeric = values.map(Number).filter(Number.isFinite);
+          if (aggregate.operation === "ABSENT") value = values.length === 0;
+          else if (aggregate.operation === "PRESENT") value = values.length > 0;
+          else if (rows.length === 0) value = aggregate.operation === "COUNT" || aggregate.operation === "COUNT_DISTINCT" ? 0 : null;
+          else if (aggregate.operation === "COUNT") value = values.length;
+          else if (aggregate.operation === "COUNT_DISTINCT") value = new Set(values.map(stableEsqlValue)).size;
+          else if (aggregate.operation === "SUM") value = numeric.length ? numeric.reduce((sum, item) => sum + item, 0) : null;
+          else if (aggregate.operation === "AVG") value = numeric.length ? numeric.reduce((sum, item) => sum + item, 0) / numeric.length : null;
+          else if (aggregate.operation === "WEIGHTED_AVG") {
+            let totalWeight = 0;
+            let weightedTotal = 0;
+            for (const row of aggregateRows) {
+              const rawValue = aggregate.argument ? evaluate(aggregate.argument, row, options) : null;
+              const rawWeight = aggregate.weightArgument ? evaluate(aggregate.weightArgument, row, options) : null;
+              if (rawValue === null || rawValue === undefined || rawWeight === null || rawWeight === undefined) continue;
+              const numericValue = Number(rawValue);
+              const numericWeight = Number(rawWeight);
+              if (!Number.isFinite(numericValue) || !Number.isFinite(numericWeight)) continue;
+              weightedTotal += numericValue * numericWeight;
+              totalWeight += numericWeight;
+            }
+            const weightedAverage = totalWeight === 0 ? null : weightedTotal / totalWeight;
+            value = weightedAverage !== null && Number.isFinite(weightedAverage) ? weightedAverage : null;
+          } else if (aggregate.operation === "SAMPLE") {
+            const candidates = aggregateRows.flatMap((row) => {
+              const rawValue = aggregate.argument ? evaluate(aggregate.argument, row, options) : null;
+              const rowValues = Array.isArray(rawValue) ? rawValue : [rawValue];
+              return rowValues.filter((item) => item !== null && item !== undefined);
+            });
+            if (candidates.length === 0) value = null;
+            else {
+              const sampled = [...candidates];
+              const sampleCount = Math.min(aggregate.limit ?? 0, sampled.length);
+              for (let position = 0; position < sampleCount; position += 1) {
+                const selected = position + Math.floor(Math.random() * (sampled.length - position));
+                [sampled[position], sampled[selected]] = [sampled[selected]!, sampled[position]!];
+              }
+              value = sampled.slice(0, sampleCount);
+            }
+          } else if (aggregate.operation === "TOP") {
+            const candidates: Array<{ sortValue: unknown; outputValue: unknown; rowPosition: number; valuePosition: number }> = [];
+            for (const [rowPosition, row] of aggregateRows.entries()) {
+              const rawSortValue = aggregate.sortArgument ? evaluate(aggregate.sortArgument, row, options) : null;
+              const rawOutputValue = aggregate.argument ? evaluate(aggregate.argument, row, options) : null;
+              const sortValues = Array.isArray(rawSortValue) ? rawSortValue : [rawSortValue];
+              const outputValues = Array.isArray(rawOutputValue) ? rawOutputValue : [rawOutputValue];
+              for (const [valuePosition, sortValue] of sortValues.entries()) {
+                const outputValue = aggregate.sortArgument === aggregate.argument
+                  ? sortValue
+                  : Array.isArray(rawOutputValue) ? outputValues[valuePosition] : rawOutputValue;
+                if (sortValue === null || sortValue === undefined || outputValue === null || outputValue === undefined) continue;
+                candidates.push({ sortValue, outputValue, rowPosition, valuePosition });
+              }
+            }
+            if (candidates.length === 0) value = null;
+            else {
+              candidates.sort((left, right) => {
+                const comparison = compare(left.sortValue, right.sortValue);
+                const ordered = aggregate.order === "desc" ? -comparison : comparison;
+                return ordered || left.rowPosition - right.rowPosition || left.valuePosition - right.valuePosition;
+              });
+              value = candidates.slice(0, aggregate.limit ?? 0).map(({ outputValue }) => outputValue);
+            }
+          } else if (["EARLIEST", "FIRST", "LAST", "LATEST"].includes(aggregate.operation)) {
+            const sortFieldType = aggregate.sortArgument
+              ? inferredExpressionType(aggregate.sortArgument, table.columns)
+              : "keyword";
+            let selected: { sortValue: unknown; outputValue: unknown } | undefined;
+            for (const row of aggregateRows) {
+              const outputValue = aggregate.argument ? evaluate(aggregate.argument, row, options) : null;
+              const presentValues = Array.isArray(outputValue) ? outputValue.flat(Infinity) : [outputValue];
+              if (presentValues.every((item) => item === null || item === undefined)) continue;
+              const rawSortValue = aggregate.sortArgument ? evaluate(aggregate.sortArgument, row, options) : null;
+              const sortValues = (Array.isArray(rawSortValue) ? rawSortValue.flat(Infinity) : [rawSortValue])
+                .filter((item) => item !== null && item !== undefined);
+              const sortValue = sortValues.length === 0
+                ? null
+                : sortValues.reduce((left, right) => compareEsqlSortValues(left, right, sortFieldType) <= 0 ? left : right);
+              const comparison = selected ? compareEsqlSortValues(sortValue, selected.sortValue, sortFieldType) : 0;
+              const chooseCandidate = !selected
+                || aggregate.operation === "FIRST" || aggregate.operation === "EARLIEST"
+                  ? !selected || comparison < 0
+                  : comparison >= 0;
+              if (chooseCandidate) selected = { sortValue, outputValue };
+            }
+            value = selected?.outputValue ?? null;
+          } else if (aggregate.operation === "MIN") value = values.length ? values.reduce((left, right) => compare(left, right) <= 0 ? left : right) : null;
+          else if (aggregate.operation === "MAX") value = values.length ? values.reduce((left, right) => compare(left, right) >= 0 ? left : right) : null;
+          else if (aggregate.operation === "MEDIAN") {
+            numeric.sort((left, right) => left - right);
+            const middle = Math.floor(numeric.length / 2);
+            value = numeric.length === 0 ? null : numeric.length % 2 === 0
+              ? (numeric[middle - 1]! + numeric[middle]!) / 2
+              : numeric[middle];
+          } else if (aggregate.operation === "MEDIAN_ABSOLUTE_DEVIATION") {
+            const median = numericMedian(numeric);
+            value = median === null ? null : numericMedian(numeric.map((item) => Math.abs(item - median)));
+          } else if (aggregate.operation === "VARIANCE" || aggregate.operation === "STD_DEV") {
+            const variance = populationVariance(numeric);
+            value = variance === null ? null : aggregate.operation === "STD_DEV" ? Math.sqrt(variance) : variance;
+          } else if (aggregate.operation === "PERCENTILE") {
+            numeric.sort((left, right) => left - right);
+            if (numeric.length === 0 || aggregate.parameter === undefined) value = null;
+            else {
+              const centroids: EsqlHistogramCentroid[] = [];
+              for (const mean of numeric) {
+                const previous = centroids.at(-1);
+                if (previous?.mean === mean) previous.count += 1;
+                else centroids.push({ mean, count: 1 });
+              }
+              value = tdigestQuantile(aggregate.parameter, centroids, numeric[0]!, numeric.at(-1)!);
+            }
+          } else {
+            const unique = new Map(values.map((item) => [stableEsqlValue(item), item]));
+            value = [...unique.values()];
+          }
         }
         aggregateValues.set(aggregate.expression, value);
       }
@@ -6735,8 +12159,8 @@ function parseInlineStatsStage(
     }
     if (outputMode === "stats") {
       const result: Record<string, unknown> = {};
-      groups.forEach((group, position) => { result[group.name] = keys[position]; });
       for (const metric of metrics) result[metric.name] = metricResults.get(metric.name);
+      groups.forEach((group, position) => { result[group.name] = outputKeys[position]; });
       outputRows.push(result);
     } else {
       for (const metric of metrics) {
@@ -6744,7 +12168,7 @@ function parseInlineStatsStage(
       }
       for (let position = 0; position < groups.length; position += 1) {
         const group = groups[position]!;
-        for (const row of rows) row[group.name] = keys[position];
+        for (const row of rows) row[group.name] = outputKeys[position];
       }
     }
   }
@@ -6756,6 +12180,7 @@ function replaceInlineStatsAggregates(expression: Expr, values: Map<Expr, unknow
   if (values.has(expression)) return { kind: "literal", value: aggregateValue };
   switch (expression.kind) {
     case "list": return { kind: "list", values: expression.values.map((item) => replaceInlineStatsAggregates(item, values)) };
+    case "tuple": return { kind: "tuple", values: expression.values.map((item) => replaceInlineStatsAggregates(item, values)) };
     case "map": return { kind: "map", entries: expression.entries.map((entry) => ({ key: entry.key, value: replaceInlineStatsAggregates(entry.value, values) })) };
     case "unary": return { ...expression, value: replaceInlineStatsAggregates(expression.value, values) };
     case "binary": return { ...expression, left: replaceInlineStatsAggregates(expression.left, values), right: replaceInlineStatsAggregates(expression.right, values) };
@@ -6763,14 +12188,15 @@ function replaceInlineStatsAggregates(expression: Expr, values: Map<Expr, unknow
     case "is_null": return { ...expression, value: replaceInlineStatsAggregates(expression.value, values) };
     case "cast": return { ...expression, value: replaceInlineStatsAggregates(expression.value, values) };
     case "call": return { ...expression, args: expression.args.map((item) => replaceInlineStatsAggregates(item, values)) };
+    case "subquery":
+    case "literal":
+    case "field":
+    case "star": return expression;
     case "case": return {
       ...expression,
       branches: expression.branches.map((branch) => ({ when: replaceInlineStatsAggregates(branch.when, values), then: replaceInlineStatsAggregates(branch.then, values) })),
       ...(expression.otherwise ? { otherwise: replaceInlineStatsAggregates(expression.otherwise, values) } : {}),
     };
-    case "literal":
-    case "field":
-    case "star": return expression;
   }
 }
 
@@ -6864,7 +12290,15 @@ function validateEsqlProcessingCommand(
   allowFork = true,
   afterDedup = false,
   immediatelyAfterPromql = false,
+  validateSubquery: (query: string) => void = validateEsqlQuerySyntax,
 ): void {
+  const subqueries = subqueriesInExpressionText(argument);
+  if (subqueries.length > 0 && command !== "FORK") {
+    if (!["WHERE", "EVAL", "STATS", "INLINE STATS"].includes(command)) {
+      throw badRequest(`ES|QL IN subqueries are not supported in [${command}]`);
+    }
+    for (const query of subqueries) validateSubquery(query);
+  }
   if (afterDedup && containsFullTextSearch(argument)) {
     throw badRequest("ES|QL full-text search functions cannot appear after DEDUP");
   }
@@ -6878,7 +12312,7 @@ function validateEsqlProcessingCommand(
         if (stage.command === "FROM" || stage.command === "ROW") {
           throw badRequest("ES|QL FORK branches can contain processing commands only");
         }
-        validateEsqlProcessingCommand(stage.command, stage.argument, state, false, branchAfterDedup);
+        validateEsqlProcessingCommand(stage.command, stage.argument, state, false, branchAfterDedup, false, validateSubquery);
         if (stage.command === "DEDUP") branchAfterDedup = true;
       }
     }
@@ -6892,6 +12326,7 @@ function validateEsqlProcessingCommand(
   else if (command === "MMR") parseMmrStage(argument, undefined, state);
   else if (command === "RERANK") parseRerankStage(argument, undefined, state);
   else if (command === "COMPLETION") parseCompletionStage(argument, undefined, state);
+  else if (command === "DENSE_VECTOR") parseDenseVectorStage(argument, undefined, state);
   else if (command === "TS_COLLAPSE") {
     if (!immediatelyAfterPromql) throw badRequest("ES|QL TS_COLLAPSE can only appear immediately after a PROMQL command");
     if (argument.trim()) throw badRequest("ES|QL TS_COLLAPSE does not accept arguments");
@@ -6910,6 +12345,10 @@ function validateEsqlProcessingCommand(
     else compileGrokPattern(input.pattern);
   } else if (command === "LOOKUP JOIN") parseLookupJoin(argument);
   else if (command === "ENRICH") parseEnrichStage(argument);
+  else if (command === "URI_PARTS") parseEsqlUriPartsStage(argument, undefined, state);
+  else if (command === "REGISTERED_DOMAIN") parseEsqlRegisteredDomainStage(argument, undefined, state);
+  else if (command === "IP_LOCATION") parseEsqlIpLocationStage(argument, undefined, state);
+  else if (command === "USER_AGENT") parseEsqlUserAgentStage(argument, undefined, state);
   else if (command === "SORT" || command === "ORDER") {
     for (const expression of splitTopLevel(argument, ",")) parseSortItem(expression, undefined, state);
   } else if (command === "LIMIT" || command === "SAMPLE") parseExpression(argument, undefined, state);
@@ -6954,6 +12393,33 @@ function containsChangePointCommand(stages: EsqlPipelineStage[]): boolean {
   return false;
 }
 
+function containsEsqlCategorizeCall(stages: EsqlPipelineStage[]): boolean {
+  for (const stage of stages) {
+    if (/\bCATEGORIZE\s*\(/i.test(stage.argument)) return true;
+    if (stage.command === "FORK" && parseForkBranches(stage.argument).some((branch) => containsEsqlCategorizeCall(branch.stages))) return true;
+  }
+  return false;
+}
+
+function validateEsqlCategorizePlacement(stages: EsqlPipelineStage[]): void {
+  for (const stage of stages) {
+    if (/\bCATEGORIZE\s*\(/i.test(stage.argument) && !["STATS", "INLINE STATS"].includes(stage.command)) {
+      throw badRequest("ES|QL CATEGORIZE can only be used as a STATS grouping expression");
+    }
+    if (stage.command === "FORK") {
+      for (const branch of parseForkBranches(stage.argument)) validateEsqlCategorizePlacement(branch.stages);
+    }
+  }
+}
+
+function requireEsqlCategorizeLicense(engine: ElasticsearchEngine): void {
+  const license = engine.getXPackLicenseInformation();
+  const type = typeof license.type === "string" ? license.type : undefined;
+  if (license.status !== "active" || licenseRank(type) < licenseRank("platinum")) {
+    throw new ApiError(403, "security_exception", "current license is non-compliant for [categorize_text_agg]");
+  }
+}
+
 function requireChangePointLicense(engine: ElasticsearchEngine): void {
   const license = engine.getXPackLicenseInformation();
   const type = typeof license.type === "string" ? license.type : undefined;
@@ -6977,7 +12443,8 @@ function validateDedupFullTextRestrictions(stages: EsqlPipelineStage[], afterDed
   }
 }
 
-export function validateEsqlQuerySyntax(query: string): void {
+function validateEsqlQuerySyntaxAtDepth(query: string, depth: number): void {
+  if (depth > 16) throw badRequest("ES|QL subqueries exceed the maximum nesting depth [16]");
   if (typeof query !== "string" || query.trim().length === 0) throw badRequest("ES|QL query must be a non-empty string");
   const parsed = parseQuery(query);
   if (parsed.stages.filter(({ command }) => command === "FORK").length > 1) {
@@ -6990,9 +12457,15 @@ export function validateEsqlQuerySyntax(query: string): void {
   validateTimeSeriesInfoStages(source.command, parsed.stages);
   const state: ExpressionParseState = { anonymousParameter: 0 };
   const firstTimeSeriesStats = source.command === "TS" ? firstTimeSeriesStatsStage(parsed.stages) : undefined;
-  if (source.command === "FROM") parseFromCommand(source.argument);
+  if (source.command === "FROM") {
+    const parsedFrom = parseFromCommand(source.argument);
+    for (const item of parsedFrom.sources) if (item.kind === "subquery") validateEsqlQuerySyntaxAtDepth(item.value, depth + 1);
+  }
   else if (source.command === "TS") {
-    parseFromCommand(source.argument);
+    const parsedFrom = parseFromCommand(source.argument);
+    if (parsedFrom.sources.some((item) => item.kind === "subquery")) {
+      throw badRequest("ES|QL TS sources do not support FROM subqueries");
+    }
     validateTimeSeriesSourceStages(parsed.stages, state);
   }
   else if (source.command === "ROW") {
@@ -7012,9 +12485,14 @@ export function validateEsqlQuerySyntax(query: string): void {
       true,
       afterDedup,
       source.command === "PROMQL" && stagePosition === 0,
+      (subquery) => validateEsqlQuerySyntaxAtDepth(subquery, depth + 1),
     );
     if (stage.command === "DEDUP") afterDedup = true;
   }
+}
+
+export function validateEsqlQuerySyntax(query: string): void {
+  validateEsqlQuerySyntaxAtDepth(query, 0);
 }
 
 async function applyForkStage(
@@ -7085,11 +12563,13 @@ async function applyForkStage(
       const sourceIndex = sourceIndexForEsqlRow(source);
       const sourceId = sourceIdForEsqlRow(source);
       const sourceDocument = sourceDocumentForEsqlRow(source);
+      const sourceMetadata = sourceMetadataForEsqlRow(source);
       if (sourceIndex !== undefined) Object.defineProperty(row, esqlSourceIndex, { value: sourceIndex, enumerable: true });
       if (sourceId !== undefined) Object.defineProperty(row, esqlSourceId, { value: sourceId, enumerable: true });
       if (sourceDocument !== undefined) {
         Object.defineProperty(row, esqlSourceDocument, { value: structuredClone(sourceDocument), enumerable: true });
       }
+      if (sourceMetadata !== undefined) Object.defineProperty(row, esqlSourceMetadata, { value: sourceMetadata, enumerable: true });
       rows.push(row);
     }
   });
@@ -7203,7 +12683,195 @@ async function applyCompletionStage(
   };
 }
 
-function denseVectorMapping(mappings: Record<string, unknown> | undefined, field: string): Record<string, unknown> | undefined {
+function denseVectorEndpointTaskSupported(taskType: string, inputType: "text" | "image"): boolean {
+  return inputType === "image" ? taskType === "embedding" : taskType === "embedding" || taskType === "text_embedding";
+}
+
+function resolveDenseVectorInferenceId(
+  engine: ElasticsearchEngine,
+  options: EsqlExecutionOptions,
+  parsed: ParsedDenseVectorStage,
+): { inferenceId: string; taskType: "embedding" | "text_embedding" } {
+  const clusterDefault = options.denseVectorDefaultInferenceId
+    ?? engine.getEffectiveClusterSetting("esql.command.dense_vector.default_inference_id");
+  const configuredDefault = typeof clusterDefault === "string" ? clusterDefault : "";
+  const explicitInferenceId = parsed.inferenceId ?? (configuredDefault.length > 0 ? configuredDefault : undefined);
+  if (parsed.inputType === "image" && explicitInferenceId === undefined) {
+    throw badRequest("Option [type] with value [image] in DENSE_VECTOR requires option [inference_id]");
+  }
+  if (explicitInferenceId !== undefined) {
+    const endpoint = engine.getInferenceEndpoint(explicitInferenceId);
+    if (!denseVectorEndpointTaskSupported(endpoint.task_type, parsed.inputType)) {
+      const supported = parsed.inputType === "image" ? "[embedding]" : "[text_embedding, embedding]";
+      throw badRequest(
+        `cannot use inference endpoint [${explicitInferenceId}] with task type [${endpoint.task_type}] within a DENSE_VECTOR command. `
+          + `Only inference endpoints with the task type ${supported} are supported`,
+      );
+    }
+    return { inferenceId: explicitInferenceId, taskType: endpoint.task_type as "embedding" | "text_embedding" };
+  }
+
+  const candidates = [".jina-embeddings-v5-text-small", ".multilingual-e5-small-elasticsearch"];
+  const endpoints = new Map(engine.getInferenceEndpoints().map((endpoint) => [endpoint.inference_id, endpoint]));
+  const failures: string[] = [];
+  for (const candidate of candidates) {
+    const endpoint = endpoints.get(candidate);
+    if (!endpoint) {
+      failures.push(`[${candidate}]: unresolved inference [${candidate}]`);
+      continue;
+    }
+    if (!denseVectorEndpointTaskSupported(endpoint.task_type, parsed.inputType)) {
+      failures.push(`[${candidate}]: task type [${endpoint.task_type}] is not supported`);
+      continue;
+    }
+    return { inferenceId: candidate, taskType: endpoint.task_type as "embedding" | "text_embedding" };
+  }
+  throw badRequest(
+    `no inference endpoint is available for the DENSE_VECTOR command: ${failures.join("; ")}. `
+      + "Specify an endpoint using the [inference_id] option.",
+  );
+}
+
+function formatDenseVectorWarning(query: string, position: number, warning: string): string {
+  if (warning.startsWith("multi_value:")) {
+    return `${warningLocation(query, position)}[DENSE_VECTOR] input column [${warning.slice("multi_value:".length)}] contained multiple values; only the first value was embedded`;
+  }
+  return `${warningLocation(query, position)}[DENSE_VECTOR] ${warning}`;
+}
+
+async function applyDenseVectorStage(
+  engine: ElasticsearchEngine,
+  table: EsqlTable,
+  argument: string,
+  params: unknown,
+  state: ExpressionParseState,
+  options: EsqlExecutionOptions,
+): Promise<{ table: EsqlTable; warnings: string[] }> {
+  const enabled = options.denseVectorEnabled
+    ?? engine.getEffectiveClusterSetting("esql.command.dense_vector.enabled") !== false;
+  if (!enabled) throw badRequest("ES|QL DENSE_VECTOR is disabled by [esql.command.dense_vector.enabled]");
+  const limit = options.denseVectorLimit
+    ?? Number(engine.getEffectiveClusterSetting("esql.command.dense_vector.limit") ?? 1_000);
+  if (!Number.isSafeInteger(limit) || limit < 1) {
+    throw badRequest("ES|QL DENSE_VECTOR row limit must be a positive integer");
+  }
+
+  const parsed = parseDenseVectorStage(argument, params, state);
+  for (const field of parsed.fields) {
+    const column = table.columns.find((candidate) => candidate.name === field);
+    if (!column) throw badRequest(`Unknown column [${field}]`);
+    if (column.type !== "text" && column.type !== "keyword") {
+      throw badRequest(`DENSE_VECTOR field [${field}] must be [text] or [keyword], found [${column.type}]`);
+    }
+  }
+  const endpoint = resolveDenseVectorInferenceId(engine, options, parsed);
+  for (const outputColumn of parsed.outputColumns) {
+    (state.vectorInferenceIdsByField ??= new Map()).set(outputColumn, new Set([endpoint.inferenceId]));
+  }
+  if (!options.executeDenseVector) {
+    throw new ApiError(503, "inference_exception", "DENSE_VECTOR requires a configured embedding inference executor");
+  }
+
+  const clusterSettings = engine.getClusterSettings();
+  const batchSettingName = "esql.command.dense_vector.batch_size";
+  const batchSizeExplicit = options.denseVectorBatchSizeExplicit
+    ?? (Object.hasOwn(clusterSettings.transient, batchSettingName)
+      || Object.hasOwn(clusterSettings.persistent, batchSettingName));
+  const configuredBatchSize = options.denseVectorBatchSize
+    ?? Number(engine.getEffectiveClusterSetting(batchSettingName) ?? 20);
+  const batchSize = batchSizeExplicit
+    ? configuredBatchSize
+    : endpoint.inferenceId === ".multilingual-e5-small-elasticsearch" ? 10 : 16;
+  if (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > 1_000) {
+    throw badRequest("ES|QL DENSE_VECTOR batch size must be between [1] and [1000]");
+  }
+
+  const rows = table.rows.slice(0, limit).map(cloneEsqlRow);
+  const warnings: string[] = [];
+  const warningKeys = new Set<string>();
+  const outputValues = parsed.outputColumns.map(() => rows.map((): number[] | null => null));
+  const maximumOutstandingRequests = 50;
+  for (let fieldIndex = 0; fieldIndex < parsed.fields.length; fieldIndex += 1) {
+    const field = parsed.fields[fieldIndex]!;
+    const inputs: Array<{ row: number; value: string }> = [];
+    for (let rowPosition = 0; rowPosition < rows.length; rowPosition += 1) {
+      let value = sourceField(rows[rowPosition]!, field);
+      if (Array.isArray(value)) {
+        if (value.length > 1) warningKeys.add(`multi_value:${field}`);
+        value = value[0] ?? null;
+      }
+      if (value === null || value === undefined) continue;
+      if (typeof value !== "string") {
+        throw badRequest(`ES|QL DENSE_VECTOR field [${field}] must evaluate to strings or null values`);
+      }
+      if (parsed.inputType === "image" && !/^data:[^/]+\/[\w.+-]+;base64,/.test(value.slice(0, 257))) {
+        throw badRequest(`ES|QL DENSE_VECTOR image input field [${field}] must contain base64 image data URIs`);
+      }
+      inputs.push({ row: rowPosition, value });
+    }
+
+    const batches = Array.from({ length: Math.ceil(inputs.length / batchSize) }, (_, batchIndex) =>
+      inputs.slice(batchIndex * batchSize, (batchIndex + 1) * batchSize));
+    let nextBatch = 0;
+    await Promise.all(Array.from({ length: Math.min(maximumOutstandingRequests, batches.length) }, async () => {
+      while (nextBatch < batches.length) {
+        const batchIndex = nextBatch++;
+        const batch = batches[batchIndex]!;
+        try {
+          const vectors = await options.executeDenseVector!(
+            endpoint.inferenceId,
+            parsed.inputType,
+            batch.map(({ value }) => value),
+            parsed.timeoutMs,
+          );
+          if (vectors.length !== batch.length) {
+            throw new ApiError(502, "inference_exception", "embedding inference service returned an unexpected number of dense vectors");
+          }
+          for (let vectorIndex = 0; vectorIndex < vectors.length; vectorIndex += 1) {
+            const vector = vectors[vectorIndex];
+            if (!Array.isArray(vector) || vector.length === 0
+              || vector.some((component) => typeof component !== "number" || !Number.isFinite(component))) {
+              throw new ApiError(502, "inference_exception", "embedding inference service returned an invalid dense vector");
+            }
+            outputValues[fieldIndex]![batch[vectorIndex]!.row] = [...vector];
+          }
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          warnings.push(`inference request for [${field}] failed for [${batch.length}] rows: ${reason}; generated vectors are null`);
+        }
+      }
+    }));
+  }
+  warnings.push(...warningKeys);
+
+  for (let rowPosition = 0; rowPosition < rows.length; rowPosition += 1) {
+    for (let columnIndex = 0; columnIndex < parsed.outputColumns.length; columnIndex += 1) {
+      assignFieldValue(rows[rowPosition]!, parsed.outputColumns[columnIndex]!, outputValues[columnIndex]![rowPosition]);
+    }
+  }
+  const columns = table.columns.map((column) => ({ ...column }));
+  for (let index = 0; index < parsed.outputColumns.length; index += 1) {
+    const name = parsed.outputColumns[index]!;
+    const existing = columns.findIndex((column) => column.name === name);
+    if (existing >= 0) columns[existing] = { name, type: "dense_vector" };
+    else columns.push({ name, type: "dense_vector" });
+  }
+  return {
+    table: {
+      ...table,
+      columns,
+      rows,
+      totalRows: rows.length,
+    },
+    warnings,
+  };
+}
+
+function vectorMappingOfTypes(
+  mappings: Record<string, unknown> | undefined,
+  field: string,
+  acceptedTypes: ReadonlySet<string>,
+): Record<string, unknown> | undefined {
   if (!mappings) return undefined;
   let mapping: Record<string, unknown> = mappings;
   for (const segment of field.split(".")) {
@@ -7216,9 +12884,17 @@ function denseVectorMapping(mappings: Record<string, unknown> | undefined, field
     mapping = raw as Record<string, unknown>;
   }
   if (mapping.type === "alias" && typeof mapping.path === "string") {
-    return denseVectorMapping(mappings, mapping.path);
+    return vectorMappingOfTypes(mappings, mapping.path, acceptedTypes);
   }
-  return mapping.type === "dense_vector" ? mapping : undefined;
+  return acceptedTypes.has(String(mapping.type)) ? mapping : undefined;
+}
+
+function denseVectorMapping(mappings: Record<string, unknown> | undefined, field: string): Record<string, unknown> | undefined {
+  return vectorMappingOfTypes(mappings, field, new Set(["dense_vector"]));
+}
+
+function knnVectorMapping(mappings: Record<string, unknown> | undefined, field: string): Record<string, unknown> | undefined {
+  return vectorMappingOfTypes(mappings, field, new Set(["dense_vector", "semantic_text"]));
 }
 
 interface ParsedEsqlKnnCall {
@@ -7227,6 +12903,8 @@ interface ParsedEsqlKnnCall {
   k: number;
   boost: number;
   minCandidates: number;
+  visitPercentage?: number;
+  rescoreOversample?: number;
   similarity?: number;
   similarityFunction?: string;
 }
@@ -7234,6 +12912,7 @@ interface ParsedEsqlKnnCall {
 interface EsqlKnnCallResult {
   selected: Set<number>;
   scores: Map<number, number>;
+  allScores?: Map<number, number>;
 }
 
 function parseEsqlKnnCall(expression: Extract<Expr, { kind: "call" }>, defaultK: number): ParsedEsqlKnnCall {
@@ -7292,6 +12971,8 @@ function parseEsqlKnnCall(expression: Extract<Expr, { kind: "call" }>, defaultK:
     k: rawK,
     boost,
     minCandidates,
+    ...(visitPercentage === undefined ? {} : { visitPercentage: visitPercentage as number }),
+    ...(oversample === undefined ? {} : { rescoreOversample: oversample as number }),
     ...(similarity === undefined ? {} : { similarity: similarity as number }),
     ...(similarityFunction === undefined ? {} : { similarityFunction }),
   };
@@ -7301,7 +12982,7 @@ function esqlKnnCalls(expression: Expr, calls: Array<Extract<Expr, { kind: "call
   if (expression.kind === "call") {
     if (expression.name.toUpperCase() === "KNN") calls.push(expression);
     for (const argument of expression.args) esqlKnnCalls(argument, calls);
-  } else if (expression.kind === "list") expression.values.forEach((value) => esqlKnnCalls(value, calls));
+  } else if (expression.kind === "list" || expression.kind === "tuple") expression.values.forEach((value) => esqlKnnCalls(value, calls));
   else if (expression.kind === "map") expression.entries.forEach((entry) => esqlKnnCalls(entry.value, calls));
   else if (expression.kind === "unary" || expression.kind === "cast" || expression.kind === "is_null") esqlKnnCalls(expression.value, calls);
   else if (expression.kind === "binary") {
@@ -7325,7 +13006,7 @@ function esqlMatchCalls(expression: Expr, calls: Array<Extract<Expr, { kind: "ca
   if (expression.kind === "call") {
     if (expression.name.toUpperCase() === "MATCH") calls.push(expression);
     for (const argument of expression.args) esqlMatchCalls(argument, calls);
-  } else if (expression.kind === "list") expression.values.forEach((value) => esqlMatchCalls(value, calls));
+  } else if (expression.kind === "list" || expression.kind === "tuple") expression.values.forEach((value) => esqlMatchCalls(value, calls));
   else if (expression.kind === "map") expression.entries.forEach((entry) => esqlMatchCalls(entry.value, calls));
   else if (expression.kind === "unary" || expression.kind === "cast" || expression.kind === "is_null") esqlMatchCalls(expression.value, calls);
   else if (expression.kind === "binary") {
@@ -7349,7 +13030,7 @@ function esqlFullTextCalls(expression: Expr, calls: Array<Extract<Expr, { kind: 
   if (expression.kind === "call") {
     if (["MATCH", "QSTR", "KQL"].includes(expression.name.toUpperCase())) calls.push(expression);
     for (const argument of expression.args) esqlFullTextCalls(argument, calls);
-  } else if (expression.kind === "list") expression.values.forEach((value) => esqlFullTextCalls(value, calls));
+  } else if (expression.kind === "list" || expression.kind === "tuple") expression.values.forEach((value) => esqlFullTextCalls(value, calls));
   else if (expression.kind === "map") expression.entries.forEach((entry) => esqlFullTextCalls(entry.value, calls));
   else if (expression.kind === "unary" || expression.kind === "cast" || expression.kind === "is_null") esqlFullTextCalls(expression.value, calls);
   else if (expression.kind === "binary") {
@@ -7371,7 +13052,7 @@ function esqlFullTextCalls(expression: Expr, calls: Array<Extract<Expr, { kind: 
 
 function esqlExpressionFields(expression: Expr, fields: string[] = []): string[] {
   if (expression.kind === "field") fields.push(expression.name);
-  else if (expression.kind === "list") expression.values.forEach((value) => esqlExpressionFields(value, fields));
+  else if (expression.kind === "list" || expression.kind === "tuple") expression.values.forEach((value) => esqlExpressionFields(value, fields));
   else if (expression.kind === "map") expression.entries.forEach((entry) => esqlExpressionFields(entry.value, fields));
   else if (expression.kind === "unary" || expression.kind === "cast" || expression.kind === "is_null") esqlExpressionFields(expression.value, fields);
   else if (expression.kind === "binary") {
@@ -7394,7 +13075,7 @@ function esqlExpressionFields(expression: Expr, fields: string[] = []): string[]
 
 function constantEsqlValue(expression: Expr): { constant: true; value: unknown } | { constant: false } {
   if (expression.kind === "literal") return { constant: true, value: expression.value };
-  if (expression.kind === "list") {
+  if (expression.kind === "list" || expression.kind === "tuple") {
     const values = expression.values.map(constantEsqlValue);
     return values.every((item) => item.constant)
       ? { constant: true, value: values.map((item) => item.value) }
@@ -7495,7 +13176,7 @@ function replaceEsqlSemanticTextMatchCalls(
     if (result) return { kind: "literal", value: result.selected.has(rowIndex) };
     return { ...expression, args: expression.args.map((argument) => replaceEsqlSemanticTextMatchCalls(argument, rowIndex, results)) };
   }
-  if (expression.kind === "list") return { ...expression, values: expression.values.map((value) => replaceEsqlSemanticTextMatchCalls(value, rowIndex, results)) };
+  if (expression.kind === "list" || expression.kind === "tuple") return { ...expression, values: expression.values.map((value) => replaceEsqlSemanticTextMatchCalls(value, rowIndex, results)) };
   if (expression.kind === "map") return {
     ...expression,
     entries: expression.entries.map((entry) => ({ key: entry.key, value: replaceEsqlSemanticTextMatchCalls(entry.value, rowIndex, results) })),
@@ -7591,13 +13272,15 @@ async function evaluateEsqlSemanticTextMatchCall(
     for (let offset = 0; offset < ids.length; offset += 10_000) {
       const idChunk = ids.slice(offset, offset + 10_000);
       const response = engine.search(index.name, {
-        knn: {
-          field,
-          query_vector: queryVector,
-          k,
-          num_candidates: numCandidates,
-          boost,
-          filter: { ids: { values: idChunk } },
+        query: {
+          knn: {
+            field,
+            query_vector: queryVector,
+            k,
+            num_candidates: numCandidates,
+            boost,
+            filter: { ids: { values: idChunk } },
+          },
         },
         size: k,
       });
@@ -7632,7 +13315,7 @@ async function applySemanticTextMatchWhereStage(
   defaultK: number,
 ): Promise<EsqlTable> {
   assertExpressionFields(expression, table.columns);
-  const resolvedExpression = await resolveTextEmbeddingCalls(expression, state, options);
+  const resolvedExpression = await resolveInferenceCalls(expression, state, options);
   const calls = esqlSemanticTextMatchCalls(resolvedExpression, table.columns);
   const indexMetadata = engine.listReadableIndices(indexPatterns.join(","));
   const inferenceIndicesByField = new Map<string, Array<(typeof indexMetadata)[number] & { inferenceId: string }>>();
@@ -7743,7 +13426,7 @@ function replaceEsqlKnnCalls(
     }
     return { ...expression, args: expression.args.map((argument) => replaceEsqlKnnCalls(argument, rowIndex, results)) };
   }
-  if (expression.kind === "list") return { ...expression, values: expression.values.map((value) => replaceEsqlKnnCalls(value, rowIndex, results)) };
+  if (expression.kind === "list" || expression.kind === "tuple") return { ...expression, values: expression.values.map((value) => replaceEsqlKnnCalls(value, rowIndex, results)) };
   if (expression.kind === "map") return {
     ...expression,
     entries: expression.entries.map((entry) => ({ key: entry.key, value: replaceEsqlKnnCalls(entry.value, rowIndex, results) })),
@@ -7787,10 +13470,12 @@ async function evaluateEsqlKnnCall(
 ): Promise<EsqlKnnCallResult> {
   const parsed = parseEsqlKnnCall(call, defaultK);
   const fieldType = inferredExpressionType(parsed.field, table.columns);
-  if (fieldType !== "dense_vector") throw badRequest("ES|QL KNN field must be a dense vector field or expression");
+  if (fieldType !== "dense_vector" && fieldType !== "semantic_text") {
+    throw badRequest("ES|QL KNN field must be a dense vector, a dense-backed semantic_text field, or a dense vector expression");
+  }
   assertExpressionFields(parsed.field, table.columns);
   assertExpressionFields(parsed.query, table.columns);
-  const queryExpression = await resolveTextEmbeddingCalls(parsed.query, state, options);
+  const queryExpression = await resolveInferenceCalls(parsed.query, state, options);
   const evaluation = evaluationOptions(state, table.columns);
   const queryValues = table.rows.map((row) => evaluate(queryExpression, row, evaluation));
   const firstQuery = queryValues[0];
@@ -7804,7 +13489,7 @@ async function evaluateEsqlKnnCall(
     if (!indexName || parsed.field.kind !== "field") return undefined;
     if (!mappingByIndex.has(indexName)) {
       const metadata = engine.listReadableIndices(indexName).find((index) => index.name === indexName);
-      mappingByIndex.set(indexName, denseVectorMapping(metadata?.mappings, parsed.field.name));
+      mappingByIndex.set(indexName, knnVectorMapping(metadata?.mappings, parsed.field.name));
     }
     return mappingByIndex.get(indexName);
   };
@@ -7827,6 +13512,23 @@ async function evaluateEsqlKnnCall(
     } else exactRows.push(rowIndex);
   });
 
+  const runtimeVectorExpression = !mappedField || (mappedIndices.size === 0
+    && table.rows.every((row) => mappingForRow(row) === undefined));
+  let inferredSimilarity: string | undefined;
+  if (runtimeVectorExpression) {
+    const fieldSimilarities = inferenceSimilarities(esqlVectorInferenceIds(parsed.field, state), options);
+    const querySimilarities = inferenceSimilarities(esqlVectorInferenceIds(queryExpression, state), options);
+    if (fieldSimilarities.size > 1 || querySimilarities.size > 1) {
+      throw badRequest("ES|QL KNN vector expression uses inference endpoints with different similarities");
+    }
+    const fieldSimilarity = fieldSimilarities.values().next().value;
+    const querySimilarity = querySimilarities.values().next().value;
+    if (fieldSimilarity && querySimilarity && fieldSimilarity !== querySimilarity) {
+      throw badRequest(`ES|QL KNN vector expression and query vector use inference endpoints with different similarities [${fieldSimilarity}] and [${querySimilarity}]`);
+    }
+    inferredSimilarity = fieldSimilarity ?? querySimilarity;
+  }
+
   for (const [indexName, indexRows] of mappedIndices) {
     const mapping = indexRows[0]!.mapping;
     if (parsed.similarityFunction) throw badRequest("ES|QL KNN [similarity_function] is only supported on dense vector expressions");
@@ -7836,18 +13538,20 @@ async function evaluateEsqlKnnCall(
     const ids = [...new Set(indexRows.map(({ id }) => id))];
     for (let offset = 0; offset < ids.length; offset += 10_000) {
       const idChunk = ids.slice(offset, offset + 10_000);
-      const request: Record<string, unknown> = {
-        knn: {
-          field: (parsed.field as Extract<Expr, { kind: "field" }>).name,
-          query_vector: queryVector,
-          k: parsed.k,
-          num_candidates: parsed.minCandidates,
-          boost: parsed.boost,
-          ...(parsed.similarity === undefined ? {} : { similarity: parsed.similarity }),
-          filter: { ids: { values: idChunk } },
-        },
-        size: parsed.k,
+      const knn: Record<string, unknown> = {
+        field: (parsed.field as Extract<Expr, { kind: "field" }>).name,
+        query_vector: queryVector,
+        k: parsed.k,
+        num_candidates: parsed.minCandidates,
+        boost: parsed.boost,
+        ...(parsed.visitPercentage === undefined ? {} : { visit_percentage: parsed.visitPercentage }),
+        ...(parsed.rescoreOversample === undefined ? {} : { rescore_vector: { oversample: parsed.rescoreOversample } }),
+        ...(parsed.similarity === undefined ? {} : { similarity: parsed.similarity }),
+        filter: { ids: { values: idChunk } },
       };
+      const request: Record<string, unknown> = mapping.type === "semantic_text"
+        ? { query: { knn }, size: parsed.k }
+        : { knn, size: parsed.k };
       const response = engine.search(indexName, request as Parameters<ElasticsearchEngine["search"]>[1]);
       for (const hit of response.hits.hits) {
         const matchingRows = indexRows.find((candidate) => candidate.id === hit._id)?.rows ?? [];
@@ -7865,8 +13569,12 @@ async function evaluateEsqlKnnCall(
     const dimensions = Number(mapping?.dims);
     const vector = encodedMmrVector(evaluate(parsed.field, row, evaluation), elementType, false, dimensions);
     const queryVector = encodedMmrVector(firstQuery, elementType, false, dimensions);
-    if (!vector || !queryVector || vector.length !== queryVector.length) continue;
-    const similarity = parsed.similarityFunction ?? String(mapping?.similarity ?? (elementType === "bit" ? "l2_norm" : "cosine"));
+    if (!vector || !queryVector) continue;
+    if (vector.length !== queryVector.length) {
+      addEsqlKnnWarning(state, "vectors with different dimensions from the query vector were filtered");
+      continue;
+    }
+    const similarity = parsed.similarityFunction ?? String(mapping?.similarity ?? inferredSimilarity ?? (elementType === "bit" ? "l2_norm" : "cosine"));
     if (!["cosine", "dot_product", "l2_norm", "max_inner_product"].includes(similarity)
       || elementType === "bit" && similarity !== "l2_norm") {
       throw badRequest(`ES|QL KNN does not support [${similarity}] similarity for [${elementType}] vectors`);
@@ -7875,6 +13583,10 @@ async function evaluateEsqlKnnCall(
     if (similarity === "cosine" && queryMagnitudeSquared === 0) throw badRequest("ES|QL KNN cosine query vector must not be zero");
     if (similarity === "dot_product" && elementType !== "byte" && !isUnitVector(queryVector, elementType)) {
       throw badRequest("ES|QL KNN dot_product query vector must have unit length");
+    }
+    if (similarity === "dot_product" && elementType !== "byte" && !isUnitVector(vector, elementType)) {
+      addEsqlKnnWarning(state, "non-unit vectors were filtered for dot_product similarity");
+      continue;
     }
     const score = vectorSimilarity(queryVector, vector, similarity, elementType, Number(mapping?.dims ?? queryVector.length));
     if (score && knnThresholdPasses(score.rawSimilarity, similarity, parsed.similarity)) {
@@ -7885,12 +13597,14 @@ async function evaluateEsqlKnnCall(
   results.sort((left, right) => right.score - left.score || left.index.localeCompare(right.index) || left.id.localeCompare(right.id));
   const selected = new Set<number>();
   const scores = new Map<number, number>();
+  const allScores = new Map<number, number>();
   for (const result of results) {
-    if (selected.size >= parsed.k && !selected.has(result.rowIndex)) continue;
+    allScores.set(result.rowIndex, result.score);
+    if (!runtimeVectorExpression && selected.size >= parsed.k && !selected.has(result.rowIndex)) continue;
     selected.add(result.rowIndex);
     scores.set(result.rowIndex, result.score);
   }
-  return { selected, scores };
+  return { selected, scores, allScores };
 }
 
 async function applyKnnWhereStage(
@@ -7904,7 +13618,7 @@ async function applyKnnWhereStage(
 ): Promise<EsqlTable> {
   const expression = parseExpression(argument, params, state);
   assertExpressionFields(expression, table.columns);
-  const resolved = await resolveTextEmbeddingCalls(expression, state, options);
+  const resolved = await resolveInferenceCalls(expression, state, options);
   const calls = esqlKnnCalls(resolved);
   const results = new Map<Extract<Expr, { kind: "call" }>, EsqlKnnCallResult>();
   for (const call of calls) results.set(call, await evaluateEsqlKnnCall(engine, table, call, state, options, defaultK));
@@ -7952,7 +13666,7 @@ async function applyMmrStage(
   if (!fieldColumn) throw badRequest(`ES|QL field [${parsed.field}] is not available`);
   if (fieldColumn.type !== "dense_vector") throw badRequest("ES|QL MMR diversify field must be a dense vector field");
   if (parsed.queryVector) assertExpressionFields(parsed.queryVector, table.columns);
-  if (parsed.queryVector) parsed.queryVector = await resolveTextEmbeddingCalls(parsed.queryVector, state, options);
+  if (parsed.queryVector) parsed.queryVector = await resolveInferenceCalls(parsed.queryVector, state, options);
 
   const mappingByIndex = new Map<string, Record<string, unknown> | undefined>();
   const mappingForRow = (row: Record<string, unknown>): Record<string, unknown> | undefined => {
@@ -8165,46 +13879,90 @@ export async function executeEsql(
 ): Promise<EsqlResult> {
   if (typeof query !== "string" || query.trim().length === 0) throw badRequest("ES|QL request requires a non-empty [query]");
   const started = performance.now();
-  const queryNow = Date.now();
+  const inheritedOptions = options as InternalEsqlExecutionOptions;
+  const queryNow = inheritedOptions[esqlQueryNowKey] ?? Date.now();
+  const executionOptions: InternalEsqlExecutionOptions = { ...inheritedOptions, [esqlQueryNowKey]: queryNow };
   const initialQuery = parseQuery(query);
   if (initialQuery.stages.filter(({ command }) => command === "FORK").length > 1) {
     throw badRequest("ES|QL queries can contain only one FORK command in a pipeline");
   }
   const expandedQuery = expandEsqlViews(engine, initialQuery.queryText);
   const expanded = parseQuery(expandedQuery);
+  const subqueryDepth = (options as InternalEsqlExecutionOptions)[esqlSubqueryDepthKey] ?? 0;
   validateDedupFullTextRestrictions(expanded.stages);
   validateMmrLimitRequirements(expanded.stages);
   const sourceCommand = expanded.sourceCommand;
   const stages = expanded.stages;
   if (containsChangePointCommand(stages)) requireChangePointLicense(engine);
+  if (containsEsqlCategorizeCall(stages)) requireEsqlCategorizeLicense(engine);
+  validateEsqlCategorizePlacement(stages);
   const source = commandParts(sourceCommand);
+  let indexPatterns: string[] = [];
   validatePromqlCollapseStages(source.command, stages);
   validateTimeSeriesInfoStages(source.command, stages);
   const timeZone = initialQuery.timeZone ?? expanded.timeZone ?? options.timeZone ?? "UTC";
   validateEsqlTimeZone(timeZone);
+  const spatialLicense = engine.getXPackLicenseInformation();
+  const spatialShapeLicenseAllowed = spatialLicense.status === "active"
+    && licenseRank(typeof spatialLicense.type === "string" ? spatialLicense.type : undefined) >= licenseRank("platinum");
+  const spatialGridWarnings = new Set<string>();
+  const knnWarnings = new Set<string>();
   const topSnippetsSettingsByIndex = new Map<string, Record<string, unknown>>();
+  const analysisSettingsByIndex = new Map<string, Record<string, unknown>>();
   const state: ExpressionParseState = {
     anonymousParameter: 0,
     queryNow,
     timeZone,
+    knnWarnings,
+    knnWarningQuery: expandedQuery,
     topSnippetsSettingsForRow: (row) => {
       const indexName = sourceIndexForEsqlRow(row);
       if (!indexName) return {};
       if (!topSnippetsSettingsByIndex.has(indexName)) {
-        const metadata = engine.listReadableIndices(indexName).find((index) => index.name === indexName);
+        const sourceMetadata = sourceMetadataForEsqlRow(row);
+        const metadata = sourceMetadata ?? engine.listReadableIndices(indexName).find((index) => index.name === indexName);
         topSnippetsSettingsByIndex.set(indexName, metadata?.settings ?? {});
       }
       return topSnippetsSettingsByIndex.get(indexName)!;
     },
+    analysisSettingsForRow: (row) => {
+      const indexName = sourceIndexForEsqlRow(row);
+      if (!indexName) return {};
+      if (!analysisSettingsByIndex.has(indexName)) {
+        const sourceMetadata = sourceMetadataForEsqlRow(row);
+        const metadata = sourceMetadata ?? engine.listReadableIndices(indexName).find((index) => index.name === indexName);
+        analysisSettingsByIndex.set(indexName, metadata?.settings ?? {});
+      }
+      return analysisSettingsByIndex.get(indexName)!;
+    },
+    analysisSettingsForQuery: () => {
+      const indexPattern = indexPatterns[0];
+      if (!indexPattern) return {};
+      if (engine.getEsqlDatasetForExecution(indexPattern)) return {};
+      const metadata = engine.listReadableIndices(indexPattern)[0];
+      if (!metadata) return {};
+      if (!analysisSettingsByIndex.has(metadata.name)) analysisSettingsByIndex.set(metadata.name, metadata.settings ?? {});
+      return analysisSettingsByIndex.get(metadata.name)!;
+    },
     runtimeTextAnalyzers: new Map(),
     computedFields: new Set(),
+    subqueryResults: new Map(),
+    spatialShapeLicenseAllowed,
+    spatialGridWarnings,
   };
   if (source.command === "ROW" && /\b(?:MATCH|QSTR|KQL)\s*\(/i.test(source.argument)) {
     state.fullTextMatcher = createEsqlFullTextMatcher(engine, state, []);
   }
+  if (source.command === "ROW" && /\bSCORE\s*\(/i.test(source.argument)) {
+    state.fullTextScorer = createEsqlFullTextScorer(engine, state, []);
+  }
   const firstTimeSeriesStats = source.command === "TS" ? firstTimeSeriesStatsStage(stages) : undefined;
-  const needsVectorFields = stages.some(({ command, argument }) => command === "MMR"
-    || command === "WHERE" && /\bKNN\s*\(/i.test(argument));
+  const needsVectorFields = (options as InternalEsqlExecutionOptions)[esqlIncludeVectorFieldsKey] === true
+    || stages.some(({ command, argument }) => command === "MMR"
+      || command === "WHERE" && /\bKNN\s*\(/i.test(argument)
+      || command === "EVAL" && /\bSCORE\s*\([\s\S]*?\bKNN\s*\(/i.test(argument)
+      || /\bV_(?:COSINE|DOT_PRODUCT|HAMMING|L1_NORM|L2_NORM|MAGNITUDE)\s*\(/i.test(argument));
+  const partitionPredicate = initialPartitionPredicate(stages, options.params, state);
   if (source.command === "TS") validateTimeSeriesSourceStages(stages, state);
   const maxRows = options.maxRows ?? 1_000_000;
   if (!Number.isSafeInteger(maxRows) || maxRows < 1 || maxRows > 1_000_000) throw badRequest("ES|QL maximum row count must be between 1 and 1000000");
@@ -8217,10 +13975,10 @@ export async function executeEsql(
     throw badRequest("ES|QL maximum branch count must be a positive integer");
   }
   let table: EsqlTable;
-  let indexPatterns: string[] = [];
+  const sourceWarnings: string[] = [];
   let timeSeriesIndices: ReturnType<ElasticsearchEngine["listReadableIndices"]> = [];
   if (source.command === "ROW") {
-    table = await applyExpressionStage({ columns: [], rows: [] }, "ROW", source.argument, options.params, state, options);
+    table = await applyExpressionStage(engine, { columns: [], rows: [] }, "ROW", source.argument, options.params, state, options);
   } else if (source.command === "SHOW") {
     if (source.argument.trim().toUpperCase() !== "INFO") throw badRequest("ES|QL SHOW only supports [INFO]");
     const buildInfo = options.buildInfo ?? {
@@ -8237,7 +13995,11 @@ export async function executeEsql(
     indexPatterns.push(promqlSource.indexSelector);
     table = executePromqlSource(promqlSource, options, maxRows);
   } else if (source.command === "TS") {
-    const { indices, metadata } = parseFromCommand(source.argument);
+    const parsedFrom = parseFromCommand(source.argument);
+    if (parsedFrom.sources.some((item) => item.kind === "subquery")) {
+      throw badRequest("ES|QL TS sources do not support FROM subqueries");
+    }
+    const { indices, metadata } = parsedFrom;
     indexPatterns = indices;
     const resolvedIndices = engine.listReadableIndices(indices.join(","));
     if (resolvedIndices.length === 0) throw notFound("index_not_found_exception", `no such index [${indices.join(",")}]`);
@@ -8256,32 +14018,55 @@ export async function executeEsql(
     table.rows.sort((left, right) => Date.parse(String(sourceField(right, "@timestamp") ?? ""))
       - Date.parse(String(sourceField(left, "@timestamp") ?? "")));
   } else {
-    const { indices, metadata } = parseFromCommand(source.argument);
+    const parsedFrom = parseFromCommand(source.argument);
+    const { indices, metadata } = parsedFrom;
     indexPatterns = indices;
-    table = await fetchFromSources(
+    table = await fetchFromQuerySources(
       engine,
-      indices,
+      parsedFrom.sources,
       metadata,
       options.filter,
       maxRows,
+      executionOptions,
+      subqueryDepth,
       options.loadDataset,
       needsVectorFields,
+      partitionPredicate,
+      sourceWarnings,
     );
   }
   const timestampType = table.columns.find((column) => column.name === "@timestamp")?.type;
   if (timestampType !== undefined) state.timestampType = timestampType;
   const profileStages: Array<{ command: string; took: number }> = [];
   const fillNullWarnings: string[] = [];
+  const uriPartsWarnings: string[] = [];
+  const registeredDomainWarnings: string[] = [];
+  const ipLocationWarnings: string[] = [];
+  const userAgentWarnings: string[] = [];
+  const denseVectorWarnings: string[] = [];
   const timeSeriesInfoWarnings: string[] = [];
   let fillNullTargetCount = 0;
   const applyStage = async (currentTable: EsqlTable, stage: EsqlPipelineStage, allowFork: boolean): Promise<EsqlTable> => {
     const stageStarted = performance.now();
+    state.knnWarningPosition = stage.sourcePosition;
+    const stageSubqueries = subqueriesInExpressionText(stage.argument);
+    if (stageSubqueries.length > 0) {
+      if (!["WHERE", "EVAL", "STATS", "INLINE STATS", "FORK"].includes(stage.command)) {
+        throw badRequest(`ES|QL IN subqueries are not supported in [${stage.command}]`);
+      }
+      await prepareEsqlSubqueries(engine, stageSubqueries, state, executionOptions, subqueryDepth);
+      validateEsqlStageSubqueries(stage.command, stage.argument, options.params, currentTable.columns, state);
+    }
     const previousFullTextMatcher = state.fullTextMatcher;
+    const previousFullTextScorer = state.fullTextScorer;
     if (/\b(?:MATCH|QSTR|KQL)\s*\(/i.test(stage.argument)) {
       state.fullTextMatcher = createEsqlFullTextMatcher(engine, state, currentTable.columns);
       if (/\b(?:MATCH|QSTR|KQL)\s*\(/i.test(stage.argument)) {
         validateEsqlSemanticMatchFields(stage.command, stage.argument, options.params, state, currentTable.columns);
       }
+    }
+    if (/\b(?:SCORE|MATCH|MATCH_PHRASE|QSTR|KQL)\s*\(/i.test(stage.argument)) {
+      state.fullTextScorer = createEsqlFullTextScorer(engine, state, currentTable.columns);
     }
     let nextTable: EsqlTable;
     const semanticMatchCandidateExpression = stage.command === "WHERE" && /\bMATCH\s*\(/i.test(stage.argument)
@@ -8289,6 +14074,12 @@ export async function executeEsql(
       : undefined;
     const semanticMatchExpression = semanticMatchCandidateExpression
       && esqlSemanticTextMatchCalls(semanticMatchCandidateExpression, currentTable.columns).length > 0
+      ? parseExpression(stage.argument, options.params, state)
+      : undefined;
+    const externalSourceScoreExpression = stage.command === "WHERE"
+      && currentTable.columns.some(({ name }) => name === "_score")
+      && /\b(?:MATCH|MATCH_PHRASE|QSTR|KQL)\s*\(/i.test(stage.argument)
+      && !semanticMatchExpression
       ? parseExpression(stage.argument, options.params, state)
       : undefined;
     if (stage.command === "TS_COLLAPSE" && (source.command !== "PROMQL" || stage !== stages[0])) {
@@ -8342,7 +14133,7 @@ export async function executeEsql(
     } else if (stage.command === "STATS") {
       nextTable = source.command === "TS" && stage === firstTimeSeriesStats
         ? executeTimeSeriesStatsStage(currentTable, stage.argument, options.params, state, timeSeriesIndices)
-        : parseStatsStage(currentTable, stage.argument, options.params, state);
+        : parseStatsStage(currentTable, stage.argument, options.params, state, true, maxRows);
     }
     else if (stage.command === "METRICS_INFO" || stage.command === "TS_INFO") {
       let range = timeRangeFromQueryFilter(options.filter, queryNow);
@@ -8367,14 +14158,49 @@ export async function executeEsql(
     else if (stage.command === "HIGHLIGHT") nextTable = applyEsqlHighlightStage(engine, currentTable, stage.argument, options.params, state);
     else if (stage.command === "INLINE STATS") nextTable = parseInlineStatsStage(currentTable, stage.argument, options.params, state);
     else if (stage.command === "COMPLETION") nextTable = await applyCompletionStage(currentTable, stage.argument, options.params, state, options);
+    else if (stage.command === "DENSE_VECTOR") {
+      const parsed = await applyDenseVectorStage(engine, currentTable, stage.argument, options.params, state, options);
+      nextTable = parsed.table;
+      denseVectorWarnings.push(...parsed.warnings
+        .map((warning) => formatDenseVectorWarning(expandedQuery, stage.sourcePosition, warning))
+        .slice(0, Math.max(0, 20 - denseVectorWarnings.length)));
+    }
     else if (stage.command === "RERANK") nextTable = await applyRerankStage(currentTable, stage.argument, options.params, state, options);
     else if (stage.command === "MMR") nextTable = await applyMmrStage(engine, currentTable, stage.argument, options.params, state, options);
     else if (stage.command === "LOOKUP JOIN") {
       const lookup = parseLookupJoin(stage.argument, options.params, state);
       indexPatterns.push(lookup.index);
-      nextTable = applyLookupJoin(engine, currentTable, lookup, maxRows, evaluationOptions(state, currentTable.columns));
+      nextTable = applyLookupJoin(engine, currentTable, lookup, maxRows, state, evaluationOptions(state, currentTable.columns));
     }
     else if (stage.command === "ENRICH") nextTable = applyEnrichStage(engine, currentTable, stage.argument);
+    else if (stage.command === "URI_PARTS") {
+      const parsed = applyEsqlUriPartsStage(currentTable, stage.argument, options.params, state);
+      nextTable = parsed.table;
+      uriPartsWarnings.push(...parsed.warnings
+        .map((warning) => formatEsqlUriPartsWarning(expandedQuery, stage.sourcePosition, warning))
+        .slice(0, Math.max(0, 20 - uriPartsWarnings.length)));
+    }
+    else if (stage.command === "REGISTERED_DOMAIN") {
+      const parsed = applyEsqlRegisteredDomainStage(currentTable, stage.argument, options.params, state);
+      nextTable = parsed.table;
+      registeredDomainWarnings.push(...parsed.warnings
+        .map((warning) => formatEsqlRegisteredDomainWarning(expandedQuery, stage.sourcePosition, warning))
+        .slice(0, Math.max(0, 20 - registeredDomainWarnings.length)));
+    }
+    else if (stage.command === "IP_LOCATION") {
+      const parsed = applyEsqlIpLocationStage(engine, currentTable, stage.argument, options.params, state);
+      nextTable = parsed.table;
+      ipLocationWarnings.push(...parsed.warnings
+        .map((warning) => formatEsqlIpLocationWarning(expandedQuery, stage.sourcePosition, warning))
+        .slice(0, Math.max(0, 20 - ipLocationWarnings.length)));
+    }
+    else if (stage.command === "USER_AGENT") {
+      const parsed = applyEsqlUserAgentStage(engine, currentTable, stage.argument, options.params, state);
+      nextTable = parsed.table;
+      userAgentWarnings.push(...parsed.warnings
+        .map((warning) => formatEsqlUserAgentWarning(expandedQuery, stage.sourcePosition, warning))
+        .slice(0, Math.max(0, 20 - userAgentWarnings.length)));
+    }
     else if (stage.command === "FUSE") nextTable = applyFuseStage(currentTable, stage.argument, state);
     else if (stage.command === "CHANGE_POINT") nextTable = applyChangePointStage(currentTable, stage.argument, options.params, state);
     else if (stage.command === "TS_COLLAPSE") nextTable = applyTimeSeriesCollapse(currentTable);
@@ -8389,8 +14215,15 @@ export async function executeEsql(
       nextTable = filled.table;
       fillNullWarnings.push(...filled.warnings.map((warning) => formatFillNullWarning(expandedQuery, stage.sourcePosition, warning)));
     }
-    else if (stage.command === "EVAL") nextTable = await applyExpressionStage(currentTable, stage.command, stage.argument, options.params, state, options);
+    else if (stage.command === "EVAL") nextTable = await applyExpressionStage(engine, currentTable, stage.command, stage.argument, options.params, state, options);
     else nextTable = applySimpleStage(currentTable, stage.command, stage.argument, options.params, state);
+    if (externalSourceScoreExpression && state.fullTextScorer) {
+      for (const row of nextTable.rows) {
+        if (sourceIndexForEsqlRow(row) !== undefined || metadataFieldsForEsqlRow(row)?.has("_score") !== true) continue;
+        const currentScore = Number(sourceField(row, "_score"));
+        row._score = (Number.isFinite(currentScore) ? currentScore : 0) + state.fullTextScorer(externalSourceScoreExpression, row);
+      }
+    }
     if (stage.command === "WHERE") {
       if (containsFullTextSearch(stage.argument)) {
         nextTable.highlightQueries = [...(currentTable.highlightQueries ?? []), semanticMatchExpression ?? parseExpression(stage.argument, options.params, state)];
@@ -8403,6 +14236,8 @@ export async function executeEsql(
     }
     if (previousFullTextMatcher) state.fullTextMatcher = previousFullTextMatcher;
     else delete state.fullTextMatcher;
+    if (previousFullTextScorer) state.fullTextScorer = previousFullTextScorer;
+    else delete state.fullTextScorer;
     profileStages.push({ command: stage.command, took: Math.max(0, Math.round(performance.now() - stageStarted)) });
     return nextTable;
   };
@@ -8410,15 +14245,25 @@ export async function executeEsql(
     table = await applyStage(table, stage, true);
   }
   const took = Math.max(0, Math.round(performance.now() - started));
+  const warnings = [
+    ...sourceWarnings,
+    ...spatialGridWarnings,
+    ...uriPartsWarnings,
+    ...registeredDomainWarnings,
+    ...ipLocationWarnings,
+    ...userAgentWarnings,
+    ...denseVectorWarnings,
+    ...knnWarnings,
+    ...fillNullWarnings,
+    ...timeSeriesInfoWarnings,
+  ];
   return {
     took,
     is_partial: false,
     ...(table.shards ? { _shards: table.shards } : {}),
     columns: table.columns,
     values: table.rows.map((row) => table.columns.map((column) => serializeEsqlValue(sourceField(row, column.name) ?? null, column.type, timeZone))),
-    ...(fillNullWarnings.length > 0 || timeSeriesInfoWarnings.length > 0
-      ? { warnings: [...fillNullWarnings, ...timeSeriesInfoWarnings] }
-      : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
     ...(options.profile ? { profile: { query: expandedQuery, took, stages: profileStages } } : {}),
     ...(options.includeExecutionMetadata ? {
       _clusters: {

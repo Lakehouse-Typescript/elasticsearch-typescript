@@ -1164,14 +1164,62 @@ export async function executeEsqlTextEmbedding(
   input: string,
   timeoutMs: number,
 ): Promise<number[]> {
-  return (await executeSemanticTextEmbeddings(engine, inferenceId, [input], "search", timeoutMs))[0]!;
+  return (await executeSemanticTextEmbeddings(engine, inferenceId, [input], "unspecified", timeoutMs))[0]!;
+}
+
+export async function executeEsqlEmbedding(
+  engine: ElasticsearchEngine,
+  inferenceId: string,
+  inputType: "text" | "image" | "audio" | "video" | "pdf",
+  input: string,
+  timeoutMs: number,
+): Promise<number[]> {
+  const endpoint = engine.getInferenceEndpoint(inferenceId);
+  if (endpoint.task_type !== "embedding") {
+    throw badRequest("ES|QL EMBEDDING requires an inference endpoint configured for the [embedding] task");
+  }
+  const vectors = await executeSemanticEmbeddingInference(
+    engine,
+    inferenceId,
+    [{ content: { type: inputType, value: input } }],
+    "unspecified",
+    timeoutMs,
+  );
+  return vectors[0]!;
+}
+
+export async function executeEsqlDenseVector(
+  engine: ElasticsearchEngine,
+  inferenceId: string,
+  inputType: "text" | "image",
+  inputs: string[],
+  timeoutMs: number,
+): Promise<number[][]> {
+  const endpoint = engine.getInferenceEndpoint(inferenceId);
+  if (inputType === "text" && endpoint.task_type === "text_embedding") {
+    return executeSemanticTextEmbeddings(engine, inferenceId, inputs, "ingest", timeoutMs);
+  }
+  if (endpoint.task_type !== "embedding") {
+    throw badRequest(`DENSE_VECTOR requires an [embedding] endpoint for [${inputType}] input`);
+  }
+  return executeSemanticEmbeddingInference(
+    engine,
+    inferenceId,
+    inputs.map((value) => ({
+      content: inputType === "text"
+        ? { type: "text", format: "text", value }
+        : { type: "image", format: "base64", value },
+    })),
+    "ingest",
+    timeoutMs,
+  );
 }
 
 export async function executeSemanticTextEmbeddings(
   engine: ElasticsearchEngine,
   inferenceId: string,
   inputs: string[],
-  inputType: "ingest" | "search",
+  inputType: "ingest" | "search" | "unspecified",
   timeoutMs: number,
 ): Promise<number[][]> {
   const registered = engine.getInferenceEndpoints("text_embedding").some(({ inference_id }) => inference_id === inferenceId);
@@ -1238,7 +1286,7 @@ export async function executeSemanticEmbeddingInference(
   engine: ElasticsearchEngine,
   inferenceId: string,
   inputs: unknown[],
-  inputType: "ingest" | "search",
+  inputType: "ingest" | "search" | "unspecified",
   timeoutMs: number,
 ): Promise<number[][]> {
   const endpoint = engine.getInferenceEndpoint(inferenceId);

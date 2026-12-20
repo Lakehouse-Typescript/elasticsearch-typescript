@@ -169,11 +169,13 @@ test("ELSER endpoint lifecycle and sparse inference use the compatible runtime r
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
-      knn: {
-        field: "content",
-        query_vector_builder: { text_embedding: { model_text: semanticDocumentText } },
-        k: 1,
-        num_candidates: 1,
+      query: {
+        knn: {
+          field: "content",
+          query_vector_builder: { text_embedding: { model_text: semanticDocumentText } },
+          k: 1,
+          num_candidates: 1,
+        },
       },
     }),
   });

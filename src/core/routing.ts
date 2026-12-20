@@ -20,7 +20,11 @@ function positiveInteger(value: unknown, defaultValue: number, settingName: stri
 }
 
 export function primaryShardCount(metadata: IndexMetadata): number {
-  return positiveInteger(setting(metadata, "number_of_shards"), 1, "number_of_shards", 1_024);
+  const shardCount = positiveInteger(setting(metadata, "number_of_shards"), 1, "number_of_shards", 1_024);
+  if (setting(metadata, "mode") === "lookup" && shardCount !== 1) {
+    throw badRequest(`index with [lookup] mode must have [index.number_of_shards] set to 1 or unset; provided ${shardCount}`);
+  }
+  return shardCount;
 }
 
 function routingShardCount(metadata: IndexMetadata, shardCount: number): number {

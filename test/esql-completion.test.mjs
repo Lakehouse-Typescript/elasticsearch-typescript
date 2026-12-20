@@ -18,10 +18,10 @@ function close(server) {
   return new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
 }
 
-async function request(baseUrl, path, method, body) {
+async function request(baseUrl, path, method, body, headers = {}) {
   const response = await fetch(baseUrl + path, {
     method,
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...headers },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   return { status: response.status, body: await response.json() };
@@ -35,7 +35,7 @@ test("ES|QL COMPLETION generates one inference result per row", async (context) 
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    upstreamRequests.push({ url: request.url, body });
+    upstreamRequests.push({ url: request.url, headers: request.headers, body });
     const prompt = body.messages?.[0]?.content;
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify({
@@ -80,6 +80,9 @@ test("ES|QL COMPLETION generates one inference result per row", async (context) 
 
   const generated = await request(baseUrl, "/_query", "POST", {
     query: 'ROW question = ["What is search?", "What is analytics?"] | MV_EXPAND question | EVAL prompt = CONCAT("Explain briefly: ", question) | COMPLETION answer = prompt WITH {"inference_id":"writer", "timeout":"1m"} | KEEP question, answer',
+  }, {
+    "x-elastic-trace-id": "trace-esql-completion",
+    "x-elastic-space-id": "space-esql-completion",
   });
   assert.equal(generated.status, 200, JSON.stringify(generated.body));
   assert.deepEqual(generated.body.columns, [
@@ -94,6 +97,10 @@ test("ES|QL COMPLETION generates one inference result per row", async (context) 
   assert.deepEqual(upstreamRequests.map(({ body }) => body.messages[0].content), [
     "Explain briefly: What is search?",
     "Explain briefly: What is analytics?",
+  ]);
+  assert.deepEqual(upstreamRequests.map(({ headers }) => [headers["x-elastic-trace-id"], headers["x-elastic-space-id"]]), [
+    ["trace-esql-completion", "space-esql-completion"],
+    ["trace-esql-completion", "space-esql-completion"],
   ]);
 
   const shorthand = await request(baseUrl, "/_query", "POST", {

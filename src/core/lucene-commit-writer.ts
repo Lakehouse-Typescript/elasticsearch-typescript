@@ -1,6 +1,9 @@
 import { randomBytes } from "node:crypto";
+import { zstdCompressSync } from "node:zlib";
 import { analyzedTokens } from "./analysis.js";
 import type { CcrRestoreFileMetadata } from "./ccr-restore-transport.js";
+import type { StoredDocument } from "./types.js";
+import { sourceWithoutRankVectorValues } from "./rank-vector-storage.js";
 
 const CODEC_MAGIC = 0x3fd76c17;
 const FOOTER_MAGIC = (~CODEC_MAGIC) >>> 0;
@@ -107,6 +110,7 @@ export interface LuceneCommitWriterResult {
 export interface LuceneStoredDocument {
   id: string;
   source: Record<string, unknown>;
+  rankVectorValues?: StoredDocument["rankVectorValues"];
   version: number;
   seqNo: number;
   primaryTerm: number;
@@ -377,11 +381,18 @@ function encodeStoredDocument(document: LuceneStoredDocument, fieldNumbers: Map<
   const sourceNumber = fieldNumbers.get("_source")!;
   const fields: Buffer[] = [];
   const encodedId = Buffer.concat([Buffer.from([0xff]), Buffer.from(document.id, "utf8")]);
-  const source = Buffer.from(JSON.stringify(document.source), "utf8");
+  const source = Buffer.from(JSON.stringify(sourceWithoutRankVectorValues(document.source, document.rankVectorValues)), "utf8");
   fields.push(encodeVLong(BigInt((idNumber << STORED_FIELD_TYPE_BITS) | STORED_FIELD_BINARY)));
   fields.push(encodeVInt(encodedId.length), encodedId);
   fields.push(encodeVLong(BigInt((sourceNumber << STORED_FIELD_TYPE_BITS) | STORED_FIELD_BINARY)));
   fields.push(encodeVInt(source.length), source);
+  if (document.rankVectorValues && Object.keys(document.rankVectorValues).length > 0) {
+    const rankVectorValuesNumber = fieldNumbers.get("_rank_vector_values");
+    if (rankVectorValuesNumber === undefined) throw new Error("Lucene stored document has rank vectors without a rank-vector field");
+    const rankVectorValues = Buffer.from(JSON.stringify(document.rankVectorValues), "utf8");
+    fields.push(encodeVLong(BigInt((rankVectorValuesNumber << STORED_FIELD_TYPE_BITS) | STORED_FIELD_BINARY)));
+    fields.push(encodeVInt(rankVectorValues.length), rankVectorValues);
+  }
   if (document.routing !== undefined) {
     const routingNumber = fieldNumbers.get("_routing");
     if (routingNumber === undefined) throw new Error("Lucene stored document has routing without a routing field");
@@ -394,13 +405,20 @@ function encodeStoredDocument(document: LuceneStoredDocument, fieldNumbers: Map<
 const STORED_FIELD_TYPE_BITS = 3;
 const STORED_FIELD_BINARY = 1;
 
-function writeStoredFieldsFiles(documents: LuceneStoredDocument[], id: Buffer): {
+function writeStoredFieldsFiles(
+  documents: LuceneStoredDocument[],
+  id: Buffer,
+  storedFieldsMode: "BEST_SPEED" | "BEST_COMPRESSION",
+): {
   dataFile: LuceneCommitFile;
   indexFile: LuceneCommitFile;
   metadataFile: LuceneCommitFile;
 } {
   const fieldNames = ["_id", "_source", "_seq_no", "_primary_term", "_version"];
   if (documents.some((document) => document.routing !== undefined)) fieldNames.push("_routing");
+  if (documents.some((document) => document.rankVectorValues && Object.keys(document.rankVectorValues).length > 0)) {
+    fieldNames.push("_rank_vector_values");
+  }
   const fieldNumbers = new Map(fieldNames.map((name, index) => [name, index]));
   const chunks: Array<{
     docBase: number;
@@ -431,10 +449,21 @@ function writeStoredFieldsFiles(documents: LuceneStoredDocument[], id: Buffer): 
   }
   flushGroup(true);
 
-  const dataHeader = encodeIndexHeader("Lucene90StoredFieldsFastData", 1, id);
+  const dataHeader = encodeIndexHeader(
+    storedFieldsMode === "BEST_COMPRESSION" ? "ZstdStoredFields814" : "Lucene90StoredFieldsFastData",
+    1,
+    id,
+  );
+  const compressBlock = (raw: Buffer): Buffer => {
+    if (storedFieldsMode === "BEST_SPEED") return compressLz4WithDictionary(raw);
+    const compressed = zstdCompressSync(raw);
+    return Buffer.concat([encodeVInt(compressed.length), compressed]);
+  };
   const chunkPayloads = chunks.map((chunk, index) => {
     chunk.startPointer = dataHeader.length + chunks.slice(0, index).reduce((length, previous) => length + previous.payloadLength!, 0);
-    const fieldCounts = chunk.documents.map((document) => document.routing === undefined ? 2 : 3);
+    const fieldCounts = chunk.documents.map((document) => 2
+      + (document.routing === undefined ? 0 : 1)
+      + (document.rankVectorValues && Object.keys(document.rankVectorValues).length > 0 ? 1 : 0));
     const fieldLengths = chunk.documents.map((document) => encodeStoredDocument(document, fieldNumbers).length);
     const sliced = chunk.raw.length >= 2 * STORED_FIELDS_CHUNK_SIZE;
     const chunkHeader = Buffer.concat([
@@ -445,8 +474,8 @@ function writeStoredFieldsFiles(documents: LuceneStoredDocument[], id: Buffer): 
     ]);
     const compressed = sliced
       ? Buffer.concat(Array.from({ length: Math.ceil(chunk.raw.length / STORED_FIELDS_CHUNK_SIZE) }, (_, part) =>
-        compressLz4WithDictionary(chunk.raw.subarray(part * STORED_FIELDS_CHUNK_SIZE, Math.min(chunk.raw.length, (part + 1) * STORED_FIELDS_CHUNK_SIZE)))))
-      : compressLz4WithDictionary(chunk.raw);
+        compressBlock(chunk.raw.subarray(part * STORED_FIELDS_CHUNK_SIZE, Math.min(chunk.raw.length, (part + 1) * STORED_FIELDS_CHUNK_SIZE)))))
+      : compressBlock(chunk.raw);
     const payload = Buffer.concat([chunkHeader, compressed]);
     chunk.payloadLength = payload.length;
     return payload;
@@ -1724,7 +1753,12 @@ function writeFieldInfosFile(
   return luceneFile(`${SEGMENT_NAME}.fnm`, body, id);
 }
 
-function writeSegmentInfoFile(fileNames: string[], numDocs: number, id: Buffer): LuceneCommitFile {
+function writeSegmentInfoFile(
+  fileNames: string[],
+  numDocs: number,
+  id: Buffer,
+  storedFieldsMode: "BEST_SPEED" | "BEST_COMPRESSION",
+): LuceneCommitFile {
   const version = Buffer.concat([
     encodeInt32LittleEndian(10),
     encodeInt32LittleEndian(5),
@@ -1740,7 +1774,7 @@ function writeSegmentInfoFile(fileNames: string[], numDocs: number, id: Buffer):
     Buffer.from([0xff, 0xff]),
     diagnostics,
     encodeStringSet(fileNames),
-    encodeStringMap({ "Lucene90StoredFieldsFormat.mode": "BEST_SPEED" }),
+    encodeStringMap({ "Lucene90StoredFieldsFormat.mode": storedFieldsMode }),
     encodeVInt(0),
   ]);
   return luceneFile(`${SEGMENT_NAME}.si`, body, id);
@@ -1814,6 +1848,9 @@ export function writeLuceneStoredDocumentsCommit(
   const segmentId = randomBytes(16);
   const fieldNames = ["_id", "_source", "_seq_no", "_primary_term", "_version"];
   if (documents.some((document) => document.routing !== undefined)) fieldNames.push("_routing");
+  if (documents.some((document) => document.rankVectorValues && Object.keys(document.rankVectorValues).length > 0)) {
+    fieldNames.push("_rank_vector_values");
+  }
   const collectedFields = collectLucenePostingFields(documents, mappings, settings);
   const indexedFields = collectedFields.postings;
   const sortedDocValuesFields = collectedFields.docValues;
@@ -1830,7 +1867,13 @@ export function writeLuceneStoredDocumentsCommit(
     ["_version", 1],
     ...[...sortedDocValuesFields.keys()].map((fieldName): [string, number] => [fieldName, 4]),
   ]);
-  const storedFields = writeStoredFieldsFiles(documents, segmentId);
+  const nestedIndexSettings = settings.index !== null && typeof settings.index === "object" && !Array.isArray(settings.index)
+    ? settings.index as Record<string, unknown>
+    : {};
+  const storedFieldsMode = (settings["index.codec"] ?? nestedIndexSettings.codec) === "best_compression"
+    ? "BEST_COMPRESSION"
+    : "BEST_SPEED";
+  const storedFields = writeStoredFieldsFiles(documents, segmentId, storedFieldsMode);
   const files = [storedFields.metadataFile, storedFields.dataFile, storedFields.indexFile];
   files.push(...writeNumericDocValuesFiles(documents, fieldNumbers, segmentId, sortedDocValuesFields));
   files.push(...writeLucene104PostingsFiles(indexedFields, fieldNumbers, segmentId));
@@ -1841,7 +1884,7 @@ export function writeLuceneStoredDocumentsCommit(
     indexedFields,
   ));
   const segmentFileNames = [...files.map((file) => file.name), `${SEGMENT_NAME}.si`];
-  files.push(writeSegmentInfoFile(segmentFileNames, documents.length, segmentId));
+  files.push(writeSegmentInfoFile(segmentFileNames, documents.length, segmentId, storedFieldsMode));
   const writerUuid = randomBytes(16);
   const commit = writeSegmentsCommit(userData, documents.length, segmentId);
   commit.writerUuid = writerUuid;

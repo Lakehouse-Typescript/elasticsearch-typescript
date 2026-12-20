@@ -1,5 +1,11 @@
 import { isIP } from "node:net";
 import { badRequest } from "./errors.js";
+import type { TransportCompressionMode } from "./transport-compression-settings.js";
+import {
+  DEFAULT_TRANSPORT_SETTINGS,
+  parseTransportPingSchedule,
+  type TransportSettings,
+} from "./transport-settings.js";
 import type { ClusterSettings } from "./types.js";
 
 const REMOTE_CLUSTER_SETTING_SUFFIXES = [
@@ -23,8 +29,9 @@ export interface RemoteClusterConnectionConfig {
   addresses: string[];
   connectionCount: number;
   skipUnavailable: boolean;
-  transportCompression: boolean | "indexing_data";
+  transportCompression: TransportCompressionMode;
   compressionScheme: "deflate" | "lz4";
+  pingScheduleMs: number;
   serverName?: string;
   nodeAttribute?: string;
 }
@@ -35,10 +42,6 @@ function isBooleanSetting(value: unknown): value is boolean | "true" | "false" {
 
 function normalizeBoolean(value: boolean | "true" | "false"): boolean {
   return typeof value === "boolean" ? value : value === "true";
-}
-
-function isDuration(value: unknown): value is string {
-  return typeof value === "string" && /^(?:-1|\d+(?:ms|s|m|h|d))$/.test(value);
 }
 
 function isTransportAddress(value: unknown): value is string {
@@ -101,7 +104,12 @@ export function normalizeRemoteClusterSetting(name: string, value: unknown): unk
       valid = isServerName(value);
       break;
     case "transport.ping_schedule":
-      valid = isDuration(value);
+      try {
+        parseTransportPingSchedule(value);
+        valid = true;
+      } catch {
+        valid = false;
+      }
       break;
     case "transport.compress":
       valid = isBooleanSetting(value) || value === "indexing_data";
@@ -139,7 +147,10 @@ export function validateRemoteClusterSettings(settings: ClusterSettings): void {
   }
 }
 
-export function configuredRemoteClusters(settings: ClusterSettings): RemoteClusterConnectionConfig[] {
+export function configuredRemoteClusters(
+  settings: ClusterSettings,
+  transportDefaults: TransportSettings = DEFAULT_TRANSPORT_SETTINGS,
+): RemoteClusterConnectionConfig[] {
   const effective = { ...settings.persistent, ...settings.transient };
   const nodeAttribute = typeof effective["cluster.remote.node.attr"] === "string"
     ? effective["cluster.remote.node.attr"] as string
@@ -171,9 +182,14 @@ export function configuredRemoteClusters(settings: ClusterSettings): RemoteClust
       connectionCount,
       skipUnavailable: values.skip_unavailable !== false,
       transportCompression: values["transport.compress"] === undefined
-        ? "indexing_data"
+        ? transportDefaults.compress
         : values["transport.compress"] as boolean | "indexing_data",
-      compressionScheme: values["transport.compression_scheme"] === "deflate" ? "deflate" : "lz4",
+      compressionScheme: values["transport.compression_scheme"] === undefined
+        ? transportDefaults.compressionScheme
+        : values["transport.compression_scheme"] === "deflate" ? "deflate" : "lz4",
+      pingScheduleMs: values["transport.ping_schedule"] === undefined
+        ? transportDefaults.pingScheduleMs
+        : parseTransportPingSchedule(values["transport.ping_schedule"]),
       ...(typeof values.server_name === "string" ? { serverName: values.server_name } : {}),
       ...(mode === "sniff" && nodeAttribute ? { nodeAttribute } : {}),
     } satisfies RemoteClusterConnectionConfig];

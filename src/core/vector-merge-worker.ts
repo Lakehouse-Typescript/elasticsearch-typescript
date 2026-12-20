@@ -1,10 +1,11 @@
 import { parentPort } from "node:worker_threads";
-import { buildVectorIndexSegment, type VectorSegmentDocument } from "./vector-index.js";
+import { buildVectorIndexSegment, type DiskBbqMergeTrainingProfiles, type VectorSegmentDocument } from "./vector-index.js";
 
 interface VectorMergeRequest {
   id: number;
   documents: VectorSegmentDocument[];
   mappings: Record<string, unknown>;
+  diskBbqMergeProfiles?: DiskBbqMergeTrainingProfiles;
 }
 
 const parent = parentPort;
@@ -12,7 +13,9 @@ if (!parent) throw new Error("vector merge worker requires a parent port");
 
 parent.on("message", (request: VectorMergeRequest) => {
   try {
-    const mergedSegment = buildVectorIndexSegment(request.documents, request.mappings);
+    const mergedSegment = buildVectorIndexSegment(request.documents, request.mappings, {
+      diskBbqMergeProfiles: request.diskBbqMergeProfiles ?? {},
+    });
     if (!mergedSegment) throw new Error("selected vector merge documents produced no vectors");
     parent.postMessage({
       id: request.id,

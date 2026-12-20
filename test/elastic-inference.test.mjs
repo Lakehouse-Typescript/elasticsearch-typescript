@@ -88,6 +88,11 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
       response.end(JSON.stringify({ error: "request limit reached" }));
       return;
     }
+    if (body.model === "validation-error") {
+      response.writeHead(422, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: "input contains an unsupported value" }));
+      return;
+    }
     if (request.url === "/api/v1/chat" && body.stream === true) {
       response.writeHead(200, { "content-type": "text/event-stream" });
       response.end([
@@ -133,7 +138,10 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
       return;
     }
     if (request.url === "/api/v1/embed/text/dense" || request.url === "/api/v1/embed/dense") {
-      response.end(JSON.stringify({ data: body.input.map(() => [0.1, 0.2, 0.3]) }));
+      const vectors = body.model === "dense-text-l2-model"
+        ? body.input.map((input) => input === "l2 query" ? [0, 1, 0] : [1, 0, 0])
+        : body.input.map(() => [0.1, 0.2, 0.3]);
+      response.end(JSON.stringify({ data: vectors }));
       return;
     }
     if (request.url === "/api/v1/embed/text/sparse") {
@@ -199,7 +207,16 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
   assert.equal(createdCompletion.status, 200);
   const completionResponse = await fetch(`${baseUrl}/_inference/completion/completion`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: {
+      "content-type": "application/json",
+      "x-elastic-trace-id": "trace-completion-1",
+      "x-elastic-user-id": "user-completion-1",
+      "x-elastic-space-id": "space-completion-1",
+      "x-elastic-product-solution": "search",
+      "x-elastic-product-feature": "completion-test",
+      "x-elastic-inference-interaction-id": "interaction-completion-1",
+      "x-unrelated-caller-header": "do-not-forward",
+    },
     body: JSON.stringify({ input: "What is Elastic?" }),
   });
   assert.equal(completionResponse.status, 200);
@@ -213,6 +230,30 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
   });
   assert.equal(completionRequest.headers.authorization, "ApiKey local-test");
   assert.equal(completionRequest.headers["x-elastic-inference-allowed-geos"], "north_america");
+  assert.equal(completionRequest.headers["x-elastic-trace-id"], "trace-completion-1");
+  assert.equal(completionRequest.headers["x-elastic-user-id"], "user-completion-1");
+  assert.equal(completionRequest.headers["x-elastic-space-id"], "space-completion-1");
+  assert.equal(completionRequest.headers["x-elastic-product-solution"], "search");
+  assert.equal(completionRequest.headers["x-elastic-product-feature"], "completion-test");
+  assert.equal(completionRequest.headers["x-elastic-inference-interaction-id"], "interaction-completion-1");
+  assert.equal(completionRequest.headers["x-unrelated-caller-header"], undefined);
+
+  const concurrentCompletionInputs = [
+    { input: "isolation-a", traceId: "trace-isolation-a" },
+    { input: "isolation-b", traceId: "trace-isolation-b" },
+  ];
+  const concurrentCompletionResponses = await Promise.all(concurrentCompletionInputs.map(({ input, traceId }) =>
+    fetch(`${baseUrl}/_inference/completion/completion`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-elastic-trace-id": traceId },
+      body: JSON.stringify({ input }),
+    })));
+  assert.deepEqual(concurrentCompletionResponses.map(({ status }) => status), [200, 200]);
+  for (const { input, traceId } of concurrentCompletionInputs) {
+    const upstreamRequest = upstreamRequests.find((entry) => entry.body.messages?.[0]?.content === input);
+    assert.equal(upstreamRequest.headers["x-elastic-trace-id"], traceId);
+    assert.equal(upstreamRequest.headers["x-elastic-user-id"], undefined);
+  }
 
   const createdChatCompletion = await createEndpoint("chat_completion", "chat", { model_id: "configured-chat-model" }, {
     reasoning: { effort: "low", summary: "auto" },
@@ -254,12 +295,12 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
   const templateResponse = await fetch(`${baseUrl}/_inference/chat_completion/chat`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ template: { id: "support-reply", version: 2, variables: { customer: "Ada" } } }),
+    body: JSON.stringify({ template: { id: "support-reply", version: 2, variables: { customer: "User01" } } }),
   });
   assert.equal(templateResponse.status, 200);
   await templateResponse.json();
   const templateRequest = upstreamRequests.find((entry) => entry.url === "/api/v1/chat" && entry.body.template?.id === "support-reply");
-  assert.deepEqual(templateRequest.body.template, { id: "support-reply", version: 2, variables: { customer: "Ada" } });
+  assert.deepEqual(templateRequest.body.template, { id: "support-reply", version: 2, variables: { customer: "User01" } });
   assert.deepEqual(templateRequest.body.reasoning, { effort: "low", summary: "auto" });
 
   const invalidChatResponse = await fetch(`${baseUrl}/_inference/chat_completion/chat`, {
@@ -287,13 +328,17 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
 
   const chatStreamResponse = await fetch(`${baseUrl}/_inference/chat_completion/chat/_stream`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: {
+      "content-type": "application/json",
+      "x-elastic-inference-interaction-id": "interaction-chat-stream-1",
+    },
     body: JSON.stringify({ messages: [{ role: "user", content: "Stream hello" }] }),
   });
   assert.equal(chatStreamResponse.status, 200);
   assert.match(await chatStreamResponse.text(), /"chat_completion":\{"id":"chatcmpl-stream"/);
   const chatStreamRequest = upstreamRequests.find((entry) => entry.url === "/api/v1/chat" && entry.body.stream === true && entry.body.messages?.[0]?.content === "Stream hello");
   assert.equal(chatStreamRequest.body.model, "configured-chat-model");
+  assert.equal(chatStreamRequest.headers["x-elastic-inference-interaction-id"], "interaction-chat-stream-1");
   assert.deepEqual(chatStreamRequest.body.reasoning, { effort: "low", summary: "auto" });
   assert.deepEqual(chatStreamRequest.body.stream_options, { include_usage: true });
 
@@ -388,6 +433,14 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
     model_id: "dense-text-model", dimensions: 3, max_input_tokens: 512, similarity: "cosine",
   });
   assert.equal(createdTextEmbedding.status, 200);
+  const createdDotProductEmbedding = await createEndpoint("text_embedding", "dense-text-dot-product", {
+    model_id: "dense-text-dot-product-model", dimensions: 3, max_input_tokens: 512, similarity: "dot_product",
+  });
+  assert.equal(createdDotProductEmbedding.status, 200);
+  const createdL2Embedding = await createEndpoint("text_embedding", "dense-text-l2", {
+    model_id: "dense-text-l2-model", dimensions: 3, max_input_tokens: 512, similarity: "l2_norm",
+  });
+  assert.equal(createdL2Embedding.status, 200);
   const createdMultimodalEmbedding = await createEndpoint("embedding", "semantic-field-embedding", {
     model_id: "semantic-field-embedding-model", dimensions: 3, similarity: "cosine",
   });
@@ -431,8 +484,8 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
       "FROM mmr_text_embedding",
       "| SORT id",
       "| LIMIT 3",
-      '| EVAL query_embedding = TEXT_EMBEDDING("mmr query", "dense-text", {"timeout": "2s"})',
-      '| MMR TEXT_EMBEDDING("mmr query", "dense-text", {"timeout": "2s"}) ON vector LIMIT 2 WITH {"lambda": 0.9}',
+      '| EVAL query_embedding = TEXT_EMBEDDING(CONCAT("mmr ", "query"), CONCAT("dense", "-text"), {"timeout": CONCAT("2", "s")})',
+      '| MMR TEXT_EMBEDDING(CONCAT("mmr ", "query"), CONCAT("dense", "-text"), {"timeout": CONCAT("2", "s")}) ON vector LIMIT 2 WITH {"lambda": 0.9}',
       "| KEEP id, query_embedding",
     ].join(" ") }),
   });
@@ -446,8 +499,9 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
     && entry.body.input?.includes("mmr query"));
   assert.equal(mmrEmbeddingRequests.length, 1);
   assert.deepEqual(mmrEmbeddingRequests[0].body, {
-    model: "dense-text-model", input: ["mmr query"], dimensions: 3, usage_context: "search",
+    model: "dense-text-model", input: ["mmr query"], dimensions: 3,
   });
+  assert.equal(mmrEmbeddingRequests[0].headers["x-elastic-product-use-case"], "unspecified");
 
   const knnEmbeddingQuery = await fetch(`${baseUrl}/_query`, {
     method: "POST",
@@ -465,6 +519,52 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
   const knnEmbeddingRequests = upstreamRequests.filter((entry) => entry.url === "/api/v1/embed/text/dense"
     && entry.body.input?.includes("knn query"));
   assert.equal(knnEmbeddingRequests.length, 1);
+
+  const mismatchedInferenceSimilarities = await fetch(`${baseUrl}/_query`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query: [
+      "FROM mmr_text_embedding",
+      "| LIMIT 1",
+      '| DENSE_VECTOR generated_vector = id WITH {"inference_id":"dense-text-dot-product"}',
+      '| WHERE KNN(generated_vector, TEXT_EMBEDDING("knn query", "dense-text"), {"similarity_function":"cosine"})',
+    ].join(" ") }),
+  });
+  const mismatchedInferenceSimilaritiesBody = await mismatchedInferenceSimilarities.json();
+  assert.equal(mismatchedInferenceSimilarities.status, 400, JSON.stringify(mismatchedInferenceSimilaritiesBody));
+  assert.match(mismatchedInferenceSimilaritiesBody.error.reason, /different similarities/);
+
+  const mismatchedInferenceSimilarityAlias = await fetch(`${baseUrl}/_query`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query: [
+      "FROM mmr_text_embedding",
+      "| LIMIT 1",
+      '| DENSE_VECTOR generated_vector = id WITH {"inference_id":"dense-text-dot-product"}',
+      '| EVAL query_vector = TEXT_EMBEDDING("knn query", "dense-text")',
+      '| WHERE KNN(generated_vector, query_vector, {"similarity_function":"cosine"})',
+    ].join(" ") }),
+  });
+  const mismatchedInferenceSimilarityAliasBody = await mismatchedInferenceSimilarityAlias.json();
+  assert.equal(mismatchedInferenceSimilarityAlias.status, 400, JSON.stringify(mismatchedInferenceSimilarityAliasBody));
+  assert.match(mismatchedInferenceSimilarityAliasBody.error.reason, /different similarities/);
+
+  const inferredL2Similarity = await fetch(`${baseUrl}/_query`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query: [
+      "FROM mmr_text_embedding",
+      "| LIMIT 1",
+      '| DENSE_VECTOR generated_vector = id WITH {"inference_id":"dense-text-l2"}',
+      '| EVAL query_vector = TEXT_EMBEDDING("l2 query", "dense-text-l2")',
+      '| EVAL vector_score = SCORE(KNN(generated_vector, query_vector, {"k": 1}))',
+      "| KEEP vector_score",
+    ].join(" ") }),
+  });
+  assert.equal(inferredL2Similarity.status, 200, JSON.stringify(await inferredL2Similarity.clone().json()));
+  const inferredL2SimilarityResult = await inferredL2Similarity.json();
+  assert.equal(inferredL2SimilarityResult.values.length, 1);
+  assert.ok(Math.abs(inferredL2SimilarityResult.values[0][0] - 1 / 3) < 1e-6, JSON.stringify(inferredL2SimilarityResult.values));
 
   const semanticTextIndex = await fetch(`${baseUrl}/semantic_text`, {
     method: "PUT",
@@ -503,6 +603,16 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
   });
   assert.equal(semanticTextEsqlMatch.status, 200, JSON.stringify(await semanticTextEsqlMatch.clone().json()));
   assert.deepEqual((await semanticTextEsqlMatch.json()).values, [["one"]]);
+  const semanticTextEsqlKnn = await fetch(`${baseUrl}/_query`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      query: 'FROM semantic_text METADATA _id | WHERE KNN(content, [0.1, 0.2, 0.3], {"k":1}) | KEEP _id',
+      drop_null_columns: false,
+    }),
+  });
+  assert.equal(semanticTextEsqlKnn.status, 200, JSON.stringify(await semanticTextEsqlKnn.clone().json()));
+  assert.deepEqual((await semanticTextEsqlKnn.json()).values, [["one"]]);
   const semanticTextEsqlQueryRequest = upstreamRequests.findLast((entry) => entry.url === "/api/v1/embed/text/dense"
     && entry.body.input?.includes("astronauts in deep space"));
   assert.equal(semanticTextEsqlQueryRequest.body.usage_context, "search");
@@ -777,13 +887,15 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
-      knn: {
-        field: "content",
-        query_vector_builder: {
-          embedding: { input: { type: "image", value: "data:image/jpeg;base64,AQ==" } },
+      query: {
+        knn: {
+          field: "content",
+          query_vector_builder: {
+            embedding: { input: { type: "image", value: "data:image/jpeg;base64,AQ==" } },
+          },
+          k: 1,
+          num_candidates: 1,
         },
-        k: 1,
-        num_candidates: 1,
       },
       highlight: { fields: { content: { number_of_fragments: 2, order: "score" } } },
     }),
@@ -864,11 +976,13 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       _source: { exclude_vectors: false },
-      knn: {
-        field: "content",
-        query_vector_builder: { text_embedding: { model_text: "semantic knn query" } },
-        k: 1,
-        num_candidates: 1,
+      query: {
+        knn: {
+          field: "content",
+          query_vector_builder: { text_embedding: { model_text: "semantic knn query" } },
+          k: 1,
+          num_candidates: 1,
+        },
       },
     }),
   });
@@ -882,6 +996,15 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
     end_offset: "semantic text stored for indexing".length,
     embeddings: [0.1, 0.2, 0.3],
   });
+  const unsupportedTopLevelSemanticKnn = await fetch(`${baseUrl}/semantic_text/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      knn: { field: "content", query_vector: [0.1, 0.2, 0.3], k: 1, num_candidates: 1 },
+    }),
+  });
+  assert.equal(unsupportedTopLevelSemanticKnn.status, 400, JSON.stringify(await unsupportedTopLevelSemanticKnn.clone().json()));
+  assert.match((await unsupportedTopLevelSemanticKnn.json()).error.reason, /top-level \[knn\].*does not support \[semantic_text\]/u);
   const semanticKnnRetriever = await fetch(`${baseUrl}/semantic_text/_search`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -897,13 +1020,8 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
       },
     }),
   });
-  assert.equal(semanticKnnRetriever.status, 200, JSON.stringify(await semanticKnnRetriever.clone().json()));
-  const semanticKnnRetrieverHit = (await semanticKnnRetriever.json()).hits.hits[0];
-  assert.equal(semanticKnnRetrieverHit._id, "one");
-  assert.equal(semanticKnnRetrieverHit._source._inference_fields.content.inference.inference_id, "dense-text");
-  const semanticKnnRetrieverRequest = upstreamRequests.find((entry) => entry.url === "/api/v1/embed/text/dense"
-    && entry.body.input?.includes("semantic retriever knn query"));
-  assert.equal(semanticKnnRetrieverRequest.body.usage_context, "search");
+  assert.equal(semanticKnnRetriever.status, 400, JSON.stringify(await semanticKnnRetriever.clone().json()));
+  assert.match((await semanticKnnRetriever.json()).error.reason, /does not support \[semantic_text\]/u);
   const semanticDiversify = await fetch(`${baseUrl}/semantic_text/_search`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -1006,7 +1124,7 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
     body: JSON.stringify({ query: 'FROM mmr_text_embedding | EVAL query_embedding = TEXT_EMBEDDING(id, "dense-text")' }),
   });
   assert.equal(invalidEmbeddingExpression.status, 400);
-  assert.match((await invalidEmbeddingExpression.json()).error.reason, /text must be a literal string/);
+  assert.match((await invalidEmbeddingExpression.json()).error.reason, /TEXT_EMBEDDING text must be constant/);
 
   const createdEmbedding = await createEndpoint("embedding", "dense-multimodal", {
     model_id: "dense-multimodal-model", dimensions: 3,
@@ -1035,6 +1153,66 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
     ] }],
     dimensions: 3,
   });
+
+  const embeddingInputs = [
+    ["text", "a text query"],
+    ["image", "data:image/jpeg;base64,SGVsbG8="],
+    ["audio", "data:audio/mpeg;base64,SGVsbG8="],
+    ["video", "data:video/mp4;base64,SGVsbG8="],
+    ["pdf", "data:application/pdf;base64,JVBERi0x"],
+  ];
+  for (const [type, input] of embeddingInputs) {
+    const esqlEmbedding = await fetch(`${baseUrl}/_query`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query: `ROW vector = EMBEDDING(${JSON.stringify(input)}, "dense-multimodal", {"type": "${type}", "timeout": "2s"})` }),
+    });
+    assert.equal(esqlEmbedding.status, 200, JSON.stringify(await esqlEmbedding.clone().json()));
+    assert.deepEqual((await esqlEmbedding.json()).values, [[[0.1, 0.2, 0.3]]]);
+    const request = upstreamRequests.findLast((entry) => entry.url === "/api/v1/embed/dense"
+      && entry.body.input?.[0]?.content?.[0]?.value === input);
+    assert.deepEqual(request.body.input, [{ content: [{
+      type,
+      format: type === "text" ? "text" : "base64",
+      value: input,
+    }] }]);
+    assert.equal(request.body.usage_context, undefined);
+    assert.equal(request.headers["x-elastic-product-use-case"], "unspecified");
+  }
+
+  const embeddingRequestsBeforeCacheCheck = upstreamRequests.filter((entry) => entry.url === "/api/v1/embed/dense").length;
+  const cachedEmbedding = await fetch(`${baseUrl}/_query`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query: 'ROW first = EMBEDDING(CONCAT("same ", "input"), "dense-multimodal"), second = EMBEDDING("same input", "dense-multimodal")' }),
+  });
+  assert.equal(cachedEmbedding.status, 200, JSON.stringify(await cachedEmbedding.clone().json()));
+  assert.deepEqual((await cachedEmbedding.json()).values, [[[0.1, 0.2, 0.3], [0.1, 0.2, 0.3]]]);
+  assert.equal(upstreamRequests.filter((entry) => entry.url === "/api/v1/embed/dense").length, embeddingRequestsBeforeCacheCheck + 1);
+
+  const dynamicEmbedding = await fetch(`${baseUrl}/_query`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query: 'ROW input = "dynamic" | EVAL vector = EMBEDDING(input, "dense-multimodal")' }),
+  });
+  assert.equal(dynamicEmbedding.status, 400);
+  assert.match((await dynamicEmbedding.json()).error.reason, /EMBEDDING value must be constant/);
+
+  const unsupportedEmbeddingType = await fetch(`${baseUrl}/_query`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query: 'ROW vector = EMBEDDING("input", "dense-multimodal", {"type": "html"})' }),
+  });
+  assert.equal(unsupportedEmbeddingType.status, 400);
+  assert.match((await unsupportedEmbeddingType.json()).error.reason, /Unsupported type \[html\]/);
+
+  const wrongEmbeddingTask = await fetch(`${baseUrl}/_query`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query: 'ROW vector = EMBEDDING("input", "dense-text")' }),
+  });
+  assert.equal(wrongEmbeddingTask.status, 400);
+  assert.match((await wrongEmbeddingTask.json()).error.reason, /EMBEDDING requires an inference endpoint.*\[embedding\] task/);
 
   const createdSparse = await createEndpoint("sparse_embedding", "sparse", {
     model_id: "sparse-model", max_input_tokens: 1, max_batch_size: 16,
@@ -1097,4 +1275,20 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
   });
   assert.equal(limitedResponse.status, 429);
   assert.match((await limitedResponse.json()).error.reason, /request limit reached/);
+
+  const validationEndpoint = await createEndpoint("completion", "validation-error", { model_id: "validation-error" });
+  assert.equal(validationEndpoint.status, 200);
+  const validationResponse = await fetch(`${baseUrl}/_inference/completion/validation-error`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ input: "Invalid input" }),
+  });
+  assert.equal(validationResponse.status, 422);
+  assert.deepEqual(await validationResponse.json(), {
+    error: {
+      type: "status_exception",
+      reason: "Received an input validation error response for request from inference entity id [validation-error] status [422]. Error message: [input contains an unsupported value]",
+    },
+    status: 422,
+  });
 });
