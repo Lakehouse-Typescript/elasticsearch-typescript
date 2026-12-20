@@ -1,3 +1,13 @@
 This project includes an API route inventory generated from the Elasticsearch API Specification, branch 9.6, commit 907c9558571a0ebf83908e6fc46fb031ffd119e5.
 
 The Elasticsearch API Specification is Copyright Elasticsearch B.V. and contributors and is available under the Apache License, Version 2.0. The specification project is available at https://github.com/elastic/elasticsearch-specification.
+
+This project includes Public Suffix List rules bundled with Apache HttpClient 4.5.14. The rules are distributed under the Mozilla Public License, Version 2.0, and are available at https://publicsuffix.org/list/.
+
+This project includes default user-agent and device-type parsing rules from uap-core, bundled by Elasticsearch 9.6. The rules are distributed under the Apache License, Version 2.0.
+
+This project includes the GeoIP2-City-Test.mmdb synthetic test database from MaxMind's MaxMind-DB repository, Copyright (c) 2013-2026 MaxMind, Inc., licensed under the Apache License, Version 2.0 or the MIT License.
+
+This project includes the English part-of-speech dictionary from Elasticsearch 9.6 for ES|QL text categorization. The dictionary is distributed under the Elastic License 2.0. Its license is included in LICENSES/ELASTIC-LICENSE-2.0.txt.
+
+Timezone calculations use @js-joda/core and @js-joda/timezone with bundled IANA time-zone data. The js-joda packages are distributed under the BSD 3-Clause License, included in LICENSES/JS-JODA-BSD-3-CLAUSE.txt.

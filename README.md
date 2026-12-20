@@ -2,6 +2,9 @@
 
 An independent search server for Node.js, written in TypeScript. It implements Elasticsearch 9.6-compatible REST APIs with its own search engine and durable local storage. Data stays on disk across restarts.
 
+[Quick start](#quick-start) · [Guides](docs/) · [Development](#build-and-package) · [License](LICENSE)
+
+
 The npm package is [`elasticsearch-typescript`](https://www.npmjs.com/package/elasticsearch-typescript)
 at version 0.1.0. See the [changelog](CHANGELOG.md) and [API inventory](docs/feature-overview.md)
 for release details and endpoint coverage.

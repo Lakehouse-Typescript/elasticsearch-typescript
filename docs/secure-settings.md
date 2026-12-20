@@ -42,6 +42,14 @@ esql:
       - "objects.internal.example:9000"
 ~~~
 
+Set the default maximum schema width for federated file reads with the node setting `esql.external.schema_max_fields`. Dataset settings can set their own `schema_max_fields` value:
+
+~~~yaml
+esql:
+  external:
+    schema_max_fields: 1000
+~~~
+
 ## SAML realm credentials
 
 SAML realm signing and encryption credentials support PEM, PKCS#12, and JKS files. Resolve each file path from the configuration directory. Configure an encryption credential to publish service-provider encryption metadata and decrypt encrypted assertions and attributes. PEM keys use `signing.secure_key_passphrase` or `encryption.secure_key_passphrase` for encrypted private keys. Keystore credentials use `signing.keystore.secure_password` or `encryption.keystore.secure_password`, with the corresponding `secure_key_password` setting when the private-key password is distinct.
