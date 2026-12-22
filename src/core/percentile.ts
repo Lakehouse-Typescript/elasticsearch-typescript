@@ -16,6 +16,16 @@ export interface HDRBucket {
   count: number;
 }
 
+export function percentileKey(value: number): string {
+  if (Object.is(value, -0)) return "-0.0";
+  const magnitude = Math.abs(value);
+  if (magnitude !== 0 && (magnitude < 0.001 || magnitude >= 10_000_000)) {
+    const [mantissa, exponent] = value.toExponential().split("e");
+    return `${mantissa!.includes(".") ? mantissa : `${mantissa}.0`}E${Number(exponent)}`;
+  }
+  return Number.isInteger(value) ? `${value}.0` : String(value);
+}
+
 export function createTDigestState(values: number[], compression: number): TDigestState {
   const frequencies = new Map<number, number>();
   for (const value of values) frequencies.set(value, (frequencies.get(value) ?? 0) + 1);

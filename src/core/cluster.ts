@@ -26,6 +26,7 @@ const REQUEST_TIMEOUT_MS = 1_500;
 const MAX_MESSAGE_BYTES = 128 * 1024 * 1024;
 const MAX_EVENT_LOG_BATCH_ENTRIES = 128;
 const MAX_EVENT_LOG_BATCH_BYTES = 4 * 1024 * 1024;
+const NODE_METRICS_CACHE_MS = 1_000;
 const SOCKET_TIMEOUT_MS = 30_000;
 
 export interface ClusterNodeInfo {
@@ -951,6 +952,8 @@ export class ClusterMembership {
   readonly #followerCheckFailures = new Map<string, number>();
   #lastCpuUsage: NodeJS.CpuUsage;
   #lastCpuSampleAt: bigint;
+  #cachedMetrics: ClusterNodeMetrics | undefined;
+  #cachedMetricsAt = 0;
 
   private constructor(options: ClusterMembershipOptions, identityPath: string, electionPath: string, identity: NodeIdentity, election: ElectionState) {
     this.clusterName = options.clusterName;
@@ -1224,9 +1227,12 @@ export class ClusterMembership {
 
   get masterNodeId(): string | undefined {
     if (this.#leaderId === this.#identity.id && !this.#hasQuorum()) return undefined;
-    return this.nodes().some((node) => node.id === this.#leaderId && node.roles.includes("master"))
-      ? this.#leaderId
-      : undefined;
+    if (!this.#leaderId) return undefined;
+    this.#pruneInactiveNodes();
+    const roles = this.#leaderId === this.#identity.id
+      ? this.#roles
+      : this.#activeNodes.get(this.#leaderId)?.node.roles;
+    return roles?.includes("master") ? this.#leaderId : undefined;
   }
 
   get hasQuorum(): boolean {
@@ -1250,7 +1256,8 @@ export class ClusterMembership {
   }
 
   get nodeCount(): number {
-    return this.nodes().length;
+    this.#pruneInactiveNodes();
+    return this.#activeNodes.size + 1;
   }
 
   get dataNodeCount(): number {
@@ -1422,7 +1429,9 @@ export class ClusterMembership {
       }
     }
     const dataRequirement = this.#dataReplicationRequirementProvider?.(entry.event);
-    const peers = this.nodes().filter((node) => node.id !== this.localNode.id);
+    const peers = this.#activeNodes.size === 0
+      ? []
+      : this.nodes().filter((node) => node.id !== this.localNode.id);
     const preparedVoters = new Set<string>();
     const preparedNodes = new Set<string>([this.localNode.id]);
     if ((this.#voters.has(this.localNode.id) || this.#committedVoters.has(this.localNode.id))
@@ -1479,9 +1488,15 @@ export class ClusterMembership {
   async commitReplicatedEvents(position: number): Promise<void> {
     const adapter = this.#replicationLog;
     if (!adapter) return;
+    const peers = this.nodes().filter((node) => node.id !== this.localNode.id);
+    if (peers.length === 0) {
+      if (!Number.isSafeInteger(position) || position < 0 || position > adapter.position()) {
+        throw new Error(`committed event log position [${position}] is unavailable`);
+      }
+      return;
+    }
     const commitHash = position === 0 ? EMPTY_EVENT_LOG_HASH : adapter.read(position - 1)?.hash;
     if (!commitHash) throw new Error(`committed event log position [${position}] is unavailable`);
-    const peers = this.nodes().filter((node) => node.id !== this.localNode.id);
     await Promise.all(peers.map(async (node) => {
       const request: ReplicationRequest = {
         type: "commit-events",
@@ -1583,6 +1598,8 @@ export class ClusterMembership {
       this.#lastLeaderContactAt = Date.now();
       this.#nextElectionAt = this.#lastLeaderContactAt + this.#electionTimeout();
       try {
+        const log = this.#replicationLog;
+        if (log && log.position() > log.committedPosition()) await log.abort(log.committedPosition());
         await this.#persistElectionState();
       } catch (error) {
         await this.close();
@@ -1664,7 +1681,11 @@ export class ClusterMembership {
 
   #hasQuorum(): boolean {
     if (!this.#leaderId) return false;
-    const nodes = this.nodes();
+    this.#pruneInactiveNodes();
+    const nodes = [
+      { id: this.#identity.id, roles: this.#roles },
+      ...[...this.#activeNodes.values()].map(({ node }) => ({ id: node.id, roles: node.roles })),
+    ];
     const coordinator = nodes.find((node) => node.id === this.#leaderId);
     if (!coordinator) return false;
     const activeVoters = new Set(nodes.filter((node) => {
@@ -2058,6 +2079,17 @@ export class ClusterMembership {
   }
 
   #collectMetrics(): ClusterNodeMetrics {
+    const sampledAt = Date.now();
+    if (this.#cachedMetrics && sampledAt - this.#cachedMetricsAt < NODE_METRICS_CACHE_MS) {
+      return {
+        ...this.#cachedMetrics,
+        loadAverage: [
+          this.#cachedMetrics.loadAverage[0],
+          this.#cachedMetrics.loadAverage[1],
+          this.#cachedMetrics.loadAverage[2],
+        ],
+      };
+    }
     const now = process.hrtime.bigint();
     const elapsedMicroseconds = Math.max(1, Number(now - this.#lastCpuSampleAt) / 1_000);
     const cpuUsage = process.cpuUsage(this.#lastCpuUsage);
@@ -2073,7 +2105,7 @@ export class ClusterMembership {
     const memory = process.memoryUsage();
     const dataPath = dirname(this.#identityPath);
     const fileSystem = statfsSync(dataPath);
-    return {
+    const metrics: ClusterNodeMetrics = {
       heapPercent: Math.round(memory.heapUsed / heap.heap_size_limit * 100),
       ramPercent: totalMemory === 0 ? 0 : Math.round((totalMemory - freeMemory) / totalMemory * 100),
       cpuPercent: Math.min(100, Math.round((cpuUsage.user + cpuUsage.system) / elapsedMicroseconds / availableParallelism() * 100)),
@@ -2096,6 +2128,12 @@ export class ClusterMembership {
       fsTotalBytes: fileSystem.blocks * fileSystem.bsize,
       fsFreeBytes: fileSystem.bfree * fileSystem.bsize,
       fsAvailableBytes: fileSystem.bavail * fileSystem.bsize,
+    };
+    this.#cachedMetrics = metrics;
+    this.#cachedMetricsAt = sampledAt;
+    return {
+      ...metrics,
+      loadAverage: [metrics.loadAverage[0], metrics.loadAverage[1], metrics.loadAverage[2]],
     };
   }
 

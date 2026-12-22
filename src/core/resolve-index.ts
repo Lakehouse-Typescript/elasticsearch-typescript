@@ -125,11 +125,12 @@ function unavailable(pattern: string): never {
   throw notFound("index_not_found_exception", `no such index [${pattern}]`);
 }
 
-export function resolveLocalIndices(
+function selectLocalIndexResources(
   engine: ElasticsearchEngine,
   expressions: string[],
   options: ResolveIndexOptions = {},
-): ResolveIndexResponse {
+  preserveWildcardResources = false,
+) {
   const allowNoIndices = options.allowNoIndices ?? true;
   const ignoreUnavailable = options.ignoreUnavailable ?? false;
   const resolveOptions = {
@@ -228,7 +229,7 @@ export function resolveLocalIndices(
     }
     for (const resource of matches) {
       if (excluded) selected.delete(resource.name);
-      else if (wildcard && (resource.kind === "alias" && !preserveAliases
+      else if (!preserveWildcardResources && wildcard && (resource.kind === "alias" && !preserveAliases
         || (resource.kind === "data_stream" || resource.kind === "failure_store") && !preserveDataStreams)) {
         for (const name of resourceIndexNames(resource, indexLookup)) {
           const metadata = indexLookup.get(name);
@@ -240,6 +241,17 @@ export function resolveLocalIndices(
       } else selected.set(resource.name, resource);
     }
   }
+
+  return { selected, indexLookup, streamByBackingIndex, streamByFailureIndex, modeFilter };
+}
+
+export function resolveLocalIndices(
+  engine: ElasticsearchEngine,
+  expressions: string[],
+  options: ResolveIndexOptions = {},
+): ResolveIndexResponse {
+  const { selected, indexLookup, streamByBackingIndex, streamByFailureIndex, modeFilter } =
+    selectLocalIndexResources(engine, expressions, options);
 
   const resolvedIndices = new Map<string, { metadata: IndexMetadata; parentStream?: DataStreamMetadata }>();
   const resolvedAliases = new Map<string, Set<string>>();
@@ -325,4 +337,33 @@ export function resolveLocalIndexTargets(
     unavailable(expressions.join(",") || "*");
   }
   return targets;
+}
+
+export function resolveLocalIndexQueryFilters(
+  engine: ElasticsearchEngine,
+  expressions: string[],
+): Map<string, unknown[]> {
+  const { selected, indexLookup, streamByBackingIndex, modeFilter } = selectLocalIndexResources(engine, expressions, {}, true);
+  const filters = new Map<string, unknown[]>();
+  const unrestricted = new Set<string>();
+  for (const resource of selected.values()) {
+    for (const name of resource.indices) {
+      const metadata = indexLookup.get(name);
+      if (!metadata || modeFilter.size > 0 && !modeFilter.has(indexMode(metadata))) continue;
+      const alias = resource.kind === "alias"
+        ? metadata.aliases[resource.name] ?? streamByBackingIndex.get(name)?.aliases?.[resource.name]
+        : undefined;
+      const options = alias !== null && typeof alias === "object" && !Array.isArray(alias)
+        ? alias as Record<string, unknown> : undefined;
+      if (options?.filter === undefined) {
+        unrestricted.add(name);
+        filters.delete(name);
+      } else if (!unrestricted.has(name)) {
+        const existing = filters.get(name) ?? [];
+        existing.push(options.filter);
+        filters.set(name, existing);
+      }
+    }
+  }
+  return filters;
 }

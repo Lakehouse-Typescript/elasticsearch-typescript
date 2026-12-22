@@ -438,6 +438,14 @@ export interface StoredDocument {
   indexedAt: string;
 }
 
+export interface DeletedDocumentVersion {
+  id: string;
+  version: number;
+  seqNo: number;
+  primaryTerm: number;
+  deletedAt: number;
+}
+
 export interface StoredRankVectorValues {
   elementType: "float" | "bfloat16" | "byte" | "bit";
   dimensions: number;
@@ -470,6 +478,7 @@ export interface IndexState {
 export interface IndexShardState {
   id: number;
   documents: Map<string, StoredDocument>;
+  deletedDocumentVersions: Map<string, DeletedDocumentVersion>;
   invertedIndex: InvertedIndex;
   luceneSegments: LuceneSegmentState[];
   nextLuceneSegmentGeneration: number;
@@ -1120,7 +1129,7 @@ export interface SecurityAccessTokenRecord {
     sessionIndex?: string;
     inResponseTo?: string;
   };
-  authenticationType: "realm" | "api_key" | "bearer";
+  authenticationType: "realm" | "api_key" | "bearer" | "service_account" | "internal";
   createdAt: number;
   expiresAt: number;
   refreshExpiresAt?: number;
@@ -1179,7 +1188,7 @@ export type StoreEvent =
   | { type: "create-index"; metadata: IndexMetadata }
   | { type: "import-dangling-index"; metadata: IndexMetadata }
   | { type: "create-ccr-follower-index"; metadata: IndexMetadata; follower: CcrFollowerRecord; dataStream?: DataStreamMetadata }
-  | { type: "update-index-metadata"; metadata: IndexMetadata; documentShardId?: number }
+  | { type: "update-index-metadata"; metadata: IndexMetadata; documentShardId?: number; inferredFields?: string[] }
   | { type: "update-aliases"; updatedIndices: IndexMetadata[]; updatedDataStreams?: DataStreamMetadata[]; deletedIndices: IndexMetadata[] }
   | { type: "modify-data-streams"; updatedIndices: IndexMetadata[]; updatedDataStreams: DataStreamMetadata[]; deletedIndices: IndexMetadata[] }
   | { type: "delete-index"; index: string }
@@ -1304,7 +1313,7 @@ export type StoreEvent =
   | { type: "restore-feature-state"; name: SnapshotFeatureStateName; state: Record<string, unknown> }
   | { type: "reset-feature-states" }
   | { type: "put-document"; index: string; document: StoredDocument }
-  | { type: "delete-document"; index: string; id: string; seqNo: number; shardId?: number; primaryTerm?: number }
+  | { type: "delete-document"; index: string; id: string; seqNo: number; shardId?: number; primaryTerm?: number; deletedVersion?: DeletedDocumentVersion }
   | { type: "advance-shard-sequence"; index: string; shardId: number; seqNo: number; primaryTerm: number };
 
 export interface SearchRequest {
@@ -1322,6 +1331,7 @@ export interface SearchRequest {
   size?: number;
   min_score?: number;
   sort?: unknown;
+  collapse?: unknown;
   aggs?: Record<string, unknown>;
   aggregations?: Record<string, unknown>;
   fields?: unknown;

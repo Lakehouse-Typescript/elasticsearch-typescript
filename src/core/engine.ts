@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { isIP } from "node:net";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { availableParallelism } from "node:os";
 import { performance } from "node:perf_hooks";
@@ -6,8 +7,8 @@ import { Worker } from "node:worker_threads";
 import { join } from "node:path";
 import { ApiError, conflict, notFound, badRequest } from "./errors.js";
 import { AsyncMutex } from "./mutex.js";
-import { EventLog, type EventLogCheckpoint, type EventLogEntry } from "./storage.js";
-import { ShardDataStore } from "./shard-storage.js";
+import { EventLog, EventLogAppendBatchFlushError, type EventLogCheckpoint, type EventLogEntry } from "./storage.js";
+import { isDeletedDocumentVersion, markShardWriteTarget, ShardDataStore, ShardWriteBatchFlushError } from "./shard-storage.js";
 import {
   commitInferenceEncryptionKey,
   decryptInferenceSettings,
@@ -20,10 +21,11 @@ import {
   stageInferenceEncryptionKey,
   type InferenceEncryptionKeyMaterial,
 } from "./inference-secrets.js";
-import { createInvertedIndex, indexDocument, removeDocument } from "./inverted-index.js";
+import { createInvertedIndex, hasIndexedFieldOverlap, indexDocument, removeDocument } from "./inverted-index.js";
 import { isUnitVector, mergeVectorSegments, numericVector, planVectorSegmentMerge, replaceVectorSegmentList, restoreDiskBbqVectorFields, restoreVectorSegments, sealVectorSegment, serializeDiskBbqVectorFields, shouldMergeVectorSegments, storedDenseVector, vectorMergeSourceDocumentsAreCurrent, vectorMergeTrainingProfiles, vectorSegmentDescriptors, vectorSquaredMagnitude, type VectorSegmentDocument, type VectorSegmentMergePolicy } from "./vector-index.js";
 import { parseRankVectorField } from "./rank-vectors.js";
-import { isStoredRankVectorValuesMap } from "./rank-vector-storage.js";
+import { cloneJsonData } from "./clone-json.js";
+import { cloneStoredDocument, isStoredRankVectorValuesMap } from "./rank-vector-storage.js";
 import {
   attachJsonNumberTokens,
   filterJsonNumberTokens,
@@ -39,6 +41,7 @@ import { buildTermVectors, type TermVectorOptions } from "./termvectors.js";
 import { parseEsqlUriParts } from "./esql-uri-parts.js";
 import { parseEsqlRegisteredDomain } from "./esql-registered-domain.js";
 import { aggregateDocuments, matchesStoredQuery, moreLikeThisReferenceIndices, searchIndices, shouldExcludeVectorSource, sourceForHit, validatePercolateQueries, validateTermsLookups, vectorSimilarity, type AggregationDocumentContext } from "./query.js";
+import { DEFAULT_MAX_BUCKETS, searchMaxBuckets } from "./aggregation-budget.js";
 import { emptyFieldUsageCounter, incrementFieldUsageCounter, searchFieldUsage, sumFieldUsageCounters, type FieldUsageCounter } from "./field-usage.js";
 import { aggregationUsageResponse, recordAggregationUsage, type AggregationUsage } from "./aggregation-usage.js";
 import { matchesEnrichValue, type EnrichShapeRelation } from "./enrich.js";
@@ -73,7 +76,7 @@ import { primaryShardCount, shardForDocument, shardsForRouting } from "./routing
 import { validateIndexAllocationFilterSettings } from "./allocation-filters.js";
 import { delayedAllocationState } from "./allocation-delay.js";
 import { validateIndexTierPreferenceSettings, withDefaultIndexTierPreference } from "./allocation-tiers.js";
-import { resolveLocalIndexTargets, type ResolveIndexOptions } from "./resolve-index.js";
+import { resolveLocalIndexQueryFilters, resolveLocalIndexTargets, type ResolveIndexOptions } from "./resolve-index.js";
 import {
   BALANCE_CLUSTER_SETTING_DEFAULTS,
   BALANCE_DISK_USAGE_SETTING,
@@ -224,6 +227,7 @@ import type {
   DataTransformConfig,
   DataTransformRecord,
   DocumentSource,
+  DeletedDocumentVersion,
   ComponentTemplateDefinition,
   ClusterSettings,
   IndexDefinition,
@@ -439,7 +443,7 @@ function appendLuceneSegmentDocument(shard: IndexShardState, document: StoredDoc
     shard.luceneSegments.push(segment);
     shard.activeLuceneSegmentGeneration = generation;
   }
-  segment.documents.push(clone(document));
+  segment.documents.push(cloneStoredDocument(document));
 }
 
 function sealActiveLuceneSegment(shard: IndexShardState): void {
@@ -451,7 +455,7 @@ function sealActiveLuceneSegment(shard: IndexShardState): void {
 function luceneSegmentsForSnapshot(shard: IndexShardState): LuceneSegmentState[] {
   return shard.luceneSegments.map((segment) => ({
     ...segment,
-    documents: segment.documents.map((document) => clone(document)),
+    documents: segment.documents.map(cloneStoredDocument),
     committed: true,
   }));
 }
@@ -466,7 +470,7 @@ function createLuceneSegmentsFromDocuments(
   documents: Iterable<StoredDocument>,
   committed: boolean,
 ): { segments: LuceneSegmentState[]; nextGeneration: number } {
-  const storedDocuments = [...documents].map((document) => clone(document));
+  const storedDocuments = [...documents].map(cloneStoredDocument);
   if (storedDocuments.length === 0) return { segments: [], nextGeneration: startingGeneration };
   return {
     segments: [{
@@ -487,7 +491,7 @@ function restoreLuceneSegments(shard: IndexShardState, segments: LuceneSegmentSt
   } else {
     shard.luceneSegments = segments.map((segment) => ({
       ...segment,
-      documents: segment.documents.map((document) => clone(document)),
+      documents: segment.documents.map(cloneStoredDocument),
     }));
     const maximumGeneration = shard.luceneSegments.reduce((maximum, segment) => Math.max(maximum, segment.generation), -1);
     shard.nextLuceneSegmentGeneration = Math.max(nextGeneration ?? 0, maximumGeneration + 1);
@@ -674,7 +678,7 @@ export interface WriteResult {
 }
 
 type FailureStoreWriteContext = {
-  originalSource: DocumentSource;
+  originalSource?: DocumentSource;
   failureSource?: DocumentSource;
   dataStreamName?: string;
   logicalTargetName?: string;
@@ -689,7 +693,7 @@ export interface DeleteResult {
   _index: string;
   _id: string;
   _version: number;
-  result: "deleted";
+  result: "deleted" | "not_found";
   _seq_no: number;
   _primary_term: number;
 }
@@ -747,7 +751,7 @@ function isRecoveryStoredDocument(value: unknown, shardId: number): value is Sto
     && typeof document.source === "object"
     && !Array.isArray(document.source)
     && Number.isSafeInteger(document.version)
-    && (document.version ?? 0) > 0
+    && (document.version ?? -1) >= 0
     && Number.isSafeInteger(document.seqNo)
     && (document.seqNo ?? -1) >= 0
     && Number.isSafeInteger(document.primaryTerm)
@@ -851,6 +855,7 @@ function createIndexState(metadata: IndexMetadata): IndexState {
     shards: Array.from({ length: primaryShardCount(versionedMetadata) }, (_, id): IndexShardState => ({
       id,
       documents: new Map(),
+      deletedDocumentVersions: new Map(),
       invertedIndex: createInvertedIndex(),
       luceneSegments: [],
       nextLuceneSegmentGeneration: 0,
@@ -1026,7 +1031,12 @@ function assertSource(source: unknown): asserts source is DocumentSource {
   }
 }
 
-function validateWriteOptions(options: WriteOptions): void {
+function internalVersionValidationError(): ApiError {
+  return new ApiError(400, "action_request_validation_exception",
+    "Validation Failed: 1: internal versioning can not be used for optimistic concurrency control. Please use `if_seq_no` and `if_primary_term` instead;");
+}
+
+function validateWriteOptions(options: WriteOptions, operation: "index" | "delete" | "update" = "index"): void {
   if (options.sourceNumberTokens !== undefined && !isJsonNumberTokens(options.sourceNumberTokens)) {
     throw badRequest("[sourceNumberTokens] must contain JSON number tokens by field path");
   }
@@ -1048,20 +1058,30 @@ function validateWriteOptions(options: WriteOptions): void {
   if (options.versionType !== undefined && !["internal", "external", "external_gte", "force"].includes(options.versionType)) {
     throw badRequest("[version_type] must be [internal], [external], [external_gte], or [force]");
   }
-  if (options.versionType !== undefined && options.version === undefined) {
-    throw badRequest("[version_type] requires [version]");
+  if (operation === "update" && (options.version !== undefined || options.versionType !== undefined)) {
+    throw internalVersionValidationError();
+  }
+  if (options.versionType === "force") throw badRequest("No version type match [force]");
+  if (options.version === undefined && (options.versionType === "external" || options.versionType === "external_gte")) {
+    throw new ApiError(400, "action_request_validation_exception",
+      `Validation Failed: 1: illegal version value [-3] for version type [${options.versionType.toUpperCase()}];`);
+  }
+  if (options.version !== undefined && (options.versionType === undefined || options.versionType === "internal")) {
+    throw internalVersionValidationError();
   }
 }
 
-function assertWriteConditions(previous: StoredDocument | undefined, options: WriteOptions): void {
+type DocumentVersion = Pick<StoredDocument, "version" | "seqNo" | "primaryTerm">;
+
+function assertWriteConditions(previous: DocumentVersion | undefined, options: WriteOptions): void {
   if (options.ifSeqNo !== undefined
     && (!previous || previous.seqNo !== options.ifSeqNo || previous.primaryTerm !== options.ifPrimaryTerm)) {
     throw conflict("version_conflict_engine_exception", "document has changed since it was last read");
   }
   if (options.version === undefined) return;
-  const currentVersion = previous?.version ?? 0;
+  const currentVersion = previous?.version ?? -1;
   const versionType = options.versionType ?? "internal";
-  const valid = versionType === "internal" ? options.version === currentVersion
+  const valid = versionType === "internal" ? options.version === (previous?.version ?? 0)
     : versionType === "external" ? options.version > currentVersion
       : versionType === "external_gte" ? options.version >= currentVersion
         : true;
@@ -1070,10 +1090,61 @@ function assertWriteConditions(previous: StoredDocument | undefined, options: Wr
   }
 }
 
-function nextDocumentVersion(previous: StoredDocument | undefined, options: WriteOptions): number {
+function nextDocumentVersion(previous: DocumentVersion | undefined, options: WriteOptions): number {
   if (options.version === undefined) return (previous?.version ?? 0) + 1;
   if (options.versionType === undefined || options.versionType === "internal") return (previous?.version ?? 0) + 1;
   return options.version;
+}
+
+const deletionCleanupAt = new WeakMap<IndexShardState, number>();
+
+function deletedVersionRetention(settings: Record<string, unknown>): number {
+  const value = getSetting(settings, "index.gc_deletes");
+  if (value === 0 || value === "0") return 0;
+  const duration = durationMilliseconds(value);
+  return duration !== undefined && duration >= 0 ? duration : 60_000;
+}
+
+function retainedDeletedVersion(
+  shard: IndexShardState, settings: Record<string, unknown>, id: string, now = Date.now(),
+): DeletedDocumentVersion | undefined {
+  const deleted = shard.deletedDocumentVersions.get(id);
+  if (!deleted) return undefined;
+  if (now - deleted.deletedAt >= deletedVersionRetention(settings)) {
+    shard.deletedDocumentVersions.delete(id);
+    return undefined;
+  }
+  return deleted;
+}
+
+function pruneDeletedVersions(shard: IndexShardState, settings: Record<string, unknown>, now = Date.now()): void {
+  const retention = deletedVersionRetention(settings);
+  for (const [id, deleted] of shard.deletedDocumentVersions) {
+    if (now - deleted.deletedAt >= retention) shard.deletedDocumentVersions.delete(id);
+  }
+  deletionCleanupAt.set(shard, now);
+}
+
+function deletedVersionsForSnapshot(shard: IndexShardState, settings: Record<string, unknown>): Iterable<DeletedDocumentVersion> {
+  if (shard.deletedDocumentVersions.size) pruneDeletedVersions(shard, settings);
+  return shard.deletedDocumentVersions.values();
+}
+
+function rememberDeletedVersion(shard: IndexShardState, settings: Record<string, unknown>, deleted: DeletedDocumentVersion): void {
+  const now = Date.now();
+  if (now - (deletionCleanupAt.get(shard) ?? 0) >= 1_000) pruneDeletedVersions(shard, settings, now);
+  if (now - deleted.deletedAt < deletedVersionRetention(settings)) shard.deletedDocumentVersions.set(deleted.id, clone(deleted));
+  else shard.deletedDocumentVersions.delete(deleted.id);
+}
+
+function documentDeleteEvent(
+  index: string, id: string, shard: IndexShardState, version: number, primaryTerm = shard.primaryTerm,
+): Extract<StoreEvent, { type: "delete-document" }> {
+  const seqNo = shard.nextSeqNo;
+  return {
+    type: "delete-document", index, id, seqNo, shardId: shard.id, primaryTerm,
+    deletedVersion: { id, version, seqNo, primaryTerm, deletedAt: Date.now() },
+  };
 }
 
 function mergeObjects(target: DocumentSource, source: DocumentSource): DocumentSource {
@@ -1406,6 +1477,7 @@ function validateIngestPipelineLimits(
 }
 
 const CLUSTER_SETTING_VALIDATORS: Record<string, (value: unknown) => boolean> = {
+  "action.destructive_requires_name": (value) => typeof value === "boolean" || value === "true" || value === "false",
   "cluster.blocks.read_only": (value) => typeof value === "boolean" || value === "true" || value === "false",
   "cluster.blocks.read_only_allow_delete": (value) => typeof value === "boolean" || value === "true" || value === "false",
   "streams.logs.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
@@ -1414,6 +1486,7 @@ const CLUSTER_SETTING_VALIDATORS: Record<string, (value: unknown) => boolean> = 
   "xpack.metrics.exemplars.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
   "xpack.otel_data.histogram_field_type": (value) => value === "histogram" || value === "exponential_histogram",
   "search.allow_expensive_queries": (value) => typeof value === "boolean" || value === "true" || value === "false",
+  "search.max_buckets": (value) => (typeof value === "number" || typeof value === "string" && value.trim() !== "") && Number.isSafeInteger(Number(value)) && Number(value) >= 0,
   "search.knn_eval.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
   "esql.command.rerank.enabled": (value) => typeof value === "boolean" || value === "true" || value === "false",
   "esql.command.rerank.limit": (value) => Number.isSafeInteger(value) && Number(value) >= 1,
@@ -1484,6 +1557,7 @@ const CLUSTER_SETTING_DEFAULTS: Record<string, unknown> = {
   [CLUSTER_REBALANCE_ENABLE_SETTING]: "all",
   [CLUSTER_ALLOW_REBALANCE_SETTING]: "indices_all_active",
   [CLUSTER_TOTAL_SHARDS_PER_NODE_SETTING]: -1,
+  "action.destructive_requires_name": true,
   "cluster.blocks.read_only": false,
   "cluster.blocks.read_only_allow_delete": false,
   "streams.logs.enabled": false,
@@ -1492,6 +1566,7 @@ const CLUSTER_SETTING_DEFAULTS: Record<string, unknown> = {
   "xpack.metrics.exemplars.enabled": true,
   "xpack.otel_data.histogram_field_type": "exponential_histogram",
   "search.allow_expensive_queries": true,
+  "search.max_buckets": DEFAULT_MAX_BUCKETS,
   "search.knn_eval.enabled": true,
   "esql.command.rerank.enabled": true,
   "esql.command.rerank.limit": 1_000,
@@ -2664,7 +2739,7 @@ function inferFieldMapping(value: unknown, dynamic: unknown): Record<string, unk
   }
   if (value === null || value === undefined) return undefined;
   if (typeof value === "string") {
-    if (/^\d{4}-\d{2}-\d{2}(?:T.*)?$/.test(value) && Number.isFinite(Date.parse(value))) return { type: "date" };
+    if (/^\d{4}-\d{2}-\d{2}(?:T.*)?$/.test(value) && parseIngestDateValue(value, ["ISO8601"], "UTC")) return { type: "date" };
     return { type: "text", fields: { keyword: { type: "keyword", ignore_above: 256 } } };
   }
   if (typeof value === "boolean") return { type: "boolean" };
@@ -2680,8 +2755,10 @@ function inferProperties(
   existing: Record<string, unknown>,
   source: Record<string, unknown>,
   inheritedDynamic: unknown,
+  addedFields?: string[],
+  prefix = "",
 ): { properties: Record<string, unknown>; changed: boolean } {
-  const properties = clone(existing);
+  let properties = existing;
   let changed = false;
   for (const [field, value] of Object.entries(source)) {
     const current = properties[field];
@@ -2690,7 +2767,9 @@ function inferProperties(
       if (inheritedDynamic === "strict") throw new ApiError(400, "strict_dynamic_mapping_exception", `mapping set to strict, dynamic introduction of [${field}] is not allowed`);
       const mapping = inferFieldMapping(value, inheritedDynamic);
       if (mapping) {
+        if (properties === existing) properties = { ...existing };
         properties[field] = mapping;
+        addedFields?.push(prefix ? `${prefix}.${field}` : field);
         changed = true;
       }
       continue;
@@ -2705,8 +2784,10 @@ function inferProperties(
       const previousProperties = (fieldMapping.properties !== null && typeof fieldMapping.properties === "object" && !Array.isArray(fieldMapping.properties))
         ? fieldMapping.properties as Record<string, unknown>
         : {};
-      const nested = inferProperties(previousProperties, objectValue as Record<string, unknown>, nestedDynamic);
+      const nested = inferProperties(previousProperties, objectValue as Record<string, unknown>, nestedDynamic,
+        addedFields, prefix ? `${prefix}.${field}` : field);
       if (nested.changed) {
+        if (properties === existing) properties = { ...existing };
         properties[field] = { ...fieldMapping, properties: nested.properties };
         changed = true;
       }
@@ -2715,15 +2796,44 @@ function inferProperties(
   return { properties, changed };
 }
 
-function inferMappings(mappings: Record<string, unknown>, source: DocumentSource): { mappings: Record<string, unknown>; changed: boolean } {
+const basicIngestMappingTypes = new Set([
+  "text", "keyword", "wildcard", "boolean", "byte", "short", "integer", "long",
+  "unsigned_long", "half_float", "float", "double", "scaled_float", "date",
+  "date_nanos", "ip", "version", "object", "nested", "flattened",
+]);
+const basicIngestMappings = new WeakMap<Record<string, unknown>, boolean>();
+
+function isBasicIngestMapping(mappings: Record<string, unknown>): boolean {
+  const cached = basicIngestMappings.get(mappings);
+  if (cached !== undefined) return cached;
+  const visit = (mapping: Record<string, unknown>): boolean => {
+    for (const group of ["properties", "fields"]) {
+      const children = objectRecord(mapping[group]);
+      if (!children) continue;
+      for (const value of Object.values(children)) {
+        const child = objectRecord(value);
+        if (!child || child.type !== undefined && !basicIngestMappingTypes.has(String(child.type)) || !visit(child)) return false;
+      }
+    }
+    return true;
+  };
+  const basic = visit(mappings);
+  basicIngestMappings.set(mappings, basic);
+  return basic;
+}
+
+function inferMappings(mappings: Record<string, unknown>, source: DocumentSource): {
+  mappings: Record<string, unknown>; changed: boolean; addedFields: string[];
+} {
   const dynamic = mappings.dynamic ?? true;
   const existing = mappings.properties !== null && typeof mappings.properties === "object" && !Array.isArray(mappings.properties)
     ? mappings.properties as Record<string, unknown>
     : {};
-  const inferred = inferProperties(existing, source, dynamic);
+  const addedFields: string[] = [];
+  const inferred = inferProperties(existing, source, dynamic, addedFields);
   return inferred.changed
-    ? { mappings: { ...mappings, properties: inferred.properties }, changed: true }
-    : { mappings, changed: false };
+    ? { mappings: { ...mappings, properties: inferred.properties }, changed: true, addedFields }
+    : { mappings, changed: false, addedFields };
 }
 
 function validateMappedDocumentValues(mappings: Record<string, unknown>, source: DocumentSource): void {
@@ -2764,15 +2874,40 @@ function validateMappedDocumentValues(mappings: Record<string, unknown>, source:
           continue;
         }
         if (mapping.type === "date" || mapping.type === "date_nanos") {
-          const valid = typeof fieldValue === "number"
-            ? Number.isFinite(fieldValue)
-            : typeof fieldValue === "string" && Number.isFinite(Date.parse(fieldValue));
+          const formats = String(mapping.format ?? "strict_date_optional_time||epoch_millis").split("||").map((format) => {
+            if (["strict_date_optional_time", "strict_date_optional_time_nanos", "date_optional_time", "strict_date_time", "date_time", "iso8601"].includes(format)) return "ISO8601";
+            if (["strict_date", "date"].includes(format)) return "yyyy-MM-dd";
+            return format;
+          });
+          const valid = (typeof fieldValue === "number" || typeof fieldValue === "string")
+            && parseIngestDateValue(fieldValue, formats, "UTC", "en", true) !== undefined;
           if (!valid) throw new ApiError(400, "document_parsing_exception", `failed to parse field [${path}] of type [${String(mapping.type)}]`);
+          continue;
+        }
+        if (mapping.type === "ip" && (typeof fieldValue !== "string" || isIP(fieldValue) === 0)) {
+          throw new ApiError(400, "document_parsing_exception", `failed to parse field [${path}] of type [ip]`);
         }
       }
     }
   };
   validateProperties(objectRecord(mappings.properties) ?? {}, source);
+}
+
+function validateExistingFieldTypes(previous: Record<string, unknown>, updated: Record<string, unknown>, prefix = ""): void {
+  for (const [field, rawPrevious] of Object.entries(previous)) {
+    const oldMapping = objectRecord(rawPrevious);
+    const newMapping = objectRecord(updated[field]);
+    if (!oldMapping || !newMapping) continue;
+    const path = prefix ? `${prefix}.${field}` : field;
+    const oldType = oldMapping.type ?? (oldMapping.properties ? "object" : undefined);
+    const newType = newMapping.type ?? (newMapping.properties ? "object" : undefined);
+    if (oldType !== undefined && newType !== undefined && oldType !== newType) {
+      throw new ApiError(400, "illegal_argument_exception", `mapper [${path}] cannot be changed from type [${String(oldType)}] to [${String(newType)}]`);
+    }
+    for (const section of ["properties", "fields"]) {
+      validateExistingFieldTypes(objectRecord(oldMapping[section]) ?? {}, objectRecord(newMapping[section]) ?? {}, path);
+    }
+  }
 }
 
 function denseVectorValues(value: unknown, elementType: string, dimensions?: number): number[] | undefined {
@@ -3486,6 +3621,7 @@ interface EventLogShardCheckpoint {
   nextSeqNo: number;
   primaryTerm: number;
   documents: StoredDocument[];
+  deletedDocumentVersions?: DeletedDocumentVersion[];
   retentionLeases: CcrRetentionLeaseRecord[];
   retentionLeasesVersion: number;
 }
@@ -3588,6 +3724,11 @@ function indexMetadataFromEvent(event: StoreEvent): IndexMetadata[] {
 export class ElasticsearchEngine {
   readonly #indexReadAuthorization = new AsyncLocalStorage<IndexReadContext>();
   readonly #ingestSecurityContext = new AsyncLocalStorage<IngestSecurityContext>();
+  readonly #shardWriteBatchContext = new AsyncLocalStorage<{
+    active: boolean;
+    shards: Map<string, { index: string; shardId: number }>;
+    cache: Map<string, { version: string | number; value: unknown }>;
+  }>();
 
   withIndexReadAuthorization<T>(authorize: IndexReadAuthorization, owner: string, operation: () => T): T {
     return this.#indexReadAuthorization.run({ authorize, owner }, operation);
@@ -3597,8 +3738,29 @@ export class ElasticsearchEngine {
     return this.#ingestSecurityContext.run(context, operation);
   }
 
+  #withMutationLock<T>(operation: () => Promise<T>): Promise<T> {
+    return this.#shardWriteBatchContext.getStore()?.active ? operation() : this.#mutex.runExclusive(operation);
+  }
+
   #authorizeIndexRead(selector: string | undefined, indices: IndexMetadata[], privilege: IndexReadPrivilege = "read"): Map<string, IndexReadPolicy> {
     return this.#indexReadAuthorization.getStore()?.authorize(selector, indices, privilege) ?? new Map();
+  }
+
+  #queryIndexReadPolicies(selector: string | undefined, indices: IndexMetadata[]): Map<string, IndexReadPolicy> {
+    const policies = this.#authorizeIndexRead(selector, indices);
+    if (!selector || this.#indices.has(selector)
+      || !indices.some((index) => Object.values(index.aliases).some((alias) => asAliasOptions(alias)?.filter !== undefined))) {
+      return policies;
+    }
+    const filters = resolveLocalIndexQueryFilters(this, selector.split(",").map((part) => part.trim()).filter(Boolean));
+    for (const [name, aliasFilters] of filters) {
+      const policy = policies.get(name);
+      policies.set(name, {
+        documentFilters: [...(policy?.documentFilters ?? []), aliasFilters],
+        fieldGrants: policy?.fieldGrants ?? [],
+      });
+    }
+    return policies;
   }
 
   #readableIndices(selector: string | undefined, states: IndexState[]): IndexState[] {
@@ -3610,7 +3772,7 @@ export class ElasticsearchEngine {
       }
       return current?.metadata ?? state.metadata;
     });
-    const policies = this.#authorizeIndexRead(selector, metadata);
+    const policies = this.#queryIndexReadPolicies(selector, metadata);
     return states.map((state) => applyIndexReadPolicy(state, policies.get(state.metadata.name)));
   }
 
@@ -3629,7 +3791,7 @@ export class ElasticsearchEngine {
 
   hasRestrictedIndexReads(selector?: string, options?: ResolveIndexOptions): boolean {
     const indices = this.listIndices(selector ?? "*", options);
-    return this.#authorizeIndexRead(selector, indices).size > 0;
+    return this.#queryIndexReadPolicies(selector, indices).size > 0;
   }
 
   listReadableIndices(
@@ -3649,7 +3811,12 @@ export class ElasticsearchEngine {
       metadata: clone(state.metadata),
       shards: state.shards.map((shard) => {
         this.#sharedInvertedIndices.add(shard.invertedIndex);
-        return { ...shard, documents: new Map(shard.documents), retentionLeases: clone(shard.retentionLeases) };
+        return {
+          ...shard,
+          documents: new Map(shard.documents),
+          deletedDocumentVersions: new Map(shard.deletedDocumentVersions),
+          retentionLeases: clone(shard.retentionLeases),
+        };
       }),
     }));
   }
@@ -4000,6 +4167,7 @@ export class ElasticsearchEngine {
   };
   #securityInternalToken: string | undefined;
   #shardAllocationAssignments: ShardAllocationAssignment[] = [];
+  readonly #shardStoreBytes = new Map<string, number>();
   #allocationGeneration = 0;
   #enrichSearchesTotal = 0;
   readonly #pointInTimes = new Map<string, { indices: IndexState[]; selector?: string; owner?: string; routing?: string; expiresAt: number }>();
@@ -4115,6 +4283,7 @@ export class ElasticsearchEngine {
     const shards: EventLogShardCheckpoint[] = [];
     for (const state of this.#indices.values()) {
       for (const shard of state.shards) {
+        const deletedDocumentVersions = [...deletedVersionsForSnapshot(shard, state.metadata.settings)].map(clone);
         shards.push({
           index: state.metadata.name,
           uuid: state.metadata.uuid,
@@ -4122,6 +4291,7 @@ export class ElasticsearchEngine {
           nextSeqNo: shard.nextSeqNo,
           primaryTerm: shard.primaryTerm,
           documents: [...shard.documents.values()].map((document) => ({ ...document, shardId: shard.id })),
+          ...(deletedDocumentVersions.length ? { deletedDocumentVersions } : {}),
           retentionLeases: [...shard.retentionLeases.values()].map((lease) => clone(lease)),
           retentionLeasesVersion: shard.retentionLeasesVersion,
         });
@@ -4145,16 +4315,28 @@ export class ElasticsearchEngine {
         || !Number.isSafeInteger(entry.primaryTerm) || entry.primaryTerm < 1
         || !Number.isSafeInteger(entry.retentionLeasesVersion) || entry.retentionLeasesVersion < 0
         || !Array.isArray(entry.documents) || !Array.isArray(entry.retentionLeases)
+        || (entry.deletedDocumentVersions !== undefined && (!Array.isArray(entry.deletedDocumentVersions)
+          || !entry.deletedDocumentVersions.every((deleted) => isDeletedDocumentVersion(deleted) && deleted.seqNo < entry.nextSeqNo)))
         || !entry.documents.every((document) => isRecoveryStoredDocument(document, entry.shardId) && document.seqNo < entry.nextSeqNo)) {
         throw new Error(`Invalid engine log checkpoint shard [${key}]`);
       }
       seen.add(key);
+      this.#invalidateShardStoreBytes(state.metadata, shard.id);
       shard.documents.clear();
+      shard.deletedDocumentVersions.clear();
       shard.invertedIndex = createInvertedIndex();
       for (const document of entry.documents) {
         if (shard.documents.has(document.id)) throw new Error(`Duplicate checkpoint document [${document.id}]`);
-        shard.documents.set(document.id, clone(document));
+        shard.documents.set(document.id, cloneStoredDocument(document));
         indexDocument(shard.invertedIndex, document.id, document.source, state.metadata.mappings, state.metadata.settings, document.seqNo);
+      }
+      const deletedIds = new Set<string>();
+      for (const deleted of entry.deletedDocumentVersions ?? []) {
+        if (shard.documents.has(deleted.id) || deletedIds.has(deleted.id)) {
+          throw new Error(`Duplicate checkpoint document [${deleted.id}]`);
+        }
+        deletedIds.add(deleted.id);
+        rememberDeletedVersion(shard, state.metadata.settings, deleted);
       }
       restoreLuceneSegments(shard, undefined);
       markLuceneSegmentsCommitted(shard);
@@ -4179,7 +4361,7 @@ export class ElasticsearchEngine {
           vectorSnapshot.diskBbqVectors,
           vectorSnapshot.vectorSegments,
           luceneSegmentsForSnapshot(shard),
-          shard.nextLuceneSegmentGeneration);
+          shard.nextLuceneSegmentGeneration, undefined, deletedVersionsForSnapshot(shard, state.metadata.settings));
         if (flushed) markLuceneSegmentsCommitted(shard);
       }
     }
@@ -4356,6 +4538,78 @@ export class ElasticsearchEngine {
     this.#eventLog.setAbortPublisher(publisher);
   }
 
+  /** @internal */
+  getOrCreateShardWriteBatchValue<T>(
+    key: string,
+    version: string | number,
+    create: () => T,
+  ): T {
+    const batch = this.#shardWriteBatchContext.getStore();
+    if (!batch?.active) return create();
+    const cached = batch.cache.get(key);
+    if (cached?.version === version) return cached.value as T;
+    const value = create();
+    batch.cache.set(key, { version, value });
+    return value;
+  }
+
+  setLocalEventBatchAllowed(allowed: (() => boolean) | undefined): void {
+    this.#eventLog.setLocalBatchAllowed(allowed);
+  }
+
+  withShardWriteBatch<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.#shardWriteBatchContext.getStore()?.active) return operation();
+    if (!this.#eventLog.supportsLocalAppendBatch) return this.#shardDataStore.withWriteBatch(operation);
+    return this.#mutex.runExclusive(async () => {
+      const scope = {
+        active: true,
+        shards: new Map<string, { index: string; shardId: number }>(),
+        cache: new Map<string, { version: string | number; value: unknown }>(),
+      };
+      let eventLogCommitted = false;
+      try {
+        const result = await this.#shardWriteBatchContext.run(scope, () =>
+          this.#eventLog.withAppendBatch(async (flushEventLog) =>
+            this.#shardDataStore.withWriteBatch(async () => {
+              let result!: T;
+              let operationError: unknown;
+              let operationFailed = false;
+              try {
+                result = await operation();
+              } catch (error) {
+                operationError = error;
+                operationFailed = true;
+              }
+              await flushEventLog();
+              eventLogCommitted = true;
+              if (operationFailed) throw operationError;
+              return result;
+            }, () => eventLogCommitted),
+          ),
+        );
+        const failures = [];
+        for (const { index, shardId } of scope.shards.values()) {
+          const state = this.#indices.get(index);
+          if (!state) continue;
+          try {
+            await this.#flushShardIfNeeded(state, shardId);
+          } catch (cause) {
+            failures.push({ index, indexUuid: state.metadata.uuid ?? index, shardId, cause });
+          }
+        }
+        if (failures.length > 0) throw new ShardWriteBatchFlushError(failures[0]!.cause, failures);
+        return result;
+      } catch (error) {
+        if (error instanceof EventLogAppendBatchFlushError) {
+          throw new ShardWriteBatchFlushError(error.cause);
+        }
+        throw error;
+      } finally {
+        scope.active = false;
+      }
+    });
+  }
+
   setWriteAdmissionCheck(check: ((event: StoreEvent) => void) | undefined): void {
     this.#eventLog.setAdmissionCheck(check);
   }
@@ -4368,7 +4622,7 @@ export class ElasticsearchEngine {
     assignments: ShardAllocationAssignment[],
     primaryTerms: ShardPrimaryTermUpdate[] = [],
   ): Promise<void> {
-    await this.#mutex.runExclusive(async () => {
+    await this.#withMutationLock(async () => {
       for (const assignment of assignments) {
         const state = this.#indices.get(assignment.index);
         if (!state || !state.shards[assignment.shard]
@@ -4424,9 +4678,13 @@ export class ElasticsearchEngine {
         throw conflict("shard_recovery_exception", `source shard copy [${index}][${shardId}] is at sequence number [${localView.nextSequenceNumber}] while the engine is at [${shard.nextSeqNo}]`);
       }
       const documents = [...(localView?.documents ?? shard.documents).values()]
-        .map((document) => clone(document))
+        .map(cloneStoredDocument)
         .sort((left, right) => left.id.localeCompare(right.id));
-      const snapshotBytes = Buffer.from(JSON.stringify(documents), "utf8");
+      pruneDeletedVersions(shard, state.metadata.settings);
+      const deletedDocumentVersions = [...shard.deletedDocumentVersions.values()]
+        .sort((left, right) => left.id.localeCompare(right.id));
+      const snapshotBytes = Buffer.from(JSON.stringify(deletedDocumentVersions.length
+        ? { documents, deletedDocumentVersions } : documents), "utf8");
       const eventLogPosition = this.#eventLog.committedPosition;
       const eventLogHash = this.#eventLog.hashAt(eventLogPosition);
       if (eventLogHash === undefined) throw new Error("committed event log position is unavailable for shard recovery");
@@ -4544,15 +4802,19 @@ export class ElasticsearchEngine {
       if (session.value.receivedBytes !== descriptor.totalBytes) {
         throw conflict("shard_recovery_exception", `shard recovery received [${session.value.receivedBytes}] of [${descriptor.totalBytes}] bytes`);
       }
-      let snapshotDocuments: unknown;
+      let snapshot: unknown;
       try {
-        snapshotDocuments = JSON.parse(Buffer.concat(session.value.chunks, session.value.receivedBytes).toString("utf8")) as unknown;
+        snapshot = JSON.parse(Buffer.concat(session.value.chunks, session.value.receivedBytes).toString("utf8")) as unknown;
       } catch {
         throw badRequest("shard recovery snapshot does not contain valid JSON");
       }
+      const snapshotDocuments = Array.isArray(snapshot) ? snapshot : objectRecord(snapshot)?.documents;
+      const snapshotDeleted = Array.isArray(snapshot) ? [] : objectRecord(snapshot)?.deletedDocumentVersions;
       if (!Array.isArray(snapshotDocuments) || snapshotDocuments.length !== descriptor.documentCount
         || !snapshotDocuments.every((document) => isRecoveryStoredDocument(document, descriptor.shardId)
-          && document.seqNo < descriptor.nextSequenceNumber)) {
+          && document.seqNo < descriptor.nextSequenceNumber)
+        || !Array.isArray(snapshotDeleted) || !snapshotDeleted.every((deleted) => isDeletedDocumentVersion(deleted)
+          && deleted.seqNo < descriptor.nextSequenceNumber)) {
         throw badRequest(`shard recovery snapshot contains invalid documents for [${descriptor.index}][${descriptor.shardId}]`);
       }
       const validatedDocuments = snapshotDocuments as StoredDocument[];
@@ -4560,6 +4822,14 @@ export class ElasticsearchEngine {
         if (validatedDocuments[position - 1]!.id.localeCompare(validatedDocuments[position]!.id) >= 0) {
           throw badRequest("shard recovery snapshot documents must be uniquely sorted by ID");
         }
+      }
+      const deletedVersions = new Map<string, DeletedDocumentVersion>();
+      const documentIds = new Set(validatedDocuments.map(document => document.id));
+      for (const deleted of snapshotDeleted as DeletedDocumentVersion[]) {
+        if (documentIds.has(deleted.id) || deletedVersions.has(deleted.id)) {
+          throw badRequest("shard recovery snapshot contains duplicate document IDs");
+        }
+        deletedVersions.set(deleted.id, clone(deleted));
       }
       const state = this.#indices.get(descriptor.index);
       const shard = state?.shards[descriptor.shardId];
@@ -4570,7 +4840,7 @@ export class ElasticsearchEngine {
         || this.#eventLog.hashAt(descriptor.eventLogPosition) !== descriptor.eventLogHash) {
         throw conflict("shard_recovery_exception", "target event log has not reached the source recovery snapshot");
       }
-      const documents = new Map(validatedDocuments.map((document) => [document.id, clone(document)]));
+      const documents = new Map(validatedDocuments.map((document) => [document.id, cloneStoredDocument(document)]));
       let nextSequenceNumber = descriptor.nextSequenceNumber;
       let primaryTerm = descriptor.primaryTerm;
       let translogOperations = 0;
@@ -4600,6 +4870,7 @@ export class ElasticsearchEngine {
             if (event.document.seqNo !== nextSequenceNumber) throw new Error(`shard recovery skipped sequence number [${nextSequenceNumber}]`);
             const document = { ...clone(event.document), shardId: descriptor.shardId };
             documents.set(document.id, document);
+            deletedVersions.delete(document.id);
             nextSequenceNumber = document.seqNo + 1;
             primaryTerm = Math.max(primaryTerm, document.primaryTerm);
             translogOperations += 1;
@@ -4608,6 +4879,8 @@ export class ElasticsearchEngine {
           if (event.seqNo >= nextSequenceNumber) {
             if (event.seqNo !== nextSequenceNumber) throw new Error(`shard recovery skipped sequence number [${nextSequenceNumber}]`);
             documents.delete(event.id);
+            if (event.deletedVersion) deletedVersions.set(event.id, clone(event.deletedVersion));
+            else deletedVersions.delete(event.id);
             nextSequenceNumber = event.seqNo + 1;
             primaryTerm = Math.max(primaryTerm, event.primaryTerm ?? primaryTerm);
             translogOperations += 1;
@@ -4648,11 +4921,15 @@ export class ElasticsearchEngine {
         vectorSnapshot.vectorSegments,
         recoveredLuceneSegments.segments,
         recoveredLuceneSegments.nextGeneration,
+        undefined,
+        deletedVersions.values(),
       );
+      this.#invalidateShardStoreBytes(state.metadata, shard.id);
       shard.documents.clear();
+      shard.deletedDocumentVersions = deletedVersions;
       shard.invertedIndex = recoveredIndex;
       for (const document of recoveredDocuments) {
-        shard.documents.set(document.id, clone(document));
+        shard.documents.set(document.id, cloneStoredDocument(document));
       }
       shard.luceneSegments = recoveredLuceneSegments.segments;
       shard.nextLuceneSegmentGeneration = recoveredLuceneSegments.nextGeneration;
@@ -4667,7 +4944,7 @@ export class ElasticsearchEngine {
       this.#incomingShardRecoveries.delete(recoveryId);
       return {
         recoveredDocuments: recoveredDocuments.length,
-        recoveredBytes: Buffer.byteLength(JSON.stringify(recoveredDocuments), "utf8"),
+        recoveredBytes: descriptor.totalBytes,
         translogOperations,
       };
     });
@@ -4700,13 +4977,7 @@ export class ElasticsearchEngine {
       const shard = state?.shards[shardId];
       if (!state || !shard) throw notFound("resource_not_found_exception", `shard [${index}][${shardId}] not found`);
       for (const document of [...shard.documents.values()]) {
-        const event: StoreEvent = {
-          type: "delete-document",
-          index,
-          id: document.id,
-          seqNo: shard.nextSeqNo,
-          shardId,
-        };
+        const event = documentDeleteEvent(index, document.id, shard, document.version + 1);
         await this.#eventLog.append(event);
         this.#applyEvent(event);
         await this.#persistShardEvent(event);
@@ -4749,6 +5020,8 @@ export class ElasticsearchEngine {
                 vectorSnapshot.vectorSegments,
                 luceneSegmentsForSnapshot(shard),
                 shard.nextLuceneSegmentGeneration,
+                undefined,
+                deletedVersionsForSnapshot(shard, state.metadata.settings),
               );
               if (flushed) markLuceneSegmentsCommitted(shard);
             }
@@ -4766,7 +5039,7 @@ export class ElasticsearchEngine {
       const state = this.#indices.get(index);
       const shard = state?.shards[shardId];
       if (!state || !shard) throw notFound("index_not_found_exception", `shard [${index}][${shardId}] not found`);
-      const documents = [...shard.documents.values()].map((document) => clone(document));
+      const documents = [...shard.documents.values()].map(cloneStoredDocument);
       const vectorSnapshot = prepareVectorShardSnapshot(shard.invertedIndex, shard.documents.values(), state.metadata.mappings,
         () => this.#queueVectorSegmentMerge(state.metadata.name, shardId));
       const flushed = await this.#shardDataStore.flushShard(
@@ -4781,6 +5054,8 @@ export class ElasticsearchEngine {
         vectorSnapshot.vectorSegments,
         luceneSegmentsForSnapshot(shard),
         shard.nextLuceneSegmentGeneration,
+        undefined,
+        deletedVersionsForSnapshot(shard, state.metadata.settings),
       );
       if (flushed) markLuceneSegmentsCommitted(shard);
       const localShardCopies = this.#localShardCopies ?? new Set<string>();
@@ -4862,7 +5137,7 @@ export class ElasticsearchEngine {
     const indices = metadata.map((index) => {
       const state = this.#indices.get(index.name);
       if (!state) throw new Error(`snapshot references missing index [${index.name}]`);
-      return { metadata: clone(state.metadata), documents: documentsForIndex(state).map((document) => clone(document)) };
+      return { metadata: clone(state.metadata), documents: documentsForIndex(state).map(cloneStoredDocument) };
     });
     const dataStreams = [...this.#dataStreams.values()]
       .filter((stream) => stream.indices.length > 0 && stream.indices.every((index) => selected.has(index)))
@@ -5448,9 +5723,11 @@ export class ElasticsearchEngine {
           throw new Error(`Index [${metadata.name}] changed its primary shard count after creation`);
         }
         const mappingChanged = JSON.stringify(state.metadata.mappings) !== JSON.stringify(metadata.mappings);
+        const preserveIndexedDocuments = mappingChanged && event.inferredFields !== undefined && event.inferredFields.length > 0
+          && state.shards.every((shard) => !hasIndexedFieldOverlap(shard.invertedIndex, event.inferredFields!));
         state.metadata = metadata;
         this.#loadSynonymSetsForIndex(state);
-        if (mappingChanged) {
+        if (mappingChanged && !preserveIndexedDocuments) {
           for (const shard of state.shards) {
             shard.invertedIndex = createInvertedIndex();
             for (const document of shard.documents.values()) {
@@ -5505,7 +5782,10 @@ export class ElasticsearchEngine {
       }
       case "delete-index": {
         const metadata = this.#indices.get(event.index)?.metadata;
-        if (metadata) this.#shardDataStore.forgetIndex(metadata);
+        if (metadata) {
+          this.#shardDataStore.forgetIndex(metadata);
+          this.#clearShardStoreBytesForIndex(metadata);
+        }
         this.#indices.delete(event.index);
         this.#ccrFollowers.delete(event.index);
         this.#shardAllocationAssignments = this.#shardAllocationAssignments.filter((assignment) => assignment.index !== event.index);
@@ -6201,8 +6481,10 @@ export class ElasticsearchEngine {
           shard.primaryTerm = Math.max(shard.primaryTerm, document.primaryTerm);
           break;
         }
+        this.#adjustCachedShardStoreBytes(state.metadata, shard.id, currentDocument, document);
         this.#detachInvertedIndex(shard);
         shard.documents.set(document.id, document);
+        shard.deletedDocumentVersions.delete(document.id);
         appendLuceneSegmentDocument(shard, document);
         indexDocument(shard.invertedIndex, document.id, document.source, state.metadata.mappings, state.metadata.settings, document.seqNo);
         shard.nextSeqNo = Math.max(shard.nextSeqNo, document.seqNo + 1);
@@ -6222,9 +6504,12 @@ export class ElasticsearchEngine {
             }
             const currentDocument = shard.documents.get(event.id);
             if (!currentDocument || currentDocument.seqNo <= event.seqNo) {
+              this.#adjustCachedShardStoreBytes(state.metadata, shard.id, currentDocument, undefined);
               this.#detachInvertedIndex(shard);
               shard.documents.delete(event.id);
               removeDocument(shard.invertedIndex, event.id);
+              if (event.deletedVersion) rememberDeletedVersion(shard, state.metadata.settings, event.deletedVersion);
+              else shard.deletedDocumentVersions.delete(event.id);
             }
             shard.nextSeqNo = Math.max(shard.nextSeqNo, event.seqNo + 1);
             shard.primaryTerm = Math.max(shard.primaryTerm, event.primaryTerm ?? shard.primaryTerm);
@@ -6254,10 +6539,15 @@ export class ElasticsearchEngine {
       const shard = state.shards[recovered.shardId];
       if (!shard) throw new Error(`Shard storage references missing shard [${metadata.name}][${recovered.shardId}]`);
       if (recovered.snapshot) {
+        this.#invalidateShardStoreBytes(state.metadata, shard.id);
         shard.documents.clear();
+        shard.deletedDocumentVersions.clear();
+        for (const deleted of recovered.snapshot.deletedDocumentVersions ?? []) {
+          rememberDeletedVersion(shard, metadata.settings, deleted);
+        }
         shard.invertedIndex = createInvertedIndex();
         for (const document of recovered.snapshot.documents) {
-          shard.documents.set(document.id, clone(document));
+          shard.documents.set(document.id, cloneStoredDocument(document));
           indexDocument(shard.invertedIndex, document.id, document.source, metadata.mappings, metadata.settings, document.seqNo);
         }
         if (recovered.snapshot.vectorSegments !== undefined) {
@@ -6308,6 +6598,15 @@ export class ElasticsearchEngine {
       ? { ...event, document: { ...event.document, shardId } }
       : { ...event, shardId };
     await this.#shardDataStore.appendIfNew(state.metadata, shardId, normalized);
+    const batch = this.#shardWriteBatchContext.getStore();
+    if (batch?.active) {
+      batch.shards.set(`${state.metadata.uuid ?? state.metadata.name}\0${shardId}`, { index: event.index, shardId });
+      return;
+    }
+    await this.#flushShardIfNeeded(state, shardId);
+  }
+
+  async #flushShardIfNeeded(state: IndexState, shardId: number): Promise<void> {
     const flushThreshold = byteSizeValue(
       getSetting(state.metadata.settings, "index.translog.flush_threshold_size") ?? "10gb",
       "index.translog.flush_threshold_size",
@@ -6328,6 +6627,8 @@ export class ElasticsearchEngine {
         vectorSnapshot.vectorSegments,
         luceneSegmentsForSnapshot(shard),
         shard.nextLuceneSegmentGeneration,
+        undefined,
+        deletedVersionsForSnapshot(shard, state.metadata.settings),
       );
       if (flushed) markLuceneSegmentsCommitted(shard);
     }
@@ -6389,7 +6690,7 @@ export class ElasticsearchEngine {
 
   async createIndex(name: string, definition: IndexDefinition = {}): Promise<IndexMetadata> {
     assertIndexName(name);
-    return this.#mutex.runExclusive(async () => {
+    return this.#withMutationLock(async () => {
       if (this.#resourceNameExists(name)) throw conflict("resource_already_exists_exception", `index [${name}] already exists`);
       const resolved = this.#templateDefinition(name, definition);
       const aliases = clone(resolved.aliases ?? {});
@@ -6541,18 +6842,28 @@ export class ElasticsearchEngine {
   }
 
   async deleteIndex(name: string): Promise<void> {
+    await this.deleteIndices([name]);
+  }
+
+  async deleteIndices(names: readonly string[]): Promise<void> {
     return this.#mutex.runExclusive(async () => {
-      const state = this.#indices.get(name);
-      if (!state) throw notFound("index_not_found_exception", `no such index [${name}]`);
-      this.#assertIndexMetadataMutable(state.metadata);
-      if ([...this.#dataStreams.values()].some((stream) => stream.indices.includes(name))) {
-        throw badRequest(`cannot delete backing index [${name}] directly; delete its data stream instead`);
+      const metadata: IndexMetadata[] = [];
+      for (const name of new Set(names)) {
+        const state = this.#indices.get(name);
+        if (!state) throw notFound("index_not_found_exception", `no such index [${name}]`);
+        this.#assertIndexMetadataMutable(state.metadata);
+        if ([...this.#dataStreams.values()].some((stream) =>
+          stream.indices.includes(name) || stream.failureStore?.indices.includes(name))) {
+          throw badRequest(`cannot delete backing index [${name}] directly; delete its data stream instead`);
+        }
+        metadata.push(state.metadata);
       }
-      const metadata = state.metadata;
-      const event: StoreEvent = { type: "delete-index", index: name };
-      await this.#eventLog.append(event);
-      this.#applyEvent(event);
-      await this.#shardDataStore.deleteIndex(metadata);
+      for (const index of metadata) {
+        const event: StoreEvent = { type: "delete-index", index: index.name };
+        await this.#eventLog.append(event);
+        this.#applyEvent(event);
+        await this.#shardDataStore.deleteIndex(index);
+      }
     });
   }
 
@@ -6979,7 +7290,7 @@ export class ElasticsearchEngine {
           operation = {
             type: "index",
             id: event.document.id,
-            source: clone(event.document.source),
+            source: cloneJsonData(event.document.source),
             seqNo: event.document.seqNo,
             primaryTerm: event.document.primaryTerm,
             version: event.document.version,
@@ -6994,7 +7305,7 @@ export class ElasticsearchEngine {
             id: event.id,
             seqNo: event.seqNo,
             primaryTerm: event.primaryTerm ?? shard.primaryTerm,
-            version: 1,
+            version: event.deletedVersion?.version ?? 1,
           };
         } else if (event.type === "advance-shard-sequence" && event.index === request.indexName
           && event.shardId === request.shardId) {
@@ -7209,6 +7520,7 @@ export class ElasticsearchEngine {
       for (const metadata of requested) {
         this.#assertIndexMetadataMutable(metadata);
         const mergedMappings = mergeRecords(metadata.mappings, mapping);
+        validateExistingFieldTypes(objectRecord(metadata.mappings.properties) ?? {}, objectRecord(mergedMappings.properties) ?? {});
         const normalizedConstants = normalizeConstantKeywordMappings(mergedMappings);
         const defaultedVectors = normalizeDenseVectorIndexOptions(normalizedConstants.mappings, this.#licenseState);
         const updated: IndexMetadata = { ...metadata, mappings: defaultedVectors.mappings };
@@ -7242,6 +7554,7 @@ export class ElasticsearchEngine {
 
   async flush(patterns?: string, force = true, allowNoIndices = true): Promise<{ total: number; successful: number; failed: number }> {
     return this.#mutex.runExclusive(async () => {
+      await this.#eventLog.flushPendingAppends();
       let indices: IndexMetadata[];
       try {
         indices = this.listIndices(patterns);
@@ -7274,6 +7587,8 @@ export class ElasticsearchEngine {
             vectorSnapshot.vectorSegments,
             luceneSegmentsForSnapshot(shard),
             shard.nextLuceneSegmentGeneration,
+            undefined,
+            deletedVersionsForSnapshot(shard, metadata.settings),
           );
           if (flushed) markLuceneSegmentsCommitted(shard);
           successful += 1;
@@ -7284,7 +7599,7 @@ export class ElasticsearchEngine {
   }
 
   async refresh(patterns?: string, allowNoIndices = true): Promise<{ total: number; successful: number; failed: number }> {
-    return this.#mutex.runExclusive(async () => {
+    return this.#withMutationLock(async () => {
       let indices: IndexMetadata[];
       try {
         indices = this.listIndices(patterns);
@@ -7326,6 +7641,7 @@ export class ElasticsearchEngine {
       throw badRequest("cannot set [only_expunge_deletes] and [max_num_segments] at the same time");
     }
     return this.#mutex.runExclusive(async () => {
+      await this.#eventLog.flushPendingAppends();
       let indices: IndexMetadata[];
       try {
         indices = this.listIndices(patterns);
@@ -7370,6 +7686,8 @@ export class ElasticsearchEngine {
               vectorSnapshot.vectorSegments,
               luceneSegmentsForSnapshot(shard),
               shard.nextLuceneSegmentGeneration,
+              undefined,
+              deletedVersionsForSnapshot(shard, metadata.settings),
             );
             if (flushed) markLuceneSegmentsCommitted(shard);
           }
@@ -7405,7 +7723,8 @@ export class ElasticsearchEngine {
   }
 
   writeShardStats(indexName: string, activeDataNodes = 1): { total: number; successful: number; failed: number } {
-    const metadata = this.getIndex(indexName);
+    const metadata = this.#indices.get(indexName)?.metadata;
+    if (!metadata) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
     const configuredCopies = 1 + replicaCount(metadata, activeDataNodes);
     const activeCopies = Math.min(configuredCopies, Math.max(0, activeDataNodes));
     return { total: activeCopies, successful: activeCopies, failed: 0 };
@@ -8574,8 +8893,10 @@ export class ElasticsearchEngine {
             importedLuceneSegments.segments,
             importedLuceneSegments.nextGeneration,
           );
+          this.#invalidateShardStoreBytes(currentState.metadata, shardId);
           shard.documents.clear();
-          for (const document of imported.documents) shard.documents.set(document.id, clone(document));
+          shard.deletedDocumentVersions.clear();
+          for (const document of imported.documents) shard.documents.set(document.id, cloneStoredDocument(document));
           shard.invertedIndex = importedIndex;
           shard.luceneSegments = importedLuceneSegments.segments;
           shard.nextLuceneSegmentGeneration = importedLuceneSegments.nextGeneration;
@@ -8753,17 +9074,14 @@ export class ElasticsearchEngine {
             primaryTerm: operation.primaryTerm,
           };
         } else if (operation.type === "delete") {
-          event = {
-            type: "delete-document",
-            index: indexName,
-            id: operation.id,
-            shardId,
-            seqNo: operation.seqNo,
-            primaryTerm: operation.primaryTerm,
-          };
+          if (!Number.isSafeInteger(operation.version) || operation.version < 0
+            || !Number.isSafeInteger(operation.primaryTerm) || operation.primaryTerm < 1) {
+            throw new Error(`CCR follower [${indexName}][${shardId}] received invalid deletion metadata for document [${operation.id}]`);
+          }
+          event = documentDeleteEvent(indexName, operation.id, shard, operation.version, operation.primaryTerm);
         } else {
           assertSource(operation.source);
-          if (!Number.isSafeInteger(operation.version) || operation.version < 1
+          if (!Number.isSafeInteger(operation.version) || operation.version < 0
             || !Number.isSafeInteger(operation.primaryTerm) || operation.primaryTerm < 1) {
             throw new Error(`CCR follower [${indexName}][${shardId}] received invalid version metadata for document [${operation.id}]`);
           }
@@ -8786,7 +9104,11 @@ export class ElasticsearchEngine {
           this.#assertRankVectorsLicense(defaultedVectors.mappings);
           if (inferred.changed || normalizedVectors.changed || normalizedRankVectors.changed || defaultedVectors.changed) {
             const metadata: IndexMetadata = { ...state.metadata, mappings: defaultedVectors.mappings };
-            const mappingEvent: StoreEvent = { type: "update-index-metadata", metadata, documentShardId: shardId };
+            const mappingEvent: StoreEvent = {
+              type: "update-index-metadata", metadata, documentShardId: shardId,
+              ...(inferred.changed && !normalizedVectors.changed && !normalizedRankVectors.changed && !defaultedVectors.changed
+                ? { inferredFields: inferred.addedFields } : {}),
+            };
             await this.#eventLog.append(mappingEvent);
             this.#applyEvent(mappingEvent);
             state = this.#indices.get(indexName)!;
@@ -14719,7 +15041,7 @@ export class ElasticsearchEngine {
     return docs.map((item) => {
       const sourceValue = item._source;
       const source = sourceValue !== null && typeof sourceValue === "object" && !Array.isArray(sourceValue)
-        ? clone(sourceValue as DocumentSource)
+        ? cloneJsonData(sourceValue as DocumentSource)
         : {};
       let id = typeof item._id === "string" || typeof item._id === "number" ? String(item._id) : randomUUID();
       let routing = typeof item._routing === "string" ? item._routing : undefined;
@@ -14836,7 +15158,7 @@ export class ElasticsearchEngine {
     identity: IngestDocumentIdentity = {},
   ): IngestPipelineExecution {
     const sourceNumberTokens = jsonNumberTokensFor(source);
-    const document = clone(source);
+    const document = cloneJsonData(source);
     attachJsonNumberTokens(document, sourceNumberTokens);
     Object.defineProperty(document, ingestDocumentIdentityKey, { configurable: true, value: { ...identity } });
     const hadIngestMetadata = Object.hasOwn(document, "_ingest");
@@ -15130,7 +15452,7 @@ export class ElasticsearchEngine {
       if (!originalSource) return fail("failure store document has unexpected structure, [document.source] must be an object");
 
       const ingestMetadata = asAliasOptions(source._ingest) ?? {};
-      const preRecovery = clone(source);
+      const preRecovery = cloneJsonData(source);
       delete preRecovery._ingest;
       const preRecoveryDocument = clone(failureDocument);
       delete preRecoveryDocument.source;
@@ -17159,7 +17481,7 @@ export class ElasticsearchEngine {
     assertSource(source);
     validateWriteOptions(options);
     const documentId = id || randomUUID();
-    return this.#mutex.runExclusive(async () => {
+    return this.#withMutationLock(async () => {
       const dataStreamTarget = this.#writeDataStreamName(indexName) !== undefined;
       const writeOptions = dataStreamTarget && !options.opType ? { ...options, opType: "create" as const } : options;
       return retryStalePrimaryProposal(() => this.#putDocumentUnlocked(indexName, documentId, source, writeOptions));
@@ -17349,7 +17671,9 @@ export class ElasticsearchEngine {
     internalCopy?: { version: number; indexedAt: string; sourceNumberTokens?: JsonNumberTokens },
   ): Promise<WriteResult> {
     const context: FailureStoreWriteContext = {
-      originalSource: clone(source as DocumentSource),
+      ...(this.#indices.has(indexName) && !this.#dataStreams.has(indexName)
+        ? {}
+        : { originalSource: cloneJsonData(source as DocumentSource) }),
       stage: "pre_index",
       documentId,
       ...(options.routing === undefined ? {} : { routing: options.routing }),
@@ -17391,15 +17715,17 @@ export class ElasticsearchEngine {
     let logicalTargetName = target.logicalName;
     let dataStreamName = target.dataStreamName;
     let state = target.state;
+    if (dataStreamName !== undefined && failureContext.originalSource === undefined) {
+      failureContext.originalSource = cloneJsonData(source as DocumentSource);
+    }
     if (dataStreamName === undefined) delete failureContext.dataStreamName;
     else failureContext.dataStreamName = dataStreamName;
     failureContext.logicalTargetName = logicalTargetName;
     failureContext.documentId = documentId;
-    failureContext.failureSource = clone(source as DocumentSource);
     failureContext.stage = "pre_index";
     let routing = options.routing;
     const sourceNumberTokens = internalCopy?.sourceNumberTokens ?? options.sourceNumberTokens ?? jsonNumberTokensFor(source);
-    let documentSource = clone(source as DocumentSource);
+    let documentSource = cloneJsonData(source as DocumentSource);
     attachJsonNumberTokens(documentSource, sourceNumberTokens);
     const pipelineName = (value: unknown): string | undefined => typeof value === "string" && value !== "_none" ? value : undefined;
     const requestedPipeline = options.pipeline === "_none" ? undefined : options.pipeline ?? getSetting(state.metadata.settings, "index.default_pipeline");
@@ -17440,6 +17766,9 @@ export class ElasticsearchEngine {
       else failureContext.routing = routing;
       pipelineWasExecuted = true;
       if (pipelineResult.index !== undefined && pipelineResult.index !== logicalTargetName) {
+        if (failureContext.originalSource === undefined) {
+          failureContext.originalSource = cloneJsonData(source as DocumentSource);
+        }
         if (step.final) {
           throw new ApiError(400, "ingest_processor_exception", `final pipeline [${step.name}] cannot change the target index from [${logicalTargetName}] to [${pipelineResult.index}]`);
         }
@@ -17467,8 +17796,8 @@ export class ElasticsearchEngine {
       pipelinePosition += 1;
     }
     failureContext.stage = "pre_index";
-    failureContext.failureSource = clone(documentSource);
     const dataStream = dataStreamName ? this.#dataStreams.get(dataStreamName) : undefined;
+    if (dataStream) failureContext.failureSource = cloneJsonData(documentSource);
     const currentOptions: WriteOptions = { ...options, ...(routing === undefined ? {} : { routing }) };
     if (routing === undefined) delete currentOptions.routing;
     const effectiveOptions = dataStream && currentOptions.opType === undefined ? { ...currentOptions, opType: "create" as const } : currentOptions;
@@ -17485,34 +17814,38 @@ export class ElasticsearchEngine {
     failureContext.documentId = documentId;
     if (routing === undefined) delete failureContext.routing;
     else failureContext.routing = routing;
-    failureContext.failureSource = clone(documentSource);
     validateParentJoinDocument(state.metadata.mappings, documentSource, effectiveOptions.routing);
     const writeShard = shardFor(state, documentId, effectiveOptions.routing);
     const shard = state.shards[writeShard.id]!;
     const previous = shard.documents.get(documentId);
-    assertWriteConditions(previous, effectiveOptions);
+    const previousVersion = previous ?? retainedDeletedVersion(shard, state.metadata.settings, documentId);
+    assertWriteConditions(previousVersion, effectiveOptions);
     if (effectiveOptions.opType === "create" && previous) {
       throw conflict("version_conflict_engine_exception", `document [${documentId}] already exists`);
     }
     const inferred = inferMappings(state.metadata.mappings, documentSource);
-    const normalizedConstants = normalizeConstantKeywordMappings(inferred.mappings, documentSource);
-    validatePercolatorStoredQueries(inferred.mappings, documentSource, state.metadata.settings);
-    const normalizedVectors = normalizeDenseVectorMappings(normalizedConstants.mappings, documentSource);
-    const normalizedRankVectors = normalizeRankVectorMappings(normalizedVectors.mappings, documentSource);
-    const defaultedVectors = normalizeDenseVectorIndexOptions(normalizedRankVectors.mappings, this.#licenseState);
+    const basicMapping = isBasicIngestMapping(inferred.mappings);
+    const unchanged = { mappings: inferred.mappings, changed: false };
+    const normalizedConstants = basicMapping ? unchanged : normalizeConstantKeywordMappings(inferred.mappings, documentSource);
+    if (!basicMapping) validatePercolatorStoredQueries(inferred.mappings, documentSource, state.metadata.settings);
+    const normalizedVectors = basicMapping ? unchanged : normalizeDenseVectorMappings(normalizedConstants.mappings, documentSource);
+    const normalizedRankVectors = basicMapping ? unchanged : normalizeRankVectorMappings(normalizedVectors.mappings, documentSource);
+    const defaultedVectors = basicMapping ? unchanged : normalizeDenseVectorIndexOptions(normalizedRankVectors.mappings, this.#licenseState);
     validateMappedDocumentValues(defaultedVectors.mappings, documentSource);
-    validateGeoPointMappings(defaultedVectors.mappings, documentSource);
-    validateGeoShapeMappings(defaultedVectors.mappings, documentSource);
-    validateCartesianPointMappings(defaultedVectors.mappings, documentSource);
-    validateCartesianShapeMappings(defaultedVectors.mappings, documentSource);
-    validateCompletionMappings(defaultedVectors.mappings, documentSource);
-    validateRankFeatureMappings(defaultedVectors.mappings, documentSource);
-    validateSparseVectorMappings(defaultedVectors.mappings, documentSource);
-    validateDenseVectorMappings(defaultedVectors.mappings);
-    validateTokenCountMappings(defaultedVectors.mappings);
-    validateRankVectorMappings(defaultedVectors.mappings, documentSource);
-    this.#assertDiskBbqLicense(defaultedVectors.mappings);
-    this.#assertRankVectorsLicense(defaultedVectors.mappings);
+    if (!basicMapping) {
+      validateGeoPointMappings(defaultedVectors.mappings, documentSource);
+      validateGeoShapeMappings(defaultedVectors.mappings, documentSource);
+      validateCartesianPointMappings(defaultedVectors.mappings, documentSource);
+      validateCartesianShapeMappings(defaultedVectors.mappings, documentSource);
+      validateCompletionMappings(defaultedVectors.mappings, documentSource);
+      validateRankFeatureMappings(defaultedVectors.mappings, documentSource);
+      validateSparseVectorMappings(defaultedVectors.mappings, documentSource);
+      validateDenseVectorMappings(defaultedVectors.mappings);
+      validateTokenCountMappings(defaultedVectors.mappings);
+      validateRankVectorMappings(defaultedVectors.mappings, documentSource);
+      this.#assertDiskBbqLicense(defaultedVectors.mappings);
+      this.#assertRankVectorsLicense(defaultedVectors.mappings);
+    }
     const reusableInferenceFields = !internalCopy && pipelineWasExecuted
       ? undefined
       : effectiveOptions.semanticTextInferenceFields;
@@ -17532,12 +17865,16 @@ export class ElasticsearchEngine {
       : { ...semanticTextInferenceFields, ...semanticInferenceFields };
     if (inferred.changed || normalizedConstants.changed || normalizedVectors.changed || normalizedRankVectors.changed || defaultedVectors.changed) {
       const metadata: IndexMetadata = { ...state.metadata, mappings: defaultedVectors.mappings };
-      const mappingEvent: StoreEvent = { type: "update-index-metadata", metadata, documentShardId: writeShard.id };
+      const mappingEvent: StoreEvent = {
+        type: "update-index-metadata", metadata, documentShardId: writeShard.id,
+        ...(inferred.changed && !normalizedConstants.changed && !normalizedVectors.changed
+          && !normalizedRankVectors.changed && !defaultedVectors.changed ? { inferredFields: inferred.addedFields } : {}),
+      };
       await this.#eventLog.append(mappingEvent);
       this.#applyEvent(mappingEvent);
       state = this.#indices.get(targetName)!;
     }
-    const nextVersion = nextDocumentVersion(previous, effectiveOptions);
+    const nextVersion = nextDocumentVersion(previousVersion, effectiveOptions);
     const storedSourceNumberTokens = filterJsonNumberTokens(documentSource, jsonNumberTokensFor(documentSource) ?? sourceNumberTokens);
     const document: StoredDocument = {
       id: documentId,
@@ -17556,14 +17893,14 @@ export class ElasticsearchEngine {
     await this.#eventLog.append(event);
     this.#applyEvent(event);
     await this.#persistShardEvent(event);
-    return {
+    return markShardWriteTarget({
       _index: targetName,
       _id: documentId,
       _version: document.version,
-      result: previous ? "updated" : "created",
+      result: previous ? "updated" as const : "created" as const,
       _seq_no: document.seqNo,
       _primary_term: document.primaryTerm,
-    };
+    }, state.metadata, shard.id);
   }
 
   async #writeFailureDocumentUnlocked(
@@ -17571,6 +17908,8 @@ export class ElasticsearchEngine {
     context: FailureStoreWriteContext,
     error: ApiError,
   ): Promise<WriteResult> {
+    const originalSource = context.originalSource;
+    if (!originalSource) throw new Error("data stream failure-store context is missing its original source");
     let currentStream = this.#dataStreams.get(stream.name);
     if (!currentStream) throw notFound("resource_not_found_exception", `data stream [${stream.name}] not found`);
     let failureStore = currentStream.failureStore ?? { generation: 0, indices: [] };
@@ -17591,7 +17930,7 @@ export class ElasticsearchEngine {
       this.#applyEvent(event);
       failureStore = currentStream.failureStore!;
     }
-    const source = context.failureSource ?? context.originalSource;
+    const source = context.failureSource ?? originalSource;
     const ingestFailure = ingestFailureMetadataByError.get(error);
     const failureSource: DocumentSource = {
       "@timestamp": new Date().toISOString(),
@@ -17599,7 +17938,7 @@ export class ElasticsearchEngine {
         id: context.documentId,
         index: context.logicalTargetName ?? stream.name,
         ...(context.routing === undefined ? {} : { routing: context.routing }),
-        source: clone(context.stage === "pipeline" ? context.originalSource : source),
+        source: cloneJsonData(context.stage === "pipeline" ? originalSource : source),
       },
       error: {
         type: error.type,
@@ -17612,7 +17951,7 @@ export class ElasticsearchEngine {
       },
     };
     const result = await this.#putDocumentUnlocked(failureIndexName, randomUUID(), failureSource, { opType: "create" });
-    return { ...result, failure_store: "used" };
+    return Object.assign(result, { failure_store: "used" as const });
   }
 
   getDocument(
@@ -17761,7 +18100,7 @@ export class ElasticsearchEngine {
     const resolveTermsLookup = this.#createTermsLookupResolver();
     const resolvePercolateDocument = this.#createPercolateDocumentResolver();
     const metadataList = this.listIndices(patterns);
-    const policies = this.#authorizeIndexRead(patterns, metadataList);
+    const policies = this.#queryIndexReadPolicies(patterns, metadataList);
     for (const metadata of metadataList) {
       const original = this.#indices.get(metadata.name);
       if (!original) continue;
@@ -17820,42 +18159,52 @@ export class ElasticsearchEngine {
   }
 
   async deleteDocument(indexName: string, id: string, routing?: string, options: WriteOptions = {}): Promise<DeleteResult> {
-    validateWriteOptions(options);
-    return this.#mutex.runExclusive(() => retryStalePrimaryProposal(async () => {
-      const targets = this.#readIndexNames(indexName);
+    validateWriteOptions(options, "delete");
+    return this.#withMutationLock(() => retryStalePrimaryProposal(async () => {
+      let logicalName = indexName;
+      if ((options.versionType === "external" || options.versionType === "external_gte") && !this.#resourceNameExists(indexName)) {
+        logicalName = (await this.#resolveIngestWriteTarget(indexName)).logicalName;
+      }
+      if (this.#writeDataStreamName(logicalName)) {
+        throw badRequest("only write ops with an op_type of create are allowed in data streams");
+      }
+      const targets = this.#readIndexNames(logicalName);
       for (const target of targets) {
         const state = this.#indices.get(target);
         if (state) this.#assertIndexWritable(state, true);
       }
       const targetName = targets.find((target) => {
         const state = this.#indices.get(target);
-        return state ? shardContainingDocument(state, id, routing)?.documents.has(id) : false;
-      });
+        if (!state) return false;
+        const shard = shardFor(state, id, routing);
+        return shard.documents.has(id) || retainedDeletedVersion(shard, state.metadata.settings, id) !== undefined;
+      }) ?? this.#writeIndexName(logicalName);
       const state = targetName ? this.#indices.get(targetName) : undefined;
-      const shard = state ? shardContainingDocument(state, id, routing) : undefined;
+      const shard = state ? shardFor(state, id, routing) : undefined;
       const previous = shard?.documents.get(id);
-      if (!targetName || !state || !previous) throw notFound("document_missing_exception", `document [${id}] not found`);
-      assertWriteConditions(previous, options);
-      const seqNo = shard!.nextSeqNo;
-      const event: StoreEvent = { type: "delete-document", index: targetName, id, seqNo, shardId: shard!.id };
+      if (!targetName || !state || !shard) throw notFound("document_missing_exception", `document [${id}] not found`);
+      const previousVersion = previous ?? retainedDeletedVersion(shard, state.metadata.settings, id);
+      assertWriteConditions(previousVersion, options);
+      const version = nextDocumentVersion(previousVersion, options);
+      const event = documentDeleteEvent(targetName, id, shard, version);
       await this.#eventLog.append(event);
       this.#applyEvent(event);
       await this.#persistShardEvent(event);
-      return {
+      return markShardWriteTarget({
         _index: targetName,
         _id: id,
-        _version: nextDocumentVersion(previous, options),
-        result: "deleted",
-        _seq_no: seqNo,
-        _primary_term: previous.primaryTerm,
-      };
+        _version: version,
+        result: previous ? "deleted" as const : "not_found" as const,
+        _seq_no: event.seqNo,
+        _primary_term: event.deletedVersion!.primaryTerm,
+      }, state.metadata, shard.id);
     }));
   }
 
   async updateDocument(indexName: string, id: string, partial: unknown, routing?: string, options: WriteOptions = {}): Promise<WriteResult> {
     assertSource(partial);
-    validateWriteOptions(options);
-    return this.#mutex.runExclusive(() => retryStalePrimaryProposal(async () => {
+    validateWriteOptions(options, "update");
+    return this.#withMutationLock(() => retryStalePrimaryProposal(async () => {
       const targets = this.#readIndexNames(indexName);
       for (const target of targets) {
         const state = this.#indices.get(target);
@@ -17902,8 +18251,8 @@ export class ElasticsearchEngine {
     _seq_no: number;
     _primary_term: number;
   }> {
-    validateWriteOptions(options);
-    return this.#mutex.runExclusive(() => retryStalePrimaryProposal(async () => {
+    validateWriteOptions(options, "update");
+    return this.#withMutationLock(() => retryStalePrimaryProposal(async () => {
       const targets = this.#readIndexNames(indexName);
       for (const target of targets) {
         const state = this.#indices.get(target);
@@ -17967,19 +18316,19 @@ export class ElasticsearchEngine {
         ...(current.routing === undefined ? {} : { routing: current.routing }),
       });
       if (execution.op === "delete") {
-        const seqNo = shard.nextSeqNo;
-        const event: StoreEvent = { type: "delete-document", index: targetName, id, seqNo, shardId: shard.id };
+        const version = nextDocumentVersion(current, options);
+        const event = documentDeleteEvent(targetName, id, shard, version);
         await this.#eventLog.append(event);
         this.#applyEvent(event);
         await this.#persistShardEvent(event);
-        return {
+        return markShardWriteTarget({
           _index: targetName,
           _id: id,
-          _version: nextDocumentVersion(current, options),
-          result: "deleted",
-          _seq_no: seqNo,
-          _primary_term: current.primaryTerm,
-        };
+          _version: version,
+          result: "deleted" as const,
+          _seq_no: event.seqNo,
+          _primary_term: event.deletedVersion!.primaryTerm,
+        }, state.metadata, shard.id);
       }
       if (execution.op === "noop"
         || JSON.stringify(execution.source) === JSON.stringify(current.source)) {
@@ -18866,6 +19215,7 @@ export class ElasticsearchEngine {
         resolveTermsLookup,
         resolvePercolateDocument,
         allowExpensiveQueries,
+        searchMaxBuckets(this.getEffectiveClusterSetting("search.max_buckets")),
       );
       this.#recordSearchFieldUsage(searchStates, request);
       this.#recordSearchAggregationUsage(searchStates, request);
@@ -18898,6 +19248,7 @@ export class ElasticsearchEngine {
         resolveTermsLookup,
         resolvePercolateDocument,
         allowExpensiveQueries,
+        searchMaxBuckets(this.getEffectiveClusterSetting("search.max_buckets")),
       );
       this.#recordSearchFieldUsage(searchStates, request);
       this.#recordSearchAggregationUsage(searchStates, request);
@@ -18923,6 +19274,7 @@ export class ElasticsearchEngine {
       resolveTermsLookup,
       resolvePercolateDocument,
       allowExpensiveQueries,
+      searchMaxBuckets(this.getEffectiveClusterSetting("search.max_buckets")),
     );
     this.#recordSearchFieldUsage(searchStates, request);
     this.#recordSearchAggregationUsage(searchStates, request);
@@ -18998,6 +19350,7 @@ export class ElasticsearchEngine {
       resolveTermsLookup,
       resolvePercolateDocument,
       allowExpensiveQueries,
+      searchMaxBuckets(this.getEffectiveClusterSetting("search.max_buckets")),
     );
     this.#recordSearchFieldUsage(searchStates, request);
     this.#recordSearchAggregationUsage(searchStates, request);
@@ -19134,6 +19487,7 @@ export class ElasticsearchEngine {
       resolveTermsLookup,
       resolvePercolateDocument,
       allowExpensiveQueries,
+      searchMaxBuckets(this.getEffectiveClusterSetting("search.max_buckets")),
     );
     this.#recordSearchFieldUsage(searchStates, request);
     this.#recordSearchAggregationUsage(searchStates, request);
@@ -19501,7 +19855,7 @@ export class ElasticsearchEngine {
     options: ResolveIndexOptions = {},
   ): number {
     const metadata = this.listIndices(patterns ?? "*", options);
-    const policies = this.#authorizeIndexRead(patterns, metadata);
+    const policies = this.#queryIndexReadPolicies(patterns, metadata);
     let count = 0;
     const resolveGeoShape = this.#createGeoShapeResolver();
     const resolveTermsLookup = this.#createTermsLookupResolver();
@@ -19550,9 +19904,13 @@ export class ElasticsearchEngine {
     return this.listIndices(patterns).map((metadata) => {
       const state = this.#indices.get(metadata.name)!;
       let storeBytes = 0;
-      const documents = documentsForIndex(state);
-      for (const document of documents) storeBytes += Buffer.byteLength(JSON.stringify(document.source));
-      return { metadata, documentCount: documents.length, storeBytes };
+      let documentCount = 0;
+      for (const shard of state.shards) {
+        const stats = this.shardStats(metadata.name, shard.id);
+        storeBytes += stats.storeBytes;
+        documentCount += stats.documentCount;
+      }
+      return { metadata, documentCount, storeBytes };
     });
   }
 
@@ -19655,11 +20013,45 @@ export class ElasticsearchEngine {
     if (!state) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
     const shard = state.shards[shardId];
     if (!shard) throw badRequest(`index [${indexName}] does not have shard [${shardId}]`);
-    let storeBytes = 0;
-    for (const document of shard.documents.values()) {
-      storeBytes += Buffer.byteLength(JSON.stringify(document.source));
+    const cacheKey = this.#shardStoreBytesKey(state.metadata, shardId);
+    let storeBytes = this.#shardStoreBytes.get(cacheKey);
+    if (storeBytes === undefined) {
+      storeBytes = 0;
+      for (const document of shard.documents.values()) {
+        storeBytes += Buffer.byteLength(JSON.stringify(document.source));
+      }
+      this.#shardStoreBytes.set(cacheKey, storeBytes);
     }
     return { documentCount: shard.documents.size, storeBytes };
+  }
+
+  #shardStoreBytesKey(metadata: IndexMetadata, shardId: number): string {
+    return `${metadata.uuid ?? metadata.name}\u0000${shardId}`;
+  }
+
+  #invalidateShardStoreBytes(metadata: IndexMetadata, shardId: number): void {
+    this.#shardStoreBytes.delete(this.#shardStoreBytesKey(metadata, shardId));
+  }
+
+  #clearShardStoreBytesForIndex(metadata: IndexMetadata): void {
+    const prefix = `${metadata.uuid ?? metadata.name}\u0000`;
+    for (const key of this.#shardStoreBytes.keys()) {
+      if (key.startsWith(prefix)) this.#shardStoreBytes.delete(key);
+    }
+  }
+
+  #adjustCachedShardStoreBytes(
+    metadata: IndexMetadata,
+    shardId: number,
+    previous: StoredDocument | undefined,
+    next: StoredDocument | undefined,
+  ): void {
+    const cacheKey = this.#shardStoreBytesKey(metadata, shardId);
+    const current = this.#shardStoreBytes.get(cacheKey);
+    if (current === undefined) return;
+    const previousBytes = previous === undefined ? 0 : Buffer.byteLength(JSON.stringify(previous.source));
+    const nextBytes = next === undefined ? 0 : Buffer.byteLength(JSON.stringify(next.source));
+    this.#shardStoreBytes.set(cacheKey, current + nextBytes - previousBytes);
   }
 
   async deleteByQuery(patterns: string, query: unknown, routing?: string): Promise<Record<string, unknown>> {
@@ -19667,10 +20059,10 @@ export class ElasticsearchEngine {
     const resolveGeoShape = this.#createGeoShapeResolver();
     const resolveTermsLookup = this.#createTermsLookupResolver();
     const resolvePercolateDocument = this.#createPercolateDocumentResolver();
-    return this.#mutex.runExclusive(async () => {
+    const remove = async () => {
       let deleted = 0;
       const indices = this.listIndices(patterns);
-      const policies = this.#authorizeIndexRead(patterns, indices);
+      const policies = this.#queryIndexReadPolicies(patterns, indices);
       for (const metadata of indices) {
         const original = this.#indices.get(metadata.name);
         if (!original) continue;
@@ -19703,14 +20095,8 @@ export class ElasticsearchEngine {
             resolveTermsLookup,
             resolvePercolateDocument,
           })) continue;
-          const shard = shardFor(state, document.id, document.routing);
-          const event: StoreEvent = {
-            type: "delete-document",
-            index: metadata.name,
-            id: document.id,
-            seqNo: shard.nextSeqNo,
-            shardId: shard.id,
-          };
+          const shard = shardFor(original, document.id, document.routing);
+          const event = documentDeleteEvent(metadata.name, document.id, shard, document.version + 1);
           await this.#eventLog.append(event);
           this.#applyEvent(event);
           await this.#persistShardEvent(event);
@@ -19729,7 +20115,10 @@ export class ElasticsearchEngine {
         throttled_millis: 0,
         failures: [],
       };
-    });
+    };
+    return this.#eventLog.supportsLocalAppendBatch
+      ? this.withShardWriteBatch(remove)
+      : this.#mutex.runExclusive(remove);
   }
 
   async updateByQuery(patterns: string, query: unknown, partial: unknown, routing?: string): Promise<Record<string, unknown>> {
@@ -19743,7 +20132,7 @@ export class ElasticsearchEngine {
       let total = 0;
       let noops = 0;
       const indices = this.listIndices(patterns);
-      const policies = this.#authorizeIndexRead(patterns, indices);
+      const policies = this.#queryIndexReadPolicies(patterns, indices);
       for (const metadata of indices) {
         const original = this.#indices.get(metadata.name);
         if (!original) continue;
@@ -19821,7 +20210,7 @@ export class ElasticsearchEngine {
     const resolveTermsLookup = this.#createTermsLookupResolver();
     const resolvePercolateDocument = this.#createPercolateDocumentResolver();
     const sources = this.listIndices(sourcePattern);
-    const policies = this.#authorizeIndexRead(sourcePattern, sources);
+    const policies = this.#queryIndexReadPolicies(sourcePattern, sources);
     const documents = sources.flatMap((metadata) => {
       const state = this.#indices.get(metadata.name);
       if (!state) return [];

@@ -2,6 +2,8 @@ import { createHash, createHmac, createPublicKey, randomBytes, timingSafeEqual, 
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
+import { OidcAuthenticationError } from '../error-definitions.js';
+
 
 export interface OidcRealmDefinition {
   name: string;
@@ -43,12 +45,7 @@ export interface OidcAuthenticationResult {
   oidcSession: OidcSessionData;
 }
 
-export class OidcAuthenticationError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
-    super(message, options);
-    this.name = "OidcAuthenticationError";
-  }
-}
+export { OidcAuthenticationError } from '../error-definitions.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -389,7 +386,7 @@ function verifyIdTokenSignature(
   const jwk = candidates[0]!;
   let key: ReturnType<typeof createPublicKey>;
   try {
-    key = createPublicKey({ key: jwk as unknown as import("node:crypto").JsonWebKey, format: "jwk" });
+    key = createPublicKey({ key: jwk as unknown as import("node:crypto").JsonWebKeyInput["key"], format: "jwk" });
   } catch (error) {
     throw new OidcAuthenticationError("OpenID Connect ID Token signing key is invalid", { cause: error });
   }

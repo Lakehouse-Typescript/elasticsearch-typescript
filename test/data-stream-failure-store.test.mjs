@@ -292,6 +292,48 @@ test("failure-store lifecycle expires rolled-over indices while the main data st
   assert.equal(engine.getIndex(updated.failureStore.indices[0]).name, updated.failureStore.indices[0]);
 });
 
+test("a regular-index pipeline reroute preserves its source for a data stream failure store", async (t) => {
+  const dataPath = await mkdtemp(join(tmpdir(), "elasticsearch-ts-rerouted-failure-store-"));
+  const server = await startServer(dataPath, "rerouted-data-stream-failure-store-test");
+  t.after(async () => {
+    await closeServer(server);
+    await rm(dataPath, { recursive: true, force: true });
+  });
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  assert.equal((await request(baseUrl, "/_index_template/rerouted-failure-template", "PUT", {
+    index_patterns: ["rerouted-failure-*"],
+    data_stream: {},
+    template: {
+      data_stream_options: { failure_store: { enabled: true } },
+      mappings: { properties: {
+        "@timestamp": { type: "date" },
+        count: { type: "long" },
+      } },
+    },
+  })).status, 200);
+  assert.equal((await request(baseUrl, "/_ingest/pipeline/route-to-failure-stream", "PUT", {
+    processors: [{ reroute: { destination: "rerouted-failure-events" } }],
+  })).status, 200);
+  assert.equal((await request(baseUrl, "/_data_stream/rerouted-failure-events", "PUT")).status, 200);
+  assert.equal((await request(baseUrl, "/ordinary-index", "PUT")).status, 200);
+
+  const failure = await request(
+    baseUrl,
+    "/ordinary-index/_create/routed?pipeline=route-to-failure-stream&refresh=true",
+    "PUT",
+    { "@timestamp": "2026-12-21T00:00:00Z", count: "not-a-number" },
+  );
+  assert.equal(failure.status, 201, JSON.stringify(failure.body));
+  assert.equal(failure.body.failure_store, "used");
+
+  const failures = await request(baseUrl, "/rerouted-failure-events::failures/_search");
+  assert.equal(failures.status, 200, JSON.stringify(failures.body));
+  assert.equal(failures.body.hits.total.value, 1);
+  assert.equal(failures.body.hits.hits[0]._source.document.index, "rerouted-failure-events");
+  assert.equal(failures.body.hits.hits[0]._source.document.source.count, "not-a-number");
+});
+
 test("failure-store searches require the read_failure_store privilege", async (t) => {
   const dataPath = await mkdtemp(join(tmpdir(), "elasticsearch-ts-failure-auth-"));
   const server = await listenElasticsearchServer({

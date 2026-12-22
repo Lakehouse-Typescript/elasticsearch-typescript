@@ -1835,7 +1835,7 @@ export function writeLuceneStoredDocumentsCommit(
   for (const document of documents) {
     if (!document.id || ids.has(document.id)) throw new Error(`Lucene commit contains an empty or duplicate document ID [${document.id}]`);
     ids.add(document.id);
-    if (!Number.isSafeInteger(document.version) || document.version < 1
+    if (!Number.isSafeInteger(document.version) || document.version < 0
       || !Number.isSafeInteger(document.seqNo) || document.seqNo < 0
       || !Number.isSafeInteger(document.primaryTerm) || document.primaryTerm < 1) {
       throw new RangeError(`Lucene document [${document.id}] has invalid sequence or version metadata`);

@@ -278,7 +278,7 @@ function openTransportSocket(
     socket.on("data", (chunk) => {
       try {
         onSocketActivity(socket);
-        for (const frame of decoder.push(chunk)) {
+        for (const frame of decoder.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))) {
           if ("type" in frame) continue;
           if (settled) {
             onTransportFrame(socket, frame);

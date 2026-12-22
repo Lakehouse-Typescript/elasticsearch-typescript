@@ -9,6 +9,8 @@ import { decryptXml } from "@node-saml/node-saml/lib/xml.js";
 import { toPem as readJavaKeystore, type JksResult } from "jks-js";
 import { CertBag, ContentInfo, PFX, PKCS8ShroudedKeyBag, PrivateKeyInfo } from "pkijs";
 import { parse as parseYaml } from "yaml";
+import { SamlAuthenticationError } from '../error-definitions.js';
+
 
 const SAML_METADATA_NAMESPACE = "urn:oasis:names:tc:SAML:2.0:metadata";
 const SAML_PROTOCOL_NAMESPACE = "urn:oasis:names:tc:SAML:2.0:protocol";
@@ -85,15 +87,7 @@ export interface SamlRealmDefinition {
   cacheProvider: SamlRealmCacheProvider;
 }
 
-export class SamlAuthenticationError extends Error {
-  readonly statusCode: number;
-
-  constructor(message: string, statusCode = 401, options?: ErrorOptions) {
-    super(message, options);
-    this.name = "SamlAuthenticationError";
-    this.statusCode = statusCode;
-  }
-}
+export { SamlAuthenticationError } from '../error-definitions.js';
 
 interface SamlAttributeValues {
   name: string;

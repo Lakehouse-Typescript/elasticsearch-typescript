@@ -44,3 +44,31 @@ export function ipAddressBytes(address: IpAddress): Buffer {
   }
   return bytes;
 }
+
+export function ipAddressValue(address: IpAddress): bigint {
+  return address.version === 4 ? (0xffffn << 32n) | address.value : address.value;
+}
+
+export function formatIpAddressValue(value: bigint): string {
+  const ipv4Base = 0xffffn << 32n;
+  if (value >= ipv4Base && value <= ipv4Base + 0xffffffffn) {
+    return [24n, 16n, 8n, 0n].map((shift) => String((value >> shift) & 255n)).join(".");
+  }
+  const groups = Array.from({ length: 8 }, (_, index) => ((value >> BigInt((7 - index) * 16)) & 0xffffn).toString(16));
+  return new URL(`http://[${groups.join(":")}]/`).hostname.slice(1, -1);
+}
+
+export function parseIpCidr(value: string): { lower: bigint; upper: bigint } | undefined {
+  const match = /^(.+)\/(\d+)$/u.exec(value);
+  if (!match) return undefined;
+  const address = parseIpAddress(match[1]!);
+  const prefix = Number(match[2]);
+  if (!address || !Number.isInteger(prefix) || prefix < 0 || prefix > address.bits) return undefined;
+  const hostBits = BigInt(address.bits - prefix);
+  const lower = (address.value >> hostBits) << hostBits;
+  const upper = lower + (1n << hostBits) - 1n;
+  return {
+    lower: ipAddressValue({ ...address, value: lower }),
+    upper: ipAddressValue({ ...address, value: upper }),
+  };
+}

@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { decodeTransportVInt, type ElasticsearchTransportPacket } from "./transport-wire.js";
 import type { ResolveIndexOptions } from "./resolve-index.js";
 import type { SearchHit, SearchRequest, SearchResult } from "./types.js";
@@ -25,7 +24,7 @@ export interface RemoteSearchHitShardTarget {
   primaryTerm: number;
 }
 
-function encodeVInt(value) {
+function encodeVInt(value: number): Buffer {
     if (!Number.isSafeInteger(value) || value < 0 || value > 0x7fff_ffff) {
         throw new RangeError("Elasticsearch search transport integer must be a non-negative signed 32-bit integer");
     }
@@ -38,7 +37,7 @@ function encodeVInt(value) {
     bytes.push(remaining);
     return Buffer.from(bytes);
 }
-function encodeVLong(value) {
+function encodeVLong(value: bigint): Buffer {
     if (value < 0n || value > 0x7fffffffffffffffn) {
         throw new RangeError("Elasticsearch search transport long must be a non-negative signed 64-bit integer");
     }
@@ -50,20 +49,20 @@ function encodeVLong(value) {
     }
     return Buffer.from([...bytes, Number(remaining)]);
 }
-function encodeString(value) {
+function encodeString(value: string): Buffer {
     const bytes = Buffer.from(value, "utf8");
     return Buffer.concat([encodeVInt(bytes.length), bytes]);
 }
-function encodeStringArray(values) {
+function encodeStringArray(values: string[]): Buffer {
     return Buffer.concat([encodeVInt(values.length), ...values.map(encodeString)]);
 }
-function encodeOptionalString(value) {
+function encodeOptionalString(value?: string): Buffer {
     return value === undefined ? Buffer.from([0]) : Buffer.concat([Buffer.from([1]), encodeString(value)]);
 }
-function encodeOptionalBoolean(value) {
+function encodeOptionalBoolean(value?: boolean): Buffer {
     return Buffer.from([value === undefined ? 2 : value ? 1 : 0]);
 }
-function encodeOptionalInt(value) {
+function encodeOptionalInt(value?: number): Buffer {
     if (value === undefined)
         return Buffer.from([0]);
     if (!Number.isInteger(value) || value < -0x8000_0000 || value > 0x7fff_ffff) {
@@ -74,7 +73,7 @@ function encodeOptionalInt(value) {
     bytes.writeInt32BE(value, 1);
     return bytes;
 }
-function encodeOptionalFloat(value) {
+function encodeOptionalFloat(value?: number): Buffer {
     if (value === undefined)
         return Buffer.from([0]);
     if (!Number.isFinite(value))
@@ -84,13 +83,13 @@ function encodeOptionalFloat(value) {
     bytes.writeFloatBE(value, 1);
     return bytes;
 }
-function encodeZLong(value) {
+function encodeZLong(value: bigint): Buffer {
     return encodeVLong(value >= 0n ? value * 2n : -value * 2n - 1n);
 }
-function encodeTimeValue(duration, timeUnitOrdinal) {
+function encodeTimeValue(duration: bigint, timeUnitOrdinal: number): Buffer {
     return Buffer.concat([encodeZLong(duration), Buffer.from([timeUnitOrdinal])]);
 }
-function encodeOptionalTimeValue(durationMs) {
+function encodeOptionalTimeValue(durationMs?: number): Buffer {
     if (durationMs === undefined)
         return Buffer.from([0]);
     if (!Number.isSafeInteger(durationMs) || durationMs <= 0)
@@ -101,8 +100,9 @@ function encodeOptionalTimeValue(durationMs) {
         return Buffer.concat([Buffer.from([1]), encodeTimeValue(BigInt(durationMs / 1_000), 3)]);
     return Buffer.concat([Buffer.from([1]), encodeTimeValue(BigInt(durationMs), 2)]);
 }
-function emptySearchSource(pageSize, transportVersion, request = {}) {
+function emptySearchSource(pageSize: number, transportVersion: number, request: SearchRequest = {}): Buffer {
     const unsupported = [
+        ["collapse", request.collapse],
         ["docvalue_fields", request.docvalue_fields],
         ["fields", request.fields],
         ["highlight", request.highlight],
@@ -124,7 +124,7 @@ function emptySearchSource(pageSize, transportVersion, request = {}) {
     if (request.min_score !== undefined && (typeof request.min_score !== "number" || !Number.isFinite(request.min_score))) {
         throw new TypeError("cross-cluster Search [min_score] must be a finite number");
     }
-    let totalHitsLimit;
+    let totalHitsLimit: number | undefined;
     if (request.track_total_hits === true)
         totalHitsLimit = 0x7fff_ffff;
     else if (request.track_total_hits === false)
@@ -185,7 +185,7 @@ export function encodeRemoteSearchQueryRequestPayload(indices: string[], request
     const pageSize = request.size ?? 10;
     return encodeSearchRequestPayload(indices, pageSize, transportVersion, undefined, request);
 }
-function encodeSearchRequestPayload(index, pageSize, transportVersion, scrollKeepAliveMs, request = {}) {
+function encodeSearchRequestPayload(index: string | string[], pageSize: number, transportVersion: number, scrollKeepAliveMs: number | undefined, request: SearchRequest = {}): Buffer {
     const indices = typeof index === "string" ? [index] : index;
     if (indices.length === 0 || indices.some((value) => value.length === 0))
         throw new TypeError("remote search requires an index name");
@@ -246,9 +246,9 @@ export interface RemoteSearchHit { id: string; index: string; score: number; ver
 export interface RemoteSearchResponse { hits: RemoteSearchHit[]; totalHits?: number; totalHitsRelation?: "eq" | "gte"; maxScore?: number; scrollId?: string; aggregations?: Record<string, unknown>; timedOut: boolean; took: number; totalShards: number; successfulShards: number; skippedShards: number; }
 
 class SearchTransportReader {
-    buffer;
-    #offset;
-    constructor(buffer, offset) {
+    readonly buffer: Buffer;
+    #offset: number;
+    constructor(buffer: Buffer, offset: number) {
         this.buffer = buffer;
         this.#offset = offset;
     }
@@ -258,7 +258,7 @@ class SearchTransportReader {
     get offset() {
         return this.#offset;
     }
-    advance(length) {
+    advance(length: number): void {
         if (!Number.isSafeInteger(length) || length < 0 || length > this.remaining)
             throw new RangeError("incomplete Elasticsearch search transport payload");
         this.#offset += length;
@@ -266,7 +266,7 @@ class SearchTransportReader {
     readByte() {
         if (this.remaining < 1)
             throw new RangeError("incomplete Elasticsearch search transport response");
-        return this.buffer[this.#offset++];
+        return this.buffer[this.#offset++]!;
     }
     readBoolean() {
         const offset = this.#offset;
@@ -350,7 +350,7 @@ class SearchTransportReader {
         this.#offset += 4;
         return value;
     }
-    readBytes(length) {
+    readBytes(length: number): Buffer {
         if (!Number.isSafeInteger(length) || length < 0 || length > this.remaining) {
             throw new RangeError("incomplete Elasticsearch search transport byte sequence");
         }
@@ -381,7 +381,7 @@ class SearchTransportReader {
         return this.readBoolean() ? this.readFloat() : undefined;
     }
 }
-function readOptionalTimeValue(reader) {
+function readOptionalTimeValue(reader: SearchTransportReader): string | undefined {
     if (!reader.readBoolean()) return undefined;
     const value = reader.readZLong();
     const unit = reader.readByte();
@@ -390,13 +390,13 @@ function readOptionalTimeValue(reader) {
     return value.toString() + suffix;
 }
 
-function readQueryBuilder(reader, transportVersion) {
+function readQueryBuilder(reader: SearchTransportReader, transportVersion: number): Record<string, unknown> {
     const decoded = decodeElasticsearchQueryBuilder(reader.buffer, reader.offset, transportVersion);
     reader.advance(decoded.bytesRead);
     return decoded.query;
 }
 
-function readIndexOptions(reader, transportVersion) {
+function readIndexOptions(reader: SearchTransportReader, transportVersion: number): ResolveIndexOptions {
     const flags = new Set(Array.from({ length: reader.readCollectionSize() }, () => reader.readVInt()));
     const wildcardStates = new Set(Array.from({ length: reader.readCollectionSize() }, () => reader.readVInt()));
     if (transportVersion >= INDICES_OPTIONS_RESOLUTION_MODE) reader.readByte();
@@ -524,28 +524,28 @@ export function decodeRemoteSearchClearScrollRequestPayload(payload: Buffer): st
     return scrollIds;
 }
 
-function encodeSearchInt(value) {
+function encodeSearchInt(value: number): Buffer {
     if (!Number.isInteger(value) || value < -0x80000000 || value > 0x7fffffff) throw new RangeError("Elasticsearch search transport integer must fit in a signed 32-bit value");
     const bytes = Buffer.allocUnsafe(4); bytes.writeInt32BE(value); return bytes;
 }
-function encodeSearchLong(value) {
+function encodeSearchLong(value: number): Buffer {
     if (!Number.isSafeInteger(value)) throw new RangeError("Elasticsearch search transport long must be a safe integer");
     const bytes = Buffer.allocUnsafe(8); bytes.writeBigInt64BE(BigInt(value)); return bytes;
 }
-function encodeSearchFloat(value) {
+function encodeSearchFloat(value: number): Buffer {
     const bytes = Buffer.allocUnsafe(4); bytes.writeFloatBE(value); return bytes;
 }
-function encodeSignedVInt(value) {
+function encodeSignedVInt(value: number): Buffer {
     if (!Number.isInteger(value) || value < -0x80000000 || value > 0x7fffffff) throw new RangeError("Elasticsearch search transport signed integer must fit in 32 bits");
     const bytes = []; let remaining = value >>> 0;
     while (remaining >= 0x80) { bytes.push((remaining & 0x7f) | 0x80); remaining >>>= 7; }
     bytes.push(remaining); return Buffer.from(bytes);
 }
-function encodeTransportText(value) {
+function encodeTransportText(value: string): Buffer {
     const bytes = Buffer.from(value, "utf8"); return Buffer.concat([encodeSearchInt(bytes.length), bytes]);
 }
-function encodeOptionalText(value) { return value === undefined ? encodeSearchInt(-1) : encodeTransportText(value); }
-function encodeSearchResponseHit(hit, target) {
+function encodeOptionalText(value?: string): Buffer { return value === undefined ? encodeSearchInt(-1) : encodeTransportText(value); }
+function encodeSearchResponseHit(hit: SearchHit, target: RemoteSearchHitShardTarget): Buffer {
     const score = hit._score === null ? Number.NaN : hit._score;
     const source = hit._source === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(hit._source), "utf8");
     return Buffer.concat([
@@ -578,7 +578,7 @@ export function encodeRemoteSearchResponsePayload(result: SearchResult, transpor
 export function encodeRemoteSearchClearScrollResponsePayload(result: { succeeded: boolean; num_freed: number }): Buffer {
     return Buffer.concat([Buffer.from([result.succeeded ? 1 : 0]), encodeVInt(result.num_freed)]);
 }
-function readSearchHit(reader) {
+function readSearchHit(reader: SearchTransportReader): RemoteSearchHit {
     const score = reader.readFloat();
     reader.readSignedVInt(); // rank, which is -1 when the hit has no rank
     const id = reader.readOptionalText();
@@ -613,13 +613,13 @@ function readSearchHit(reader) {
         throw new Error("remote search unexpectedly returned inner hits");
     if (id === undefined || index === undefined)
         throw new Error("remote search hit is missing its index or document ID");
-    let source = {};
+    let source: Record<string, unknown> = {};
     if (sourceBytes.length > 0) {
-        const parsed = JSON.parse(sourceBytes.toString("utf8"));
+        const parsed: unknown = JSON.parse(sourceBytes.toString("utf8"));
         if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
             throw new Error("remote search hit source must be a JSON object");
         }
-        source = parsed;
+        source = parsed as Record<string, unknown>;
     }
     if (version < 0n || version > BigInt(Number.MAX_SAFE_INTEGER)) {
         throw new RangeError("remote search hit version is outside the safe integer range");
@@ -638,7 +638,7 @@ export function decodeRemoteSearchResponse(packet: ElasticsearchTransportPacket)
     const reader = new SearchTransportReader(packet.message, packet.variableHeaderLength);
     const hasTotalHits = reader.readBoolean();
     const totalHits = hasTotalHits ? Number(reader.readVLong()) : undefined;
-    let totalHitsRelation;
+    let totalHitsRelation: "eq" | "gte" | undefined;
     if (hasTotalHits) {
         const relation = reader.readByte();
         if (relation !== 0 && relation !== 1)

@@ -1,15 +1,17 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, createReadStream, openSync, readSync } from "node:fs";
-import { chmod, open, mkdir, readFile, rename, stat, truncate, unlink } from "node:fs/promises";
+import { chmod, open, mkdir, readFile, rename, stat, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import { createInterface } from "node:readline";
-import { StringDecoder } from "node:string_decoder";
 import type { CcrRetentionLeaseRecord, StoredDocument, StoreEvent } from "./types.js";
-import { appendDurableLine, appendDurableLines } from "./durable-log.js";
+import { appendDurableLine, appendDurableLines, readCompleteLogLines, Utf8LogLineDecoder } from "./durable-log.js";
 import { AsyncMutex } from "./mutex.js";
 import {
+  cloneStoreEvent,
   restoreStoredDocumentSource,
   restoreStoreEvent,
+  serializeStoreEvent,
   storedDocumentForPersistence,
   storeEventForPersistence,
 } from "./rank-vector-storage.js";
@@ -25,6 +27,33 @@ interface EventLocation {
   offset: number;
   length: number;
   pending?: StoreEvent;
+}
+
+interface EventLogAppendBatchEntry {
+  readonly event: StoreEvent;
+  readonly serialized: string;
+  readonly hash: string;
+}
+
+interface EventLogAppendBatch {
+  readonly basePosition: number;
+  readonly baseHash: string;
+  readonly entries: EventLogAppendBatchEntry[];
+  readonly mutex: AsyncMutex;
+  hash: string;
+  flushAttempted: boolean;
+  flushError?: unknown;
+  flushed: boolean;
+  active: boolean;
+}
+
+/** @internal */
+export class EventLogAppendBatchFlushError extends Error {
+  constructor(cause: unknown, readonly operationError?: unknown) {
+    const causeMessage = cause instanceof Error ? cause.message : String(cause);
+    super(`event log append batch flush failed: ${causeMessage}`, { cause });
+    this.name = "EventLogAppendBatchFlushError";
+  }
 }
 
 export interface EventLogCheckpoint {
@@ -88,21 +117,13 @@ function parseCheckpoint(header: CheckpointHeader): EventLogCheckpoint {
 }
 
 export class EventLogCheckpointDecoder {
-  readonly #decoder = new StringDecoder("utf8");
+  readonly #decoder = new Utf8LogLineDecoder((line) => this.line(line));
   readonly #checksum = createHash("sha256");
-  #buffer = "";
   #checkpoint: EventLogCheckpoint | undefined;
   #complete = false;
 
   push(bytes: Buffer): void {
-    this.#buffer += this.#decoder.write(bytes);
-    let end = this.#buffer.indexOf("\n");
-    while (end >= 0) {
-      const line = this.#buffer.slice(0, end);
-      this.#buffer = this.#buffer.slice(end + 1);
-      this.line(line);
-      end = this.#buffer.indexOf("\n");
-    }
+    this.#decoder.push(bytes);
   }
 
   line(line: string): void {
@@ -145,8 +166,7 @@ export class EventLogCheckpointDecoder {
   }
 
   finish(): EventLogCheckpoint {
-    this.#buffer += this.#decoder.end();
-    if (this.#buffer.length || !this.#complete || !this.#checkpoint) throw new Error("Incomplete event log checkpoint");
+    if (this.#decoder.finish() || !this.#complete || !this.#checkpoint) throw new Error("Incomplete event log checkpoint");
     const state = this.#checkpoint.state as CheckpointState;
     return {
       ...this.#checkpoint,
@@ -170,15 +190,18 @@ function isShardEvent(event: StoreEvent): boolean {
 
 export const EMPTY_EVENT_LOG_HASH = createHash("sha256").update("elasticsearch-typescript-event-log-v1").digest("hex");
 
-function hashEvent(sequence: number, previousHash: string, event: StoreEvent): string {
+function hashEvent(sequence: number, previousHash: string, event: StoreEvent, serialized?: string): string {
   return createHash("sha256")
-    .update(`${sequence}\n${previousHash}\n${JSON.stringify(storeEventForPersistence(event))}`)
+    .update(`${sequence}\n${previousHash}\n`)
+    .update(serialized ?? serializeStoreEvent(event))
     .digest("hex");
 }
 
 export class EventLog {
   readonly path: string;
   readonly #mutationMutex = new AsyncMutex();
+  readonly #appendBatchMutex = new AsyncMutex();
+  readonly #appendBatchContext = new AsyncLocalStorage<EventLogAppendBatch>();
   #events: EventLocation[] = [];
   #hashes: string[] = [];
   #committedPosition = 0;
@@ -191,7 +214,9 @@ export class EventLog {
   #publisher: ((entry: EventLogEntry) => Promise<void>) | undefined;
   #commitPublisher: ((position: number) => Promise<void>) | undefined;
   #abortPublisher: ((position: number) => Promise<void>) | undefined;
+  #localBatchAllowed: (() => boolean) | undefined;
   #activeAppend: { sequence: number; event: StoreEvent } | undefined;
+  #pendingAppendBatch: EventLogAppendBatch | undefined;
   #truncatingFrom: number | undefined;
   #replacingCheckpoint = false;
 
@@ -215,7 +240,6 @@ export class EventLog {
     const events: StoreEvent[] = [];
     const locations: EventLocation[] = [];
     const hashes: string[] = [];
-    let buffer = "";
     let lineNumber = 0;
     let completeBytes = 0;
     let checkpoint: EventLogCheckpoint | undefined;
@@ -258,27 +282,13 @@ export class EventLog {
         throw new Error(`Invalid event log entry at line ${lineNumber}`, { cause: error });
       }
     };
-    if (logExists) {
-      const decoder = new StringDecoder("utf8");
-      for await (const chunk of createReadStream(this.path)) {
-        buffer += decoder.write(chunk);
-        let lineEnd = buffer.indexOf("\n");
-        while (lineEnd >= 0) {
-          const line = buffer.slice(0, lineEnd);
-          buffer = buffer.slice(lineEnd + 1);
-          processLine(line, completeBytes);
-          completeBytes += Buffer.byteLength(`${line}\n`, "utf8");
-          lineEnd = buffer.indexOf("\n");
-        }
-      }
-      buffer += decoder.end();
-    }
+    if (logExists) await readCompleteLogLines(this.path, (line) => {
+      processLine(line, completeBytes);
+      completeBytes += Buffer.byteLength(line, "utf8") + 1;
+    });
     if (checkpointDecoder && !checkpointDecoder.complete) throw new Error("Incomplete event log checkpoint");
     this.#events = locations;
     this.#hashes = hashes;
-    if (buffer.length > 0 && logExists) {
-      await truncate(this.path, completeBytes);
-    }
     const commitPath = this.#commitPath;
     try {
       const commitState = JSON.parse(await readFile(commitPath, "utf8")) as { position?: unknown; hash?: unknown };
@@ -340,6 +350,10 @@ export class EventLog {
     return this.hashAt(this.#committedPosition)!;
   }
 
+  get supportsLocalAppendBatch(): boolean {
+    return this.#localBatchAllowed?.() ?? (!this.#proposer && !this.#publisher && !this.#commitPublisher && !this.#abortPublisher);
+  }
+
   get checkpointPosition(): number {
     return this.#basePosition;
   }
@@ -380,12 +394,18 @@ export class EventLog {
     this.#abortPublisher = publisher;
   }
 
+  setLocalBatchAllowed(allowed: (() => boolean) | undefined): void {
+    this.#localBatchAllowed = allowed;
+  }
+
   setAdmissionCheck(check: ((event: StoreEvent) => void) | undefined): void {
     this.#admissionCheck = check;
   }
 
   async compact(state: unknown): Promise<boolean> {
-    return this.#mutationMutex.runExclusive(async () => {
+    return this.#appendBatchMutex.runExclusive(async () => {
+      await this.#flushPendingAppendBatch();
+      return this.#mutationMutex.runExclusive(async () => {
       if (this.#activeAppend || this.position !== this.#committedPosition) {
         throw new Error("cannot compact an event log with an active or uncommitted append");
       }
@@ -398,11 +418,14 @@ export class EventLog {
       }
       await this.#replaceWithCheckpoint({ position: this.position, hash: this.hash, events, state });
       return true;
+      });
     });
   }
 
   async installCheckpoint(checkpoint: EventLogCheckpoint): Promise<void> {
-    await this.#mutationMutex.runExclusive(async () => {
+    await this.#appendBatchMutex.runExclusive(async () => {
+      await this.#flushPendingAppendBatch();
+      await this.#mutationMutex.runExclusive(async () => {
       if (this.#activeAppend || checkpoint.position < this.#committedPosition
         || checkpoint.position === this.#committedPosition && checkpoint.hash !== this.committedHash) {
         throw new Error("checkpoint conflicts with the committed event log");
@@ -412,6 +435,7 @@ export class EventLog {
         throw new Error("Invalid event log checkpoint");
       }
       await this.#replaceWithCheckpoint(checkpoint);
+      });
     });
   }
 
@@ -471,7 +495,7 @@ export class EventLog {
       }
       this.#basePosition = checkpoint.position;
       this.#baseHash = checkpoint.hash;
-      this.#checkpointEvents = structuredClone(checkpoint.events);
+    this.#checkpointEvents = checkpoint.events.map(cloneStoreEvent);
       this.#checkpointBytes = checkpointBytes;
       this.#events = [];
       this.#hashes = [];
@@ -482,16 +506,174 @@ export class EventLog {
     }
   }
 
+  async withAppendBatch<T>(operation: (flush: () => Promise<void>) => Promise<T>): Promise<T> {
+    const activeBatch = this.#appendBatchContext.getStore();
+    if (activeBatch?.active) return operation(() => this.#flushAppendBatch(activeBatch));
+
+    if (!this.supportsLocalAppendBatch) {
+      return operation(async () => undefined);
+    }
+
+    return this.#appendBatchMutex.runExclusive(async () => {
+      await this.#flushPendingAppendBatch();
+      await this.#discardLocalUncommittedTail();
+      const batch: EventLogAppendBatch = {
+        basePosition: this.position,
+        baseHash: this.hash,
+        entries: [],
+        mutex: new AsyncMutex(),
+        hash: this.hash,
+        flushAttempted: false,
+        flushed: false,
+        active: true,
+      };
+      this.#pendingAppendBatch = batch;
+      let result!: T;
+      let operationError: unknown;
+      let operationFailed = false;
+      try {
+        result = await this.#appendBatchContext.run(batch, () =>
+          operation(() => this.#flushAppendBatch(batch)));
+      } catch (error) {
+        operationError = error;
+        operationFailed = true;
+      } finally {
+        batch.active = false;
+      }
+
+      if (!batch.flushAttempted) {
+        try {
+          await this.#flushAppendBatch(batch);
+        } catch (error) {
+          batch.flushError = error;
+        }
+      }
+      const flushError = batch.flushed ? undefined : batch.flushError;
+      if (flushError !== undefined) throw new EventLogAppendBatchFlushError(flushError, operationFailed ? operationError : undefined);
+      if (operationFailed) throw operationError;
+      return result;
+    });
+  }
+
   async append(event: StoreEvent): Promise<number> {
+    const batch = this.#appendBatchContext.getStore();
+    if (batch?.active) {
+      return batch.mutex.runExclusive(async () => {
+        if (!this.supportsLocalAppendBatch) throw new Error("local event batching is no longer available");
+        this.#admissionCheck?.(event);
+        if (batch.flushed || batch.flushError !== undefined) {
+          throw new Error("event log append batch has already been flushed");
+        }
+        const clonedEvent = cloneStoreEvent(event);
+        const sequence = batch.basePosition + batch.entries.length;
+        const serialized = serializeStoreEvent(clonedEvent);
+        const hash = hashEvent(sequence, batch.hash, clonedEvent, serialized);
+        batch.entries.push({ event: clonedEvent, serialized, hash });
+        batch.hash = hash;
+        return sequence;
+      });
+    }
+
+    if (!this.supportsLocalAppendBatch) return this.#appendUnbatched(event);
+
+    return this.#appendBatchMutex.runExclusive(async () => {
+      await this.#flushPendingAppendBatch();
+      await this.#discardLocalUncommittedTail();
+      return this.#appendUnbatched(event);
+    });
+  }
+
+  async #discardLocalUncommittedTail(): Promise<void> {
+    if (this.#proposer || this.#publisher || this.#commitPublisher || this.#abortPublisher
+      || this.#committedPosition === this.position) return;
+    await this.#mutationMutex.runExclusive(() => this.#truncateUncommittedFrom(this.#committedPosition));
+  }
+
+  async #flushAppendBatch(batch: EventLogAppendBatch): Promise<void> {
+    if (batch.flushed) return;
+    if (batch.flushError !== undefined) throw batch.flushError;
+    batch.flushAttempted = true;
+    try {
+      if (batch.entries.length === 0) {
+        batch.flushed = true;
+        if (this.#pendingAppendBatch === batch) this.#pendingAppendBatch = undefined;
+        return;
+      }
+      const entries = [...batch.entries];
+      const lines = entries.map(({ serialized }) => serialized);
+      if (!this.supportsLocalAppendBatch) throw new Error("local event batching is no longer available");
+      await this.#mutationMutex.runExclusive(async () => {
+        if (this.position !== batch.basePosition || this.hash !== batch.baseHash ||
+          this.#committedPosition !== this.position) {
+          throw new Error("event log position changed while appending a batch");
+        }
+        const offsets = await appendDurableLines(this.path, lines);
+        for (const [index, entry] of entries.entries()) {
+          this.#events.push({
+            offset: offsets[index]!,
+            length: Buffer.byteLength(entry.serialized, "utf8"),
+            pending: entry.event,
+          });
+          this.#hashes.push(entry.hash);
+        }
+      });
+      let previousHash = batch.baseHash;
+      for (const [index, entry] of entries.entries()) {
+        if (!this.supportsLocalAppendBatch) throw new Error("local event batching is no longer available");
+        if (this.#localBatchAllowed) this.#admissionCheck?.(entry.event);
+        await this.#publisher?.({
+          sequence: batch.basePosition + index, previousHash, hash: entry.hash, event: cloneStoreEvent(entry.event),
+        });
+        previousHash = entry.hash;
+      }
+      if (!this.supportsLocalAppendBatch) throw new Error("local event batching is no longer available");
+      await this.#commitThrough(this.position, false);
+      try {
+        await this.#commitPublisher?.(this.position);
+      } catch {
+        // The local commit watermark is durable and peers can catch up from it.
+      }
+      batch.flushed = true;
+      batch.flushError = undefined;
+      if (this.#pendingAppendBatch === batch) this.#pendingAppendBatch = undefined;
+    } catch (error) {
+      if (this.position > batch.basePosition && this.#committedPosition <= batch.basePosition) {
+        try {
+          await this.#truncateUncommittedFrom(batch.basePosition);
+          try { await this.#abortPublisher?.(batch.basePosition); } catch { /* Peers can discard an uncommitted tail. */ }
+        } catch (rollbackError) {
+          batch.flushError = new AggregateError([error, rollbackError], "event log append batch rollback failed");
+          throw batch.flushError;
+        }
+      }
+      batch.flushError = error;
+      throw error;
+    }
+  }
+
+  async #flushPendingAppendBatch(): Promise<void> {
+    const batch = this.#pendingAppendBatch;
+    if (!batch || batch.flushed) return;
+    batch.flushAttempted = false;
+    batch.flushError = undefined;
+    await this.#flushAppendBatch(batch);
+  }
+
+  async flushPendingAppends(): Promise<void> {
+    if (!this.supportsLocalAppendBatch) return;
+    await this.#appendBatchMutex.runExclusive(() => this.#flushPendingAppendBatch());
+  }
+
+  async #appendUnbatched(event: StoreEvent): Promise<number> {
     this.#admissionCheck?.(event);
     if (this.#activeAppend) throw new Error("event log already has an active local append");
-    const clonedEvent = structuredClone(event);
+    const clonedEvent = cloneStoreEvent(event);
     const proposalPosition = this.#proposer ? this.#committedPosition : this.position;
     const proposalHash = this.#proposer ? this.committedHash : this.hash;
     this.#activeAppend = { sequence: proposalPosition, event: clonedEvent };
     try {
       try {
-        const proposedSequence = await this.#proposer?.(structuredClone(clonedEvent), proposalPosition, proposalHash);
+        const proposedSequence = await this.#proposer?.(cloneStoreEvent(clonedEvent), proposalPosition, proposalHash);
         if (proposedSequence !== undefined) {
           const committed = this.read(proposedSequence);
           if (proposedSequence !== proposalPosition
@@ -513,22 +695,23 @@ export class EventLog {
       }
       const sequence = this.position;
       const previousHash = this.hash;
-      const hash = hashEvent(sequence, previousHash, clonedEvent);
+      const serialized = serializeStoreEvent(clonedEvent);
+      const hash = hashEvent(sequence, previousHash, clonedEvent, serialized);
       await this.#mutationMutex.runExclusive(async () => {
         if (sequence !== this.position || previousHash !== this.hash || this.#committedPosition !== this.position) {
           throw new Error("event log position changed while appending");
         }
-        this.#events.push(await this.#write(clonedEvent));
+        this.#events.push(await this.#write(clonedEvent, serialized));
         this.#hashes.push(hash);
       });
       try {
-        await this.#publisher?.({ sequence, previousHash, hash, event: structuredClone(clonedEvent) });
-        await this.commitThrough(sequence + 1);
+        await this.#publisher?.({ sequence, previousHash, hash, event: cloneStoreEvent(clonedEvent) });
+        await this.#commitThrough(sequence + 1, false);
       } catch (error) {
         const current = this.#readEvent(sequence);
         const sameEventRemains = current !== undefined && JSON.stringify(current) === JSON.stringify(clonedEvent);
         if (sequence < this.#committedPosition && sameEventRemains) return sequence;
-        if (sequence >= this.#committedPosition && sameEventRemains) await this.truncateUncommittedFrom(sequence);
+        if (sequence >= this.#committedPosition && sameEventRemains) await this.#truncateUncommittedFrom(sequence);
         try {
           await this.#abortPublisher?.(sequence);
         } catch {
@@ -558,7 +741,9 @@ export class EventLog {
   }
 
   async appendReplicated(entry: EventLogEntry): Promise<boolean> {
-    return this.#mutationMutex.runExclusive(async () => {
+    return this.#appendBatchMutex.runExclusive(async () => {
+      await this.#flushPendingAppendBatch();
+      return this.#mutationMutex.runExclusive(async () => {
       if (!Number.isSafeInteger(entry.sequence) || entry.sequence < 0) {
         throw new Error(`replicated event sequence [${entry.sequence}] is invalid`);
       }
@@ -586,16 +771,19 @@ export class EventLog {
       }
       const expectedHash = hashEvent(entry.sequence, entry.previousHash, entry.event);
       if (entry.hash !== expectedHash) throw new Error(`replicated event [${entry.sequence}] has an invalid hash`);
-      const event = structuredClone(entry.event);
+      const event = cloneStoreEvent(entry.event);
       this.#events.push(await this.#write(event));
       this.#hashes.push(entry.hash);
       return true;
+      });
     });
   }
 
   async appendReplicatedBatch(entries: EventLogEntry[]): Promise<void> {
     if (entries.length === 0) return;
-    await this.#mutationMutex.runExclusive(async () => {
+    await this.#appendBatchMutex.runExclusive(async () => {
+      await this.#flushPendingAppendBatch();
+      await this.#mutationMutex.runExclusive(async () => {
       const events: StoreEvent[] = [];
       const hashes: string[] = [];
       let sequence = this.position;
@@ -612,38 +800,51 @@ export class EventLog {
         }
         const expectedHash = hashEvent(entry.sequence, entry.previousHash, entry.event);
         if (entry.hash !== expectedHash) throw new Error(`replicated event [${entry.sequence}] has an invalid hash`);
-        const event = structuredClone(entry.event);
+        const event = cloneStoreEvent(entry.event);
         events.push(event);
         hashes.push(entry.hash);
         sequence += 1;
         previousHash = entry.hash;
       }
-      const lines = events.map((event) => JSON.stringify(storeEventForPersistence(event)));
+      const lines = events.map(serializeStoreEvent);
       const offsets = await appendDurableLines(this.path, lines);
       for (const [index, event] of events.entries()) {
         const line = lines[index]!;
         this.#events.push({ offset: offsets[index]!, length: Buffer.byteLength(line, "utf8"), pending: event });
         this.#hashes.push(hashes[index]!);
       }
+      });
     });
   }
 
   async commitThrough(position: number): Promise<StoreEvent[]> {
+    return this.#appendBatchMutex.runExclusive(async () => {
+      await this.#flushPendingAppendBatch();
+      return this.#commitThrough(position, true);
+    });
+  }
+
+  async #commitThrough(position: number, collectEvents: boolean): Promise<StoreEvent[]> {
     return this.#mutationMutex.runExclusive(async () => {
       if (!Number.isSafeInteger(position) || position < this.#committedPosition || position > this.position) {
         throw new Error(`commit position [${position}] is outside the event log range`);
       }
       if (position === this.#committedPosition) return [];
       const events: StoreEvent[] = [];
-      for (let sequence = this.#committedPosition; sequence < position; sequence += 1) {
-        const event = this.#readEvent(sequence);
-        if (!event) throw new Error(`event [${sequence}] is missing`);
-        events.push(structuredClone(event));
+      const firstSequence = this.#committedPosition;
+      for (let sequence = firstSequence; sequence < position; sequence += 1) {
+        const location = this.#events[sequence - this.#basePosition];
+        if (!location) throw new Error(`event [${sequence}] is missing`);
+        if (collectEvents) {
+          const event = this.#readEvent(sequence);
+          if (!event) throw new Error(`event [${sequence}] is missing`);
+          events.push(cloneStoreEvent(event));
+        }
       }
       await this.#persistCommitState(position);
       this.#committedPosition = position;
-      for (let sequence = 0; sequence < events.length; sequence += 1) {
-        const location = this.#events[position - events.length + sequence - this.#basePosition];
+      for (let sequence = firstSequence; sequence < position; sequence += 1) {
+        const location = this.#events[sequence - this.#basePosition];
         if (location) delete location.pending;
       }
       return events;
@@ -651,7 +852,10 @@ export class EventLog {
   }
 
   async truncateUncommittedFrom(position: number): Promise<void> {
-    await this.#mutationMutex.runExclusive(() => this.#truncateUncommittedFrom(position));
+    await this.#appendBatchMutex.runExclusive(async () => {
+      await this.#flushPendingAppendBatch();
+      await this.#mutationMutex.runExclusive(() => this.#truncateUncommittedFrom(position));
+    });
   }
 
   async #truncateUncommittedFrom(position: number): Promise<void> {
@@ -683,7 +887,7 @@ export class EventLog {
       sequence,
       previousHash: this.hashAt(sequence)!,
       hash: this.hashAt(sequence + 1)!,
-      event: structuredClone(event),
+      event: cloneStoreEvent(event),
     };
   }
 
@@ -712,9 +916,9 @@ export class EventLog {
     }
   }
 
-  async #write(event: StoreEvent): Promise<EventLocation> {
+  async #write(event: StoreEvent, serialized?: string): Promise<EventLocation> {
     await mkdir(dirname(this.path), { recursive: true });
-    const line = JSON.stringify(storeEventForPersistence(event));
+    const line = serialized ?? serializeStoreEvent(event);
     const offset = await appendDurableLine(this.path, line);
     return { offset, length: Buffer.byteLength(line, "utf8"), pending: event };
   }

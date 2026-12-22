@@ -1,4 +1,5 @@
 import type { DocumentSource, StoredDocument, StoredRankVectorValues, StoreEvent } from "./types.js";
+import { cloneJsonData } from "./clone-json.js";
 
 type RankVectorValues = NonNullable<StoredDocument["rankVectorValues"]>;
 
@@ -46,31 +47,36 @@ function setPathValue(target: unknown, segments: string[], value: unknown): void
 }
 
 export function sourceWithoutRankVectorValues(source: DocumentSource, values: RankVectorValues | undefined): DocumentSource {
-  const result = structuredClone(source);
+  const result = cloneJsonData(source);
   for (const path of Object.keys(values ?? {})) removePathValue(result, path.split("."));
   return result;
 }
 
+export function cloneStoredDocument(document: StoredDocument): StoredDocument {
+  return cloneJsonData(document);
+}
+
+export function cloneStoreEvent(event: StoreEvent): StoreEvent {
+  return event.type === "put-document" ? cloneJsonData(event) : structuredClone(event);
+}
+
 export function storedDocumentForPersistence(document: StoredDocument): StoredDocument {
-  if (!document.rankVectorValues || Object.keys(document.rankVectorValues).length === 0) {
-    return structuredClone(document);
-  }
-  return {
-    ...structuredClone(document),
-    source: sourceWithoutRankVectorValues(document.source, document.rankVectorValues),
-  };
+  const result = cloneStoredDocument(document);
+  for (const path of Object.keys(result.rankVectorValues ?? {})) removePathValue(result.source, path.split("."));
+  return result;
 }
 
 export function restoreStoredDocumentSource(document: StoredDocument): StoredDocument {
-  if (!document.rankVectorValues || Object.keys(document.rankVectorValues).length === 0) {
-    return structuredClone(document);
-  }
-  const result = structuredClone(document);
+  const result = cloneStoredDocument(document);
+  restoreRankVectorSource(result);
+  return result;
+}
+
+function restoreRankVectorSource(result: StoredDocument): void {
   for (const [path, values] of Object.entries(result.rankVectorValues ?? {})) {
     const restoredValue = values === null ? null : values.vectors;
     setPathValue(result.source, path.split("."), restoredValue);
   }
-  return result;
 }
 
 export function isStoredRankVectorValuesMap(value: unknown): value is RankVectorValues {
@@ -97,13 +103,22 @@ export function isStoredRankVectorValuesMap(value: unknown): value is RankVector
 }
 
 export function storeEventForPersistence(event: StoreEvent): StoreEvent {
-  return event.type === "put-document"
-    ? { ...structuredClone(event), document: storedDocumentForPersistence(event.document) }
-    : structuredClone(event);
+  const result = cloneStoreEvent(event);
+  if (result.type === "put-document") {
+    for (const path of Object.keys(result.document.rankVectorValues ?? {})) removePathValue(result.document.source, path.split("."));
+  }
+  return result;
+}
+
+export function serializeStoreEvent(event: StoreEvent): string {
+  if (event.type === "put-document" && event.document.rankVectorValues === undefined) {
+    return JSON.stringify(event);
+  }
+  return JSON.stringify(storeEventForPersistence(event));
 }
 
 export function restoreStoreEvent(event: StoreEvent): StoreEvent {
-  return event.type === "put-document"
-    ? { ...structuredClone(event), document: restoreStoredDocumentSource(event.document) }
-    : structuredClone(event);
+  const result = cloneStoreEvent(event);
+  if (result.type === "put-document") restoreRankVectorSource(result.document);
+  return result;
 }

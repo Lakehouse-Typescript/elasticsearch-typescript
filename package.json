@@ -39,19 +39,32 @@
     "NOTICE"
   ],
   "exports": {
+    "./errors": {
+      "types": "./dist/error-catalog.d.ts",
+      "default": "./dist/error-catalog.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "import": "./dist/testing/index.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     }
   },
   "scripts": {
+    "lint": "npm run lint:errors",
+    "lint:errors": "node scripts/check-error-contracts.mjs",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test test/*.test.mjs && node scripts/verify-generated-tls.mjs",
     "start": "node dist/cli.js",
+    "bench:bulk": "npm run build && node benchmarks/bulk-indexing.mjs",
     "prepack": "npm run build"
   },
   "devDependencies": {
+    "@babel/parser": ">=7.29.21",
+    "@elastic/elasticsearch": ">=9.6.1",
     "@types/node": ">=24.19.4",
     "@types/xml-encryption": ">=1.2.4",
     "hyparquet-writer": ">=0.18.9",
@@ -78,6 +91,7 @@
     "re2js": ">=2.11.0",
     "reflect-metadata": ">=0.2.2",
     "smile-js": ">=0.10.1",
+    "snowball-stemmers": ">=0.6.0",
     "yaml": ">=2.9.1"
   }
 }

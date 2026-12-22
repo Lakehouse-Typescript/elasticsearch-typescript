@@ -224,7 +224,7 @@ function candidateFromStoredDocument(
   }
   const seqNo = requiredNumeric(numericValues, "_seq_no", fields.docId, 0);
   const primaryTerm = requiredNumeric(numericValues, "_primary_term", fields.docId, 1);
-  const version = requiredNumeric(numericValues, "_version", fields.docId, 1);
+  const version = requiredNumeric(numericValues, "_version", fields.docId, 0);
   const docValues = Object.fromEntries([...sortedSetValues].flatMap(([name, valuesByDocument]) => {
     const values = valuesByDocument.get(fields.docId);
     return values === undefined ? [] : [[name, values]];

@@ -277,7 +277,7 @@ test("generated Lucene 10.5.2 stored-field commits restore populated shards", as
     max_unsafe_auto_id_timestamp: "-1",
   };
   const generated = writeLuceneStoredDocumentsCommit([
-    { id: "doc-0", source: { x: 0 }, version: 1, seqNo: 0, primaryTerm: 1 },
+    { id: "doc-0", source: { x: 0 }, version: 0, seqNo: 0, primaryTerm: 1 },
     { id: "doc-1", source: { x: 1 }, version: 2, seqNo: 5, primaryTerm: 1 },
   ], commitUserData);
   assert.equal(generated.numDocs, 2);
@@ -299,7 +299,7 @@ test("generated Lucene 10.5.2 stored-field commits restore populated shards", as
     primaryTerm,
     version,
   })), [
-    { id: "doc-0", source: { x: 0 }, seqNo: 0, primaryTerm: 1, version: 1 },
+    { id: "doc-0", source: { x: 0 }, seqNo: 0, primaryTerm: 1, version: 0 },
     { id: "doc-1", source: { x: 1 }, seqNo: 5, primaryTerm: 1, version: 2 },
   ]);
 });

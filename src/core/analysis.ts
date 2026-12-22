@@ -1,4 +1,5 @@
 import { badRequest } from "./errors.js";
+import snowball from "snowball-stemmers";
 import { solrSynonymMappings } from "./synonyms.js";
 import type { StoredDocument, StoredScriptDefinition, SynonymRuleDefinition } from "./types.js";
 import type { GeoShapeGeometry } from "./geo-shape.js";
@@ -24,7 +25,12 @@ function objectValue(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-const defaultStopWords = new Set(["a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "is", "it", "of", "on", "or", "that", "the", "to", "was", "with"]);
+const defaultStopWords = new Set([
+  "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "if", "in", "into", "is", "it",
+  "no", "not", "of", "on", "or", "such", "that", "the", "their", "then", "there", "these", "they",
+  "this", "to", "was", "will", "with",
+]);
+const stemmers = new Map<string, { stem(word: string): string }>();
 const maximumSynonymPaths = 256;
 const tokenVariantCache = new WeakMap<object, Map<string, string[][]>>();
 
@@ -52,7 +58,7 @@ interface AnalysisFilter {
 
 function analysisDefinitions(
   settings: Record<string, unknown> | undefined,
-  section: "analyzer" | "filter" | "normalizer" | "char_filter",
+  section: "analyzer" | "filter" | "normalizer" | "char_filter" | "tokenizer",
 ): Record<string, unknown> {
   if (!settings) return {};
   const index = objectValue(settings.index);
@@ -65,11 +71,69 @@ function analysisDefinitions(
     ?? {};
 }
 
-function tokenizerEntries(text: string, tokenizer: string): Array<{ token: string; start: number; end: number }> {
+export function hasCustomTokenization(settings?: Record<string, unknown>): boolean {
+  return Object.keys(analysisDefinitions(settings, "analyzer")).length > 0
+    || Object.keys(analysisDefinitions(settings, "tokenizer")).length > 0;
+}
+
+function edgeNgramSizes(definition: Record<string, unknown>): { min: number; max: number } {
+  const min = Number(definition.min_gram ?? 1);
+  const max = Number(definition.max_gram ?? 2);
+  if (!Number.isSafeInteger(min) || !Number.isSafeInteger(max) || min < 1 || max < min) {
+    throw badRequest("edge_ngram requires positive [min_gram] and [max_gram] with min <= max");
+  }
+  return { min, max };
+}
+
+function edgeNgrams(token: string, definition: Record<string, unknown>): string[] {
+  const { min, max } = edgeNgramSizes(definition);
+  const characters = [...token];
+  const grams: string[] = [];
+  for (let length = min; length <= Math.min(max, characters.length); length += 1) {
+    grams.push(characters.slice(0, length).join(""));
+  }
+  if (definition.preserve_original === true && !grams.includes(token)) grams.push(token);
+  return grams;
+}
+
+function tokenizerEntries(text: string, tokenizer: string, settings?: Record<string, unknown>): Array<{ token: string; start: number; end: number }> {
+  const definition = objectValue(analysisDefinitions(settings, "tokenizer")[tokenizer]) ?? {};
+  const type = String(definition.type ?? tokenizer);
+  if (!["standard", "keyword", "whitespace", "simple", "letter", "lowercase", "edge_ngram"].includes(type)) {
+    throw badRequest(`Failed to find tokenizer [${tokenizer}]`);
+  }
+  if (type === "edge_ngram") {
+    const tokenChars = Array.isArray(definition.token_chars) ? definition.token_chars.map(String) : [];
+    const custom = String(definition.custom_token_chars ?? "");
+    const isTokenChar = (character: string): boolean => tokenChars.length === 0
+      || tokenChars.some((kind) => kind === "letter" ? /\p{L}/u.test(character)
+        : kind === "digit" ? /\p{N}/u.test(character)
+          : kind === "whitespace" ? /\s/u.test(character)
+            : kind === "punctuation" ? /\p{P}/u.test(character)
+              : kind === "symbol" ? /\p{S}/u.test(character) : kind === "custom" && custom.includes(character));
+    const entries: Array<{ token: string; start: number; end: number }> = [];
+    let segment = "";
+    let start = 0;
+    let offset = 0;
+    const flush = (): void => {
+      for (const token of edgeNgrams(segment, definition)) entries.push({ token, start, end: start + token.length });
+      segment = "";
+    };
+    for (const character of text) {
+      if (isTokenChar(character)) {
+        if (!segment) start = offset;
+        segment += character;
+      } else if (segment) flush();
+      offset += character.length;
+    }
+    if (segment) flush();
+    return entries;
+  }
+  tokenizer = type === "letter" || type === "lowercase" ? "simple" : type;
   if (tokenizer === "keyword") return [{ token: text, start: 0, end: text.length }];
   const expression = tokenizer === "whitespace" ? /\S+/gu
     : tokenizer === "simple" ? /[\p{L}]+/gu
-      : /[\p{L}\p{N}_]+/gu;
+      : /[\p{L}\p{N}_]+(?:['’＇][\p{L}\p{N}_]+)*/gu;
   return [...text.matchAll(expression)].map((match) => ({
     token: match[0],
     start: match.index,
@@ -83,13 +147,28 @@ function analyzerConfiguration(analyzer: string, settings: Record<string, unknow
 } {
   const definitions = analysisDefinitions(settings, "analyzer");
   const custom = objectValue(definitions[analyzer]);
+  if ((analyzer === "english" && !custom) || custom?.type === "english") {
+    return {
+      tokenizer: "standard",
+      filters: [
+        { type: "stemmer", language: "possessive_english" },
+        "lowercase",
+        { type: "stop", stopwords: custom?.stopwords ?? "_english_" },
+        { type: "keyword_marker", keywords: custom?.stem_exclusion ?? [] },
+        { type: "stemmer", language: "english" },
+      ],
+    };
+  }
   if (custom) {
     return {
       tokenizer: String(custom.tokenizer ?? "standard"),
       filters: Array.isArray(custom.filter) ? custom.filter : [],
     };
   }
-  const tokenizer = ["keyword", "whitespace", "simple"].includes(analyzer) ? analyzer : "standard";
+  if (!["standard", "keyword", "whitespace", "simple", "stop", "edge_ngram"].includes(analyzer)) {
+    throw badRequest(`Failed to find global analyzer [${analyzer}]`);
+  }
+  const tokenizer = ["keyword", "whitespace", "simple", "edge_ngram"].includes(analyzer) ? analyzer : "standard";
   return { tokenizer, filters: analyzer === "stop" ? ["stop"] : [] };
 }
 
@@ -99,7 +178,11 @@ function resolveFilters(filters: unknown[], settings: Record<string, unknown> | 
     const inline = objectValue(raw);
     const name = inline ? String(inline.type ?? "") : String(raw);
     const definition = inline ?? objectValue(definitions[name]) ?? { type: name };
-    return { name, definition, type: String(definition.type ?? name) };
+    const type = String(definition.type ?? name);
+    if (!["lowercase", "uppercase", "asciifolding", "trim", "cjk_width", "stop", "porter_stem", "stemmer", "limit", "shingle", "keyword_marker", "synonym", "synonym_graph", "edge_ngram"].includes(type)) {
+      throw badRequest(`Failed to find token filter [${name}]`);
+    }
+    return { name, definition, type };
   });
 }
 
@@ -113,7 +196,8 @@ function stopWords(filter: Record<string, unknown>): Set<string> {
   return defaultStopWords;
 }
 
-function applyBasicFilter(tokens: string[], filter: AnalysisFilter): string[] {
+function applyBasicFilter(tokens: string[], filter: AnalysisFilter, marked: ReadonlySet<string> = new Set()): string[] {
+  if (filter.type === "edge_ngram") return tokens.flatMap((token) => edgeNgrams(token, filter.definition));
   if (filter.type === "lowercase") return tokens.map((token) => token.toLocaleLowerCase());
   if (filter.type === "uppercase") return tokens.map((token) => token.toLocaleUpperCase());
   if (filter.type === "asciifolding") return tokens.map((token) => token.normalize("NFD").replace(/\p{M}+/gu, ""));
@@ -122,6 +206,22 @@ function applyBasicFilter(tokens: string[], filter: AnalysisFilter): string[] {
   if (filter.type === "stop") {
     const excluded = stopWords(filter.definition);
     return tokens.filter((token) => !excluded.has(token.toLocaleLowerCase()));
+  }
+  if (filter.type === "porter_stem" || filter.type === "stemmer") {
+    const language = filter.type === "porter_stem" ? "porter"
+      : String(filter.definition.language ?? filter.definition.name ?? "porter").toLowerCase();
+    if (language === "possessive_english" || language === "possessiveenglish") {
+      return tokens.map((token) => token.replace(/(?:['’＇][sS]|['’＇])$/u, ""));
+    }
+    const algorithm = language === "english" || language === "porter" ? "porter"
+      : language === "porter2" ? "english" : undefined;
+    if (!algorithm) return tokens;
+    let stemmer = stemmers.get(algorithm);
+    if (!stemmer) {
+      stemmer = snowball.newStemmer(algorithm);
+      stemmers.set(algorithm, stemmer);
+    }
+    return tokens.map((token) => marked.has(token) ? token : stemmer.stem(token));
   }
   if (filter.type === "limit") {
     const maximum = Number(filter.definition.max_token_count ?? 1);
@@ -271,8 +371,8 @@ export function esqlCategorizationTokens(
   return tokens.slice(0, 100);
 }
 
-function tokenizeSynonymTerm(value: string, tokenizer: string, preceding: AnalysisFilter[]): string[] {
-  let tokens = tokenizerEntries(value, tokenizer).map((entry) => entry.token);
+function tokenizeSynonymTerm(value: string, tokenizer: string, preceding: AnalysisFilter[], settings?: Record<string, unknown>): string[] {
+  let tokens = tokenizerEntries(value, tokenizer, settings).map((entry) => entry.token);
   if (tokenizer !== "keyword" || preceding.some((filter) => filter.type === "lowercase")) {
     tokens = tokens.map((token) => token.toLocaleLowerCase());
   }
@@ -303,8 +403,8 @@ function synonymMappings(
   for (const rule of rawRules) {
     try {
       for (const mapping of solrSynonymMappings(rule, definition.expand !== false)) {
-        const input = tokenizeSynonymTerm(mapping.input, tokenizer, preceding);
-        const output = tokenizeSynonymTerm(mapping.output, tokenizer, preceding);
+        const input = tokenizeSynonymTerm(mapping.input, tokenizer, preceding, context.settings);
+        const output = tokenizeSynonymTerm(mapping.output, tokenizer, preceding, context.settings);
         if (input.length === 0 || output.length === 0) {
           if (!lenient) throw badRequest(`synonym rule [${rule}] has an empty token after analyzer filters`);
           continue;
@@ -378,12 +478,13 @@ function tokenVariants(
   const configuration = analyzerConfiguration(analyzer, context.settings);
   const configuredFilters = configuredFiltersOverride ?? configuration.filters;
   const filters = resolveFilters([...configuredFilters, ...(Array.isArray(extraFilters) ? extraFilters : [])], context.settings);
-  const entries = tokenizerEntries(text, configuration.tokenizer);
+  const entries = tokenizerEntries(text, configuration.tokenizer, context.settings);
   let paths = [entries.map((entry) => entry.token)];
   if (configuration.tokenizer !== "keyword" || filters.some((filter) => filter.type === "lowercase")) {
     paths = paths.map((path) => path.map((token) => token.toLocaleLowerCase()));
   }
   const preceding: AnalysisFilter[] = [];
+  const marked = new Set<string>();
   for (const filter of filters) {
     if (filter.type === "synonym" || filter.type === "synonym_graph") {
       if (includeSynonyms) {
@@ -391,7 +492,15 @@ function tokenVariants(
         if (mappings.length > 0) paths = uniquePaths(paths.flatMap((path) => expandPath(path, mappings)));
       }
     } else {
-      paths = paths.map((path) => applyBasicFilter(path, filter));
+      if (filter.type === "keyword_marker" && Array.isArray(filter.definition.keywords)) {
+        const keywords = new Set(filter.definition.keywords.map(String));
+        for (const path of paths) {
+          for (const token of path) {
+            if (keywords.has(token)) marked.add(token);
+          }
+        }
+      }
+      paths = paths.map((path) => applyBasicFilter(path, filter, marked));
       preceding.push(filter);
     }
   }
@@ -449,13 +558,37 @@ export function analyzedTokens(
   configuredFiltersOverride?: unknown[],
 ): AnalyzedToken[] {
   const context = { settings, ...(synonymSets ? { synonymSets } : {}) };
+  const configuration = analyzerConfiguration(analyzer, settings);
+  const resolvedFilters = resolveFilters([...(configuredFiltersOverride ?? configuration.filters), ...(Array.isArray(filters) ? filters : [])], settings);
+  const entries = tokenizerEntries(text, configuration.tokenizer, settings);
+  if (!resolvedFilters.some((filter) => ["synonym", "synonym_graph", "shingle"].includes(filter.type))) {
+    let tokens = entries.map((entry, position) => ({
+      ...entry,
+      position,
+      token: configuration.tokenizer !== "keyword" || resolvedFilters.some((filter) => filter.type === "lowercase")
+        ? entry.token.toLocaleLowerCase() : entry.token,
+    }));
+    const marked = new Set<string>();
+    for (const filter of resolvedFilters) {
+      if (filter.type === "keyword_marker" && Array.isArray(filter.definition.keywords)) {
+        const keywords = new Set(filter.definition.keywords.map(String));
+        for (const entry of tokens) if (keywords.has(entry.token)) marked.add(entry.token);
+      } else if (filter.type === "limit") {
+        const limited = applyBasicFilter(tokens.map((entry) => entry.token), filter);
+        tokens = tokens.slice(0, limited.length);
+      } else {
+        tokens = tokens.flatMap((entry) => applyBasicFilter([entry.token], filter, marked)
+          .map((token) => ({ ...entry, token })));
+      }
+    }
+    return tokens.map(({ token, start, end, position }) => ({
+      token, start_offset: start, end_offset: end, type: "<ALPHANUM>", position, positionLength: 1,
+    }));
+  }
   const base = tokenVariants(text, analyzer, context, filters, false, configuredFiltersOverride)[0] ?? [];
   const paths = configuredFiltersOverride === undefined
     ? analyzedTokenVariants(text, analyzer, context, filters)
     : tokenVariants(text, analyzer, context, filters, true, configuredFiltersOverride);
-  const configuration = analyzerConfiguration(analyzer, settings);
-  const entries = tokenizerEntries(text, configuration.tokenizer);
-  const resolvedFilters = resolveFilters([...(configuredFiltersOverride ?? configuration.filters), ...(Array.isArray(filters) ? filters : [])], settings);
   const shingleFilter = resolvedFilters.find((filter) => filter.type === "shingle");
   const shingleSeparator = shingleFilter?.definition.token_separator === undefined
     ? " "
@@ -543,7 +676,7 @@ export function analyzedTokenPositionCount(
   }
 
   const tokenizer = analyzerConfiguration(analyzer, settings).tokenizer;
-  let tokens = tokenizerEntries(text, tokenizer).map(({ token }) => ({ token, positionIncrement: 1 }));
+  let tokens = tokenizerEntries(text, tokenizer, settings).map(({ token }) => ({ token, positionIncrement: 1 }));
   if (tokenizer !== "keyword" || resolvedFilters.some((filter) => filter.type === "lowercase")) {
     tokens = tokens.map(({ token, positionIncrement }) => ({ token: token.toLocaleLowerCase(), positionIncrement }));
   }
@@ -582,7 +715,7 @@ export function analyzedTokenPositionCount(
         trailingPositionIncrement += positionIncrement;
         return [];
       }
-      return filtered.map((filteredToken) => ({ token: filteredToken, positionIncrement }));
+      return filtered.map((filteredToken, index) => ({ token: filteredToken, positionIncrement: index === 0 ? positionIncrement : 0 }));
     });
   }
   return enablePositionIncrements

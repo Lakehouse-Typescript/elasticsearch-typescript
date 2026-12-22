@@ -6,15 +6,12 @@ import type {
   ResolvedDataStreamEntry,
   ResolvedIndexEntry,
 } from "./resolve-index.js";
+import { RemoteResolveIndexActionError } from '../error-definitions.js';
+
 
 export const RESOLVE_INDEX_ACTION = "indices:admin/resolve/index";
 
-export class RemoteResolveIndexActionError extends Error {
-  constructor() {
-    super("remote Resolve Index transport action failed");
-    this.name = "RemoteResolveIndexActionError";
-  }
-}
+export { RemoteResolveIndexActionError } from '../error-definitions.js';
 
 const TRANSPORT_VERSION_9_2_4_INDICES_OPTIONS_RESOLUTION_MODE = 9_192_000;
 const TRANSPORT_VERSION_RESOLVE_INDEX_MODE_ADDED = 9_141_000;

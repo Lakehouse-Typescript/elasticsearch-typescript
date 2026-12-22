@@ -8,9 +8,19 @@ import {
   hdrRanks,
   mergeHDRBuckets,
   mergeTDigestStates,
+  percentileKey,
   tdigestMedianAbsoluteDeviation,
   tdigestPercentiles,
 } from "../dist/core/percentile.js";
+
+test("percentile keys use Elasticsearch's double representation", () => {
+  assert.equal(percentileKey(50), "50.0");
+  assert.equal(percentileKey(99.5), "99.5");
+  assert.equal(percentileKey(0), "0.0");
+  assert.equal(percentileKey(-0), "-0.0");
+  assert.equal(percentileKey(0.0001), "1.0E-4");
+  assert.equal(percentileKey(10_000_000), "1.0E7");
+});
 
 test("t-digest compression is configurable, deterministic, and mergeable", () => {
   const values = Array.from({ length: 5_000 }, (_, position) => Math.exp(position / 500));

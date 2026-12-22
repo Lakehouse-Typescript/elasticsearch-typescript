@@ -1,5 +1,6 @@
 import { compileSafeRegex } from "./safe-regex.js";
 import { badRequest } from "./errors.js";
+import { percentileKey } from "./percentile.js";
 
 type TokenKind = "word" | "identifier" | "string" | "number" | "parameter" | "symbol";
 
@@ -761,7 +762,7 @@ function sqlPercentileAggregationOptions(configuration: SqlPercentileConfigurati
 function sqlAggregateOrderProperty(projection: SqlProjection): string {
   if (projection.operation === "PERCENTILE" || projection.operation === "PERCENTILE_RANK") {
     const configuration = sqlPercentileConfiguration(projection);
-    return `values.${configuration.value === null ? "null" : String(configuration.value)}`;
+    return `values.${configuration.value === null ? "null" : percentileKey(configuration.value)}`;
   }
   if (SQL_MATRIX_STATS_AGGREGATES.has(projection.operation!)) return "value";
   return sqlAggregateResultProperty(projection.operation!);

@@ -245,11 +245,11 @@ test("SQL evaluates scalar, arithmetic, distinct, and aggregate expressions", as
       aggs: {
         matrix: { matrix_stats: { fields: ["value"] } },
         deviation: { median_absolute_deviation: { field: "value" } },
-        percentiles: { percentiles: { field: "value", percents: [50] } },
+        percentiles: { percentiles: { field: "value", percents: [50, 99, 99.5] } },
         percentilesHdr: { percentiles: { field: "value", percents: [50], hdr: { number_of_significant_value_digits: 3 } } },
         percentilesHdrLow: { percentiles: { field: "value", percents: [50], hdr: { number_of_significant_value_digits: 0 } } },
         percentilesUnkeyed: { percentiles: { field: "value", percents: [50], keyed: false } },
-        ranks: { percentile_ranks: { field: "value", values: [2.5] } },
+        ranks: { percentile_ranks: { field: "value", values: [2, 2.5] } },
         ranksHdrLow: { percentile_ranks: { field: "value", values: [2.5], hdr: { number_of_significant_value_digits: 0 } } },
         ranksUnkeyed: { percentile_ranks: { field: "value", values: [2.5], keyed: false } },
       },
@@ -261,9 +261,11 @@ test("SQL evaluates scalar, arithmetic, distinct, and aggregate expressions", as
     assert.ok(Math.abs(matrixField.mean - 14 / 6) < 1e-12);
     assert.equal(matrixField.correlation.value, 1);
     assert.equal(statisticalAggregations.body.aggregations.deviation.value, 1);
-    assert.ok(Math.abs(statisticalAggregations.body.aggregations.percentiles.values["50"] - 7 / 3) < 1e-12);
-    assert.equal(statisticalAggregations.body.aggregations.percentilesHdr.values["50"], 2.001953125);
-    assert.equal(statisticalAggregations.body.aggregations.percentilesHdrLow.values["50"], 4);
+    assert.ok(Math.abs(statisticalAggregations.body.aggregations.percentiles.values["50.0"] - 7 / 3) < 1e-12);
+    assert.deepEqual(Object.keys(statisticalAggregations.body.aggregations.percentiles.values), ["50.0", "99.0", "99.5"]);
+    assert.ok(Object.hasOwn(statisticalAggregations.body.aggregations.ranks.values, "2.0"));
+    assert.equal(statisticalAggregations.body.aggregations.percentilesHdr.values["50.0"], 2.001953125);
+    assert.equal(statisticalAggregations.body.aggregations.percentilesHdrLow.values["50.0"], 4);
     assert.equal(statisticalAggregations.body.aggregations.percentilesUnkeyed.values[0].key, 50);
     assert.ok(Math.abs(statisticalAggregations.body.aggregations.percentilesUnkeyed.values[0].value - 7 / 3) < 1e-12);
     assert.ok(Math.abs(statisticalAggregations.body.aggregations.ranks.values["2.5"] - 325 / 6) < 1e-12);

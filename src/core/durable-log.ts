@@ -2,6 +2,43 @@ import { createReadStream } from "node:fs";
 import { chmod, open, truncate } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
 
+export class Utf8LogLineDecoder {
+  readonly #decoder = new StringDecoder("utf8");
+  readonly #visit: (line: string) => void;
+  #parts: string[] = [];
+
+  constructor(visit: (line: string) => void) {
+    this.#visit = visit;
+  }
+
+  push(bytes: Buffer): void {
+    this.#consume(this.#decoder.write(bytes));
+  }
+
+  finish(): boolean {
+    this.#consume(this.#decoder.end());
+    return this.#parts.length > 0;
+  }
+
+  #consume(text: string): void {
+    let start = 0;
+    let end = text.indexOf("\n");
+    while (end >= 0) {
+      const part = text.slice(start, end);
+      let line = part;
+      if (this.#parts.length) {
+        this.#parts.push(part);
+        line = this.#parts.join("");
+        this.#parts = [];
+      }
+      this.#visit(line);
+      start = end + 1;
+      end = text.indexOf("\n", start);
+    }
+    if (start < text.length) this.#parts.push(text.slice(start));
+  }
+}
+
 export async function appendDurableLine(path: string, line: string): Promise<number> {
   const [offset] = await appendDurableLines(path, [line]);
   return offset!;
@@ -42,26 +79,15 @@ export async function readCompleteLogLines(path: string, visit: (line: string, l
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;
   }
-  const decoder = new StringDecoder("utf8");
-  let pending = "";
   let completeBytes = 0;
   let lineNumber = 0;
-  const consume = (): void => {
-    let end = pending.indexOf("\n");
-    while (end >= 0) {
-      const line = pending.slice(0, end);
-      pending = pending.slice(end + 1);
-      completeBytes += Buffer.byteLength(`${line}\n`, "utf8");
-      visit(line, ++lineNumber);
-      end = pending.indexOf("\n");
-    }
-  };
+  const decoder = new Utf8LogLineDecoder((line) => {
+    completeBytes += Buffer.byteLength(line, "utf8") + 1;
+    visit(line, ++lineNumber);
+  });
   for await (const chunk of createReadStream(path)) {
-    pending += decoder.write(chunk);
-    consume();
+    decoder.push(chunk);
   }
-  pending += decoder.end();
-  consume();
-  if (pending.length > 0) await truncate(path, completeBytes);
+  if (decoder.finish()) await truncate(path, completeBytes);
   return true;
 }

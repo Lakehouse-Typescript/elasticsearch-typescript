@@ -3108,23 +3108,17 @@ function evaluateCall(
       : String(values[0]).toLocaleLowerCase().includes(String(values[1]).toLocaleLowerCase());
     case "NOW": return new Date();
     case "DATE_TRUNC": {
-      const unitFirst = typeof values[0] === "string";
-      const amount = unitFirst ? 1 : Number(values[0] ?? 1);
-      const unit = String(values[unitFirst ? 0 : 1] ?? "").toLowerCase().replace(/s$/, "");
-      const date = new Date(String(values[unitFirst ? 1 : 2]));
-      if (Number.isNaN(date.getTime())) return null;
-      const step = Number.isFinite(amount) && amount > 0 ? Math.floor(amount) : 1;
-      if (unit === "year") date.setUTCFullYear(Math.floor(date.getUTCFullYear() / step) * step, 0, 1);
-      else if (unit === "quarter") date.setUTCMonth(Math.floor(date.getUTCMonth() / (3 * step)) * (3 * step), 1);
-      else if (unit === "month") date.setUTCMonth(Math.floor(date.getUTCMonth() / step) * step, 1);
-      else if (unit === "week") date.setUTCDate(date.getUTCDate() - ((date.getUTCDay() + 6) % 7));
-      else if (unit === "day") date.setUTCHours(0, 0, 0, 0);
-      else if (unit === "hour") date.setUTCHours(Math.floor(date.getUTCHours() / step) * step, 0, 0, 0);
-      else if (unit === "minute") date.setUTCMinutes(Math.floor(date.getUTCMinutes() / step) * step, 0, 0);
-      else if (unit === "second") date.setUTCSeconds(Math.floor(date.getUTCSeconds() / step) * step, 0);
-      else if (unit === "millisecond") date.setUTCMilliseconds(Math.floor(date.getUTCMilliseconds() / step) * step);
-      else throw badRequest(`ES|QL DATE_TRUNC does not support unit [${values[1]}]`);
-      return date.toISOString();
+      let span = parseEsqlTimeSpan(values[0]);
+      let dateInput = values[1];
+      if (!span) {
+        const unitFirst = typeof values[0] === "string";
+        span = parseEsqlTimeSpan(`${unitFirst ? 1 : String(values[0])} ${String(values[unitFirst ? 0 : 1])}`);
+        dateInput = values[unitFirst ? 1 : 2];
+      }
+      if (!span || span.count < 1) throw badRequest("ES|QL DATE_TRUNC requires a positive supported interval");
+      const date = dateValue(dateInput);
+      if (!date) return null;
+      return new Date(dateBucketStart(date.getTime(), span, "UTC")).toISOString();
     }
     case "DATE_EXTRACT": {
       const unit = String(values[0] ?? "").toLowerCase();

@@ -1,49 +1,40 @@
 export type JsonNumberTokens = Record<string, string[]>;
 
 const sourceNumberTokens = Symbol("source-json-number-tokens");
-const jsonNumberWrappers = new WeakMap<object, string>();
 const jsonNumberPattern = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 
 type ObjectWithNumberTokens = object & { [sourceNumberTokens]?: JsonNumberTokens };
 
 export function parseJsonWithNumberTokens(text: string): unknown {
-  const parsed = JSON.parse(text, (_key, value: unknown, context?: { source?: string }) => {
-    if (typeof value !== "number" || typeof context?.source !== "string") return value;
-    const wrapper = Object.create(null) as object;
-    jsonNumberWrappers.set(wrapper, context.source);
-    return wrapper;
-  }) as unknown;
-  const mergeTokens = (target: JsonNumberTokens, source: JsonNumberTokens, prefix = ""): void => {
-    for (const [path, values] of Object.entries(source)) {
-      const targetPath = prefix ? path ? `${prefix}.${path}` : prefix : path;
-      (target[targetPath] ??= []).push(...values);
+  const pending = new WeakMap<object, JsonNumberTokens>();
+  const tokensFor = (parent: object): JsonNumberTokens => {
+    let tokens = pending.get(parent);
+    if (!tokens) {
+      tokens = Object.create(null) as JsonNumberTokens;
+      pending.set(parent, tokens);
     }
+    return tokens;
   };
-  const restore = (value: unknown): { value: unknown; tokens: JsonNumberTokens } => {
-    if (value === null || typeof value !== "object") return { value, tokens: {} };
-    const numberToken = jsonNumberWrappers.get(value);
-    if (numberToken !== undefined) {
-      return { value: Number(numberToken), tokens: { "": [numberToken] } };
-    }
-    if (Array.isArray(value)) {
-      const tokens: JsonNumberTokens = {};
-      for (let index = 0; index < value.length; index += 1) {
-        const restored = restore(value[index]);
-        value[index] = restored.value;
-        mergeTokens(tokens, restored.tokens);
+  return JSON.parse(text, function (this: object, key: string, value: unknown, context?: { source?: string }) {
+    const prefix = Array.isArray(this) ? "" : key;
+    if (typeof value === "number" && typeof context?.source === "string") {
+      const tokens = tokensFor(this);
+      (tokens[prefix] ??= []).push(context.source);
+    } else if (value !== null && typeof value === "object") {
+      const child = pending.get(value);
+      if (child) {
+        if (!Array.isArray(value)) attachJsonNumberTokens(value, child);
+        const parent = tokensFor(this);
+        for (const [path, values] of Object.entries(child)) {
+          const target = prefix ? path ? `${prefix}.${path}` : prefix : path;
+          const result = parent[target] ??= [];
+          for (const token of values) result.push(token);
+        }
+        pending.delete(value);
       }
-      return { value, tokens };
     }
-    const tokens: JsonNumberTokens = {};
-    for (const [key, child] of Object.entries(value)) {
-      const restored = restore(child);
-      (value as Record<string, unknown>)[key] = restored.value;
-      mergeTokens(tokens, restored.tokens, key);
-    }
-    attachJsonNumberTokens(value, tokens);
-    return { value, tokens };
-  };
-  return restore(parsed).value;
+    return value;
+  }) as unknown;
 }
 
 export function attachJsonNumberTokens<T>(value: T, tokens: JsonNumberTokens | undefined): T {

@@ -1,5 +1,5 @@
 import type { DocumentSource, IndexedFieldDocument, InvertedField, InvertedIndex } from "./types.js";
-import { analyzedTokens } from "./analysis.js";
+import { analyzedTokens, hasCustomTokenization } from "./analysis.js";
 import { indexDenseVectorFields, removeVectorDocument } from "./vector-index.js";
 import { parseGeoPoints } from "./geo.js";
 import { geoShapeFromPoints, parseGeoShape, removeGeoShapeFieldDocument, setGeoShapeFieldDocument } from "./geo-shape.js";
@@ -17,6 +17,24 @@ export function createInvertedIndex(): InvertedIndex {
   };
 }
 
+export function hasIndexedFieldOverlap(index: InvertedIndex, addedFields: readonly string[]): boolean {
+  const fields: Iterable<string>[] = [
+    index.fields.keys(), index.geoShapeFields.keys(), index.vectorFields.keys(),
+    index.diskBbqFields.keys(), index.scalarQuantizedFlatFields.keys(),
+  ];
+  for (const segment of index.vectorSegments) {
+    fields.push(segment.vectorFields.keys(), segment.diskBbqFields.keys(), segment.scalarQuantizedFlatFields.keys());
+  }
+  for (const paths of fields) {
+    for (const path of paths) {
+      if (addedFields.some((added) => path === added || path.startsWith(`${added}.`) || added.startsWith(`${path}.`))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function tokenize(value: unknown): string[] {
   return String(value ?? "").toLocaleLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [];
 }
@@ -29,7 +47,10 @@ function isMappedField(mappings: Record<string, unknown> | undefined, path: stri
     const properties = mapping.properties !== null && typeof mapping.properties === "object" && !Array.isArray(mapping.properties)
       ? mapping.properties as Record<string, unknown>
       : {};
-    const field = properties[segment];
+    const multiFields = mapping.fields !== null && typeof mapping.fields === "object" && !Array.isArray(mapping.fields)
+      ? mapping.fields as Record<string, unknown>
+      : {};
+    const field = properties[segment] ?? multiFields[segment];
     if (field === undefined) return dynamic !== false;
     if (field !== null && typeof field === "object" && !Array.isArray(field)) {
       mapping = field as Record<string, unknown>;
@@ -107,11 +128,47 @@ function mappedField(mappings: Record<string, unknown> | undefined, path: string
     const properties = mapping.properties !== null && typeof mapping.properties === "object" && !Array.isArray(mapping.properties)
       ? mapping.properties as Record<string, unknown>
       : {};
-    const field = properties[segment];
+    const fields = mapping.fields !== null && typeof mapping.fields === "object" && !Array.isArray(mapping.fields)
+      ? mapping.fields as Record<string, unknown>
+      : {};
+    const field = properties[segment] ?? fields[segment];
     if (field === null || typeof field !== "object" || Array.isArray(field)) return undefined;
     mapping = field as Record<string, unknown>;
   }
   return mapping;
+}
+
+function collectFieldValue(
+  value: unknown,
+  path: string,
+  fields: Map<string, IndexedFieldDocument>,
+  mapping: Record<string, unknown> | undefined,
+  settings?: Record<string, unknown>,
+  customTokenization = false,
+): void {
+  const ignoreAbove = Number(mapping?.ignore_above);
+  const ignored = typeof value === "string" && Number.isSafeInteger(ignoreAbove) && ignoreAbove >= 0 && value.length > ignoreAbove;
+  if (!ignored) {
+    const field = fields.get(path) ?? { terms: new Map<string, number>(), exactValues: new Set<string>(), length: 0 };
+    const encoded = JSON.stringify(value);
+    if (encoded !== undefined) field.exactValues.add(encoded);
+    const type = String(mapping?.type ?? "text");
+    const analyzer = String(mapping?.analyzer ?? (["keyword", "constant_keyword", "wildcard"].includes(type) ? "keyword" : "standard"));
+    const valueTokens = typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+      && mapping?.analyzer === undefined && !customTokenization
+      ? [String(value)]
+      : analyzedTokens(String(value), analyzer, [], settings).map((entry) => entry.token);
+    field.length += valueTokens.length;
+    for (const term of valueTokens) field.terms.set(term, (field.terms.get(term) ?? 0) + 1);
+    fields.set(path, field);
+  }
+  const children = mapping?.fields;
+  if (children === null || typeof children !== "object" || Array.isArray(children)) return;
+  for (const [name, child] of Object.entries(children as Record<string, unknown>)) {
+    if (child !== null && typeof child === "object" && !Array.isArray(child)) {
+      collectFieldValue(value, path + "." + name, fields, child as Record<string, unknown>, settings, customTokenization);
+    }
+  }
 }
 
 function collectFields(
@@ -120,6 +177,7 @@ function collectFields(
   fields: Map<string, IndexedFieldDocument>,
   mappings?: Record<string, unknown>,
   settings?: Record<string, unknown>,
+  customTokenization = false,
 ): void {
   if (path && (isDenseVectorField(mappings, path) || isGeoPointField(mappings, path)
     || isGeoShapeField(mappings, path) || isCompletionField(mappings, path)
@@ -127,26 +185,17 @@ function collectFields(
     || mappedField(mappings, path)?.type === "semantic"
     || mappedField(mappings, path)?.type === "sparse_vector")) return;
   if (Array.isArray(value)) {
-    for (const entry of value) collectFields(entry, path, fields, mappings, settings);
+    for (const entry of value) collectFields(entry, path, fields, mappings, settings, customTokenization);
     return;
   }
   if (value !== null && typeof value === "object") {
     for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-      collectFields(entry, path ? `${path}.${key}` : key, fields, mappings, settings);
+      collectFields(entry, path ? `${path}.${key}` : key, fields, mappings, settings, customTokenization);
     }
     return;
   }
   if (!path || value === null || value === undefined || !isMappedField(mappings, path)) return;
-  const field = fields.get(path) ?? { terms: new Map<string, number>(), exactValues: new Set<string>(), length: 0 };
-  const encoded = JSON.stringify(value);
-  if (encoded !== undefined) field.exactValues.add(encoded);
-  const mapping = mappedField(mappings, path);
-  const type = String(mapping?.type ?? "text");
-  const analyzer = String(mapping?.analyzer ?? (["keyword", "constant_keyword", "wildcard"].includes(type) ? "keyword" : "standard"));
-  const valueTokens = analyzedTokens(String(value), analyzer, [], settings).map((entry) => entry.token);
-  field.length += valueTokens.length;
-  for (const term of valueTokens) field.terms.set(term, (field.terms.get(term) ?? 0) + 1);
-  fields.set(path, field);
+  collectFieldValue(value, path, fields, mappedField(mappings, path), settings, customTokenization);
 }
 
 function addToPosting(index: Map<string, Set<string>>, key: string, id: string): void {
@@ -236,7 +285,7 @@ export function indexDocument(
 ): void {
   removeDocument(index, id);
   const collected = new Map<string, IndexedFieldDocument>();
-  collectFields(source, "", collected, mappings, settings);
+  collectFields(source, "", collected, mappings, settings, hasCustomTokenization(settings));
   for (const [path, document] of collected) {
     const field: InvertedField = index.fields.get(path) ?? {
       postings: new Map(),

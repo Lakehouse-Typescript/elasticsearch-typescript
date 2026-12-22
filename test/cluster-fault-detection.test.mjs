@@ -10,6 +10,7 @@ import {
   loadClusterFaultDetectionSettings,
   parseClusterFaultDetectionSettings,
 } from "../dist/core/cluster-fault-detection.js";
+import { ClusterMembership } from "../dist/core/cluster.js";
 
 test("cluster fault detection defaults match Elasticsearch 9.6", () => {
   assert.deepEqual(parseClusterFaultDetectionSettings(undefined), DEFAULT_CLUSTER_FAULT_DETECTION_SETTINGS);
@@ -49,4 +50,41 @@ test("cluster fault detection rejects values outside Elasticsearch bounds", () =
   assert.throws(() => parseClusterFaultDetectionSettings({
     "cluster.fault_detection.follower_check.retry_count": 0,
   }), /cluster\.fault_detection\.follower_check\.retry_count/);
+});
+
+test("single-node membership and replication checks avoid full node snapshots", async (context) => {
+  const dataPath = await mkdtemp(join(tmpdir(), "elasticsearch-ts-cluster-membership-"));
+  const cluster = await ClusterMembership.open({
+    dataPath,
+    clusterName: "membership-getters-test",
+    transportHost: "127.0.0.1",
+    transportPort: 0,
+  });
+  context.after(async () => {
+    await cluster.close();
+    await rm(dataPath, { recursive: true, force: true });
+  });
+  const nodeId = cluster.localNode.id;
+  await cluster.start();
+  const deadline = Date.now() + 5_000;
+  while (cluster.masterNodeId !== nodeId && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(cluster.masterNodeId, nodeId);
+
+  cluster.nodes = () => {
+    throw new Error("getter accessed fully materialized node information");
+  };
+  assert.equal(cluster.nodeCount, 1);
+  assert.equal(cluster.masterNodeId, nodeId);
+  cluster.setDataReplicationRequirementProvider(() => ({
+    primaryAssigned: true,
+    primaryNodeId: nodeId,
+    nodeIds: [nodeId],
+  }));
+  await cluster.replicateEvent({
+    sequence: 0,
+    hash: "single-node-event",
+    event: { type: "update-cluster-settings", settings: { persistent: {}, transient: {} } },
+  });
 });

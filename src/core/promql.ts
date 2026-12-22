@@ -3,6 +3,11 @@ import { badRequest } from "./errors.js";
 import { compileSafeRegex } from "./safe-regex.js";
 import type { PrometheusHistogramValue, PrometheusSelector } from "./prometheus.js";
 import { prometheusSelectorMatches } from "./prometheus.js";
+import {
+  PromQLExecutionError,
+  PromQLSyntaxError,
+} from '../error-definitions.js';
+
 
 export interface PromQLPoint {
   labels: Record<string, string>;
@@ -47,26 +52,11 @@ type Expr =
 const unsupportedPromQLFunctions = new Set(["absent", "histogram_stddev", "histogram_stdvar", "predict_linear", "resets"]);
 const unsupportedPromQLAggregations = new Set(["count_values", "group"]);
 
-export class PromQLSyntaxError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "PromQLSyntaxError";
-  }
-}
+export { PromQLSyntaxError } from '../error-definitions.js';
 
-export class PromQLExecutionError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "PromQLExecutionError";
-  }
-}
+export { PromQLExecutionError } from '../error-definitions.js';
 
-export class PromQLTimeoutError extends Error {
-  constructor(message = "query timed out") {
-    super(message);
-    this.name = "PromQLTimeoutError";
-  }
-}
+export { PromQLTimeoutError } from '../error-definitions.js';
 
 const identifierPattern = /[a-zA-Z_:][a-zA-Z0-9_:]*/y;
 const durationPattern = /(?:\d+(?:\.\d+)?(?:ms|[ywdhms]))+/iy;
