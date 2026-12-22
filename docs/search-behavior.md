@@ -6,9 +6,23 @@ Scrolls and points in time share a limit of 64 open contexts. Clear scrolls and 
 
 ## Index permissions
 
-Reads use the concrete indices resolved from the request. Document queries, field grants and alias filters apply to searches, counts and document retrieval. Grants within a role set combine by union. API key restrictions intersect with the owner's grants.
+Reads use the concrete indices resolved from the request. Document queries and field grants apply to searches, counts and document retrieval. Alias filters apply to searches, counts, and query-driven updates and deletes. Document GET requests resolve aliases to the backing index by ID. Grants within a role set combine by union. API key restrictions intersect with the owner's grants.
 
 Field grants support field patterns and an `except` list. Document restrictions support `match_all`, `match_none`, `bool`, `term`, `terms`, `match`, `prefix`, `wildcard`, `range`, `exists`, `ids` and `simple_query_string` queries. Restricted reads use the coordinator's replicated state.
+
+## Search fields and buckets
+
+Searches support mapped multi-fields, IP ranges and CIDR terms, and field collapse on keyword, numeric, date, IP and boolean fields. Collapse selects the first hit per field value in sort order while retaining the original total hit count. With `search_after`, sort by the collapse field alone.
+
+The `ip_range`, `geohash_grid` and `significant_terms` aggregations produce buckets with child aggregations. Date `min` and `max` results include a formatted value. Unknown query, aggregation and analyzer names return a 400 response.
+
+## Aggregation limits
+
+The `search.max_buckets` cluster setting limits the total number of buckets
+in a search response, including nested aggregations. It defaults to 65,536.
+Set it through the cluster settings API to match the available memory and
+expected response sizes. Requests that exceed the limit return
+`too_many_buckets_exception`. Aggregations support up to 64 levels of nesting.
 
 ## ES|QL source size
 
