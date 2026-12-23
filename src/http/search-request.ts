@@ -1,5 +1,6 @@
 import { badRequest } from "../core/errors.js";
 import type { SearchRequest } from "../core/types.js";
+import { queryBooleanParameter } from "./request-parameters.js";
 
 export function parseSearchRequest(body: unknown, url: URL): SearchRequest {
   const parsed = body !== null && typeof body === "object" && !Array.isArray(body)
@@ -30,6 +31,9 @@ export function parseSearchRequest(body: unknown, url: URL): SearchRequest {
   if (request.track_total_hits === undefined && url.searchParams.has("track_total_hits")) {
     const value = url.searchParams.get("track_total_hits");
     request.track_total_hits = value === "true" ? true : value === "false" ? false : Number(value);
+  }
+  for (const name of ["version", "seq_no_primary_term"] as const) {
+    if (request[name] === undefined && url.searchParams.has(name)) request[name] = queryBooleanParameter(url, name, false);
   }
   if (url.searchParams.has("allow_partial_search_results")) {
     const value = url.searchParams.get("allow_partial_search_results");

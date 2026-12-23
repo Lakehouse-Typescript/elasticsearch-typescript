@@ -1031,6 +1031,18 @@ function assertSource(source: unknown): asserts source is DocumentSource {
   }
 }
 
+const MAX_DOCUMENT_ID_BYTES = 512;
+
+/** Elasticsearch caps document IDs at 512 UTF-8 bytes. */
+function assertDocumentIdLength(id: string | undefined): void {
+  if (id === undefined) return;
+  const bytes = Buffer.byteLength(id, "utf8");
+  if (bytes > MAX_DOCUMENT_ID_BYTES) {
+    throw new ApiError(400, "action_request_validation_exception",
+      `Validation Failed: 1: id [${id}] is too long, must be no longer than ${MAX_DOCUMENT_ID_BYTES} bytes but was: ${bytes};`);
+  }
+}
+
 function internalVersionValidationError(): ApiError {
   return new ApiError(400, "action_request_validation_exception",
     "Validation Failed: 1: internal versioning can not be used for optimistic concurrency control. Please use `if_seq_no` and `if_primary_term` instead;");
@@ -3556,6 +3568,8 @@ interface ScrollContext {
   owner?: string;
   searchStates?: SearchIndexState[];
   request: SearchRequest;
+  /** The request as the client sent it, before a stable sort was added for paging. */
+  clientRequest?: SearchRequest;
   searchAfter?: unknown[];
   position: number;
   pageSize: number;
@@ -17480,6 +17494,7 @@ export class ElasticsearchEngine {
     assertIndexName(indexName);
     assertSource(source);
     validateWriteOptions(options);
+    assertDocumentIdLength(id);
     const documentId = id || randomUUID();
     return this.#withMutationLock(async () => {
       const dataStreamTarget = this.#writeDataStreamName(indexName) !== undefined;
@@ -19256,6 +19271,7 @@ export class ElasticsearchEngine {
     }
 
     this.#ensureSearchContextCapacity();
+    const clientRequest = request;
     request = stableScrollRequest(request);
     const ttl = searchContextKeepAliveMilliseconds(request.scroll);
     const snapshot = this.#snapshotIndices(states);
@@ -19291,6 +19307,7 @@ export class ElasticsearchEngine {
       ...(patterns === undefined ? {} : { selector: patterns }),
       ...(this.#indexReadAuthorization.getStore() ? { owner: this.#indexReadAuthorization.getStore()!.owner } : {}),
       request: scrollRequest,
+      clientRequest,
       ...(result.hits.hits.at(-1)?.sort === undefined ? {} : { searchAfter: result.hits.hits.at(-1)!.sort! }),
       position: from + result.hits.hits.length,
       pageSize,
@@ -19500,6 +19517,12 @@ export class ElasticsearchEngine {
     return result;
   }
 
+  /** @internal The request that opened a scroll, used to shape REST responses for later pages. */
+  scrollSearchRequest(id: string): SearchRequest | undefined {
+    const context = this.#scrolls.get(id);
+    return context?.clientRequest ?? context?.request;
+  }
+
   clearScroll(ids?: unknown): { succeeded: boolean; num_freed: number } {
     this.#pruneScrolls();
     if (ids === undefined || ids === "_all") {
@@ -19610,6 +19633,11 @@ export class ElasticsearchEngine {
     const result = this.#asyncSearchDocument(context, true);
     if (context.state === "running" && options.returnIntermediateResults === false) result.response = emptySearchResult();
     return result;
+  }
+
+  /** @internal The request of a stored async search, used to shape REST responses. */
+  asyncSearchRequest(id: string): SearchRequest | undefined {
+    return this.#asyncSearches.get(id)?.request;
   }
 
   getAsyncSearchStatus(id: string, keepAlive: unknown = "5d"): Record<string, unknown> {

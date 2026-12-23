@@ -1342,6 +1342,8 @@ export interface SearchRequest {
   track_total_hits?: boolean | number;
   allow_partial_search_results?: boolean;
   timeout?: string;
+  version?: boolean;
+  seq_no_primary_term?: boolean;
 }
 
 export interface SearchHit {

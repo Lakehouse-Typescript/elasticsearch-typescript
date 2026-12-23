@@ -252,6 +252,8 @@ import {
   decodePath,
   ELASTICSEARCH_VERSION_INFO,
   eqlDurationMilliseconds,
+  formatCatBytes,
+  formatCatText,
   globMatch,
   INTERNAL_AUTH_HEADER,
   isStartedShardCopy,
@@ -282,7 +284,7 @@ import {
   queryBooleanParameter,
   sourceSelectorFromUrl,
 } from "./request-parameters.js";
-import { sendBinary, sendJson, sendText, stringifyJsonWithBigInts } from "./response.js";
+import { sendBinary, sendJson, sendText, setResponseFormatting, stringifyJsonWithBigInts } from "./response.js";
 import { parseSearchRequest } from "./search-request.js";
 import {
   authenticateRequest,
@@ -6799,7 +6801,15 @@ async function handleAsyncSearchSubmit(context: HttpContext, request: IncomingMe
         keepAlive: url.searchParams.get("keep_alive") ?? undefined,
         keepOnCompletion: url.searchParams.get("keep_on_completion") === "true",
     });
-    sendJson(response, 200, redactWatcherHistoryPayload(result));
+    sendJson(response, 200, presentAsyncSearch(result, searchRequest));
+}
+
+function presentAsyncSearch(result: Record<string, unknown>, request: SearchRequest | undefined) {
+    const searchResponse = asObject(result.response);
+    const hits = asObject(searchResponse?.hits);
+    if (!searchResponse || !Array.isArray(hits?.hits))
+        return redactWatcherHistoryPayload(result);
+    return redactWatcherHistoryPayload({ ...result, response: presentSearchResult(searchResponse as unknown as SearchResult, request) });
 }
 
 function bulkError(error: unknown) {
@@ -6819,9 +6829,57 @@ function bulkItem(action: string, value: unknown) {
     return { [action]: { ...result, status } };
 }
 
+const BULK_ACTIONS = new Set(["index", "create", "update", "delete"]);
+
+/**
+ * Parses every action line, and validates every update body, before the first item runs.
+ * Elasticsearch rejects a malformed bulk request as a whole, so none of its items may be applied
+ * when a later line turns out to be invalid. Document lines of index and create actions are
+ * parsed per item instead, where a syntax error fails only that item.
+ */
+function parseBulkActionLines(lines: string[], defaultIndex: string|undefined): Map<number, Record<string, unknown>> {
+    const actions = new Map<number, Record<string, unknown>>();
+    let position = 0;
+    while (position < lines.length) {
+        const actionPosition = position++;
+        let actionLine;
+        try {
+            actionLine = asObject(JSON.parse(lines[actionPosition]!));
+        }
+        catch {
+            actionLine = undefined;
+        }
+        if (!actionLine)
+            throw badRequest("bulk body must contain newline-delimited JSON action and document lines");
+        const [action, rawMetadata] = Object.entries(actionLine)[0] ?? [];
+        if (action === undefined || !BULK_ACTIONS.has(action)) {
+            throw badRequest(`Malformed action/metadata line [${actionPosition + 1}], expected one of [create, delete, index, update] but found [${action ?? ""}]`);
+        }
+        const metadata = asObject(rawMetadata) ?? {};
+        if (!String(metadata._index ?? defaultIndex ?? ""))
+            throw badRequest("bulk action requires an index name");
+        if (action !== "delete") {
+            const sourcePosition = position++;
+            if (sourcePosition >= lines.length)
+                throw badRequest(`bulk [${action}] action is missing its document line`);
+            if (action === "update") {
+                try {
+                    JSON.parse(lines[sourcePosition]!);
+                }
+                catch {
+                    throw badRequest("bulk document line must contain valid JSON");
+                }
+            }
+        }
+        actions.set(actionPosition, actionLine);
+    }
+    return actions;
+}
+
 async function handleBulk(context: HttpContext, request: IncomingMessage, response: ServerResponse, defaultIndex: string|undefined, url: URL) {
     const bytes = await readBody(request, context.maxRequestBytes);
-    const lines = bytes.toString("utf8").split("\n").filter((line) => line.length > 0);
+    const lines = bytes.toString("utf8").split("\n").filter((line) => line.trim().length > 0);
+    const actionLines = parseBulkActionLines(lines, defaultIndex);
     const items: Array<Record<string, Record<string, unknown>>> = [];
     const vectorRefreshIndices = new Set<string>();
     let errors = false;
@@ -6873,15 +6931,8 @@ async function handleBulk(context: HttpContext, request: IncomingMessage, respon
                         await new Promise((resolve) => setImmediate(resolve));
                     }
                     if (response.destroyed || request.aborted) break;
-                    const operationStartPosition = position;
-                    let actionLine;
-                    try {
-                        actionLine = JSON.parse(lines[position++]!);
-                    }
-                    catch {
-                        throw badRequest("bulk body must contain newline-delimited JSON action and document lines");
-                    }
-                    const [action, rawMetadata] = Object.entries(actionLine)[0] ?? [];
+                    const operationStartPosition = position++;
+                    const [action, rawMetadata] = Object.entries(actionLines.get(operationStartPosition)!)[0]!;
                     const metadata = asObject(rawMetadata) ?? {};
                     const indexName = String(metadata._index ?? defaultIndex ?? "");
                     let id = metadata._id === undefined ? undefined : String(metadata._id);
@@ -6892,18 +6943,19 @@ async function handleBulk(context: HttpContext, request: IncomingMessage, respon
                     if (!action || !indexName)
                         throw badRequest("bulk action requires an index name");
                     let source;
+                    let sourceError: ApiError | undefined;
                     if (action !== "delete") {
-                        const sourceLine = lines[position++];
-                        if (sourceLine === undefined)
-                            throw badRequest(`bulk [${action}] action is missing its document line`);
                         try {
-                            source = parseJsonWithNumberTokens(sourceLine);
+                            source = parseJsonWithNumberTokens(lines[position++]!);
                         }
-                        catch {
-                            throw badRequest("bulk document line must contain valid JSON");
+                        catch (error) {
+                            // Like Elasticsearch, a malformed document fails only its own item.
+                            sourceError = new ApiError(400, "document_parsing_exception", `failed to parse: ${error instanceof Error ? error.message : String(error)}`);
                         }
                     }
                     try {
+                        if (sourceError)
+                            throw sourceError;
                         const updateBody = action === "update" ? asObject(source) ?? {} : undefined;
                         if (updateBody) {
                             attachJsonNumberTokens(updateBody.doc, jsonNumberTokensAtPath(jsonNumberTokensFor(source), "doc"));
@@ -7207,7 +7259,7 @@ async function handleMultiSearch(context: HttpContext, request: IncomingMessage,
             const searchRequest = parseSearchRequest(body, url);
             if (header.routing !== undefined)
                 searchRequest.routing = String(header.routing);
-            responses.push(redactWatcherHistorySearch(await executeSearchWithShardFallback(context, selectedIndex, searchRequest)));
+            responses.push(presentSearchResult(await executeSearchWithShardFallback(context, selectedIndex, searchRequest), searchRequest));
         }
         catch (error) {
             responses.push({ error: bulkError(error), status: error instanceof ApiError ? error.statusCode : 500 });
@@ -7294,7 +7346,7 @@ async function handleFleetMultiSearch(context: HttpContext, request: IncomingMes
             const searchRequest = parseSearchRequest(body, url);
             if (header.routing !== undefined)
                 searchRequest.routing = String(header.routing);
-            responses.push(redactWatcherHistorySearch(await executeSearchWithShardFallback(context, selectedIndex, searchRequest)));
+            responses.push(presentSearchResult(await executeSearchWithShardFallback(context, selectedIndex, searchRequest), searchRequest));
         }
         catch (error) {
             responses.push({ error: bulkError(error), status: error instanceof ApiError ? error.statusCode : 500 });
@@ -7322,7 +7374,8 @@ async function dispatchFleetRequest(context: HttpContext, request: IncomingMessa
             await waitForFleetSearchCheckpoints(context, first, checkpoints, url);
         const hasBody = Number(request.headers["content-length"] ?? 0) > 0 || request.headers["transfer-encoding"] !== undefined;
         const body = method === "GET" && !hasBody ? {} : await readJson(request, context.maxRequestBytes);
-        sendJson(response, 200, redactWatcherHistorySearch(await executeSearchWithShardFallback(context, first, parseSearchRequest(body, url))));
+        const searchRequest = parseSearchRequest(body, url);
+        sendJson(response, 200, presentSearchResult(await executeSearchWithShardFallback(context, first, searchRequest), searchRequest));
         return true;
     }
     if (first && !first.startsWith("_") && second === "_fleet" && third === "global_checkpoints"
@@ -7357,7 +7410,7 @@ async function handleMultiSearchTemplate(context: HttpContext, request: Incoming
             const searchRequest = parseSearchRequest(rendered.template_output, url);
             if (header.routing !== undefined)
                 searchRequest.routing = String(header.routing);
-            responses.push(redactWatcherHistorySearch(await executeSearchWithShardFallback(context, selectedIndex, searchRequest)));
+            responses.push(presentSearchResult(await executeSearchWithShardFallback(context, selectedIndex, searchRequest), searchRequest));
         }
         catch (error) {
             responses.push({ error: bulkError(error), status: error instanceof ApiError ? error.statusCode : 500 });
@@ -8731,6 +8784,33 @@ function redactWatcherHistorySearch(result: SearchResult) {
             hit._source = source as Record<string, unknown>;
     }
     return result;
+}
+
+/**
+ * Shapes a search result for a REST response. Search keeps every hit's version, sequence number,
+ * and sort values because scrolling, shard merging, and ES|QL rely on them; Elasticsearch returns
+ * them only when the request asks for them through `version`, `seq_no_primary_term`, or a sort.
+ */
+function presentSearchResult(result: SearchResult, request: SearchRequest | undefined) {
+    redactWatcherHistorySearch(result);
+    if (!request)
+        return result;
+    const keepVersion = request.version === true;
+    const keepSequence = request.seq_no_primary_term === true;
+    const keepSort = request.sort !== undefined || request.pit !== undefined || request.search_after !== undefined;
+    if (keepVersion && keepSequence && keepSort)
+        return result;
+    const hits = result.hits.hits.map((hit) => {
+        const { _version, _seq_no, _primary_term, sort, ...rest } = hit;
+        return {
+            ...rest,
+            ...(keepVersion && _version !== undefined ? { _version } : {}),
+            ...(keepSequence && _seq_no !== undefined ? { _seq_no } : {}),
+            ...(keepSequence && _primary_term !== undefined ? { _primary_term } : {}),
+            ...(keepSort && sort !== undefined ? { sort } : {}),
+        };
+    });
+    return { ...result, hits: { ...result.hits, hits } };
 }
 
 function redactWatcherHistoryPayload(value: unknown): unknown {
@@ -10401,6 +10481,44 @@ function shardRecoveryStatuses(context: HttpContext, indexPattern: string|undefi
         || left.target.id.localeCompare(right.target.id));
 }
 
+/** Cluster health as `_cluster/health` reports it, plus the unassigned primary count CAT health shows. */
+function clusterHealthSummary(context: HttpContext, pattern: string | undefined) {
+    const nodes = context.cluster.nodes();
+    const hasMaster = context.cluster.masterNodeId !== undefined && context.cluster.hasQuorum;
+    const indices = context.engine.listIndices(pattern);
+    const indexHealth = context.engine.health(pattern, context.cluster.dataNodeCount);
+    const allocations = shardAllocationPlan(context.engine, context.cluster, indices);
+    const metadataByName = new Map(indices.map((metadata) => [metadata.name, metadata]));
+    const copies = [...allocations.values()].flatMap((shards) => [...shards.values()].flat());
+    const activeShards = copies.filter((copy) => copy.state === "STARTED").length;
+    const activePrimaryShards = copies.filter((copy) => copy.primary && copy.state === "STARTED").length;
+    const unassignedShards = copies.filter((copy) => copy.state === "UNASSIGNED").length;
+    const unassignedPrimaryShards = copies.filter((copy) => copy.primary && copy.state === "UNASSIGNED").length;
+    const delayedUnassignedShards = [...allocations.entries()].reduce((count, [indexName, shards]) => {
+        const metadata = metadataByName.get(indexName);
+        if (!metadata)
+            return count;
+        return count + [...shards.values()].flat().filter((copy) => copy.state === "UNASSIGNED"
+            && !copy.primary
+            && copy.unassignedReason === "NODE_LEFT"
+            && delayedAllocationState(metadata, copy).delayed).length;
+    }, 0);
+    return {
+        ...indexHealth,
+        active_primary_shards: activePrimaryShards,
+        active_shards: activeShards,
+        unassigned_shards: unassignedShards,
+        delayed_unassigned_shards: delayedUnassignedShards,
+        active_shards_percent_as_number: copies.length === 0 ? 100 : activeShards / copies.length * 100,
+        status: !hasMaster || unassignedPrimaryShards > 0
+            ? "red" as const
+            : unassignedShards > 0 ? "yellow" as const : "green" as const,
+        number_of_nodes: context.cluster.nodeCount,
+        number_of_data_nodes: nodes.filter((node) => node.roles.some((role) => role === "data" || role.startsWith("data_"))).length,
+        unassigned_primary_shards: unassignedPrimaryShards,
+    };
+}
+
 async function dispatch(context: HttpContext, request: IncomingMessage, response: ServerResponse, principal: HttpPrincipal | undefined) {
     const method = (request.method ?? "GET").toUpperCase();
     const url = new URL(request.url ?? "/", "http://localhost");
@@ -10762,7 +10880,8 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
                 : await readJson(request, context.maxRequestBytes);
             const rendered = context.engine.renderSearchApplication(third, searchApplicationParams(body, url));
             authorizeGeoShapeReferences(context, principal, rendered);
-            sendJson(response, 200, redactWatcherHistorySearch(context.engine.search(third, parseSearchRequest(rendered, url))));
+            const searchRequest = parseSearchRequest(rendered, url);
+            sendJson(response, 200, presentSearchResult(context.engine.search(third, searchRequest), searchRequest));
             return;
         }
         throw notFound("no_handler_found_exception", "no handler found for " + method + " " + url.pathname);
@@ -10943,39 +11062,7 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
         return;
     }
     if (parts[0] === "_cluster" && parts[1] === "health" && (method === "GET" || method === "HEAD")) {
-        const nodes = context.cluster.nodes();
-        const hasMaster = context.cluster.masterNodeId !== undefined && context.cluster.hasQuorum;
-        const indices = context.engine.listIndices(parts[2]);
-        const indexHealth = context.engine.health(parts[2], context.cluster.dataNodeCount);
-        const allocations = shardAllocationPlan(context.engine, context.cluster, indices);
-        const metadataByName = new Map(indices.map((metadata) => [metadata.name, metadata]));
-        const copies = [...allocations.values()].flatMap((shards) => [...shards.values()].flat());
-        const activeShards = copies.filter((copy) => copy.state === "STARTED").length;
-        const activePrimaryShards = copies.filter((copy) => copy.primary && copy.state === "STARTED").length;
-        const unassignedShards = copies.filter((copy) => copy.state === "UNASSIGNED").length;
-        const unassignedPrimaryShards = copies.filter((copy) => copy.primary && copy.state === "UNASSIGNED").length;
-        const delayedUnassignedShards = [...allocations.entries()].reduce((count, [indexName, shards]) => {
-            const metadata = metadataByName.get(indexName);
-            if (!metadata)
-                return count;
-            return count + [...shards.values()].flat().filter((copy) => copy.state === "UNASSIGNED"
-                && !copy.primary
-                && copy.unassignedReason === "NODE_LEFT"
-                && delayedAllocationState(metadata, copy).delayed).length;
-        }, 0);
-        const health = {
-            ...indexHealth,
-            active_primary_shards: activePrimaryShards,
-            active_shards: activeShards,
-            unassigned_shards: unassignedShards,
-            delayed_unassigned_shards: delayedUnassignedShards,
-            active_shards_percent_as_number: copies.length === 0 ? 100 : activeShards / copies.length * 100,
-            status: !hasMaster || unassignedPrimaryShards > 0
-                ? "red"
-                : unassignedShards > 0 ? "yellow" : "green",
-            number_of_nodes: context.cluster.nodeCount,
-            number_of_data_nodes: nodes.filter((node) => node.roles.some((role) => role === "data" || role.startsWith("data_"))).length,
-        };
+        const { unassigned_primary_shards: _unassignedPrimaryShards, ...health } = clusterHealthSummary(context, parts[2]);
         const waitForStatus = url.searchParams.get("wait_for_status");
         if (waitForStatus && waitForStatus !== "red" && waitForStatus !== "yellow" && waitForStatus !== "green") {
             throw badRequest(`invalid wait_for_status [${waitForStatus}]`);
@@ -11595,20 +11682,33 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
         if (parts.length > 3)
             throw notFound("no_handler_found_exception", `no handler found for ${method} ${url.pathname}`);
         const pattern = parts[2] ?? url.searchParams.get("index") ?? undefined;
-        const indices = context.engine.listIndices(pattern).map((metadata) => ({
-            health: context.engine.health(metadata.name, context.cluster.dataNodeCount).status,
-            status: metadata.state,
-            index: metadata.name,
-            uuid: metadata.createdAt,
-            pri: context.engine.shardCount(metadata.name),
-            rep: Number(metadata.settings["index.number_of_replicas"] ?? 1),
-            "docs.count": context.engine.count(metadata.name),
-            "store.size": "0b",
-        }));
-        if (url.searchParams.get("format") === "json")
-            sendJson(response, 200, indices);
-        else
-            sendText(response, 200, indices.map((item) => `${item.health} ${item.status} ${item.index} ${item.pri} ${item.rep} ${item["docs.count"]} ${item["store.size"]}`).join("\n") + (indices.length ? "\n" : ""));
+        const rows = context.engine.indexStats(pattern).map(({ metadata, documentCount, storeBytes }) => {
+            const open = metadata.state === "open";
+            const createdAt = Date.parse(metadata.createdAt);
+            return {
+                health: context.engine.health(metadata.name, context.cluster.dataNodeCount).status,
+                status: metadata.state,
+                index: metadata.name,
+                uuid: metadata.uuid ?? metadata.createdAt,
+                pri: String(context.engine.shardCount(metadata.name)),
+                rep: String(metadata.settings["index.number_of_replicas"] ?? 1),
+                "docs.count": open ? String(documentCount) : null,
+                "docs.deleted": open ? "0" : null,
+                "creation.date": Number.isFinite(createdAt) ? String(createdAt) : null,
+                "creation.date.string": Number.isFinite(createdAt) ? new Date(createdAt).toISOString() : null,
+                "store.size": open ? formatCatBytes(url, storeBytes) : null,
+                "pri.store.size": open ? formatCatBytes(url, storeBytes) : null,
+                "dataset.size": open ? formatCatBytes(url, storeBytes) : null,
+            };
+        });
+        sendCatTable(response, url, rows, [
+            "health", "status", "index", "uuid", "pri", "rep", "docs.count", "docs.deleted", "creation.date", "creation.date.string",
+            "store.size", "pri.store.size", "dataset.size",
+        ], {
+            h: "health", s: "status", i: "index", idx: "index", id: "uuid", p: "pri", "shards.primary": "pri", shardsPrimary: "pri",
+            r: "rep", "shards.replica": "rep", shardsReplica: "rep", dc: "docs.count", docsCount: "docs.count", dd: "docs.deleted",
+            docsDeleted: "docs.deleted", cd: "creation.date", cds: "creation.date.string", ss: "store.size", storeSize: "store.size",
+        }, ["health", "status", "index", "uuid", "pri", "rep", "docs.count", "docs.deleted", "store.size", "pri.store.size", "dataset.size"]);
         return;
     }
     if (parts[0] === "_cat" && parts[1] === "shards" && method === "GET") {
@@ -11625,11 +11725,11 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
                 const stats = copy.node ? context.engine.shardStats(metadata.name, copy.shard) : undefined;
                 return {
                     index: metadata.name,
-                    shard: copy.shard,
+                    shard: String(copy.shard),
                     prirep: copy.primary ? "p" : "r",
                     state: copy.state,
-                    docs: stats?.documentCount ?? 0,
-                    store: `${stats?.storeBytes ?? 0}b`,
+                    docs: stats ? String(stats.documentCount) : null,
+                    store: stats ? formatCatBytes(url, stats.storeBytes) : null,
                     ip: copy.node?.ip ?? null,
                     id: copy.node?.id ?? null,
                     node: copy.node?.name ?? null,
@@ -11637,33 +11737,46 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
                 };
             }));
         });
-        const aliases: Record<string, string> = {
-            i: "index", idx: "index", s: "shard", sh: "shard", pr: "prirep", p: "prirep",
+        sendCatTable(response, url, rows, ["index", "shard", "prirep", "state", "docs", "store", "ip", "id", "node", "unassigned.reason"], {
+            i: "index", idx: "index", s: "shard", sh: "shard", pr: "prirep", p: "prirep", primaryOrReplica: "prirep",
             st: "state", d: "docs", dc: "docs", sto: "store", n: "node", ur: "unassigned.reason",
-        };
-        const availableColumns = ["index", "shard", "prirep", "state", "docs", "store", "ip", "id", "node", "unassigned.reason"];
-        const requestedColumns = url.searchParams.get("h")?.split(",").map((column) => column.trim()).filter(Boolean)
-            ?? ["index", "shard", "prirep", "state", "docs", "store", "ip", "id", "node"];
-        const columns = requestedColumns.map((column) => aliases[column] ?? column);
-        const unknownColumn = columns.find((column) => !availableColumns.includes(column));
-        if (unknownColumn)
-            throw badRequest(`unknown column [${unknownColumn}]`);
-        const projectedRows = rows.map((row) => Object.fromEntries(columns.map((column) => [column, row[column]])));
-        if (url.searchParams.get("format") === "json")
-            sendJson(response, 200, projectedRows);
-        else {
-            const output = projectedRows.map((row) => columns.map((column) => String(row[column] ?? "-")).join(" "));
-            if (url.searchParams.has("v") && url.searchParams.get("v") !== "false")
-                output.unshift(columns.join(" "));
-            sendText(response, 200, output.length ? `${output.join("\n")}\n` : "");
-        }
+        }, ["index", "shard", "prirep", "state", "docs", "store", "ip", "id", "node"]);
         return;
     }
     if (parts[0] === "_cat" && parts[1] === "health" && method === "GET") {
-        const nodes = context.cluster.nodes();
-        const health = context.engine.health(undefined, context.cluster.dataNodeCount);
-        const status = context.cluster.masterNodeId === undefined || !context.cluster.hasQuorum ? "red" : health.status;
-        sendText(response, 200, `${Date.now()} ${health.cluster_name} ${status} ${nodes.length} ${health.active_primary_shards}\n`);
+        if (parts.length !== 2)
+            throw notFound("no_handler_found_exception", `no handler found for ${method} ${url.pathname}`);
+        const health = clusterHealthSummary(context, undefined);
+        const now = new Date();
+        const includeTimestamp = queryBooleanParameter(url, "ts", true);
+        const row = {
+            epoch: String(Math.floor(now.getTime() / 1_000)),
+            timestamp: now.toTimeString().slice(0, 8),
+            cluster: health.cluster_name,
+            status: health.status,
+            "node.total": String(health.number_of_nodes),
+            "node.data": String(health.number_of_data_nodes),
+            shards: String(health.active_shards),
+            pri: String(health.active_primary_shards),
+            relo: String(health.relocating_shards),
+            init: String(health.initializing_shards),
+            unassign: String(health.unassigned_shards),
+            "unassign.pri": String(health.unassigned_primary_shards),
+            pending_tasks: String(health.number_of_pending_tasks ?? 0),
+            max_task_wait_time: health.task_max_waiting_in_queue_millis ? `${health.task_max_waiting_in_queue_millis}ms` : "-",
+            active_shards_percent: `${health.active_shards_percent_as_number.toFixed(1)}%`,
+        };
+        const columns = ["epoch", "timestamp", "cluster", "status", "node.total", "node.data", "shards", "pri", "relo", "init", "unassign",
+            "unassign.pri", "pending_tasks", "max_task_wait_time", "active_shards_percent"];
+        sendCatTable(response, url, [row], columns, {
+            t: "epoch", time: "epoch", ts: "timestamp", hms: "timestamp", hhmmss: "timestamp", cl: "cluster", st: "status",
+            nt: "node.total", nodeTotal: "node.total", nd: "node.data", nodeData: "node.data", sh: "shards", "shards.total": "shards",
+            shardsTotal: "shards", p: "pri", "shards.primary": "pri", shardsPrimary: "pri", r: "relo", "shards.relocating": "relo",
+            shardsRelocating: "relo", i: "init", "shards.initializing": "init", shardsInitializing: "init", u: "unassign",
+            "shards.unassigned": "unassign", shardsUnassigned: "unassign", up: "unassign.pri", "shards.unassigned.primary": "unassign.pri",
+            shardsUnassignedPrimary: "unassign.pri", pt: "pending_tasks", pendingTasks: "pending_tasks", mtwt: "max_task_wait_time",
+            maxTaskWaitTime: "max_task_wait_time", asp: "active_shards_percent", activeShardsPercent: "active_shards_percent",
+        }, includeTimestamp ? columns : columns.filter((column) => column !== "epoch" && column !== "timestamp"));
         return;
     }
     if (parts[0] === "_cat" && parts[1] === "nodes" && method === "GET") {
@@ -11711,10 +11824,7 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
             sendJson(response, 200, rows.map((row) => Object.fromEntries(columns.map((column) => [column, row[column] ?? null]))));
         }
         else {
-            const output = rows.map((row) => columns.map((column) => row[column] ?? "-").join(" "));
-            if (url.searchParams.get("v") === "true")
-                output.unshift(columns.join(" "));
-            sendText(response, 200, output.join("\n") + (output.length ? "\n" : ""));
+            sendText(response, 200, formatCatText(url, columns, rows));
         }
         return;
     }
@@ -13784,7 +13894,7 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
         const rendered = context.engine.renderSearchTemplate(body);
         const searchRequest = parseSearchRequest(rendered.template_output, url);
         authorizeGeoShapeReferences(context, principal, searchRequest);
-        sendJson(response, 200, redactWatcherHistorySearch(await executeSearchWithShardFallback(context, first === "_search" ? undefined : first, searchRequest, resolveRequestIndexOptions(url, true))));
+        sendJson(response, 200, presentSearchResult(await executeSearchWithShardFallback(context, first === "_search" ? undefined : first, searchRequest, resolveRequestIndexOptions(url, true)), searchRequest));
         return;
     }
     if (first === "_async_search" && parts.length === 1 && method === "POST") {
@@ -13796,11 +13906,12 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
         return;
     }
     if (first === "_async_search" && second && parts.length === 2 && method === "GET") {
-        sendJson(response, 200, redactWatcherHistoryPayload(await context.engine.getAsyncSearch(second, {
+        const result = await context.engine.getAsyncSearch(second, {
             ...(url.searchParams.has("keep_alive") ? { keepAlive: url.searchParams.get("keep_alive") } : {}),
             ...(url.searchParams.has("wait_for_completion_timeout") ? { waitForCompletionTimeout: url.searchParams.get("wait_for_completion_timeout") } : {}),
             ...(url.searchParams.has("return_intermediate_results") ? { returnIntermediateResults: url.searchParams.get("return_intermediate_results") === "true" } : {}),
-        })));
+        });
+        sendJson(response, 200, presentAsyncSearch(result, context.engine.asyncSearchRequest(second)));
         return;
     }
     if (first === "_async_search" && second && parts.length === 2 && method === "DELETE") {
@@ -13827,7 +13938,8 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
             if (typeof scrollId !== "string" || scrollId.length === 0)
                 throw badRequest("scroll request requires a scroll_id");
             const keepAlive = body.scroll ?? url.searchParams.get("scroll") ?? "1d";
-            sendJson(response, 200, context.engine.scroll(scrollId, keepAlive));
+            const page = context.engine.scroll(scrollId, keepAlive);
+            sendJson(response, 200, presentSearchResult(page, context.engine.scrollSearchRequest(scrollId)));
             return;
         }
     }
@@ -13884,7 +13996,7 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
         }
         authorizeGeoShapeReferences(context, principal, searchRequest);
         const searchPattern = first === "_search" ? undefined : first;
-        const result = redactWatcherHistorySearch(await executeSearchWithShardFallback(context, searchPattern, searchRequest, resolveRequestIndexOptions(url, true)));
+        const result = presentSearchResult(await executeSearchWithShardFallback(context, searchPattern, searchRequest, resolveRequestIndexOptions(url, true)), searchRequest);
         sendJson(response, 200, result);
         return;
     }
@@ -14645,7 +14757,10 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
         void withElasticInferenceRequestHeaders(request.headers, async () => {
             try {
                 const method = (request.method ?? "GET").toUpperCase();
-                const pathname = new URL(request.url ?? "/", "http://localhost").pathname;
+                const requestUrl = new URL(request.url ?? "/", "http://localhost");
+                const pathname = requestUrl.pathname;
+                if (!pathname.startsWith("/_internal/"))
+                    setResponseFormatting(response, requestUrl);
                 if (request.headers[FORWARDED_HEADER] !== "1") {
                     const action = `${method} ${pathname}`;
                     context.nodeUsage.restActions.set(action, (context.nodeUsage.restActions.get(action) ?? 0) + 1);

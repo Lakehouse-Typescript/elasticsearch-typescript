@@ -2,6 +2,9 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
+/** A command-line mistake: reported as a one-line message rather than a stack trace. */
+class UsageError extends Error {}
+
 function readOptions(args: string[]): {
   dataPath: string;
   configPath: string;
@@ -56,49 +59,54 @@ function readOptions(args: string[]): {
     httpTlsEnrollmentCaCertificate: undefined as string | undefined,
     httpTlsEnrollmentCaPrivateKey: undefined as string | undefined,
   };
+  const booleanValue = (name: string, value: string): boolean => {
+    if (value !== "true" && value !== "false") throw new UsageError(`${name} must be true or false`);
+    return value === "true";
+  };
+  const portValue = (name: string, value: string): number => {
+    const port = /^\d+$/.test(value) ? Number(value) : Number.NaN;
+    if (!Number.isInteger(port) || port > 65_535) throw new UsageError(`${name} must be an integer between 0 and 65535`);
+    return port;
+  };
+  const listValue = (value: string): string[] => value.split(",").map((entry) => entry.trim()).filter(Boolean);
   for (let index = 0; index < args.length; index += 1) {
-    const name = args[index];
-    const value = args[index + 1];
-    if (!name?.startsWith("--") || value === undefined) continue;
+    const argument = args[index]!;
+    if (!argument.startsWith("--")) throw new UsageError(`unexpected argument [${argument}]`);
+    const separator = argument.indexOf("=");
+    const name = separator === -1 ? argument : argument.slice(0, separator);
+    let value: string | undefined;
+    if (separator !== -1) value = argument.slice(separator + 1);
+    else {
+      value = args[index + 1];
+      if (value === undefined || value.startsWith("--")) throw new UsageError(`${name} requires a value`);
+      index += 1;
+    }
     if (name === "--data") options.dataPath = value;
     else if (name === "--config") options.configPath = value;
     else if (name === "--host") options.host = value;
-    else if (name === "--port") options.port = Number(value);
+    else if (name === "--port") options.port = portValue(name, value);
     else if (name === "--http-advertise-host") options.httpAdvertiseHost = value;
     else if (name === "--cluster-name") options.clusterName = value;
     else if (name === "--node-name") options.nodeName = value;
-    else if (name === "--node-roles") options.nodeRoles = value.split(",").map((role) => role.trim()).filter(Boolean);
+    else if (name === "--node-roles") options.nodeRoles = listValue(value);
     else if (name === "--transport-host") options.transportHost = value;
     else if (name === "--transport-advertise-host") options.transportAdvertiseHost = value;
-    else if (name === "--transport-port") options.transportPort = Number(value);
-    else if (name === "--transport-tls") {
-      if (value !== "true" && value !== "false") throw new Error("--transport-tls must be true or false");
-      options.transportTls = value === "true";
-    } else if (name === "--transport-tls-certificate") options.transportTlsCertificate = value;
+    else if (name === "--transport-port") options.transportPort = portValue(name, value);
+    else if (name === "--transport-tls") options.transportTls = booleanValue(name, value);
+    else if (name === "--transport-tls-certificate") options.transportTlsCertificate = value;
     else if (name === "--transport-tls-private-key") options.transportTlsPrivateKey = value;
     else if (name === "--transport-tls-ca") options.transportTlsCa = value;
     else if (name === "--transport-tls-enrollment-ca-certificate") options.transportTlsEnrollmentCaCertificate = value;
-    else if (name === "--discovery-seed-hosts") options.discoverySeedHosts = value.split(",").map((address) => address.trim()).filter(Boolean);
-    else if (name === "--path-repo") options.pathRepo = value.split(",").map((path) => path.trim()).filter(Boolean);
-    else if (name === "--http-tls") {
-      if (value !== "true" && value !== "false") throw new Error("--http-tls must be true or false");
-      options.httpTls = value === "true";
-    } else if (name === "--http-tls-certificate") options.httpTlsCertificate = value;
+    else if (name === "--discovery-seed-hosts") options.discoverySeedHosts = listValue(value);
+    else if (name === "--path-repo") options.pathRepo = listValue(value);
+    else if (name === "--http-tls") options.httpTls = booleanValue(name, value);
+    else if (name === "--http-tls-certificate") options.httpTlsCertificate = value;
     else if (name === "--http-tls-private-key") options.httpTlsPrivateKey = value;
     else if (name === "--http-tls-ca") options.httpTlsCa = value;
     else if (name === "--http-tls-enrollment-ca-certificate") options.httpTlsEnrollmentCaCertificate = value;
     else if (name === "--http-tls-enrollment-ca-private-key") options.httpTlsEnrollmentCaPrivateKey = value;
-    else if (name === "--security") {
-      if (value !== "true" && value !== "false") throw new Error("--security must be true or false");
-      options.securityEnabled = value === "true";
-    }
-    index += 1;
-  }
-  if (!Number.isInteger(options.port) || options.port < 0 || options.port > 65_535) {
-    throw new Error("--port must be an integer between 0 and 65535");
-  }
-  if (!Number.isInteger(options.transportPort) || options.transportPort < 0 || options.transportPort > 65_535) {
-    throw new Error("--transport-port must be an integer between 0 and 65535");
+    else if (name === "--security") options.securityEnabled = booleanValue(name, value);
+    else throw new UsageError(`unknown option [${name}]`);
   }
   return {
     dataPath: options.dataPath,
@@ -171,9 +179,22 @@ if (args.includes("--version") || args.includes("-v")) {
   process.exit(0);
 }
 
-const options = readOptions(args);
+let options: ReturnType<typeof readOptions>;
+try {
+  options = readOptions(args);
+} catch (error) {
+  if (!(error instanceof UsageError)) throw error;
+  console.error(`elasticsearch-ts: ${error.message}\nRun elasticsearch-ts --help to list the available options.`);
+  process.exit(2);
+}
 const { listenElasticsearchServer } = await import("./http/server.js");
-const server = await listenElasticsearchServer(options);
+let server: Awaited<ReturnType<typeof listenElasticsearchServer>>;
+try {
+  server = await listenElasticsearchServer(options);
+} catch (error) {
+  console.error(`elasticsearch-ts: failed to start: ${error instanceof Error ? error.message : String(error)}`);
+  process.exit(1);
+}
 const address = server.address();
 const port = typeof address === "object" && address ? address.port : options.port;
 const tlsEnabled = options.httpTls ?? (options.securityEnabled || Boolean(options.httpTlsCertificate || options.httpTlsPrivateKey));

@@ -88,10 +88,56 @@ export function sendCatTable(response: ServerResponse, url: URL, rows: Array<Rec
         sendJson(response, 200, projected);
         return;
     }
-    const output = projected.map((row) => columns.map((column) => String(row[column] ?? "-")).join(" "));
-    if (url.searchParams.get("v") === "true")
-        output.unshift(columns.join(" "));
-    sendText(response, 200, output.length ? `${output.join("\n")}\n` : "");
+    sendText(response, 200, formatCatText(url, columns, projected));
+}
+
+/** Whether a CAT request asks for a header row: `v` and `v=true` do, `v=false` and no `v` do not. */
+export function catVerbose(url: URL): boolean {
+    return url.searchParams.has("v") && url.searchParams.get("v") !== "false";
+}
+
+const rightAlignedCatValue = /^-?\d+(?:\.\d+)?(?:b|kb|mb|gb|tb|pb|%)?$/;
+
+/**
+ * Renders CAT rows as Elasticsearch's plain-text table: one space between columns, every column
+ * padded to its widest cell, numeric and byte-size columns right-aligned, and missing values as `-`.
+ */
+export function formatCatText(url: URL, columns: string[], rows: Array<Record<string, unknown>>): string {
+    const cells = rows.map((row) => columns.map((column) => {
+        const value = row[column];
+        return value === null || value === undefined ? "-" : String(value);
+    }));
+    const lines = catVerbose(url) ? [columns, ...cells] : cells;
+    if (lines.length === 0)
+        return "";
+    const widths = columns.map((_, column) => Math.max(...lines.map((line) => line[column]!.length)));
+    const rightAligned = columns.map((_, column) => cells.length > 0
+        && cells.every((line) => line[column] === "-" || rightAlignedCatValue.test(line[column]!)));
+    const lastColumn = columns.length - 1;
+    return lines.map((line) => line.map((cell, column) => rightAligned[column]
+        ? cell.padStart(widths[column]!)
+        : column === lastColumn ? cell : cell.padEnd(widths[column]!)).join(" ")).join("\n") + "\n";
+}
+
+const catByteFactors: Record<string, number> = { b: 1, kb: 1024, mb: 1024 ** 2, gb: 1024 ** 3, tb: 1024 ** 4, pb: 1024 ** 5 };
+
+/** Formats a byte count for CAT output, honouring the `bytes` unit parameter like Elasticsearch. */
+export function formatCatBytes(url: URL, bytes: number): string {
+    const requestedUnit = url.searchParams.get("bytes")?.toLowerCase();
+    if (requestedUnit !== undefined) {
+        const factor = catByteFactors[requestedUnit];
+        if (factor === undefined)
+            throw badRequest(`unknown byte unit [${requestedUnit}]`);
+        return String(Math.floor(bytes / factor));
+    }
+    const units = ["b", "kb", "mb", "gb", "tb", "pb"];
+    let value = bytes;
+    let unit = 0;
+    while (Math.abs(value) >= 1024 && unit < units.length - 1) {
+        value /= 1024;
+        unit += 1;
+    }
+    return `${unit === 0 ? value : Number(value.toFixed(1))}${units[unit]}`;
 }
 
 export function eqlDurationMilliseconds(value: unknown, defaultValue: number) {

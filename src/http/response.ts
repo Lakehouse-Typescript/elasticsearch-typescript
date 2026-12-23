@@ -3,10 +3,45 @@ import { encode as encodeCbor } from "cbor2";
 import { encode as encodeSmile } from "smile-js";
 import type { EsqlResult } from "../core/esql.js";
 import { encodeEsqlArrow } from "./esql-arrow.js";
+import { applyFilterPath, parseFilterPath } from "./filter-path.js";
+import type { FilterPath } from "./filter-path.js";
 
-export function stringifyJsonWithBigInts(value: unknown): string {
+export function stringifyJsonWithBigInts(value: unknown, indent?: number): string {
   const json = JSON as typeof JSON & { rawJSON(value: string): unknown };
-  return json.stringify(value, (_key, entry: unknown) => typeof entry === "bigint" ? json.rawJSON(entry.toString()) : entry);
+  return json.stringify(value, (_key, entry: unknown) => typeof entry === "bigint" ? json.rawJSON(entry.toString()) : entry, indent);
+}
+
+interface ResponseFormatting {
+  readonly filterPath?: FilterPath;
+  readonly pretty: boolean;
+}
+
+const responseFormatting = new WeakMap<ServerResponse, ResponseFormatting>();
+
+/**
+ * Records the generic REST response parameters (`filter_path` and `pretty`) of a client request so
+ * that every JSON body written for it honours them.
+ */
+export function setResponseFormatting(response: ServerResponse, url: URL): void {
+  const filterPath = parseFilterPath(url.searchParams.get("filter_path"));
+  const prettyValue = url.searchParams.get("pretty");
+  const pretty = prettyValue !== null && prettyValue !== "false";
+  if (filterPath === undefined && !pretty) return;
+  responseFormatting.set(response, { ...(filterPath === undefined ? {} : { filterPath }), pretty });
+}
+
+function isErrorBody(statusCode: number, value: unknown): boolean {
+  return statusCode >= 400 && value !== null && typeof value === "object" && Object.hasOwn(value, "error");
+}
+
+function formatJson(response: ServerResponse, statusCode: number, value: unknown): string {
+  const formatting = responseFormatting.get(response);
+  if (!formatting) return stringifyJsonWithBigInts(value);
+  // Elasticsearch never filters error bodies, so a filter cannot hide why a request failed.
+  const filtered = formatting.filterPath !== undefined && !isErrorBody(statusCode, value)
+    ? applyFilterPath(value, formatting.filterPath)
+    : value;
+  return formatting.pretty ? `${stringifyJsonWithBigInts(filtered, 2)}\n` : stringifyJsonWithBigInts(filtered);
 }
 
 function setResponseType(response: ServerResponse, statusCode: number, contentType: string): void {
@@ -17,7 +52,7 @@ function setResponseType(response: ServerResponse, statusCode: number, contentTy
 
 export function sendJson(response: ServerResponse, statusCode: number, value: unknown): void {
   setResponseType(response, statusCode, "application/json; charset=utf-8");
-  response.end(stringifyJsonWithBigInts(value));
+  response.end(formatJson(response, statusCode, value));
 }
 
 export function sendText(response: ServerResponse, statusCode: number, value: string, contentType = "text/plain; charset=utf-8"): void {
