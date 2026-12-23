@@ -1,6 +1,6 @@
 {
   "name": "elasticsearch-typescript",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A self-hosted TypeScript search server with Elasticsearch 9.6 API compatibility.",
   "license": "Apache-2.0",
   "keywords": [
