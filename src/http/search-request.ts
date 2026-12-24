@@ -1,11 +1,39 @@
-import { badRequest } from "../core/errors.js";
+import { badRequest, parsingError } from "../core/errors.js";
+import { withExactQueryIntegers } from "../core/json-number-tokens.js";
 import type { SearchRequest } from "../core/types.js";
 import { queryBooleanParameter } from "./request-parameters.js";
+
+const searchBodyFields = new Set([
+  "_source", "aggregations", "aggs", "collapse", "docvalue_fields", "explain", "ext", "fields", "from", "highlight",
+  "indices_boost", "knn", "min_score", "pit", "post_filter", "profile", "query", "rank", "rescore", "retriever",
+  "runtime_mappings", "script_fields", "search_after", "seq_no_primary_term", "size", "slice", "sort", "stats",
+  "stored_fields", "suggest", "terminate_after", "timeout", "track_scores", "track_total_hits", "version",
+]);
+
+function jsonTokenName(value: unknown): string {
+  if (value === null) return "VALUE_NULL";
+  if (Array.isArray(value)) return "START_ARRAY";
+  if (typeof value === "object") return "START_OBJECT";
+  if (typeof value === "string") return "VALUE_STRING";
+  return typeof value === "boolean" ? `VALUE_${String(value).toUpperCase()}` : "VALUE_NUMBER";
+}
+
+/** Rejects misspelled search options, which would otherwise silently change what a search returns. */
+export function assertSearchBody(body: unknown): void {
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    throw parsingError(`Expected [START_OBJECT] but found [${jsonTokenName(body)}]`);
+  }
+  const unknown = Object.entries(body).find(([name]) => !searchBodyFields.has(name));
+  if (unknown) throw parsingError(`Unknown key for a ${jsonTokenName(unknown[1])} in [${unknown[0]}].`);
+}
 
 export function parseSearchRequest(body: unknown, url: URL): SearchRequest {
   const parsed = body !== null && typeof body === "object" && !Array.isArray(body)
     ? body as Record<string, unknown> : {};
   const request: SearchRequest = { ...parsed };
+  for (const name of ["query", "post_filter", "knn", "retriever"] as const) {
+    if (parsed[name] !== undefined) Object.assign(request, { [name]: withExactQueryIntegers(parsed[name]) });
+  }
   if (url.searchParams.has("q")) {
     request.query = {
       query_string: {

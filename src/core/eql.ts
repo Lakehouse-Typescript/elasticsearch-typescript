@@ -1,9 +1,10 @@
 import { performance } from "node:perf_hooks";
 import { badRequest, ApiError } from "./errors.js";
-import { epochNanoseconds, evaluateEqlWhere, eqlFieldReferences } from "./esql.js";
+import { dateMillis } from "./date-query.js";
+import { epochNanoseconds, esqlDateFieldValue, evaluateEqlWhere, eqlFieldReferences } from "./esql.js";
 import type { ElasticsearchEngine } from "./engine.js";
 import type { ResolveIndexOptions } from "./resolve-index.js";
-import { setSafePathValue } from "./safe-path.js";
+import { setOwnValue, setSafePathValue } from "./safe-path.js";
 import type { SearchHit, SearchRequest } from "./types.js";
 
 export interface EqlSearchOptions {
@@ -95,6 +96,8 @@ interface EqlDocument {
   id: string;
   source: Record<string, unknown>;
   querySource: Record<string, unknown>;
+  /** The queried fields that are mapped as `date`. */
+  dateFields: ReadonlySet<string>;
   fields?: Record<string, unknown[]>;
   timestamp: bigint;
   tiebreaker?: unknown;
@@ -661,7 +664,7 @@ function matchesClause(
     const category = readPath(document.querySource, options.event_category_field ?? "event.category");
     if (!sameString(category, clause.category, options.case_sensitive ?? false)) return false;
   }
-  return evaluateEqlWhere(clause.condition, document.querySource, options.case_sensitive ?? false);
+  return evaluateEqlWhere(clause.condition, document.querySource, options.case_sensitive ?? false, document.dateFields);
 }
 
 function eqlValueForError(value: unknown): string {
@@ -704,11 +707,8 @@ function documentTimestamp(source: Record<string, unknown>, timestampField: stri
     if (timestamp !== undefined) return timestamp;
     throw invalidEqlTimestamp(timestampField, rawValue);
   }
-  if (typeof value === "number" && Number.isFinite(value)) return BigInt(Math.trunc(value)) * 1_000_000n;
-  if (typeof value === "string") {
-    const timestamp = Date.parse(value);
-    if (Number.isFinite(timestamp)) return BigInt(timestamp) * 1_000_000n;
-  }
+  const timestamp = dateMillis(value, mapping?.format);
+  if (Number.isFinite(timestamp)) return BigInt(Math.trunc(timestamp)) * 1_000_000n;
   throw invalidEqlTimestamp(timestampField, rawValue);
 }
 
@@ -785,6 +785,14 @@ function normalizeDocuments(
       if (value !== undefined) setSafePathValue(querySource, field, value);
     }
     const timestamp = allowMissingTimestamps ? 0n : documentTimestamp(querySource, timestampField, mappings);
+    const dateFields = new Set<string>();
+    if (mappings) for (const field of mappingContext.queryFields) {
+      const mapping = eqlMappingAtPath(mappings, field)?.mapping;
+      const value = mapping?.type === "date" ? readPath(querySource, field) : undefined;
+      if (value === undefined || value === null) continue;
+      dateFields.add(field);
+      setOwnValue(querySource, field, esqlDateFieldValue(value, mapping!.format));
+    }
     const tiebreaker = options.tiebreaker_field ? readPath(querySource, options.tiebreaker_field) : undefined;
     if (Array.isArray(tiebreaker) || (tiebreaker !== null && typeof tiebreaker === "object")) {
       throw new ApiError(400, "invalid_argument_exception",
@@ -795,6 +803,7 @@ function normalizeDocuments(
       id: hit._id,
       source,
       querySource,
+      dateFields,
       ...(hit.fields === undefined ? {} : { fields: hit.fields }),
       timestamp,
       ...(tiebreaker === undefined ? {} : { tiebreaker }),

@@ -1,3 +1,5 @@
+import { ownValue } from "./safe-path.js";
+
 export type JsonNumberTokens = Record<string, string[]>;
 
 const sourceNumberTokens = Symbol("source-json-number-tokens");
@@ -102,6 +104,66 @@ export function filterJsonNumberTokens(value: unknown, tokens: JsonNumberTokens 
     if (sourceTokens.every((token, index) => Object.is(Number(token), values[index]))) filtered[path] = [...sourceTokens];
   }
   return Object.keys(filtered).length > 0 ? filtered : undefined;
+}
+
+function isUnsafeIntegerToken(token: string): boolean {
+  return token.length > 15 && /^-?\d+$/.test(token) && !Number.isSafeInteger(Number(token));
+}
+
+function hasUnsafeIntegerToken(tokens: JsonNumberTokens): boolean {
+  return Object.values(tokens).some((values) => values.some(isUnsafeIntegerToken));
+}
+
+/** Returns the integer that a number was parsed from, as a BigInt when the number has lost digits. */
+export function exactInteger(token: string, value: number): number | bigint {
+  return isUnsafeIntegerToken(token) && Number(token) === value ? BigInt(token) : value;
+}
+
+/** Attaches `tokens` to a copied source, but only when it holds an integer that a number cannot represent. */
+export function attachExactIntegerTokens(source: Record<string, unknown>, tokens: JsonNumberTokens | undefined): void {
+  if (tokens && hasUnsafeIntegerToken(tokens)) attachJsonNumberTokens(source, filterJsonNumberTokens(source, tokens));
+}
+
+/** Whether an object carries tokens for integers that a number cannot represent. */
+export function hasExactIntegers(value: object): boolean {
+  const tokens = (value as ObjectWithNumberTokens)[sourceNumberTokens];
+  return tokens !== undefined && hasUnsafeIntegerToken(tokens);
+}
+
+/** Copies JSON data for a response, with integers beyond the safe range as exact BigInt values. */
+export function withExactIntegers(value: unknown): unknown {
+  const visit = (current: unknown, path: string, tokens: JsonNumberTokens | undefined): unknown => {
+    if (typeof current === "number") {
+      const token = tokens && ownValue(tokens, path)?.shift();
+      return token === undefined ? current : exactInteger(token, current);
+    }
+    if (Array.isArray(current)) return current.map((entry) => visit(entry, path, tokens));
+    if (current === null || typeof current !== "object") return current;
+    const prototype = Object.getPrototypeOf(current) as unknown;
+    if (prototype !== Object.prototype && prototype !== null) return current;
+    const own = jsonNumberTokensFor(current);
+    const prefix = own || !path ? "" : `${path}.`;
+    return Object.fromEntries(Object.entries(current).map(([key, child]) => [key, visit(child, `${prefix}${key}`, own ?? tokens)]));
+  };
+  return visit(value, "", undefined);
+}
+
+const exactValueClauses = new Set(["term", "terms", "terms_set", "match", "range"]);
+
+/**
+ * Keeps the exact digits of large integers in the term-level clauses of a parsed query, as strings.
+ * Queries travel between nodes as JSON, where neither a number nor a BigInt would survive.
+ */
+export function withExactQueryIntegers<T>(query: T): T {
+  if (query === null || typeof query !== "object" || !hasExactIntegers(query)) return query;
+  const render = (value: unknown, exact: boolean): unknown => {
+    if (typeof value === "bigint") return exact ? String(value) : Number(value);
+    if (Array.isArray(value)) return value.map((entry) => render(entry, exact));
+    if (value === null || typeof value !== "object") return value;
+    return Object.fromEntries(Object.entries(value).map(([key, child]) =>
+      [key, render(child, key !== "script" && (exact || exactValueClauses.has(key)))]));
+  };
+  return render(withExactIntegers(query), false) as T;
 }
 
 export function mergeJsonNumberTokens(

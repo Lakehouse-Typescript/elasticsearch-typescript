@@ -1,5 +1,6 @@
 import { compileSafeRegex } from "./safe-regex.js";
 import { badRequest } from "./errors.js";
+import { dateMillis } from "./date-query.js";
 import { percentileKey } from "./percentile.js";
 
 type TokenKind = "word" | "identifier" | "string" | "number" | "parameter" | "symbol";
@@ -313,6 +314,8 @@ export interface SqlOrder {
 }
 
 export interface SqlPlan {
+  /** The fields mapped as `date`, known once the columns are resolved. */
+  dateFields?: ReadonlySet<string>;
   query: string;
   index: string;
   projections: SqlProjection[];
@@ -1520,19 +1523,31 @@ class Parser {
   }
 }
 
-function predicateQuery(predicate: SqlPredicate): unknown {
+/** Compares a `date` field with SQL literals, which name points in time whatever the mapping format is. */
+function sqlDateRange(field: string, bounds: Record<string, SqlLiteral>): unknown {
+  const range = Object.entries(bounds).map(([operator, value]) => {
+    const timestamp = dateMillis(value);
+    if (!Number.isFinite(timestamp)) throw badRequest(`SQL cannot convert [${String(value)}] to a date for field [${field}]`);
+    return [operator, new Date(timestamp).toISOString()] as const;
+  });
+  return { range: { [field]: { ...Object.fromEntries(range), format: "strict_date_optional_time" } } };
+}
+
+function predicateQuery(predicate: SqlPredicate, dateFields?: ReadonlySet<string>): unknown {
   switch (predicate.kind) {
     case "logical":
       return predicate.operator === "AND"
-        ? { bool: { filter: [predicateQuery(predicate.left), predicateQuery(predicate.right)] } }
-        : { bool: { should: [predicateQuery(predicate.left), predicateQuery(predicate.right)], minimum_should_match: 1 } };
+        ? { bool: { filter: [predicateQuery(predicate.left, dateFields), predicateQuery(predicate.right, dateFields)] } }
+        : { bool: { should: [predicateQuery(predicate.left, dateFields), predicateQuery(predicate.right, dateFields)], minimum_should_match: 1 } };
     case "not":
-      return { bool: { must_not: [predicateQuery(predicate.predicate)] } };
+      return { bool: { must_not: [predicateQuery(predicate.predicate, dateFields)] } };
     case "null":
       return predicate.not ? { exists: { field: predicate.field } } : { bool: { must_not: [{ exists: { field: predicate.field } }] } };
     case "in": {
       if (predicate.values.includes(null)) return { match_none: {} };
-      const terms = { terms: { [predicate.field]: predicate.values } };
+      const terms = dateFields?.has(predicate.field)
+        ? { bool: { should: predicate.values.map((value) => sqlDateRange(predicate.field, { gte: value, lte: value })), minimum_should_match: 1 } }
+        : { terms: { [predicate.field]: predicate.values } };
       return predicate.not ? { bool: { must_not: [terms] } } : terms;
     }
     case "like": {
@@ -1546,19 +1561,22 @@ function predicateQuery(predicate: SqlPredicate): unknown {
       return predicate.not ? { bool: { must_not: [wildcard] } } : wildcard;
     }
     case "between": {
-      const range = { range: { [predicate.field]: { gte: predicate.lower, lte: predicate.upper } } };
+      const bounds = { gte: predicate.lower, lte: predicate.upper };
+      const range = dateFields?.has(predicate.field) && predicate.lower !== null && predicate.upper !== null
+        ? sqlDateRange(predicate.field, bounds) : { range: { [predicate.field]: bounds } };
       return predicate.not ? { bool: { must_not: [range] } } : range;
     }
     case "comparison": {
       if (predicate.value === null) return { match_none: {} };
-      if (predicate.operator === "=") return { term: { [predicate.field]: predicate.value } };
+      const { field, value } = predicate;
+      const dateField = dateFields?.has(field) === true;
+      const equal = dateField ? sqlDateRange(field, { gte: value, lte: value }) : { term: { [field]: value } };
+      if (predicate.operator === "=") return equal;
       if (predicate.operator === "!=" || predicate.operator === "<>") {
-        const exists = { exists: { field: predicate.field } };
-        const term = { term: { [predicate.field]: predicate.value } };
-        return { bool: { filter: [exists], must_not: [term] } };
+        return { bool: { filter: [{ exists: { field } }], must_not: [equal] } };
       }
       const rangeOperator = { ">": "gt", ">=": "gte", "<": "lt", "<=": "lte" }[predicate.operator];
-      return { range: { [predicate.field]: { [rangeOperator]: predicate.value } } };
+      return dateField ? sqlDateRange(field, { [rangeOperator]: value }) : { range: { [field]: { [rangeOperator]: value } } };
     }
   }
 }
@@ -1803,7 +1821,7 @@ export function compileSqlQuery(plan: SqlPlan, fetchSize = 1_000): Record<string
     projection.name.toLowerCase() === field.toLowerCase() && projection.kind === "expression"));
   const computedSortSize = Math.min(10_000, Math.max(fetchSize, plan.offset + (plan.limit ?? fetchSize)));
   const request: Record<string, unknown> = {
-    query: plan.predicate ? predicateQuery(plan.predicate) : { match_all: {} },
+    query: plan.predicate ? predicateQuery(plan.predicate, plan.dateFields) : { match_all: {} },
     size: computedSort ? computedSortSize : Math.min(fetchSize, plan.limit ?? fetchSize),
     from: computedSort || plan.distinct && groupFields.length === 0 ? 0 : plan.offset,
     _source: false,
@@ -1905,5 +1923,5 @@ export function compileSqlQuery(plan: SqlPlan, fetchSize = 1_000): Record<string
 }
 
 export function sqlQueryObject(plan: SqlPlan): unknown {
-  return plan.predicate ? predicateQuery(plan.predicate) : { match_all: {} };
+  return plan.predicate ? predicateQuery(plan.predicate, plan.dateFields) : { match_all: {} };
 }

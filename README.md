@@ -5,8 +5,8 @@ An independently implemented search server for Node.js, written in TypeScript. I
 [Quick start](#quick-start) · [Guides](docs/) · [Development](#build-and-package) · [License](LICENSE)
 
 
-The npm package is [`elasticsearch-typescript`](https://www.npmjs.com/package/elasticsearch-typescript)
-at version 0.1.0. See the [changelog](CHANGELOG.md) and [API inventory](docs/feature-overview.md)
+The npm package is [`elasticsearch-typescript`](https://www.npmjs.com/package/elasticsearch-typescript).
+See the [changelog](CHANGELOG.md) and [API inventory](docs/api-inventory.md)
 for release details and endpoint coverage.
 
 ## Install from npm

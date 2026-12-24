@@ -2,13 +2,17 @@ import type { ServerResponse } from "node:http";
 import { encode as encodeCbor } from "cbor2";
 import { encode as encodeSmile } from "smile-js";
 import type { EsqlResult } from "../core/esql.js";
+import { hasExactIntegers, withExactIntegers } from "../core/json-number-tokens.js";
 import { encodeEsqlArrow } from "./esql-arrow.js";
 import { applyFilterPath, parseFilterPath } from "./filter-path.js";
 import type { FilterPath } from "./filter-path.js";
 
 export function stringifyJsonWithBigInts(value: unknown, indent?: number): string {
   const json = JSON as typeof JSON & { rawJSON(value: string): unknown };
-  return json.stringify(value, (_key, entry: unknown) => typeof entry === "bigint" ? json.rawJSON(entry.toString()) : entry, indent);
+  return json.stringify(value, (_key, entry: unknown) => {
+    if (typeof entry === "bigint") return json.rawJSON(entry.toString());
+    return entry !== null && typeof entry === "object" && hasExactIntegers(entry) ? withExactIntegers(entry) : entry;
+  }, indent);
 }
 
 interface ResponseFormatting {
@@ -39,7 +43,7 @@ function formatJson(response: ServerResponse, statusCode: number, value: unknown
   if (!formatting) return stringifyJsonWithBigInts(value);
   // Elasticsearch never filters error bodies, so a filter cannot hide why a request failed.
   const filtered = formatting.filterPath !== undefined && !isErrorBody(statusCode, value)
-    ? applyFilterPath(value, formatting.filterPath)
+    ? applyFilterPath(withExactIntegers(value), formatting.filterPath)
     : value;
   return formatting.pretty ? `${stringifyJsonWithBigInts(filtered, 2)}\n` : stringifyJsonWithBigInts(filtered);
 }

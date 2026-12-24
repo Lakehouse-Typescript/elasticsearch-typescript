@@ -1,3 +1,4 @@
+import { ownValue } from "./safe-path.js";
 import type { SearchIndexState, SearchRequest } from "./types.js";
 
 export type FieldUsageStructure =
@@ -56,7 +57,7 @@ function mappingForField(mappings: Record<string, unknown>, path: string): Recor
   for (const segment of path.split(".")) {
     const properties = asObject(mapping.properties) ?? {};
     const fields = asObject(mapping.fields) ?? {};
-    const child = asObject(properties[segment] ?? fields[segment]);
+    const child = asObject(ownValue(properties, segment) ?? ownValue(fields, segment));
     if (!child) return undefined;
     mapping = child;
   }

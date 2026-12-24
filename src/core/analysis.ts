@@ -1,5 +1,6 @@
 import { badRequest } from "./errors.js";
 import snowball from "snowball-stemmers";
+import { ownValue } from "./safe-path.js";
 import { solrSynonymMappings } from "./synonyms.js";
 import type { StoredDocument, StoredScriptDefinition, SynonymRuleDefinition } from "./types.js";
 import type { GeoShapeGeometry } from "./geo-shape.js";
@@ -521,7 +522,7 @@ function mappingAtPath(mappings: Record<string, unknown> | undefined, path: stri
   let current: Record<string, unknown> = mappings;
   for (const segment of path.split(".")) {
     const properties = objectValue(current.properties) ?? {};
-    const field = objectValue(properties[segment]);
+    const field = objectValue(ownValue(properties, segment));
     if (!field) return undefined;
     current = field;
   }

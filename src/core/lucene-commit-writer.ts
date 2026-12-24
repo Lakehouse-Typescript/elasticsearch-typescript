@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { zstdCompressSync } from "node:zlib";
 import { analyzedTokens } from "./analysis.js";
+import { ownValue } from "./safe-path.js";
 import type { CcrRestoreFileMetadata } from "./ccr-restore-transport.js";
 import type { StoredDocument } from "./types.js";
 import { sourceWithoutRankVectorValues } from "./rank-vector-storage.js";
@@ -916,7 +917,7 @@ function resolveMappedField(
   for (const segment of path.split(".")) {
     dynamic = current.dynamic === false ? false : dynamic;
     const properties = objectValue(current.properties) ?? {};
-    const child = objectValue(properties[segment]);
+    const child = objectValue(ownValue(properties, segment));
     if (!child) return { dynamic };
     current = child;
   }

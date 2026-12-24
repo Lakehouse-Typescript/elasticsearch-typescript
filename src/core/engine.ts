@@ -1,3 +1,4 @@
+import { dateFieldFormats, dateMillis } from "./date-query.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -5,7 +6,7 @@ import { availableParallelism } from "node:os";
 import { performance } from "node:perf_hooks";
 import { Worker } from "node:worker_threads";
 import { join } from "node:path";
-import { ApiError, conflict, notFound, badRequest } from "./errors.js";
+import { ApiError, alreadyExists, conflict, notFound, badRequest } from "./errors.js";
 import { AsyncMutex } from "./mutex.js";
 import { EventLog, EventLogAppendBatchFlushError, type EventLogCheckpoint, type EventLogEntry } from "./storage.js";
 import { isDeletedDocumentVersion, markShardWriteTarget, ShardDataStore, ShardWriteBatchFlushError } from "./shard-storage.js";
@@ -166,7 +167,7 @@ import {
   validateDataStreamLifecycle,
   validGlobalRetention,
 } from "./data-stream-lifecycle.js";
-import { safePathSegments, setSafePathValue } from "./safe-path.js";
+import { ownValue, safePathSegments, setSafePathValue } from "./safe-path.js";
 import { downsampleTimeSeriesDocuments, normalizeDownsampleConfiguration, type DownsampleConfiguration } from "./downsampling.js";
 import { executePainlessUpdateScript } from "./painless.js";
 import {
@@ -704,12 +705,14 @@ export interface QueryDocumentSnapshot {
   _source: DocumentSource;
   sourceNumberTokens?: JsonNumberTokens;
   semanticTextInferenceFields?: Record<string, SemanticTextInferenceField>;
+  _version: number;
   _seq_no: number;
   _primary_term: number;
   _routing?: string;
 }
 
 export interface DocumentResult extends WriteResult {
+  _routing?: string;
   _source: DocumentSource;
 }
 
@@ -1698,7 +1701,7 @@ function mappingAtPath(mappings: Record<string, unknown>, path: string): { mappi
       ? current.fields as Record<string, unknown>
       : {};
     const isProperty = Object.hasOwn(properties, segment);
-    const child = isProperty ? properties[segment] : fields[segment];
+    const child = isProperty ? properties[segment] : ownValue(fields, segment);
     if (child === null || typeof child !== "object" || Array.isArray(child)) return { multiField, mapping: undefined };
     if (!isProperty) multiField = true;
     current = child as Record<string, unknown>;
@@ -2773,7 +2776,7 @@ function inferProperties(
   let properties = existing;
   let changed = false;
   for (const [field, value] of Object.entries(source)) {
-    const current = properties[field];
+    const current = ownValue(properties, field);
     if (current === undefined) {
       if (inheritedDynamic === false) continue;
       if (inheritedDynamic === "strict") throw new ApiError(400, "strict_dynamic_mapping_exception", `mapping set to strict, dynamic introduction of [${field}] is not allowed`);
@@ -2851,7 +2854,7 @@ function inferMappings(mappings: Record<string, unknown>, source: DocumentSource
 function validateMappedDocumentValues(mappings: Record<string, unknown>, source: DocumentSource): void {
   const validateProperties = (properties: Record<string, unknown>, value: Record<string, unknown>, prefix = ""): void => {
     for (const [field, rawValue] of Object.entries(value)) {
-      const rawMapping = properties[field];
+      const rawMapping = ownValue(properties, field);
       if (rawMapping === undefined || rawValue === null || rawValue === undefined) continue;
       const mapping = objectRecord(rawMapping) ?? {};
       if (mapping.enabled === false || mapping.type === "alias") continue;
@@ -2886,13 +2889,8 @@ function validateMappedDocumentValues(mappings: Record<string, unknown>, source:
           continue;
         }
         if (mapping.type === "date" || mapping.type === "date_nanos") {
-          const formats = String(mapping.format ?? "strict_date_optional_time||epoch_millis").split("||").map((format) => {
-            if (["strict_date_optional_time", "strict_date_optional_time_nanos", "date_optional_time", "strict_date_time", "date_time", "iso8601"].includes(format)) return "ISO8601";
-            if (["strict_date", "date"].includes(format)) return "yyyy-MM-dd";
-            return format;
-          });
           const valid = (typeof fieldValue === "number" || typeof fieldValue === "string")
-            && parseIngestDateValue(fieldValue, formats, "UTC", "en", true) !== undefined;
+            && parseIngestDateValue(fieldValue, dateFieldFormats(mapping.format), "UTC", "en", true) !== undefined;
           if (!valid) throw new ApiError(400, "document_parsing_exception", `failed to parse field [${path}] of type [${String(mapping.type)}]`);
           continue;
         }
@@ -2908,7 +2906,7 @@ function validateMappedDocumentValues(mappings: Record<string, unknown>, source:
 function validateExistingFieldTypes(previous: Record<string, unknown>, updated: Record<string, unknown>, prefix = ""): void {
   for (const [field, rawPrevious] of Object.entries(previous)) {
     const oldMapping = objectRecord(rawPrevious);
-    const newMapping = objectRecord(updated[field]);
+    const newMapping = objectRecord(ownValue(updated, field));
     if (!oldMapping || !newMapping) continue;
     const path = prefix ? `${prefix}.${field}` : field;
     const oldType = oldMapping.type ?? (oldMapping.properties ? "object" : undefined);
@@ -2946,7 +2944,7 @@ function nestedAncestorForField(mappings: Record<string, unknown>, path: string)
   const segments = path.split(".");
   for (const segment of segments.slice(0, -1)) {
     const properties = objectRecord(current.properties) ?? {};
-    const field = objectRecord(properties[segment]);
+    const field = objectRecord(ownValue(properties, segment));
     if (!field) return false;
     if (field.type === "nested") return true;
     current = field;
@@ -6705,7 +6703,7 @@ export class ElasticsearchEngine {
   async createIndex(name: string, definition: IndexDefinition = {}): Promise<IndexMetadata> {
     assertIndexName(name);
     return this.#withMutationLock(async () => {
-      if (this.#resourceNameExists(name)) throw conflict("resource_already_exists_exception", `index [${name}] already exists`);
+      if (this.#resourceNameExists(name)) throw alreadyExists(`index [${name}] already exists`);
       const resolved = this.#templateDefinition(name, definition);
       const aliases = clone(resolved.aliases ?? {});
       this.#assertIndexAliasesAvailable(name, aliases);
@@ -6740,7 +6738,7 @@ export class ElasticsearchEngine {
   ): Promise<IndexMetadata> {
     assertIndexName(name);
     return this.#mutex.runExclusive(async () => {
-      if (this.#resourceNameExists(name)) throw conflict("resource_already_exists_exception", `index [${name}] already exists`);
+      if (this.#resourceNameExists(name)) throw alreadyExists(`index [${name}] already exists`);
       let dataStream: DataStreamMetadata | undefined;
       if (follower.dataStreamName) {
         const dataStreamName = follower.dataStreamName;
@@ -6781,7 +6779,7 @@ export class ElasticsearchEngine {
           };
         } else {
           if (this.#resourceNameExists(dataStreamName)) {
-            throw conflict("resource_already_exists_exception", `[${dataStreamName}] already exists`);
+            throw alreadyExists(`[${dataStreamName}] already exists`);
           }
           const match = this.#matchingIndexTemplate(dataStreamName);
           const template = match?.[1];
@@ -7032,7 +7030,7 @@ export class ElasticsearchEngine {
         throw badRequest(`current write index [${sourceName}] of a data stream cannot be ${pastTense}`);
       }
       if (this.#resourceNameExists(targetName)) {
-        throw conflict("resource_already_exists_exception", `index [${targetName}] already exists`);
+        throw alreadyExists(`index [${targetName}] already exists`);
       }
 
       const sourceShardCount = primaryShardCount(source.metadata);
@@ -7141,7 +7139,7 @@ export class ElasticsearchEngine {
         .find((candidate) => (candidate.uuid ?? candidate.name) === indexUuid);
       if (!metadata) throw notFound("dangling_index_not_found_exception", `dangling index [${indexUuid}] not found`);
       if (this.#resourceNameExists(metadata.name)) {
-        throw conflict("resource_already_exists_exception", `index [${metadata.name}] already exists`);
+        throw alreadyExists(`index [${metadata.name}] already exists`);
       }
       this.#assertIndexAliasesAvailable(metadata.name, metadata.aliases);
       await this.#shardDataStore.validateIndexData(metadata);
@@ -8040,7 +8038,7 @@ export class ElasticsearchEngine {
     };
     await this.#mutex.runExclusive(async () => {
       if (create && this.#searchApplications.has(definition.name)) {
-        throw conflict("resource_already_exists_exception", "search application [" + definition.name + "] already exists");
+        throw alreadyExists("search application [" + definition.name + "] already exists");
       }
       if (this.#indices.has(definition.name) || this.#dataStreams.has(definition.name)) {
         throw badRequest("search application name [" + definition.name + "] conflicts with an existing index or data stream");
@@ -8125,11 +8123,11 @@ export class ElasticsearchEngine {
           throw notFound("resource_not_found_exception", `ES|QL data source [${String(sourceName ?? "")}] not found`);
         }
         if (this.#indices.has(name) || this.#dataStreams.has(name) || this.#esqlViews.has(name)) {
-          throw conflict("resource_already_exists_exception", `ES|QL dataset [${name}] conflicts with an existing name`);
+          throw alreadyExists(`ES|QL dataset [${name}] conflicts with an existing name`);
         }
       }
       if (kind === "view" && (this.#indices.has(name) || this.#dataStreams.has(name) || this.#esqlDatasets.has(name))) {
-        throw conflict("resource_already_exists_exception", `ES|QL view [${name}] conflicts with an existing name`);
+        throw alreadyExists(`ES|QL view [${name}] conflicts with an existing name`);
       }
       if (kind === "data_source") {
         if (this.#inferenceEncryptionKeyNeedsSync) {
@@ -8465,7 +8463,7 @@ export class ElasticsearchEngine {
   async putRollupJob(id: string, rawConfig: unknown): Promise<RollupJobRecord> {
     return this.#mutex.runExclusive(async () => {
       const current = this.#rollupJobs.get(id);
-      if (current && current.state !== "deleted") throw conflict("resource_already_exists_exception", "rollup job [" + id + "] already exists");
+      if (current && current.state !== "deleted") throw alreadyExists("rollup job [" + id + "] already exists");
       const config = normalizeRollupJobConfig(id, rawConfig);
       const job: RollupJobRecord = {
         id,
@@ -8639,7 +8637,7 @@ export class ElasticsearchEngine {
 
   async putDataTransform(id: string, rawConfig: unknown): Promise<DataTransformRecord> {
     return this.#mutex.runExclusive(async () => {
-      if (this.#dataTransforms.has(id)) throw conflict("resource_already_exists_exception", `transform [${id}] already exists`);
+      if (this.#dataTransforms.has(id)) throw alreadyExists(`transform [${id}] already exists`);
       const config = normalizeDataTransformConfig(id, rawConfig);
       const transform = dataTransformRecord(id, config);
       const event: StoreEvent = { type: "put-data-transform", transform };
@@ -9174,7 +9172,7 @@ export class ElasticsearchEngine {
 
   async putMlTrainedModel(modelId: string, rawConfig: unknown): Promise<MlTrainedModelRecord> {
     return this.#mutex.runExclusive(async () => {
-      if (this.#mlTrainedModels.has(modelId)) throw conflict("resource_already_exists_exception", `trained model [${modelId}] already exists`);
+      if (this.#mlTrainedModels.has(modelId)) throw alreadyExists(`trained model [${modelId}] already exists`);
       const config = normalizeMlTrainedModelConfig(modelId, rawConfig);
       if (config.metadata !== undefined && !objectRecord(config.metadata)) throw badRequest("trained model [metadata] must be an object");
       const metadata = objectRecord(config.metadata) ?? {};
@@ -9184,13 +9182,13 @@ export class ElasticsearchEngine {
       }
       const aliases = [...new Set(rawAliases as string[])];
       if ([...this.#mlTrainedModels.values()].some((candidate) => candidate.aliases.includes(modelId))) {
-        throw conflict("resource_already_exists_exception", `trained model ID [${modelId}] is already assigned as an alias`);
+        throw alreadyExists(`trained model ID [${modelId}] is already assigned as an alias`);
       }
       for (const alias of aliases) {
         if (alias === modelId || /\d+$/.test(alias)) throw badRequest(`trained model alias [${alias}] cannot end in a number or match its model ID`);
-        if (this.#mlTrainedModels.has(alias)) throw conflict("resource_already_exists_exception", `trained model alias [${alias}] matches an existing model ID`);
+        if (this.#mlTrainedModels.has(alias)) throw alreadyExists(`trained model alias [${alias}] matches an existing model ID`);
         if ([...this.#mlTrainedModels.values()].some((candidate) => candidate.aliases.includes(alias))) {
-          throw conflict("resource_already_exists_exception", `trained model alias [${alias}] is already assigned`);
+          throw alreadyExists(`trained model alias [${alias}] is already assigned`);
         }
       }
       config.metadata = { ...metadata, model_aliases: aliases };
@@ -9310,7 +9308,7 @@ export class ElasticsearchEngine {
       }
       const owner = [...this.#mlTrainedModels.values()].find((candidate) => candidate.aliases.includes(alias));
       if (owner && owner.model_id !== model.model_id && !reassign) {
-        throw conflict("resource_already_exists_exception", `trained model alias [${alias}] is already assigned to [${owner.model_id}]`);
+        throw alreadyExists(`trained model alias [${alias}] is already assigned to [${owner.model_id}]`);
       }
       if (owner && owner.model_id !== model.model_id) {
         const modelTarget = (candidate: MlTrainedModelRecord): unknown => {
@@ -9320,7 +9318,7 @@ export class ElasticsearchEngine {
           return target?.target_type ?? candidate.config.model_type;
         };
         if (modelTarget(owner) !== modelTarget(model)) {
-          throw conflict("resource_already_exists_exception", `trained model alias [${alias}] cannot be reassigned to a different model type`);
+          throw alreadyExists(`trained model alias [${alias}] cannot be reassigned to a different model type`);
         }
       }
       const event: StoreEvent = { type: "put-ml-trained-model-alias", modelId: model.model_id, alias };
@@ -9534,7 +9532,7 @@ export class ElasticsearchEngine {
 
   async putMlDataFrameAnalyticsJob(id: string, rawConfig: unknown): Promise<MlDataFrameAnalyticsJobRecord> {
     return this.#mutex.runExclusive(async () => {
-      if (this.#mlDataFrameAnalytics.has(id)) throw conflict("resource_already_exists_exception", `data frame analytics job [${id}] already exists`);
+      if (this.#mlDataFrameAnalytics.has(id)) throw alreadyExists(`data frame analytics job [${id}] already exists`);
       const config = normalizeMlDataFrameAnalyticsConfig(id, rawConfig);
       const now = Date.now();
       const job: MlDataFrameAnalyticsJobRecord = {
@@ -10123,7 +10121,7 @@ export class ElasticsearchEngine {
 
   async putMlAnomalyJob(id: string, rawConfig: unknown): Promise<MlAnomalyJobRecord> {
     return this.#mutex.runExclusive(async () => {
-      if (this.#mlAnomalyJobs.has(id)) throw conflict("resource_already_exists_exception", `anomaly detection job [${id}] already exists`);
+      if (this.#mlAnomalyJobs.has(id)) throw alreadyExists(`anomaly detection job [${id}] already exists`);
       let config = normalizeMlAnomalyJobConfig(id, rawConfig);
       const datafeeds: MlDatafeedRecord[] = [];
       const embeddedDatafeed = objectRecord(config.datafeed_config);
@@ -10131,9 +10129,9 @@ export class ElasticsearchEngine {
         const datafeedId = typeof embeddedDatafeed.datafeed_id === "string" ? embeddedDatafeed.datafeed_id : undefined;
         if (!datafeedId) throw badRequest("embedded [datafeed_config] requires [datafeed_id]");
         if ([...this.#mlDatafeeds.values()].some((datafeed) => datafeed.config.job_id === id)) {
-          throw conflict("resource_already_exists_exception", "anomaly detection job [" + id + "] already has a datafeed");
+          throw alreadyExists("anomaly detection job [" + id + "] already has a datafeed");
         }
-        if (this.#mlDatafeeds.has(datafeedId)) throw conflict("resource_already_exists_exception", `datafeed [${datafeedId}] already exists`);
+        if (this.#mlDatafeeds.has(datafeedId)) throw alreadyExists(`datafeed [${datafeedId}] already exists`);
         const datafeedConfig = normalizeMlDatafeedConfig(datafeedId, embeddedDatafeed, id);
         if (datafeedConfig.job_id !== id) throw badRequest("embedded datafeed [job_id] must match the anomaly detection job ID");
         const datafeed: MlDatafeedRecord = {
@@ -10338,7 +10336,7 @@ export class ElasticsearchEngine {
       if (!current) throw notFound("resource_not_found_exception", `calendar [${id}] not found`);
       const ids = new Set(current.events.map((event) => event.event_id));
       for (const event of events) {
-        if (ids.has(event.event_id)) throw conflict("resource_already_exists_exception", `calendar event [${event.event_id}] already exists`);
+        if (ids.has(event.event_id)) throw alreadyExists(`calendar event [${event.event_id}] already exists`);
         ids.add(event.event_id);
       }
       const calendar: MlCalendarRecord = { ...clone(current), events: [...current.events, ...events] };
@@ -10455,10 +10453,10 @@ export class ElasticsearchEngine {
 
   async putMlDatafeed(id: string, rawConfig: unknown): Promise<MlDatafeedRecord> {
     return this.#mutex.runExclusive(async () => {
-      if (this.#mlDatafeeds.has(id)) throw conflict("resource_already_exists_exception", `datafeed [${id}] already exists`);
+      if (this.#mlDatafeeds.has(id)) throw alreadyExists(`datafeed [${id}] already exists`);
       const config = normalizeMlDatafeedConfig(id, rawConfig);
       if ([...this.#mlDatafeeds.values()].some((datafeed) => datafeed.config.job_id === config.job_id)) {
-        throw conflict("resource_already_exists_exception", "anomaly detection job [" + String(config.job_id) + "] already has a datafeed");
+        throw alreadyExists("anomaly detection job [" + String(config.job_id) + "] already has a datafeed");
       }
       if (!this.#mlAnomalyJobs.has(String(config.job_id))) {
         throw notFound("resource_not_found_exception", `anomaly detection job [${String(config.job_id)}] not found`);
@@ -11519,7 +11517,7 @@ export class ElasticsearchEngine {
       }
       const current = this.#inferenceEndpoints.get(endpoint.inference_id);
       if (current && current.task_type !== endpoint.task_type) {
-        throw conflict("resource_already_exists_exception", `inference endpoint [${endpoint.inference_id}] already exists for task type [${current.task_type}]`);
+        throw alreadyExists(`inference endpoint [${endpoint.inference_id}] already exists for task type [${current.task_type}]`);
       }
       const record: InferenceEndpointRecord = {
         inference_id: endpoint.inference_id,
@@ -11579,7 +11577,7 @@ export class ElasticsearchEngine {
       if (typeof connector.index_name === "string" && connector.index_name.length > 0) {
         const duplicate = [...this.#connectors.values()].find((existing) => existing.id !== connector.id
           && existing.deleted !== true && existing.index_name === connector.index_name);
-        if (duplicate) throw conflict("resource_already_exists_exception", `index name [${connector.index_name}] is used by another connector`);
+        if (duplicate) throw alreadyExists(`index name [${connector.index_name}] is used by another connector`);
       }
       const created = !this.#connectors.has(connector.id);
       const event: StoreEvent = { type: "put-connector", connector: clone(connector) };
@@ -13803,7 +13801,7 @@ export class ElasticsearchEngine {
       const name = requestedName ?? `token_${randomBytes(16).toString("base64url")}`;
       const qualifiedName = qualifiedServiceTokenName(namespace, service, name);
       if (this.#securityServiceAccountTokens.has(qualifiedName)) {
-        throw conflict("resource_already_exists_exception", `service account token [${qualifiedName}] already exists`);
+        throw alreadyExists(`service account token [${qualifiedName}] already exists`);
       }
       const secret = randomBytes(16).toString("base64url");
       const token: SecurityServiceAccountTokenRecord = {
@@ -14831,7 +14829,7 @@ export class ElasticsearchEngine {
     await this.#mutex.runExclusive(async () => {
       for (const existing of this.#geoIpDatabaseConfigurations.values()) {
         if (existing.id !== id && existing.name === name && Object.keys(existing.provider)[0] === providerName) {
-          throw conflict("resource_already_exists_exception", `database [${name}] is already configured for provider [${providerName}]`);
+          throw alreadyExists(`database [${name}] is already configured for provider [${providerName}]`);
         }
       }
       const previous = this.#geoIpDatabaseConfigurations.get(id);
@@ -16476,7 +16474,7 @@ export class ElasticsearchEngine {
 
   async #createDataStreamUnlocked(name: string): Promise<DataStreamMetadata> {
     if (this.#resourceNameExists(name)) {
-      throw conflict("resource_already_exists_exception", `[${name}] already exists`);
+      throw alreadyExists(`[${name}] already exists`);
     }
     const match = this.#matchingIndexTemplate(name);
     if (!match || !match[1].data_stream) {
@@ -16493,7 +16491,7 @@ export class ElasticsearchEngine {
     const generation = 1;
     const backingName = this.#dataStreamBackingIndexName(name, generation);
     if (this.#resourceNameExists(backingName)) {
-      throw conflict("resource_already_exists_exception", `index [${backingName}] already exists`);
+      throw alreadyExists(`index [${backingName}] already exists`);
     }
     const aliases = clone(definition.aliases ?? {});
     this.#assertDataStreamAliasesAvailable(name, aliases, backingName);
@@ -16530,7 +16528,7 @@ export class ElasticsearchEngine {
         }
         throw notFound("alias_not_found_exception", `alias [${name}] not found`);
       }
-      if (this.#dataStreams.has(name)) throw conflict("resource_already_exists_exception", `[${name}] already exists`);
+      if (this.#dataStreams.has(name)) throw alreadyExists(`[${name}] already exists`);
       const writeIndices = aliasIndices.filter((state) => asAliasOptions(state.metadata.aliases[name])?.is_write_index === true);
       const writeIndex = writeIndices.length === 1
         ? writeIndices[0]
@@ -16761,7 +16759,7 @@ export class ElasticsearchEngine {
         }
       }
       if (this.#resourceNameExists(targetIndex)) {
-        throw conflict("resource_already_exists_exception", `index [${targetIndex}] already exists`);
+        throw alreadyExists(`index [${targetIndex}] already exists`);
       }
 
       const timestampField = stream?.timestampField ?? "@timestamp";
@@ -16904,7 +16902,7 @@ export class ElasticsearchEngine {
       const generation = stream.generation + 1;
       const backingName = newIndex ?? this.#dataStreamBackingIndexName(name, generation);
       assertIndexName(backingName);
-      if (this.#indices.has(backingName)) throw conflict("resource_already_exists_exception", `index [${backingName}] already exists`);
+      if (this.#indices.has(backingName)) throw alreadyExists(`index [${backingName}] already exists`);
       if (!rolledOver || dryRun) return { oldIndex, newIndex: backingName, rolledOver, conditions: conditionResults };
       const definition = this.#templateDefinition(name, {
         settings: stream.settingsOverride ?? {},
@@ -16939,7 +16937,7 @@ export class ElasticsearchEngine {
       const backingName = newIndex ?? this.#dataStreamFailureIndexName(name, generation);
       assertIndexName(backingName);
       if (this.#resourceNameExists(backingName)) {
-        throw conflict("resource_already_exists_exception", `index [${backingName}] already exists`);
+        throw alreadyExists(`index [${backingName}] already exists`);
       }
       if (!rolledOver || dryRun) return { oldIndex, newIndex: backingName, rolledOver, conditions: conditionResults };
       const failureStoreIndex = this.#makeDataStreamFailureMetadata(backingName);
@@ -16976,7 +16974,7 @@ export class ElasticsearchEngine {
       const generatedName = suffix ? `${suffix[1]}-${String(Number(suffix[2]) + 1).padStart(6, "0")}` : `${oldIndex}-000001`;
       const backingName = newIndex ?? generatedName;
       assertIndexName(backingName);
-      if (this.#indices.has(backingName)) throw conflict("resource_already_exists_exception", `index [${backingName}] already exists`);
+      if (this.#indices.has(backingName)) throw alreadyExists(`index [${backingName}] already exists`);
       if (!rolledOver || dryRun) return { oldIndex, newIndex: backingName, rolledOver, conditions: conditionResults };
       const oldOptions = asAliasOptions(current.metadata.aliases[alias]) ?? {};
       const oldMetadata: IndexMetadata = {
@@ -17002,7 +17000,7 @@ export class ElasticsearchEngine {
         for (const document of documentsForIndex(state)) {
           storeSizeBytes += Buffer.byteLength(JSON.stringify(document.source));
           const value = document.source[stream.timestampField];
-          const timestamp = typeof value === "number" ? value : typeof value === "string" ? Date.parse(value) : Number.NaN;
+          const timestamp = dateMillis(value);
           if (Number.isFinite(timestamp)) maximumTimestamp = Math.max(maximumTimestamp, timestamp);
         }
       }
@@ -17380,7 +17378,7 @@ export class ElasticsearchEngine {
     }
     await this.#mutex.runExclusive(async () => {
       if (options.create && this.#legacyIndexTemplates.has(name)) {
-        throw conflict("resource_already_exists_exception", `index template [${name}] already exists`);
+        throw alreadyExists(`index template [${name}] already exists`);
       }
       const storedTemplate: LegacyIndexTemplateDefinition = { ...clone(template), order };
       const event: StoreEvent = { type: "put-legacy-index-template", name, template: storedTemplate };
@@ -17505,7 +17503,7 @@ export class ElasticsearchEngine {
 
   async #createIndexUnlocked(name: string, definition: IndexDefinition): Promise<IndexMetadata> {
     assertIndexName(name);
-    if (this.#resourceNameExists(name)) throw conflict("resource_already_exists_exception", `index [${name}] already exists`);
+    if (this.#resourceNameExists(name)) throw alreadyExists(`index [${name}] already exists`);
     const resolved = this.#templateDefinition(name, definition);
     const aliases = clone(resolved.aliases ?? {});
     this.#assertIndexAliasesAvailable(name, aliases);
@@ -17551,7 +17549,7 @@ export class ElasticsearchEngine {
     for (const alias of Object.keys(aliases)) {
       assertIndexName(alias);
       if (alias === indexName || this.#indices.has(alias) || this.#dataStreams.has(alias)) {
-        throw conflict("resource_already_exists_exception", `alias [${alias}] conflicts with an existing index or data stream`);
+        throw alreadyExists(`alias [${alias}] conflicts with an existing index or data stream`);
       }
       if (this.#dataStreamAliasTargets(alias).length > 0) {
         throw badRequest(`alias [${alias}] cannot point to both indices and data streams`);
@@ -17563,7 +17561,7 @@ export class ElasticsearchEngine {
     for (const [alias, value] of Object.entries(aliases)) {
       assertIndexName(alias);
       if (alias === dataStreamName || alias === backingIndexName || this.#indices.has(alias) || this.#dataStreams.has(alias)) {
-        throw conflict("resource_already_exists_exception", `alias [${alias}] conflicts with an existing index or data stream`);
+        throw alreadyExists(`alias [${alias}] conflicts with an existing index or data stream`);
       }
       if (this.#aliasTargets(alias).length > 0) {
         throw badRequest(`alias [${alias}] cannot point to both indices and data streams`);
@@ -17821,7 +17819,7 @@ export class ElasticsearchEngine {
       const timestampValue = documentSource[dataStream.timestampField];
       const validTimestamp = typeof timestampValue === "number"
         ? Number.isFinite(timestampValue)
-        : typeof timestampValue === "string" && Number.isFinite(Date.parse(timestampValue));
+        : typeof timestampValue === "string" && Number.isFinite(dateMillis(timestampValue));
       if (!validTimestamp) throw badRequest(`data stream document is missing a valid [${dataStream.timestampField}] timestamp`);
       if (options.routing !== undefined && !dataStream.allowCustomRouting) throw badRequest(`data stream [${dataStream.name}] does not allow custom routing`);
     }
@@ -17933,7 +17931,7 @@ export class ElasticsearchEngine {
       const generation = failureStore.generation + 1;
       failureIndexName = this.#dataStreamFailureIndexName(stream.name, generation);
       if (this.#resourceNameExists(failureIndexName)) {
-        throw conflict("resource_already_exists_exception", `index [${failureIndexName}] already exists`);
+        throw alreadyExists(`index [${failureIndexName}] already exists`);
       }
       const failureIndex = this.#makeDataStreamFailureMetadata(failureIndexName);
       currentStream = {
@@ -18002,6 +18000,7 @@ export class ElasticsearchEngine {
       result: "updated",
       _seq_no: document.seqNo,
       _primary_term: document.primaryTerm,
+      ...(document.routing === undefined ? {} : { _routing: document.routing }),
       _source: sourceForHit(
         document.source,
         sourceSelector,
@@ -18009,6 +18008,7 @@ export class ElasticsearchEngine {
         shouldExcludeVectorSource(state.metadata.settings),
         document.inferenceFields,
         document.rankVectorValues,
+        document.sourceNumberTokens,
       ) ?? {},
     };
   }
@@ -18043,6 +18043,7 @@ export class ElasticsearchEngine {
       result: "updated",
       _seq_no: document.seqNo,
       _primary_term: document.primaryTerm,
+      ...(document.routing === undefined ? {} : { _routing: document.routing }),
       _source: sourceForHit(
         document.source,
         sourceSelector,
@@ -18050,6 +18051,7 @@ export class ElasticsearchEngine {
         shouldExcludeVectorSource(state.metadata.settings),
         document.inferenceFields,
         document.rankVectorValues,
+        document.sourceNumberTokens,
       ) ?? {},
     };
   }
@@ -18164,6 +18166,7 @@ export class ElasticsearchEngine {
             && document.inferenceFields !== undefined
             ? { semanticTextInferenceFields: clone(document.inferenceFields) }
             : {}),
+          _version: document.version,
           _seq_no: document.seqNo,
           _primary_term: document.primaryTerm,
           ...(document.routing === undefined ? {} : { _routing: document.routing }),

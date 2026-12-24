@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Accept `gzip` and `deflate` request bodies, as sent by Elasticsearch clients with compression enabled.
+- Support `script`, `max_docs`, `conflicts`, `source.slice`, `dest.routing` and `dest.version_type` in `_reindex`.
+- Support `track_scores` in searches.
+- Return `_routing` with documents and search hits that use custom routing.
+- Return a `Location` header when a document is created.
+- Include `root_cause` in error responses and the cause of each failed shard in failed searches.
+
+### Changed
+
+- Creating an index or other resource that already exists returns HTTP 400 instead of 409, as Elasticsearch does.
+- Search and multi-search reject unknown top-level keys, and query objects with more than one key, instead of ignoring them.
+- `_reindex` rejects options it does not support, such as `source.remote`, instead of ignoring them.
+- `_settings` and get index responses return setting values as strings under `index`, with `creation_date`, `provided_name` and `uuid`.
+- Sort values and `terms` bucket keys of `date` fields are epoch milliseconds. Buckets have a `key_as_string`, and `fields` returns dates in the mapping format.
+- Hits sorted only by fields have a null `_score` and `max_score` unless `track_scores` is set.
+
+### Fixed
+
+- Queries on `date` fields compare points in time instead of strings, so different notations of a date match. `lte` and `gt` cover the whole day, month or rounded unit, and `range` honours `format` and `time_zone`.
+- SQL, ES|QL and EQL read dates in the mapping format and compare them with date literals. SQL returns grouped, distinct, `MIN` and `MAX` dates as ISO 8601 timestamps.
+- Dates in custom mapping formats sort and aggregate correctly, and dates without a time zone are UTC instead of the server's time zone.
+- `term`, `terms`, `match` and `range` queries on `long` and `unsigned_long` fields distinguish integers beyond 2^53. Query-driven updates and deletes no longer select neighbouring values.
+- `_count` and `_explain` honour the `q` parameter.
+- A node that listens on a system-assigned HTTP port (`port: 0`) announces it to the cluster at once. Writes to its shards could fail with 503 for up to a second.
+- `_source` filtering supports wildcards on nested paths, fields inside arrays, and exclusions of nested fields. An exclusion no longer removes a top-level field with the same name.
+- Integers beyond 2^53 keep their exact value in `_source` and `fields`.
+- Documents can use field names such as `constructor` and `toString`.
+- The `fields` option keeps repeated values.
+- `max_score` covers the whole result on later pages.
+
+### Performance
+
+- `_reindex`, `_update_by_query` and `_delete_by_query` write documents in batches on single-node clusters.
+- `date_histogram` in UTC and `max`, `min` and `stats` on dates avoid a time zone lookup per document.
+
 ## 0.2.0 (2026-12-23)
 
 ### Added

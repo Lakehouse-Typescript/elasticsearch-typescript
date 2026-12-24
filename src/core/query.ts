@@ -1,12 +1,15 @@
 import { isIP } from "node:net";
 import { formatIpAddressValue, ipAddressValue, parseIpAddress, parseIpCidr } from "./ip-address.js";
 import type { DocumentSource, MlTrainedModelRecord, NestedSearchHitIdentity, SearchIndexState, SearchHit, SearchInnerHits, SearchRequest, SearchResult, StoredDocument, StoredScriptDefinition, VectorIndexSegment } from "./types.js";
-import { ApiError, badRequest, notFound } from "./errors.js";
+import { ApiError, badRequest, notFound, parsingError } from "./errors.js";
 import { inferMlTrainedModel } from "./ml-trained-model.js";
 import { timeSeriesIdForDocument } from "./time-series-id.js";
+import { dateFieldFormats, dateMillis, dateQueryInterval, type DateInterval } from "./date-query.js";
 import {
+  attachExactIntegerTokens,
   attachJsonNumberTokens,
   jsonNumberTokensAtPath,
+  exactInteger,
   jsonNumberTokensFor,
   type JsonNumberTokens,
 } from "./json-number-tokens.js";
@@ -16,7 +19,8 @@ import { evaluateParentJoinQuery, parentJoinChildrenForAggregation } from "./par
 import { analyzedTokenPositionCount, analyzedTokens, indexedTokenVariants, normalizeKeywordValue, queryTokenVariants, type SearchIndexAnalysisContext, type SynonymAnalysisContext } from "./analysis.js";
 import { executePainlessScript, validatePainlessScript, type PainlessExecutionContext } from "./painless.js";
 import { parseRankVectorField, type RankVectorFieldValues } from "./rank-vectors.js";
-import { safePathSegments, setSafePathValue } from "./safe-path.js";
+import { ownValue, safePathSegments, setSafePathValue } from "./safe-path.js";
+import { filterSource } from "./source-filter.js";
 import { runSuggesters } from "./suggest.js";
 import { renderSearchTemplateSource } from "./templates.js";
 import { encodeGeohash, geoDistanceMeters, parseDistanceMeters, parseGeoPoints, pointInPolygon, type GeoPoint } from "./geo.js";
@@ -151,7 +155,7 @@ function mergeQueryFields(...sources: Array<Record<string, unknown[]> | undefine
   const merged: Record<string, unknown[]> = {};
   for (const source of sources) {
     for (const [field, values] of Object.entries(source ?? {})) {
-      const target = merged[field] ?? (merged[field] = []);
+      const target = ownValue(merged, field) ?? (merged[field] = []);
       for (const value of values) {
         if (!target.some((current) => JSON.stringify(current) === JSON.stringify(value))) target.push(value);
       }
@@ -249,14 +253,38 @@ function compareValues(left: unknown, right: unknown): number {
   const rightString = String(right);
   const isoDate = /^\d{4}-\d{2}-\d{2}(?:[Tt ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]+)?)?(?:[Zz]|[+-][0-9]{2}:?[0-9]{2})?)?$/;
   if (isoDate.test(leftString) && isoDate.test(rightString)) {
-    const leftDate = Date.parse(leftString);
-    const rightDate = Date.parse(rightString);
+    const leftDate = dateMillis(leftString);
+    const rightDate = dateMillis(rightString);
     if (Number.isFinite(leftDate) && Number.isFinite(rightDate)) return leftDate - rightDate;
   }
   return leftString.localeCompare(rightString);
 }
 
-function compareMappedValues(left: unknown, right: unknown, mapping: Record<string, unknown> | undefined, now = Date.now()): number {
+const dateIntervals = new Map<string, DateInterval>();
+
+/** Resolves a date from a query once, because the same value is compared with every document. */
+function dateInterval(value: unknown, now: number, format: unknown, timeZone: string | undefined): DateInterval {
+  const key = JSON.stringify([value, typeof value === "string" && value.trim().startsWith("now") ? now : 0, format, timeZone]);
+  let interval = dateIntervals.get(key);
+  if (!interval) {
+    interval = dateQueryInterval(value, { now, format, ...(timeZone === undefined ? {} : { timeZone }) });
+    if (dateIntervals.size >= 1_000) dateIntervals.clear();
+    dateIntervals.set(key, interval);
+  }
+  return interval;
+}
+
+/**
+ * Compares a document value with a query value by the field's type. `options` are those of a `range` query.
+ * A date equals a query date when it lies within the time span that the query date covers.
+ */
+function compareMappedValues(
+  left: unknown,
+  right: unknown,
+  mapping: Record<string, unknown> | undefined,
+  now = Date.now(),
+  options: Record<string, unknown> = {},
+): number {
   if (mapping?.type === "ip") {
     const leftAddress = typeof left === "string" ? parseIpAddress(left) : undefined;
     const rightAddress = typeof right === "string" ? parseIpAddress(right) : undefined;
@@ -267,9 +295,14 @@ function compareMappedValues(left: unknown, right: unknown, mapping: Record<stri
     return first < second ? -1 : first > second ? 1 : 0;
   }
   if (mapping?.type === "date" || mapping?.type === "date_nanos") {
-    return parseDateMathOrigin(left, now) - parseDateMathOrigin(right, now);
+    const interval = dateInterval(right, now, options.format ?? mapping.format,
+      typeof options.time_zone === "string" ? options.time_zone : undefined);
+    const nanos = mapping.type === "date_nanos";
+    const actual = nanos ? dateFeatureValueNanos(left) : dateMillis(left);
+    if (actual === undefined || Number.isNaN(actual)) return Number.NaN;
+    return actual < (nanos ? interval.fromNanos : interval.from) ? -1 : actual > (nanos ? interval.toNanos : interval.to) ? 1 : 0;
   }
-  if (mapping?.type === "long") {
+  if (mapping?.type === "long" || mapping?.type === "unsigned_long") {
     const leftInteger = matchIntegerValue(left);
     const rightInteger = matchIntegerValue(right);
     if (leftInteger !== undefined && rightInteger !== undefined) {
@@ -282,6 +315,41 @@ function compareMappedValues(left: unknown, right: unknown, mapping: Record<stri
     if (Number.isFinite(leftNumber) && Number.isFinite(rightNumber)) return leftNumber - rightNumber;
   }
   return compareValues(left, right);
+}
+
+const wholeNumberTypes = new Set(["byte", "short", "integer", "long", "unsigned_long", "token_count"]);
+const decimalTypes = new Set(["half_float", "float", "double", "scaled_float"]);
+
+/** Whether equal values of a field can be written differently, such as `1.5` and `"1.50"`. */
+function hasTypedEquality(mapping: Record<string, unknown> | undefined): boolean {
+  const type = String(mapping?.type);
+  return type === "date" || type === "date_nanos" || wholeNumberTypes.has(type) || decimalTypes.has(type);
+}
+
+/** Whether a document value equals the value of a term-level query, by the field's type. */
+function mappedValuesEqual(actual: unknown, expected: unknown, mapping: Record<string, unknown> | undefined, now?: number): boolean {
+  if (mapping?.type === "date" || mapping?.type === "date_nanos") {
+    return expected !== null && expected !== undefined && compareMappedValues(actual, expected, mapping, now) === 0;
+  }
+  if (valuesEqual(actual, expected)) return true;
+  if (!hasTypedEquality(mapping)) return false;
+  const type = String(mapping?.type);
+  // A number beyond the safe range has already lost digits, so it can only be compared as a double.
+  if (decimalTypes.has(type) || typeof expected === "number" && !Number.isSafeInteger(expected)) {
+    return ["number", "bigint", "string"].includes(typeof expected) && String(expected).trim() !== "" && Number(actual) === Number(expected);
+  }
+  const expectedInteger = matchIntegerValue(expected);
+  return expectedInteger !== undefined && matchIntegerValue(actual) === expectedInteger;
+}
+
+/** Restores the exact digits of the `long` values that a JavaScript number has rounded. */
+function exactDocumentValues(document: StoredDocument, values: unknown[], mapping: Record<string, unknown> | undefined, sourceField: string): unknown[] {
+  if (mapping?.type !== "long" && mapping?.type !== "unsigned_long") return values;
+  if (!values.some((value) => typeof value === "number" && !Number.isSafeInteger(value))) return values;
+  const tokens = document.sourceNumberTokens && ownValue(document.sourceNumberTokens, sourceField);
+  if (tokens?.length !== values.filter((value) => typeof value === "number").length) return values;
+  let position = 0;
+  return values.map((value) => typeof value === "number" ? exactInteger(tokens[position++]!, value) : value);
 }
 
 function matchesIpQuery(actual: unknown, expected: unknown): boolean {
@@ -1476,7 +1544,7 @@ function analyzedDocumentTokens(source: DocumentSource, field: string, context: 
     indexedTokenVariants(String(value ?? ""), field, context).flat());
 }
 
-function fieldMapping(
+export function fieldMapping(
   mappings: Record<string, unknown> | undefined,
   path: string,
   aliases = new Set<string>(),
@@ -1580,6 +1648,7 @@ function matchScalarField(
   mappings: Record<string, unknown> | undefined,
   now: number,
   settings: Record<string, unknown> = {},
+  document?: StoredDocument,
 ): boolean | undefined {
   const mapping = fieldMapping(mappings, field);
   const type = String(mapping?.type ?? "");
@@ -1590,7 +1659,15 @@ function matchScalarField(
   if (options?.lenient !== undefined && typeof options.lenient !== "boolean") {
     throw badRequest("match query [lenient] must be a boolean");
   }
-  const expected = matchScalarValue(queryValue, type, now);
+  const typedMatch = type === "date" || type === "date_nanos" || wholeNumberTypes.has(type) && typeof queryValue === "number" && Number.isInteger(queryValue);
+  let expected: unknown;
+  if (typedMatch) {
+    try {
+      expected = type.startsWith("date") ? dateInterval(queryValue, now, mapping!.format, undefined) : queryValue;
+    } catch {
+      expected = undefined;
+    }
+  } else expected = matchScalarValue(queryValue, type, now);
   if (expected === undefined) {
     if (options?.lenient === true) return false;
     throw badRequest(`match query value [${String(queryValue)}] cannot be parsed for field [${field}] of type [${type}]`);
@@ -1598,10 +1675,14 @@ function matchScalarField(
   const sourceField = sourceFieldPath(mappings, field);
   const values = type === "token_count"
     ? tokenCountValues(fieldValue(source, sourceField), mapping!, settings)
-    : flatten(type === "constant_keyword"
+    : flatten(type === "constant_keyword" || type === "date"
       ? mappedSourceFieldValue(source, mappings, field, settings)
       : fieldValue(source, sourceField));
-  return values.some((value) => matchScalarValue(value, type, now) === expected);
+  if (typedMatch) {
+    const actualValues = document ? exactDocumentValues(document, values, mapping, sourceField) : values;
+    return actualValues.some((value) => mappedValuesEqual(value, queryValue, mapping, now));
+  }
+  return (document ? exactDocumentValues(document, values, mapping, sourceField) : values).some((value) => matchScalarValue(value, type, now) === expected);
 }
 
 type SemanticVectorValue = number[] | Record<string, number>;
@@ -1892,6 +1973,13 @@ function tokenCountValues(
   });
 }
 
+/** Converts dates to epoch milliseconds, so that every format sorts, compares, and aggregates alike. */
+function dateSourceValue(value: unknown, format: unknown): unknown {
+  if (Array.isArray(value)) return value.map((entry) => dateSourceValue(entry, format));
+  const timestamp = dateMillis(value, format);
+  return Number.isNaN(timestamp) ? value : timestamp;
+}
+
 function mappedSourceFieldValue(
   source: DocumentSource,
   mappings: Record<string, unknown> | undefined,
@@ -1921,8 +2009,9 @@ function mappedSourceFieldValue(
       });
       return Array.isArray(raw) ? values : values[0];
     }
-    return raw;
+    return type === "date" ? dateSourceValue(raw, runtimeMapping.format) : raw;
   }
+  if (mapping?.type === "date") return dateSourceValue(raw, mapping.format);
   if (mapping?.type === "constant_keyword") {
     return mapping.value === undefined ? [] : [String(mapping.value)];
   }
@@ -2283,11 +2372,11 @@ export function painlessDocValuesForDocument(
       fieldValues.sort((left, right) => {
         const leftNanos = epochNanoseconds(left, "UTC");
         const rightNanos = epochNanoseconds(right, "UTC");
-        if (leftNanos === null || rightNanos === null) return Date.parse(String(left)) - Date.parse(String(right));
+        if (leftNanos === null || rightNanos === null) return dateMillis(left) - dateMillis(right);
         return leftNanos < rightNanos ? -1 : leftNanos > rightNanos ? 1 : 0;
       });
     } else if (type === "date") {
-      fieldValues.sort((left, right) => Date.parse(String(left)) - Date.parse(String(right)));
+      fieldValues.sort((left, right) => dateMillis(left) - dateMillis(right));
     } else if (["text", "match_only_text"].includes(type)) {
       fieldValues.sort((left, right) => Buffer.compare(Buffer.from(String(left), "utf8"), Buffer.from(String(right), "utf8")));
     } else if (type !== "geo_point" && type !== "geo_shape") {
@@ -2890,7 +2979,7 @@ function parseDateMathOrigin(value: unknown, now = Date.now()): number {
   if (base === "now") timestamp = now;
   else if (base.startsWith("now")) timestamp = applyDateMath(now, base.slice(3));
   else if (/^-?\d{10,}$/.test(base)) timestamp = Number(base);
-  else timestamp = Date.parse(base);
+  else timestamp = dateMillis(base);
   if (!Number.isFinite(timestamp)) throw badRequest(`distance_feature [origin] contains an invalid date [${text}]`);
   return applyDateMath(timestamp, expression);
 }
@@ -2948,7 +3037,7 @@ function parseDateFeatureOriginNanos(value: unknown, now: number): bigint {
 function dateFeatureValueMillis(value: unknown): number | undefined {
   if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
   if (typeof value !== "string" || value.length === 0) return undefined;
-  const timestamp = /^-?\d{10,}$/.test(value) ? Number(value) : Date.parse(value);
+  const timestamp = /^-?\d{10,}$/.test(value) ? Number(value) : dateMillis(value);
   return Number.isFinite(timestamp) ? timestamp : undefined;
 }
 
@@ -4635,6 +4724,7 @@ function compilePercolatorCandidateRequirement(
       const values = name === "terms" && Array.isArray(wanted) ? flatten(wanted) : [wanted];
       const mapping = fieldMapping(mappings, field);
       if (name === "term" && mapping?.type === "rank_features") return ALWAYS_PERCOLATOR_CANDIDATE;
+      if (hasTypedEquality(mapping)) return { kind: "field_exists" as const, field: sourceFieldPath(mappings, field) };
       return {
         kind: "field_values" as const,
         field: sourceFieldPath(mappings, field),
@@ -4652,7 +4742,7 @@ function compilePercolatorCandidateRequirement(
     const analysis = resolvedAnalysisContext(context, mappings);
     for (const [field, rawQuery] of Object.entries(fields)) {
       const options = asObject(rawQuery);
-      if (name === "match" && options?.fuzziness !== undefined) return ALWAYS_PERCOLATOR_CANDIDATE;
+      if (name === "match" && (options?.fuzziness !== undefined || hasTypedEquality(fieldMapping(mappings, field)))) return ALWAYS_PERCOLATOR_CANDIDATE;
       const queryText = options && "query" in options ? options.query : rawQuery;
       const queryPaths = queryTokenVariants(queryText, field, options ?? {}, analysis);
       if (queryPaths.every((path) => path.length === 0)) {
@@ -5203,7 +5293,8 @@ function matchClause(
           score += quantizeRankFeatureValue(featureValue) * Number(options?.boost ?? 1);
           continue;
         }
-        const actualValues = flatten(mappedSourceFieldValue(document.source, mappings, field, context.settings));
+        const actualValues = exactDocumentValues(document,
+          flatten(mappedSourceFieldValue(document.source, mappings, field, context.settings)), mapping, sourceField);
         const caseInsensitive = options?.case_insensitive === true;
         const matched = mapping?.type === "ip"
           ? actualValues.some((actual) => wantedValues.some((value) => matchesIpQuery(actual, value)))
@@ -5217,7 +5308,7 @@ function matchClause(
           })()
           : actualValues.some((actual) => wantedValues.some((value) => caseInsensitive && typeof actual === "string" && typeof value === "string"
             ? actual.toLowerCase() === value.toLowerCase()
-            : valuesEqual(actual, value)));
+            : mappedValuesEqual(actual, value, mapping, context.now)));
         if (!matched) return { matched: false, score: 0 };
         score += name === "terms" ? 1 : Number(options?.boost ?? 1);
       }
@@ -5261,8 +5352,10 @@ function matchClause(
         if (!Number.isSafeInteger(configuredValue)) throw badRequest("terms_set minimum_should_match_script must return an integer");
         requiredMatches = Math.max(0, Math.floor(configuredValue));
       }
-      const actualValues = flatten(mappedSourceFieldValue(document.source, mappings, field, context.settings));
-      const matches = uniqueTerms.filter((term) => actualValues.some((actual) => valuesEqual(actual, term))).length;
+      const mapping = fieldMapping(mappings, field);
+      const actualValues = exactDocumentValues(document,
+        flatten(mappedSourceFieldValue(document.source, mappings, field, context.settings)), mapping, sourceFieldPath(mappings, field));
+      const matches = uniqueTerms.filter((term) => actualValues.some((actual) => mappedValuesEqual(actual, term, mapping, context.now))).length;
       return { matched: matches >= requiredMatches, score: matches * Number(options?.boost ?? 1) };
     }
     if (name === "match" || name === "match_phrase" || name === "match_bool_prefix" || name === "match_phrase_prefix") {
@@ -5274,7 +5367,7 @@ function matchClause(
         const options = asObject(rawQuery);
         const queryText = options && "query" in options ? options.query : rawQuery;
         const scalarMatch = name === "match"
-          ? matchScalarField(queryText, field, options, document.source, mappings, context.now ?? Date.now(), context.settings)
+          ? matchScalarField(queryText, field, options, document.source, mappings, context.now ?? Date.now(), context.settings, document)
           : undefined;
         if (scalarMatch !== undefined) {
           if (!scalarMatch) continue;
@@ -5635,7 +5728,8 @@ function matchClause(
         const options = asObject(bounds);
         if (!options) return { matched: false, score: 0 };
         const mapping = fieldMapping(mappings, field);
-        const actualValues = flatten(mappedSourceFieldValue(document.source, mappings, field, context.settings))
+        const actualValues = exactDocumentValues(document,
+          flatten(mappedSourceFieldValue(document.source, mappings, field, context.settings)), mapping, sourceFieldPath(mappings, field))
           .filter((value) => value !== undefined && value !== null);
         if (actualValues.length === 0) return { matched: false, score: 0 };
         const checks: Array<[string, (comparison: number) => boolean]> = [
@@ -5645,7 +5739,7 @@ function matchClause(
           ["lte", (comparison) => comparison <= 0],
         ];
         const satisfiesBounds = (actual: unknown): boolean => checks.every(([bound, accepts]) =>
-          !Object.hasOwn(options, bound) || accepts(compareMappedValues(actual, options[bound], mapping, context.now)));
+          !Object.hasOwn(options, bound) || accepts(compareMappedValues(actual, options[bound], mapping, context.now, options)));
         if (!actualValues.some(satisfiesBounds)) {
           return { matched: false, score: 0 };
         }
@@ -5775,7 +5869,7 @@ function matchClause(
         ...(result.fields ? { fields: result.fields } : {}),
       };
     }
-    throw badRequest("unknown query [" + name + "]");
+    throw parsingError("unknown query [" + name + "]");
   }
   return { matched: false, score: 0 };
 }
@@ -5797,12 +5891,16 @@ function union(sets: Set<string>[]): Set<string> {
   return result;
 }
 
+/** Finds the documents that may hold a value. Long values are compared as doubles here, so matches must be checked again. */
 function valueCandidates(index: SearchIndexState, field: string, expected: unknown): Set<string> {
+  const mapping = fieldMapping(index.metadata.mappings, field);
+  const long = mapping?.type === "long" || mapping?.type === "unsigned_long";
   const result = new Set<string>();
   for (const [encoded, ids] of index.invertedIndex.fields.get(field)?.exactPostings ?? []) {
     let actual: unknown;
     try { actual = JSON.parse(encoded) as unknown; } catch { continue; }
-    if (valuesEqual(actual, expected)) for (const id of ids) result.add(id);
+    if (mapping?.type === "date") actual = dateSourceValue(actual, mapping.format);
+    if (mappedValuesEqual(actual, expected, mapping) || long && Number(actual) === Number(expected)) for (const id of ids) result.add(id);
   }
   return result;
 }
@@ -5867,7 +5965,9 @@ function candidateIds(query: unknown, index: SearchIndexState, defaultK = 10): S
     const fieldResults: Set<string>[] = [];
     for (const [field, rawQuery] of Object.entries(fields)) {
       const options = asObject(rawQuery);
-      if (fieldMapping(index.metadata.mappings, field)?.type === "constant_keyword") return undefined;
+      const mapping = fieldMapping(index.metadata.mappings, field);
+      // The match itself checks typed values, and reports the ones that the field cannot hold.
+      if (mapping?.type === "constant_keyword" || hasTypedEquality(mapping)) return undefined;
       if (options?.fuzziness !== undefined) return undefined;
       const queryText = options && "query" in options ? options.query : rawQuery;
       const queryPaths = queryTokenVariants(queryText, field, options ?? {}, analysisContext(index));
@@ -5930,13 +6030,18 @@ function candidateIds(query: unknown, index: SearchIndexState, defaultK = 10): S
       for (const [encoded, ids] of index.invertedIndex.fields.get(field)?.exactPostings ?? []) {
         let value: unknown;
         try { value = JSON.parse(encoded) as unknown; } catch { continue; }
+        if (mapping?.type === "date") value = dateSourceValue(value, mapping.format);
+        if (typeof value === "number" && !Number.isSafeInteger(value) && (mapping?.type === "long" || mapping?.type === "unsigned_long")) {
+          matches.push(new Set(ids));
+          continue;
+        }
         const checks: Array<[string, (comparison: number) => boolean]> = [
           ["gt", (comparison) => comparison > 0],
           ["gte", (comparison) => comparison >= 0],
           ["lt", (comparison) => comparison < 0],
           ["lte", (comparison) => comparison <= 0],
         ];
-        if (value !== undefined && value !== null && checks.every(([bound, accepts]) => !Object.hasOwn(bounds, bound) || accepts(compareMappedValues(value, bounds[bound], mapping)))) {
+        if (value !== undefined && value !== null && checks.every(([bound, accepts]) => !Object.hasOwn(bounds, bound) || accepts(compareMappedValues(value, bounds[bound], mapping, undefined, bounds)))) {
           matches.push(new Set(ids));
         }
       }
@@ -6072,15 +6177,11 @@ function vectorBinaryValue(vector: number[], elementType: string): string {
   return bytes.toString("base64");
 }
 
-function formattedDateFieldValue(value: unknown, format: string): unknown {
-  let timestamp: number;
-  if (value instanceof Date) timestamp = value.getTime();
-  else if (typeof value === "number") timestamp = value;
-  else if (typeof value === "string") {
-    timestamp = /^-?\d+(?:\.\d+)?$/.test(value) ? Number(value) : Date.parse(value);
-  } else return value;
+/** Formats a document date like the mapping, or like `format` when the request sets one. */
+function formattedDateFieldValue(value: unknown, mappingFormat: unknown, format?: string): unknown {
+  const timestamp = dateMillis(value, mappingFormat);
   if (!Number.isFinite(timestamp)) return value;
-  return formatJavaDate(new Date(timestamp), format, "Search API");
+  return formatJavaDate(new Date(timestamp), (format ?? String(mappingFormat ?? "strict_date_optional_time")).split("||")[0]!.trim(), "Search API");
 }
 
 function fieldsForHit(
@@ -6105,6 +6206,7 @@ function fieldsForHit(
     : undefined;
   if (timeSeriesId !== undefined) available.add("_tsid");
   const result: Record<string, unknown[]> = {};
+  const numberTokens: JsonNumberTokens = Object.create(null);
   for (const selector of selectors) {
     const matchedFields = [...available].filter((field) => globMatches(selector.field, field));
     for (const field of matchedFields) {
@@ -6168,12 +6270,15 @@ function fieldsForHit(
         });
       } else {
         const values = flatten(value).filter((entry) => entry !== undefined && entry !== null);
-        result[field] = values.map((entry) => mapping && (mapping.type === "date" || mapping.type === "date_nanos") && selector.format
-          ? formattedDateFieldValue(entry, selector.format)
+        const valueTokens = sourceNumberTokens && ownValue(sourceNumberTokens, sourceFieldPath(mappings, field));
+        if (valueTokens) numberTokens[field] = valueTokens;
+        result[field] = values.map((entry) => mapping?.type === "date" || mapping?.type === "date_nanos" && selector.format
+          ? formattedDateFieldValue(entry, mapping.format, selector.format)
           : structuredClone(entry));
       }
     }
   }
+  attachExactIntegerTokens(result, numberTokens);
   return Object.keys(result).length > 0 ? result : undefined;
 }
 
@@ -6184,36 +6289,19 @@ export function sourceForHit(
   excludeVectorsByDefault = true,
   inferenceFields?: StoredDocument["inferenceFields"],
   rankVectorValues?: StoredDocument["rankVectorValues"],
+  sourceNumberTokens?: StoredDocument["sourceNumberTokens"],
 ): DocumentSource | undefined {
   if (selector === false) return undefined;
-  let includes: string[] = [];
-  let excludes: string[] = [];
-  if (typeof selector === "string") includes = [selector];
-  else if (Array.isArray(selector)) includes = selector;
-  else if (selector !== null && typeof selector === "object") {
-    includes = selector.includes ?? [];
-    excludes = selector.excludes ?? [];
-  }
-  let result: DocumentSource = includes.length === 0 ? structuredClone(source) : {};
-  for (const path of includes) {
-    const value = fieldValue(source, path);
-    if (value === undefined) continue;
-    setSafePathValue(result, path, value, { cloneValue: structuredClone });
-  }
-  for (const path of excludes) {
-    const segments = path.split(".");
-    let target: Record<string, unknown> = result;
-    for (const segment of segments.slice(0, -1)) {
-      const child = asObject(target[segment]);
-      if (!child) break;
-      target = child;
-    }
-    delete target[segments.at(-1)!];
-  }
-  const selectorObject = asObject(selector);
-  const excludeVectors = selectorObject?.exclude_vectors === undefined
+  const patterns = (value: unknown): string[] => value === undefined ? [] : [value].flat().map(String);
+  const filters = asObject(selector);
+  const includes = filters ? patterns(filters.includes) : typeof selector === "boolean" ? [] : patterns(selector);
+  const excludes = patterns(filters?.excludes);
+  const result: DocumentSource = includes.length === 0 && excludes.length === 0
+    ? structuredClone(source)
+    : filterSource(structuredClone(source), includes, excludes);
+  const excludeVectors = filters?.exclude_vectors === undefined
     ? excludeVectorsByDefault
-    : selectorObject.exclude_vectors === true;
+    : filters.exclude_vectors === true;
   if (excludeVectors) for (const field of vectorFieldNames(mappings)) removeField(result, field);
   else {
     for (const [field, values] of Object.entries(rankVectorValues ?? {})) {
@@ -6236,6 +6324,7 @@ export function sourceForHit(
       }]));
     }
   }
+  attachExactIntegerTokens(result, sourceNumberTokens);
   return result;
 }
 
@@ -6515,7 +6604,15 @@ function renderInnerHits(
     attachJsonNumberTokens(hit, candidate.document.sourceNumberTokens);
     if (candidate.nested) hit._nested = candidate.nested;
     else if (candidate.document.routing !== undefined) hit._routing = candidate.document.routing;
-    const source = sourceForHit(candidate.source, definition._source === undefined ? true : definition._source as SearchRequest["_source"], mappings);
+    const source = sourceForHit(
+      candidate.source,
+      definition._source === undefined ? true : definition._source as SearchRequest["_source"],
+      mappings,
+      undefined,
+      undefined,
+      undefined,
+      candidate.nested ? undefined : candidate.document.sourceNumberTokens,
+    );
     if (source !== undefined) hit._source = source;
     const fields = fieldsForHit(candidate.querySource, definition.fields, definition.docvalue_fields, mappings, undefined, undefined, settings,
       candidate.document.sourceNumberTokens);
@@ -7307,7 +7404,7 @@ function compareMultiTermsBuckets(
 function multiTermsDateTimestamp(value: unknown): number | undefined {
   if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
   if (typeof value !== "string") return undefined;
-  const timestamp = /^-?\d+(?:\.\d+)?$/u.test(value) ? Number(value) : Date.parse(value);
+  const timestamp = /^-?\d+(?:\.\d+)?$/u.test(value) ? Number(value) : dateMillis(value);
   return Number.isFinite(timestamp) ? timestamp : undefined;
 }
 
@@ -7458,7 +7555,7 @@ function parseDateHistogramBound(value: unknown, name: string, timeZone = "UTC",
       if (parsed !== null) return parsed.getTime();
     }
     if (format === undefined) {
-      const parsed = Date.parse(value);
+      const parsed = dateMillis(value);
       if (Number.isFinite(parsed)) return parsed;
     }
   }
@@ -7715,7 +7812,7 @@ function parseRangeDateValue(value: unknown, name: string, timeZone: string, for
       if (parsed !== null) return parsed.getTime();
     }
     if (format === undefined) {
-      const parsed = Date.parse(value);
+      const parsed = dateMillis(value);
       if (Number.isFinite(parsed)) return parsed;
     }
   }
@@ -8181,13 +8278,15 @@ function runAggregations(
       continue;
     }
     if (type === "terms") {
+      const mapping = aggregationFieldMapping(field, documents, executionScope);
+      const dateField = mapping?.type === "date";
+      const keyFormat = typeof options.format === "string" ? options.format : typeof mapping?.format === "string" ? mapping.format : undefined;
+      const missingValues = uniqueValues(flatten(options.missing).filter((value) => value !== undefined && value !== null)
+        .map((value) => dateField ? parseRangeDateValue(value, type, "UTC", keyFormat) : value));
       const buckets = new Map<string, { key: unknown; documents: StoredDocument[] }>();
       for (const document of documents) {
         const documentValues = uniqueValues(flatten(resolveFieldValue(document, field)).filter((value) => value !== undefined && value !== null));
-        const values = documentValues.length > 0 || options.missing === undefined || options.missing === null
-          ? documentValues
-          : uniqueValues(flatten(options.missing).filter((value) => value !== undefined && value !== null));
-        for (const value of values) {
+        for (const value of documentValues.length > 0 ? documentValues : missingValues) {
           const key = aggregationValueKey(value);
           const bucket = buckets.get(key) ?? { key: value, documents: [] };
           bucket.documents.push(document);
@@ -8222,6 +8321,7 @@ function runAggregations(
         sum_other_doc_count: includeShardAggregationState ? 0 : ordered.slice(size).reduce((sum, bucket) => sum + bucket.documents.length, 0),
         buckets: selected.map((bucket) => ({
           key: bucket.key,
+          ...(dateField && typeof bucket.key === "number" ? { key_as_string: formatRangeBoundary(bucket.key, keyFormat, true, "UTC") } : {}),
           doc_count: bucket.documents.length,
           ...(bucket.childAggregations ?? (children ? runAggregations(children, bucket.documents, allDocuments, context, resolveFieldValue, includeShardAggregationState, executionScope, currentNestedPath, bucket.documents.length, true) : {})),
         })),
@@ -8699,7 +8799,7 @@ function runAggregations(
             return new Date(value).toISOString();
           }
           if ((mapping?.type === "date" || mapping?.type === "date_nanos") && typeof value === "string") {
-            const timestamp = Date.parse(value);
+            const timestamp = dateMillis(value);
             if (Number.isFinite(timestamp)) return new Date(timestamp).toISOString();
           }
           return value;
@@ -8737,7 +8837,7 @@ function runAggregations(
       const values = documents.flatMap((document) => {
         const rawValues = flatten(resolveFieldValue(document, field)).filter((value) => value !== undefined && value !== null);
         const valuesForDocument = rawValues.length === 0 && hasMissing ? [options.missing] : rawValues;
-        return valuesForDocument.map((value) => dateField
+        return valuesForDocument.map((value) => dateField && !(rawValues.length > 0 && typeof value === "number")
           ? parseRangeDateValue(value, type!, "UTC", dateFormat) : Number(value)).filter(Number.isFinite);
       });
       const stats = statsFor(values);
@@ -9072,7 +9172,8 @@ function runAggregations(
           return values.some((value) => {
             const numericValue = Object.hasOwn(options, "missing") && fieldValues.length === 0
               ? missingValue!
-              : dateField ? parseRangeDateValue(value, type, timeZone, documentDateFormat) : parseRangeNumber(value, type, format);
+              : dateField ? typeof value === "number" ? value : parseRangeDateValue(value, type, "UTC", documentDateFormat)
+                : parseRangeNumber(value, type, format);
             return numericValue >= from && numericValue < to;
           });
         });
@@ -9271,7 +9372,7 @@ function runAggregations(
               if (source.type === "histogram" && valueType === "date") {
                 values = values.map((value) => {
                   if (typeof value === "number" && Number.isFinite(value)) return value;
-                  const timestamp = Date.parse(String(value));
+                  const timestamp = dateMillis(value);
                   return Number.isFinite(timestamp) ? timestamp : undefined;
                 }).filter((value) => value !== undefined);
               }
@@ -9283,7 +9384,7 @@ function runAggregations(
                 } else if (valueType === "date" || valueType === "date_nanos") {
                   values = values.map((value) => {
                     if (typeof value === "number" && Number.isFinite(value)) return value;
-                    const timestamp = Date.parse(String(value));
+                    const timestamp = dateMillis(value);
                     return Number.isFinite(timestamp) ? timestamp : undefined;
                   }).filter((value) => value !== undefined);
                 } else if (valueType === "boolean") {
@@ -9311,7 +9412,7 @@ function runAggregations(
             const timeZone = typeof source.options.time_zone === "string" ? source.options.time_zone : "UTC";
             const offset = parseDateHistogramOffset(source.options.offset);
             keys = uniqueValues(values.flatMap((value) => {
-              const epoch = typeof value === "number" ? value : Date.parse(String(value));
+              const epoch = dateMillis(value);
               return Number.isFinite(epoch) ? [dateBucket(epoch, interval, calendar, timeZone, offset)] : [];
             }));
             if (keys.length === 0 && source.options.missing_bucket === true) keys = [null];
@@ -9524,7 +9625,7 @@ function runAggregations(
         const present = flatten(resolveFieldValue(document, field)).filter((value) => value !== undefined && value !== null);
         const values = present.length > 0 ? present : options.missing === undefined ? [] : [options.missing];
         for (const value of values) {
-          const epoch = typeof value === "number" ? value : Date.parse(String(value));
+          const epoch = dateMillis(value);
           if (!Number.isFinite(epoch)) continue;
           const key = dateBucket(epoch, interval, calendar, timeZone, offset);
           const hardMin = hardBounds?.min === undefined ? undefined : dateBucket(hardBounds.min, interval, calendar, timeZone);
@@ -9652,6 +9753,7 @@ function runAggregations(
               settings ? shouldExcludeVectorSource(settings) : true,
               document.inferenceFields,
               document.rankVectorValues,
+              nestedScope ? undefined : document.sourceNumberTokens,
             );
             if (source !== undefined) hit._source = source;
             if (options.version === true) hit._version = document.version;
@@ -11711,8 +11813,10 @@ function validateQueryTypes(query: unknown): void {
     }
     const object = asObject(current.query);
     if (!object) continue;
+    const [first, second] = Object.keys(object);
+    if (second !== undefined) throw parsingError(`[${first}] malformed query, expected [END_OBJECT] but found [FIELD_NAME]`);
     for (const [name, body] of Object.entries(object)) {
-      if (!supportedQueryTypes.has(name)) throw badRequest("unknown query [" + name + "]");
+      if (!supportedQueryTypes.has(name)) throw parsingError("unknown query [" + name + "]");
       for (const child of queryChildren(name, body)) pending.push({ query: child, depth: current.depth + 1 });
     }
   }
@@ -12577,8 +12681,12 @@ export function searchIndices(
       return true;
     });
   })() : candidates;
-  const pageCandidates = Array.isArray(request.search_after)
-    ? collapsedCandidates.filter((candidate) => compareSortValues(candidate.sortValues, request.search_after!, sorting) > 0)
+  const searchAfter = Array.isArray(request.search_after) ? request.search_after.map((value, position) => {
+    const mapping = indices.map((index) => fieldMapping(index.metadata.mappings, sorting[position]!.field)).find((entry) => entry?.type === "date");
+    return mapping && typeof value === "string" ? dateSourceValue(value, mapping.format) : value;
+  }) : undefined;
+  const pageCandidates = searchAfter
+    ? collapsedCandidates.filter((candidate) => compareSortValues(candidate.sortValues, searchAfter, sorting) > 0)
     : collapsedCandidates;
   const selected = pageCandidates.slice(from, from + size);
   const hits: SearchHit[] = selected.map((candidate) => {
@@ -12590,6 +12698,7 @@ export function searchIndices(
       index ? shouldExcludeVectorSource(index.metadata.settings) : true,
       candidate.document.inferenceFields,
       candidate.document.rankVectorValues,
+      candidate.document.sourceNumberTokens,
     );
     const hit: SearchHit = {
       _index: candidate.index,
@@ -12600,6 +12709,7 @@ export function searchIndices(
       _primary_term: candidate.document.primaryTerm,
       sort: candidate.sortValues,
     };
+    if (candidate.document.routing !== undefined) hit._routing = candidate.document.routing;
     if (source !== undefined) hit._source = source;
     const mappings = runtimeMappingsByIndex.get(`${candidate.index}\u0000${candidate.shardId}`) ?? index?.metadata.mappings;
     const searchSource = candidate.runtimeSource ?? candidate.document.source;
@@ -12613,7 +12723,7 @@ export function searchIndices(
       index?.metadata.settings,
       candidate.document.sourceNumberTokens,
     );
-    const responseFields = mergeQueryFields(fields, candidate.fields);
+    const responseFields = candidate.fields ? mergeQueryFields(fields, candidate.fields) : fields;
     if (responseFields) hit.fields = responseFields;
     const highlight = highlightForHit(
       searchSource,
@@ -12627,7 +12737,10 @@ export function searchIndices(
     if (candidate.inner_hits) hit.inner_hits = candidate.inner_hits;
     return hit;
   });
-  const scored = selected.map((candidate) => candidate.score);
+  // Later pages report the best score of the whole result, not of their own hits.
+  const scored = size === 0 ? [] : request.track_scores === true ? candidates.map((candidate) => candidate.score)
+    : request.search_after === undefined ? collapsedCandidates.slice(0, from + size).map((candidate) => candidate.score)
+      : selected.map((candidate) => candidate.score);
   const maxScore = scored.length ? maximumNumber(scored) : null;
   const result: SearchResult = {
     took: Math.max(0, Math.floor(performance.now() - startedAt)),

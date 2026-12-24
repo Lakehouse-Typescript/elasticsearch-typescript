@@ -404,6 +404,7 @@ export function resolveSqlColumns(engine: ElasticsearchEngine, plan: SqlPlan) {
                 fields.set(field, type);
         }
     }
+    plan.dateFields = new Set([...fields].flatMap(([field, type]) => type === "date" || type === "datetime" ? [field] : []));
     fields.set("_id", "keyword");
     fields.set("_index", "keyword");
     fields.set("_score", "double");
@@ -447,10 +448,10 @@ export function resolveSqlColumns(engine: ElasticsearchEngine, plan: SqlPlan) {
     });
 }
 
-export function sqlSearchFields(columns: SqlColumn[]) {
+export function sqlSearchFields(columns: SqlColumn[], dateFields?: ReadonlySet<string>) {
     return [...new Set(columns.flatMap(({ projection }) => sqlProjectionFields(projection, false)))]
         .filter((field) => !["_id", "_index", "_score"].includes(field))
-        .map((field) => ({ field }));
+        .map((field) => ({ field, ...(dateFields?.has(field) ? { format: "strict_date_optional_time" } : {}) }));
 }
 
 function sqlRawFieldValue(hit: SearchHit, field: string, lenient: boolean) {
@@ -1692,6 +1693,9 @@ export function sqlRowsFromResult(result: SearchResult, plan: SqlPlan, columns: 
         : plan.distinct ? [...new Set(plan.projections.flatMap((projection) => sqlProjectionFields(projection, false)))] : [];
     const allAggregates = sqlPlanAggregates(plan);
     const rows: unknown[][] = [];
+    // Aggregations return dates as epoch milliseconds.
+    const columnValue = (field: string | undefined, value: unknown) =>
+        typeof value === "number" && field !== undefined && plan.dateFields?.has(field) ? new Date(value).toISOString() : value;
     const aggregateMetricValue = (projection: SqlProjection, aggregationValues: Record<string, unknown>) => {
         const reference = sqlAggregateReference(projection);
         if (!reference || !projection.operation)
@@ -1710,7 +1714,8 @@ export function sqlRowsFromResult(result: SearchResult, plan: SqlPlan, columns: 
                 : undefined;
             return field?.[projection.operation.toLowerCase()] ?? null;
         }
-        return metric?.[sqlAggregateResultProperty(projection.operation)] ?? null;
+        const value = metric?.[sqlAggregateResultProperty(projection.operation)] ?? null;
+        return projection.operation === "MAX" || projection.operation === "MIN" ? columnValue(projection.field, value) : value;
     };
     const projectAggregateRow = (groupValues: unknown[], aggregationValues: Record<string,unknown>, bucket?: Record<string,unknown>) => {
         const groupedFields = Object.create(null);
@@ -1813,7 +1818,7 @@ export function sqlRowsFromResult(result: SearchResult, plan: SqlPlan, columns: 
                 const bucket = asObject(rawBucket);
                 if (!bucket)
                     continue;
-                const nextValues = [...values, bucket.key ?? null];
+                const nextValues = [...values, columnValue(groupFields[depth], bucket.key ?? null)];
                 if (depth + 1 < groupFields.length)
                     visit(bucket, depth + 1, nextValues);
                 else {

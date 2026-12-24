@@ -134,7 +134,15 @@ function roundDate(date: Date, timeZone: string, unit: string): Date {
   return dateFromParts(parts, timeZone);
 }
 
-function applyDateMath(date: Date, expression: string, timeZone: string): Date {
+/** Moves a date by whole units; days and longer follow the calendar of the time zone. */
+export function addDateUnit(date: Date, timeZone: string, unit: string, amount: number): Date {
+  return ["y", "M", "w", "d"].includes(unit)
+    ? addCalendarUnit(date, timeZone, unit, amount)
+    : new Date(date.getTime() + amount * ({ h: 3_600_000, H: 3_600_000, m: 60_000, s: 1_000 }[unit]!));
+}
+
+/** Applies date math. With `roundUp`, `/d` gives the last millisecond of the day instead of the first. */
+export function applyDateMath(date: Date, expression: string, timeZone: string, roundUp = false): Date {
   let current = date;
   for (let position = 0; position < expression.length;) {
     const operator = expression[position];
@@ -154,11 +162,9 @@ function applyDateMath(date: Date, expression: string, timeZone: string): Date {
     if (operator === "/") {
       if (hasAmount && amount !== 1) throw badRequest(`rounding can only be used on a single date math unit [${expression}]`);
       current = roundDate(current, timeZone, unit);
+      if (roundUp) current = new Date(addDateUnit(current, timeZone, unit, 1).getTime() - 1);
     } else {
-      const delta = amount * (operator === "-" ? -1 : 1);
-      current = ["y", "M", "w", "d"].includes(unit)
-        ? addCalendarUnit(current, timeZone, unit, delta)
-        : new Date(current.getTime() + delta * ({ h: 3_600_000, H: 3_600_000, m: 60_000, s: 1_000 }[unit]!));
+      current = addDateUnit(current, timeZone, unit, amount * (operator === "-" ? -1 : 1));
     }
   }
   return current;

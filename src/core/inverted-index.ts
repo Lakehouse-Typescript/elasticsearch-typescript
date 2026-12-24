@@ -1,5 +1,6 @@
 import type { DocumentSource, IndexedFieldDocument, InvertedField, InvertedIndex } from "./types.js";
 import { analyzedTokens, hasCustomTokenization } from "./analysis.js";
+import { ownValue } from "./safe-path.js";
 import { indexDenseVectorFields, removeVectorDocument } from "./vector-index.js";
 import { parseGeoPoints } from "./geo.js";
 import { geoShapeFromPoints, parseGeoShape, removeGeoShapeFieldDocument, setGeoShapeFieldDocument } from "./geo-shape.js";
@@ -50,7 +51,7 @@ function isMappedField(mappings: Record<string, unknown> | undefined, path: stri
     const multiFields = mapping.fields !== null && typeof mapping.fields === "object" && !Array.isArray(mapping.fields)
       ? mapping.fields as Record<string, unknown>
       : {};
-    const field = properties[segment] ?? multiFields[segment];
+    const field = ownValue(properties, segment) ?? ownValue(multiFields, segment);
     if (field === undefined) return dynamic !== false;
     if (field !== null && typeof field === "object" && !Array.isArray(field)) {
       mapping = field as Record<string, unknown>;
@@ -69,7 +70,7 @@ function isDenseVectorField(mappings: Record<string, unknown> | undefined, path:
     const properties = mapping.properties !== null && typeof mapping.properties === "object" && !Array.isArray(mapping.properties)
       ? mapping.properties as Record<string, unknown>
       : {};
-    const field = properties[segment];
+    const field = ownValue(properties, segment);
     if (field === null || typeof field !== "object" || Array.isArray(field)) return false;
     mapping = field as Record<string, unknown>;
   }
@@ -83,7 +84,7 @@ function isGeoPointField(mappings: Record<string, unknown> | undefined, path: st
     const properties = mapping.properties !== null && typeof mapping.properties === "object" && !Array.isArray(mapping.properties)
       ? mapping.properties as Record<string, unknown>
       : {};
-    const field = properties[segment];
+    const field = ownValue(properties, segment);
     if (field === null || typeof field !== "object" || Array.isArray(field)) return false;
     mapping = field as Record<string, unknown>;
   }
@@ -97,7 +98,7 @@ function isGeoShapeField(mappings: Record<string, unknown> | undefined, path: st
     const properties = mapping.properties !== null && typeof mapping.properties === "object" && !Array.isArray(mapping.properties)
       ? mapping.properties as Record<string, unknown>
       : {};
-    const field = properties[segment];
+    const field = ownValue(properties, segment);
     if (field === null || typeof field !== "object" || Array.isArray(field)) return false;
     mapping = field as Record<string, unknown>;
   }
@@ -114,7 +115,7 @@ function isCompletionField(mappings: Record<string, unknown> | undefined, path: 
     const fields = mapping.fields !== null && typeof mapping.fields === "object" && !Array.isArray(mapping.fields)
       ? mapping.fields as Record<string, unknown>
       : {};
-    const field = properties[segment] ?? fields[segment];
+    const field = ownValue(properties, segment) ?? ownValue(fields, segment);
     if (field === null || typeof field !== "object" || Array.isArray(field)) return false;
     mapping = field as Record<string, unknown>;
   }
@@ -131,7 +132,7 @@ function mappedField(mappings: Record<string, unknown> | undefined, path: string
     const fields = mapping.fields !== null && typeof mapping.fields === "object" && !Array.isArray(mapping.fields)
       ? mapping.fields as Record<string, unknown>
       : {};
-    const field = properties[segment] ?? fields[segment];
+    const field = ownValue(properties, segment) ?? ownValue(fields, segment);
     if (field === null || typeof field !== "object" || Array.isArray(field)) return undefined;
     mapping = field as Record<string, unknown>;
   }

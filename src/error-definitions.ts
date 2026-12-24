@@ -1,7 +1,16 @@
+export interface ShardFailure {
+  shard: number;
+  index: string;
+  node?: string;
+  reason: { type: string; reason: string };
+}
+
 export class ApiError extends Error {
   readonly statusCode: number;
   readonly type: string;
   failureStore?: 'not_enabled' | 'failed';
+  /** Why each shard failed, for a search that could not return a result. */
+  failedShards?: ShardFailure[];
 
   constructor(
     statusCode: number,
@@ -17,16 +26,25 @@ export class ApiError extends Error {
 
   toResponse(): {
     error: {
+      root_cause: Array<{ type: string; reason: string }>;
       type: string;
       reason: string;
+      phase?: 'query';
+      grouped?: true;
+      failed_shards?: ShardFailure[];
       failure_store?: 'not_enabled' | 'failed';
     };
     status: number;
   } {
+    const causes = new Map(this.failedShards?.map(({ reason }) => [`${reason.type}\0${reason.reason}`, reason]));
     return {
       error: {
+        root_cause: causes.size > 0 ? [...causes.values()] : [{ type: this.type, reason: this.message }],
         type: this.type,
         reason: this.message,
+        ...(this.failedShards === undefined
+          ? {}
+          : { phase: 'query', grouped: true, failed_shards: this.failedShards }),
         ...(this.failureStore === undefined
           ? {}
           : { failure_store: this.failureStore }),

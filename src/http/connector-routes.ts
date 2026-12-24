@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { ApiError, badRequest, conflict, notFound } from "../core/errors.js";
+import { alreadyExists, ApiError, badRequest, conflict, notFound } from "../core/errors.js";
 import type { ConnectorRecord, ConnectorSyncJobRecord } from "../core/types.js";
 import { wildcardMatch } from "./http-utils.js";
 import { asObject } from "./json-object.js";
@@ -82,7 +82,7 @@ export async function dispatchConnectorRequest(context: HttpContext, request: In
         const duplicate = context.engine.getConnectors(true).find((candidate) => candidate.id !== connector.id
             && candidate.deleted !== true && candidate.index_name === connector.index_name);
         if (duplicate)
-            throw conflict("resource_already_exists_exception", `index name [${connector.index_name}] is used by another connector`);
+            throw alreadyExists(`index name [${connector.index_name}] is used by another connector`);
     };
     const saveConnector = async (id: string, body: Record<string, unknown>) => {
         for (const field of ["description", "index_name", "language", "name", "service_type"]) {

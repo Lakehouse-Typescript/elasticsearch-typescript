@@ -943,6 +943,7 @@ export class ClusterMembership {
   #nativeTransportActionHandler: InboundTransportActionHandler | undefined;
   #heartbeatTimer: LongTimeoutHandle | undefined;
   #heartbeatRunning = false;
+  #announceSoon = false;
   #electionRunning = false;
   #lastQuorumAt = Date.now();
   #closed = false;
@@ -1273,7 +1274,13 @@ export class ClusterMembership {
   }
 
   setHttpPort(port: number): void {
+    if (port === (this.#httpPort || this.#requestedHttpPort)) return;
     this.#httpPort = port;
+    // The node may have joined before the system chose its port, and peers send it requests there.
+    this.#announceSoon = true;
+    if (!this.#heartbeatTimer) return;
+    this.#heartbeatTimer.clear();
+    this.#scheduleHeartbeat();
   }
 
   setReplicationLog(adapter: ReplicationLogAdapter): void {
@@ -1673,10 +1680,12 @@ export class ClusterMembership {
 
   #scheduleHeartbeat(): void {
     if (this.#closed) return;
+    const delay = this.#announceSoon ? 0 : this.#heartbeatIntervalMs();
+    this.#announceSoon = false;
     this.#heartbeatTimer = scheduleLongTimeout(() => {
       this.#heartbeatTimer = undefined;
       void this.#heartbeat();
-    }, this.#heartbeatIntervalMs());
+    }, delay);
   }
 
   #hasQuorum(): boolean {

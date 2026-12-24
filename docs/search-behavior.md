@@ -16,6 +16,30 @@ Searches support mapped multi-fields, IP ranges and CIDR terms, and field collap
 
 The `ip_range`, `geohash_grid` and `significant_terms` aggregations produce buckets with child aggregations. Date `min` and `max` results include a formatted value. Unknown query, aggregation and analyzer names return a 400 response.
 
+Search bodies are validated: an unknown top-level key, an unknown query or a query object with more than one key returns `parsing_exception`. Hits sorted only by fields have a null `_score` unless the request sets `track_scores`.
+
+## Large integers
+
+Documents keep integers beyond 2^53 exactly as they were indexed. `_source`, `fields`, partial updates and `_reindex` return the original digits. `term`, `terms`, `match` and `range` queries on `long` and `unsigned_long` fields compare every digit. Search templates, scripts, sort values and aggregations use double precision, so larger values are rounded there. Index such identifiers as `keyword` when you sort, page or aggregate on them. JavaScript clients also round these numbers when they parse a response with `JSON.parse`, and can send them in queries as strings.
+
+## Dates
+
+Dates without a time zone are UTC. Queries accept the mapping `format`, or the `format` and `time_zone` of a `range` query, and date math such as `now-1d/d`.
+
+A query date stands for the whole unit that it names. `term` on `2024-01-31` matches any time that day, `lte` includes the day and `gt` starts after it. Date math that rounds, such as `2024-01-31||/M`, works the same way. Sort values and `terms` bucket keys of `date` fields are epoch milliseconds, and `fields` returns dates in the mapping format.
+
+SQL, ES|QL and EQL return dates as ISO 8601 timestamps in any mapping format. A date literal such as `'2024-01-31'` is the start of that day there, not the whole day.
+
+## Reindex and query-driven writes
+
+`_reindex` supports `max_docs`, `conflicts`, `script`, `source.query`, `source.slice`, `dest.op_type`, `dest.pipeline`, `dest.routing` and `dest.version_type`. A script can change `ctx._source` and set `ctx.op` to `index`, `create`, `noop` or `delete`. Other `ctx` metadata is read-only. Unsupported options, such as `source.remote`, return a 400 error.
+
+`_reindex`, `_update_by_query` and `_delete_by_query` stop at the first version conflict unless `conflicts` is `proceed`. A stopped or cancelled request keeps the documents it has already written and reports their count. Responses that list failures still have HTTP status 200.
+
+## Compressed requests
+
+Request bodies can use `Content-Encoding: gzip` or `deflate`. The request size limit applies to the decompressed body. Other encodings return a 415 error. Responses are not compressed.
+
 ## Aggregation limits
 
 The `search.max_buckets` cluster setting limits the total number of buckets

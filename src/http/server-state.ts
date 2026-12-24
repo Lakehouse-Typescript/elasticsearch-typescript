@@ -180,11 +180,18 @@ export interface BulkTask {
   resultPersisted: boolean;
   result?: Record<string, unknown>;
   error?: TaskError;
+  /** The HTTP status for `error` when it was a request error rather than a server fault. */
+  errorStatus?: number;
 }
 export interface ReindexTask extends BulkTask {
   sourceIndex: string;
   destinationIndex: string;
-  opType: string;
+  opType: "index" | "create";
+  versionType?: "external" | "external_gte";
+  /** `keep`, `discard`, or `=` followed by the routing value for every document. */
+  routing: string;
+  conflicts: "abort" | "proceed";
+  script?: { source: string; params: Record<string, unknown> };
   pipeline?: string;
 }
 export interface ByQueryTask extends BulkTask {

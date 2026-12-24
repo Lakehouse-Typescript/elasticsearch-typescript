@@ -3,7 +3,8 @@ import { isIP } from "node:net";
 import { createHash } from "node:crypto";
 import { ApiError, badRequest, notFound } from "./errors.js";
 import { analyzedTokens } from "./analysis.js";
-import { matchesQuery, queryFieldTargets, queryStringFieldTargets, shouldExcludeVectorSource, sourceForHit } from "./query.js";
+import { dateMillis } from "./date-query.js";
+import { fieldMapping, matchesQuery, queryFieldTargets, queryStringFieldTargets, shouldExcludeVectorSource, sourceForHit } from "./query.js";
 import { compileEsqlKqlQuery } from "./esql-kql.js";
 import { detectEsqlChangePoints } from "./esql-change-point.js";
 import { EsqlCategorizer, type EsqlCategorizeOptions } from "./esql-categorize.js";
@@ -22,7 +23,7 @@ import { compileGrokPattern } from "./grok.js";
 import type { ElasticsearchEngine } from "./engine.js";
 import { compileSafeRegex } from "./safe-regex.js";
 import { compileQueryLuceneRegex } from "./lucene-regex.js";
-import { safePathSegments, setOwnValue, setSafePathValue } from "./safe-path.js";
+import { ownValue, safePathSegments, setOwnValue, setSafePathValue } from "./safe-path.js";
 import { isUnitVector, numericVector, storedDenseVector, vectorSimilarity } from "./vector-index.js";
 import { licenseRank } from "./license.js";
 import type { SemanticTextVector } from "./types.js";
@@ -1845,6 +1846,7 @@ function dateTimePartsFormatter(timeZone: string): Intl.DateTimeFormat {
 }
 
 function timeZoneOffsetMilliseconds(timestamp: number, timeZone: string): number {
+  if (timeZone === "UTC") return 0;
   const fixedOffset = fixedTimeZoneOffsetMilliseconds(timeZone);
   if (fixedOffset !== undefined) return fixedOffset;
   const date = new Date(timestamp);
@@ -3175,6 +3177,7 @@ function evaluateCall(
 
 interface ExpressionEvaluationOptions {
   eql?: boolean;
+  eqlDateFields?: ReadonlySet<string>;
   caseSensitive?: boolean;
   queryNow?: number;
   timeZone?: string;
@@ -3782,10 +3785,15 @@ function evaluate(
       return value == null ? null : expression.operator === "-" ? -Number(value) : Number(value);
     }
     case "binary": {
-      const left = evaluate(expression.left, row, options);
+      let left = evaluate(expression.left, row, options);
       const operator = expression.operator.toUpperCase();
       const subquery = ["IN", "NOT IN"].includes(operator) ? subqueryCandidates(expression, options) : undefined;
-      const right = subquery === undefined ? evaluate(expression.right, row, options) : subquery.values;
+      let right = subquery === undefined ? evaluate(expression.right, row, options) : subquery.values;
+      if (subquery === undefined && dateComparisonOperators.has(operator)
+        && (isDateColumn(expression.left, options) || isDateColumn(expression.right, options))) {
+        left = esqlDateFieldValue(left);
+        right = esqlDateFieldValue(right);
+      }
       if (operator === "AND") {
         if (left === false || right === false) return false;
         return left == null || right == null ? null : truth(left) && truth(right);
@@ -3853,10 +3861,10 @@ function evaluate(
       throw badRequest(`ES|QL operator [${expression.operator}] is not supported`);
     }
     case "between": {
-      const value = evaluate(expression.value, row, options);
-      const lower = evaluate(expression.lower, row, options);
-      const upper = evaluate(expression.upper, row, options);
-      if ([value, lower, upper].some((entry) => entry === null || entry === undefined)) return null;
+      const operands = [expression.value, expression.lower, expression.upper].map((operand) => evaluate(operand, row, options));
+      if (operands.some((entry) => entry === null || entry === undefined)) return null;
+      const [value, lower, upper] = isDateColumn(expression.value, options)
+        ? operands.map((entry) => esqlDateFieldValue(entry)) : operands;
       const inside = compare(value, lower) >= 0 && compare(value, upper) <= 0;
       return expression.not ? !inside : inside;
     }
@@ -5949,9 +5957,9 @@ export function eqlFieldReferences(condition: string): EqlFieldReference[] {
   return parseEqlCondition(condition).references;
 }
 
-export function evaluateEqlWhere(condition: string, source: Record<string, unknown>, caseSensitive = true): boolean {
+export function evaluateEqlWhere(condition: string, source: Record<string, unknown>, caseSensitive = true, eqlDateFields?: ReadonlySet<string>): boolean {
   const { expression } = parseEqlCondition(condition);
-  return truth(evaluate(expression, source, { eql: true, caseSensitive }));
+  return truth(evaluate(expression, source, { eql: true, caseSensitive, ...(eqlDateFields === undefined ? {} : { eqlDateFields }) }));
 }
 
 function splitTopLevel(value: string, separator: string, preserveEmpty = false): string[] {
@@ -6357,6 +6365,23 @@ function metricConversionResultType(name: "TO_COUNTER" | "TO_GAUGE", type: strin
 
 function sourceField(source: Record<string, unknown>, name: string): unknown {
   return fieldValue(source, name);
+}
+
+const dateComparisonOperators = new Set(["==", "!=", "<>", "<", "<=", ">", ">=", "IN", "NOT IN", "IN~", "NOT IN~"]);
+
+/** Whether an operand is a `date` column, so that a string on the other side is a date as well. */
+function isDateColumn(expression: Expr, options: ExpressionEvaluationOptions): boolean {
+  if (expression.kind !== "field") return false;
+  if (options.eqlDateFields) return options.eqlDateFields.has(expression.name);
+  const type = options.columns?.find((column) => column.name === expression.name)?.type;
+  return type === "date" || type === "datetime";
+}
+
+/** Reads a document's date in its mapping format, so that expressions only see UTC timestamps. */
+export function esqlDateFieldValue(value: unknown, format?: unknown): unknown {
+  if (Array.isArray(value)) return value.map((entry) => esqlDateFieldValue(entry, format));
+  const date = new Date(dateMillis(value, format));
+  return Number.isNaN(date.getTime()) ? value : date.toISOString();
 }
 
 function serializeEsqlValue(value: unknown, type: string, timeZone = "UTC"): unknown {
@@ -8314,6 +8339,9 @@ function fetchFromTable(
       if (!fieldTypes.has(field)) fieldTypes.set(field, normalizedFieldType(type));
     }
   }
+  const dateFieldsByIndex = new Map(indexMetadata.map((metadata) => [metadata.name, [...mappingFieldTypes(metadata.mappings)]
+    .filter(([, type]) => type === "date")
+    .map(([field]) => [field, fieldMapping(metadata.mappings, field)?.format] as const)]));
   const columns: EsqlColumn[] = [...fieldTypes].map(([name, type]) => ({ name, type }));
   for (const field of metadataFields) {
     const type = esqlMetadataFieldType(field);
@@ -8348,6 +8376,11 @@ function fetchFromTable(
         if (value === null || value === undefined) continue;
         const vector = storedDenseVector(value, mapping.elementType, mapping.dimensions);
         if (vector) assignFieldValue(row, field, vector);
+      }
+      for (const [field, format] of dateFieldsByIndex.get(hit._index) ?? []) {
+        const value = sourceField(row, field);
+        // The row's own key hides the document's value without changing the document.
+        if (value !== undefined && value !== null) setOwnValue(row, field, esqlDateFieldValue(value, format));
       }
       for (const column of columns) {
         if (column.type === "date_range" || column.type === "double_range") {
@@ -13137,7 +13170,7 @@ function esqlSemanticTextMapping(mappings: Record<string, unknown>, field: strin
   let current: Record<string, unknown> = mappings;
   for (const segment of field.split(".")) {
     const properties = esqlRecord(current.properties);
-    const child = properties ? esqlRecord(properties[segment]) : undefined;
+    const child = properties ? esqlRecord(ownValue(properties, segment)) : undefined;
     if (!child) return undefined;
     current = child;
   }

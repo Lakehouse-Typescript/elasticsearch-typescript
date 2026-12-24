@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { badRequest } from "../core/errors.js";
 import { parseGeoPoints } from "../core/geo.js";
+import { ownValue } from "../core/safe-path.js";
 import { geoShapeFromPoints, parseGeoShape, type GeoShapeGeometry } from "../core/geo-shape.js";
 import type { ElasticsearchEngine } from "../core/engine.js";
 import {
@@ -161,7 +162,7 @@ function mappingForPath(metadata: IndexMetadata, field: string): { mapping?: Rec
   for (const segment of field.split(".")) {
     const properties = object(current.properties) ?? {};
     const fields = object(current.fields) ?? {};
-    const child = properties[segment] ?? fields[segment];
+    const child = ownValue(properties, segment) ?? ownValue(fields, segment);
     const mapping = object(child);
     if (!mapping) return { nested };
     if (String(mapping.type ?? "") === "nested") nested = true;

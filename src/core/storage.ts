@@ -932,13 +932,13 @@ export class EventLog {
     const temporaryPath = `${this.#commitPath}.${randomUUID()}.tmp`;
     const file = await open(temporaryPath, "wx", 0o600);
     try {
-      const hash = this.hashAt(position);
-      await file.writeFile(`${JSON.stringify({ position, hash })}\n`, "utf8");
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    try {
+      try {
+        const hash = this.hashAt(position);
+        await file.writeFile(`${JSON.stringify({ position, hash })}\n`, "utf8");
+        await file.sync();
+      } finally {
+        await file.close();
+      }
       await rename(temporaryPath, this.#commitPath);
     } catch (error) {
       await unlink(temporaryPath).catch(() => undefined);

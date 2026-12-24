@@ -223,6 +223,7 @@ test("a single node restarts with an unfinished write and accepts new writes", a
   try {
     server = await listenElasticsearchServer(options);
     await request("/records", "PUT", { settings: { number_of_replicas: 0 } });
+    await request("/other", "PUT", { settings: { number_of_replicas: 0 } });
     await request("/records/_doc/1?refresh=true", "PUT", { value: "first" });
     await close();
 
@@ -238,9 +239,13 @@ test("a single node restarts with an unfinished write and accepts new writes", a
     assert.equal(log.position, log.committedPosition + 1);
 
     server = await listenElasticsearchServer(options);
+    await request("/other/_doc/1?refresh=true", "PUT", { value: "unrelated" });
+    await request("/new-index", "PUT", { settings: { number_of_replicas: 0 } });
     await request("/records/_doc/2?refresh=true", "PUT", { value: "second" });
     await close();
     server = await listenElasticsearchServer(options);
+    assert.equal((await request("/other/_doc/1", "GET"))._source.value, "unrelated");
+    assert.ok((await request("/new-index", "GET"))["new-index"]);
     assert.equal((await request("/records/_doc/1", "GET"))._source.value, "first");
     assert.equal((await request("/records/_doc/2", "GET"))._source.value, "second");
   } finally {

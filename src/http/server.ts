@@ -116,6 +116,7 @@ import {
   validateEqlQuery,
 } from "../core/eql.js";
 import { ApiError, badRequest, conflict, notFound } from "../core/errors.js";
+import type { ShardFailure } from "../error-definitions.js";
 import {
   loadEsqlExternalAllowedEndpointHosts,
   loadEsqlExternalSchemaMaxFields,
@@ -149,19 +150,24 @@ import {
 import {
   type JsonNumberTokens,
   attachJsonNumberTokens,
+  filterJsonNumberTokens,
   isJsonNumberTokens,
   jsonNumberTokensAtPath,
   jsonNumberTokensFor,
   parseJsonWithNumberTokens,
+  withExactQueryIntegers,
 } from "../core/json-number-tokens.js";
 import { loadNodeAttributes } from "../core/node-attributes.js";
 import { loadOidcRealms } from "../core/oidc.js";
 import {
   executePainlessScript,
+  executePainlessUpdateScript,
   PAINLESS_EXECUTE_API_CONTEXTS,
   scriptContextResponse,
   scriptLanguageResponse,
+  validatePainlessScript,
 } from "../core/painless.js";
+import { cloneJsonData } from "../core/clone-json.js";
 import { loadPkiRealms } from "../core/pki.js";
 import {
   compareSearchSortValues,
@@ -184,7 +190,7 @@ import {
 } from "../core/resolve-index-transport.js";
 import { type ResolveIndexOptions, INDEX_MODES, resolveLocalIndices } from "../core/resolve-index.js";
 import { primaryShardCount, shardForDocument, shardsForRouting } from "../core/routing.js";
-import { safePathSegments, setSafePathValue } from "../core/safe-path.js";
+import { ownValue, safePathSegments, setSafePathValue } from "../core/safe-path.js";
 import { loadSamlRealms } from "../core/saml.js";
 import {
   decodeRemoteSearchClearScrollRequestPayload,
@@ -285,7 +291,7 @@ import {
   sourceSelectorFromUrl,
 } from "./request-parameters.js";
 import { sendBinary, sendJson, sendText, setResponseFormatting, stringifyJsonWithBigInts } from "./response.js";
-import { parseSearchRequest } from "./search-request.js";
+import { assertSearchBody, parseSearchRequest } from "./search-request.js";
 import {
   authenticateRequest,
   authorizeGeoShapeReferences,
@@ -1175,7 +1181,8 @@ function requestNodeJson<T extends object = Record<string, unknown>>(node: Clust
                     return;
                 }
                 try {
-                    const value = asObject(JSON.parse(body));
+                    // Only integers of 16 digits or more can exceed what a number represents exactly.
+                    const value = asObject(/[:,[]-?\d{16}/.test(body) ? parseJsonWithNumberTokens(body) : JSON.parse(body));
                     if (!value)
                         throw new Error("remote node usage response must be an object");
                     settled = true;
@@ -1392,12 +1399,12 @@ function isNodeLocalRequest(request: IncomingMessage) {
         || ((pathname === "/_cluster/state" || pathname.startsWith("/_cluster/state/")) && url.searchParams.get("local") === "true");
 }
 
-function indexResponse(metadata: IndexMetadata) {
+function indexResponse(metadata: IndexMetadata, flatSettings: boolean) {
     return {
         [metadata.name]: {
             aliases: metadata.aliases,
             mappings: metadata.mappings,
-            settings: { index: metadata.settings },
+            settings: renderIndexSettings(metadata, flatSettings),
         },
     };
 }
@@ -2981,6 +2988,129 @@ async function ensureWriteIndex(engine: ElasticsearchEngine, indexName: string) 
     }
 }
 
+interface DocumentWrite {
+    index: string;
+    id: string;
+    routing: string | undefined;
+    /** A `noop` write counts as processed without touching the index. */
+    operation: "index" | "create" | "update" | "delete" | "noop";
+    /** The document source, or the `_update` body. */
+    body?: unknown;
+    options: Pick<WriteOptions, "ifSeqNo" | "ifPrimaryTerm" | "pipeline" | "version" | "versionType">;
+    semanticTextInferenceFields?: Record<string, SemanticTextInferenceField>;
+    sourceNumberTokens?: JsonNumberTokens;
+}
+
+type DocumentWriteOutcome = { result: Record<string, unknown> } | { error: unknown };
+
+/** The limits keep one batch short, because it holds the engine's write lock until it commits. */
+const LOCAL_WRITE_BATCH_DOCUMENTS = 500;
+const LOCAL_WRITE_BATCH_MILLISECONDS = 100;
+
+async function forwardDocumentWrite(context: HttpContext, write: DocumentWrite) {
+    if (write.operation === "noop")
+        return { result: "noop" };
+    const parameters = new URLSearchParams(Object.entries(conditionalQueryParameters(write.options))
+        .map(([name, value]) => [name, String(value)]));
+    if (write.options.pipeline !== undefined)
+        parameters.set("pipeline", write.options.pipeline);
+    const [method, path] = {
+        index: ["PUT", "_doc"],
+        create: ["PUT", "_create"],
+        update: ["POST", "_update"],
+        delete: ["DELETE", "_doc"],
+    }[write.operation] as [string, string];
+    return writeDocumentOnPrimary(context, write.index, write.id, write.routing, method, path, write.body, parameters, write.semanticTextInferenceFields, write.sourceNumberTokens);
+}
+
+async function applyDocumentWrite(context: HttpContext, write: DocumentWrite, plans: Map<string, Map<number, ShardCopyAllocation[]>>) {
+    if (write.operation === "noop")
+        return { result: "noop" };
+    const { engine } = context;
+    const { index, id, routing, options } = write;
+    if (!primaryNodeForDocumentWrite(context, index, id, routing, false, plans))
+        throw new ApiError(503, "unavailable_shards_exception", `no primary shard is available for [${index}][${id}]`);
+    if (write.operation === "delete")
+        return engine.deleteDocument(index, id, routing, options);
+    if (write.operation === "update") {
+        const body = asObject(write.body) ?? {};
+        if (body.script === undefined)
+            return engine.updateDocument(index, id, body.doc ?? {}, routing, options);
+        const script = resolvePainlessUpdateScript(engine, body.script);
+        return engine.updateDocumentWithScript(index, id, script.source, script.params, routing, options);
+    }
+    return engine.indexDocument(index, id, write.body, {
+        ...options,
+        opType: write.operation,
+        ...(routing === undefined ? {} : { routing }),
+        ...(write.semanticTextInferenceFields === undefined ? {} : { semanticTextInferenceFields: write.semanticTextInferenceFields }),
+        ...(write.sourceNumberTokens === undefined ? {} : { sourceNumberTokens: write.sourceNumberTokens }),
+    });
+}
+
+/**
+ * Writes one or more of the next `count` documents and returns an outcome for each, in order.
+ *
+ * A single-node cluster applies the writes itself and commits them together, as `_bulk` does.
+ * Otherwise only the first write is sent, to the node that holds its primary shard. A batch ends
+ * early after a write for which `stopAfter` returns true, or once `isCancelled` returns true.
+ * `writeAt` runs once per attempted write, and an error it throws is not an outcome but propagates.
+ */
+async function writeDocuments(context: HttpContext, count: number, writeAt: (offset: number) => DocumentWrite, stopAfter: (error: unknown) => boolean, isCancelled: () => boolean): Promise<DocumentWriteOutcome[]> {
+    const settle = async (operation: () => Promise<unknown>): Promise<DocumentWriteOutcome> => {
+        try {
+            return { result: await operation() as Record<string, unknown> };
+        }
+        catch (error) {
+            return { error };
+        }
+    };
+    const { cluster, engine } = context;
+    if (cluster.nodeCount !== 1 || cluster.masterNodeId !== cluster.localNode.id) {
+        const write = writeAt(0);
+        return [await settle(() => forwardDocumentWrite(context, write))];
+    }
+    const prepared = await settle(async () => ({ prepared: await reconcileClusterShardAllocations(context) }));
+    if ("error" in prepared)
+        return [prepared];
+    const outcomes: DocumentWriteOutcome[] = [];
+    const plans = new Map<string, Map<number, ShardCopyAllocation[]>>();
+    const { allocationGeneration } = engine;
+    try {
+        await engine.withShardWriteBatch(async () => {
+            const startedAt = performance.now();
+            while (outcomes.length < Math.min(count, LOCAL_WRITE_BATCH_DOCUMENTS)) {
+                if (outcomes.length > 0) {
+                    if (outcomes.length % 32 === 0)
+                        await new Promise((resolve) => setImmediate(resolve));
+                    if (isCancelled() || engine.allocationGeneration !== allocationGeneration
+                        || performance.now() - startedAt >= LOCAL_WRITE_BATCH_MILLISECONDS)
+                        break;
+                }
+                const write = writeAt(outcomes.length);
+                const outcome = await settle(() => applyDocumentWrite(context, write, plans));
+                outcomes.push(outcome);
+                if ("error" in outcome && stopAfter(outcome.error))
+                    break;
+            }
+        });
+    }
+    catch (error) {
+        if (!(error instanceof ShardWriteBatchFlushError))
+            throw error;
+        // The batch did not reach disk everywhere, so its writes to the affected shards have failed.
+        const causes = new Map(error.failures.map((failure) => [`${failure.indexUuid}:${failure.shardId}`, failure.cause]));
+        return outcomes.map((outcome) => {
+            const target = "result" in outcome ? getShardWriteTarget(outcome.result) : undefined;
+            if (!target)
+                return outcome;
+            const key = `${target.indexUuid}:${target.shardId}`;
+            return causes.size === 0 || causes.has(key) ? { error: causes.get(key) ?? error.cause } : outcome;
+        });
+    }
+    return outcomes;
+}
+
 async function writeDocumentOnPrimary(context: HttpContext, indexName: string, id: string, routing: string|undefined, method: string, operation: string, body: unknown, queryParameters = new URLSearchParams(), semanticTextInferenceFields?: Record<string, SemanticTextInferenceField>, sourceNumberTokens?: JsonNumberTokens) {
     await reconcileClusterShardAllocations(context);
     if (routing !== undefined)
@@ -3312,18 +3442,36 @@ function nestIndexSettings(settings: Record<string, unknown>) {
     return nested;
 }
 
+/**
+ * Renders index settings the way Elasticsearch does: every name under `index.`, every value a
+ * string, and the settings that the server assigns when it creates the index.
+ */
+function renderIndexSettings(metadata: IndexMetadata, flat: boolean, matches: (name: string) => boolean = () => true) {
+    const explicit: Record<string, unknown> = {};
+    const shorthand: Record<string, unknown> = {};
+    for (const [name, value] of Object.entries(flattenIndexSettings(metadata.settings))) {
+        if (name.startsWith("index."))
+            explicit[name] = value;
+        else
+            shorthand[`index.${name}`] = value;
+    }
+    const text = (value: unknown): unknown => Array.isArray(value) ? value.map(text)
+        : value === null || typeof value === "string" ? value : typeof value === "object" ? value : String(value);
+    const settings = Object.fromEntries(Object.entries({
+        ...shorthand,
+        ...explicit,
+        "index.creation_date": Date.parse(metadata.createdAt),
+        "index.provided_name": metadata.name,
+        "index.uuid": metadata.uuid ?? metadata.createdAt,
+    }).filter(([name]) => matches(name)).map(([name, value]) => [name, text(value)]));
+    return flat ? settings : nestIndexSettings(settings);
+}
+
 function indexSettingsResponse(engine: ElasticsearchEngine, indexPattern: string|undefined, settingPattern: string|undefined, flat: boolean) {
     const patterns = settingPattern?.split(",").map((pattern: string) => pattern.trim()).filter(Boolean);
-    return Object.fromEntries(Object.entries(engine.getSettings(indexPattern)).map(([index, entry]) => {
-        const settingsContainer = asObject(asObject(entry)?.settings) ?? {};
-        const settings = asObject(settingsContainer.index) ?? settingsContainer;
-        const flattened = flattenIndexSettings(settings);
-        const selected = Object.fromEntries(Object.entries(flattened).filter(([name]) => !patterns?.length || patterns.some((pattern: string) => globMatch(pattern, name))));
-        const formatted = flat
-            ? Object.fromEntries(Object.entries(selected).map(([name, value]) => [name, typeof value === "string" ? value : JSON.stringify(value)]))
-            : nestIndexSettings(selected);
-        return [index, { settings: formatted }];
-    }));
+    const matches = (name: string) => !patterns?.length || patterns.some((pattern) => globMatch(pattern, name));
+    return Object.fromEntries(Object.keys(engine.getSettings(indexPattern))
+        .map((index) => [index, { settings: renderIndexSettings(engine.getIndex(index), flat, matches) }]));
 }
 
 function clusterStateResponse(engine: ElasticsearchEngine, cluster: ClusterMembership, metrics: Set<string>, indexPattern: string|undefined, flatSettings: boolean, allocationAssignments = engine.getShardAllocationAssignments(), primaryTermUpdates: ShardPrimaryTermUpdate[] = []) {
@@ -4338,7 +4486,7 @@ function sqlColumnsAndRequest(engine: ElasticsearchEngine, body: Record<string,u
     const plan = parseSqlQuery(queryString, parameters);
     const columns = resolveSqlColumns(engine, plan);
     const request = compileSqlQuery(plan, fetchSize);
-    const fields = sqlSearchFields(columns);
+    const fields = sqlSearchFields(columns, plan.dateFields);
     if (fields.length > 0)
         request.fields = fields;
     if (body.filter !== undefined) {
@@ -5453,6 +5601,32 @@ function refreshByQueryTaskAggregate(task: ByQueryTask) {
     task.progress.slices = children.map((child) => ({ slice_id: child.sliceId, ...child.progress }));
 }
 
+function byQueryDocumentWrite(task: ByQueryTask, document: QueryDocumentSnapshot): DocumentWrite {
+    const target = {
+        index: document._index,
+        id: document._id,
+        routing: document._routing,
+        options: {
+            ifSeqNo: document._seq_no,
+            ifPrimaryTerm: document._primary_term,
+            ...(task.pipeline === undefined ? {} : { pipeline: task.pipeline }),
+        },
+    };
+    if (task.operation === "delete")
+        return { ...target, operation: "delete" };
+    if (task.script)
+        return { ...target, operation: "update", body: { script: { source: task.script.source, params: task.script.params } } };
+    const partialTokens = jsonNumberTokensFor(task.partial);
+    return {
+        ...target,
+        operation: "update",
+        body: { doc: task.partial },
+        ...(partialTokens === undefined ? {} : {
+            sourceNumberTokens: Object.fromEntries(Object.entries(partialTokens).map(([path, tokens]) => [`doc.${path}`, tokens])),
+        }),
+    };
+}
+
 async function runByQueryTask(context: HttpContext, task: ByQueryTask) {
     const startedAt = performance.now();
     try {
@@ -5466,60 +5640,44 @@ async function runByQueryTask(context: HttpContext, task: ByQueryTask) {
         else {
             let batchStartedAt = performance.now();
             let batchSize = 0;
-            for (let index = 0; index < task.documents.length; index += 1) {
-                if (task.cancelled || task.processed >= task.maxDocs)
-                    break;
-                const document = task.documents[index]!;
-                batchSize += 1;
-                const writeParameters = new URLSearchParams({
-                    if_seq_no: String(document._seq_no),
-                    if_primary_term: String(document._primary_term),
-                });
-                if (task.script)
-                    writeParameters.set("_update_by_query", "true");
-                if (task.pipeline !== undefined)
-                    writeParameters.set("pipeline", task.pipeline);
-                let stopAfterBatch = false;
-                try {
-                    if (task.operation === "delete") {
-                        await writeDocumentOnPrimary(context, document._index, document._id, document._routing, "DELETE", "_doc", undefined, writeParameters);
+            const stopsTask = (error: unknown) => bulkError(error).status !== 409 || task.conflicts === "abort";
+            let position = 0;
+            let stopped = false;
+            while (!stopped && position < task.documents.length && !task.cancelled && task.processed < task.maxDocs) {
+                const start = position;
+                const limit = Math.min(task.documents.length - start, task.scrollSize - batchSize, task.maxDocs - task.processed);
+                const outcomes = await writeDocuments(context, limit, (offset) => byQueryDocumentWrite(task, task.documents[start + offset]!), stopsTask, () => task.cancelled);
+                for (const [offset, outcome] of outcomes.entries()) {
+                    if ("error" in outcome) {
+                        const document = task.documents[start + offset]!;
+                        const failure = bulkError(outcome.error);
+                        if (failure.status === 409)
+                            task.progress.version_conflicts += 1;
+                        if (failure.status === 409 && task.conflicts === "proceed")
+                            continue;
+                        task.progress.failures.push({
+                            _index: document._index,
+                            _id: document._id,
+                            status: failure.status,
+                            cause: { type: failure.type, reason: failure.reason },
+                        });
+                        stopped ||= stopsTask(outcome.error);
+                        continue;
+                    }
+                    if (task.operation === "delete" || outcome.result.result === "deleted")
                         task.progress.deleted += 1;
-                    }
-                    else {
-                        const updateBody = task.script
-                            ? { script: { source: task.script.source, params: task.script.params } }
-                            : { doc: task.partial };
-                        const originalTokens = task.script === undefined ? jsonNumberTokensFor(task.partial) : undefined;
-                        const updateTokens = originalTokens === undefined ? undefined
-                            : Object.fromEntries(Object.entries(originalTokens).map(([path, tokens]) => [`doc.${path}`, tokens]));
-                        const result = asObject(await writeDocumentOnPrimary(context, document._index, document._id, document._routing, "POST", "_update", updateBody, writeParameters, undefined, updateTokens));
-                        if (result?.result === "noop")
-                            task.progress.noops += 1;
-                        else if (result?.result === "deleted")
-                            task.progress.deleted += 1;
-                        else
-                            task.progress.updated += 1;
-                    }
+                    else if (outcome.result.result === "noop")
+                        task.progress.noops += 1;
+                    else
+                        task.progress.updated += 1;
                     task.processed += 1;
                 }
-                catch (error) {
-                    const failure = bulkError(error);
-                    if (failure.status === 409)
-                        task.progress.version_conflicts += 1;
-                    task.progress.failures.push({
-                        _index: document._index,
-                        _id: document._id,
-                        status: failure.status,
-                        cause: { type: failure.type, reason: failure.reason },
-                    });
-                    if (failure.status !== 409 || task.conflicts === "abort")
-                        stopAfterBatch = true;
-                }
+                position += outcomes.length;
+                batchSize += outcomes.length;
                 if (task.parent)
                     refreshByQueryTaskAggregate(task.parent);
-                const batchComplete = batchSize >= task.scrollSize || index === task.documents.length - 1
-                    || stopAfterBatch || task.cancelled || task.processed >= task.maxDocs;
-                if (batchComplete) {
+                if (stopped || task.cancelled || batchSize >= task.scrollSize
+                    || position >= task.documents.length || task.processed >= task.maxDocs) {
                     task.progress.batches += 1;
                     await waitForByQueryThrottle(task, batchStartedAt, batchSize);
                     if (task.parent)
@@ -5527,8 +5685,6 @@ async function runByQueryTask(context: HttpContext, task: ByQueryTask) {
                     batchStartedAt = performance.now();
                     batchSize = 0;
                 }
-                if (stopAfterBatch || task.cancelled || task.processed >= task.maxDocs)
-                    break;
             }
         }
         if (task.parent)
@@ -5583,7 +5739,54 @@ async function runByQueryTask(context: HttpContext, task: ByQueryTask) {
     }
 }
 
-function createReindexTask(context: HttpContext, sourceIndex: string, destinationIndex: string, documents: QueryDocumentSnapshot[], opType: string, requestsPerSecond: number, retainResult: boolean, pipeline: string|undefined): ReindexTask {
+const REINDEX_FIELDS = new Set(["source", "dest", "script", "max_docs", "size", "conflicts"]);
+const REINDEX_SOURCE_FIELDS = new Set(["index", "query", "_source", "size", "slice"]);
+const REINDEX_DESTINATION_FIELDS = new Set(["index", "op_type", "pipeline", "routing", "version_type"]);
+
+/** Rejects options that reindex cannot honour, so that it never copies something other than what was asked for. */
+function parseReindexRequest(body: Record<string, unknown>, url: URL) {
+    const source = asObject(body.source) ?? {};
+    const destination = asObject(body.dest) ?? {};
+    for (const [scope, fields, supported] of [
+        ["reindex", body, REINDEX_FIELDS],
+        ["reindex source", source, REINDEX_SOURCE_FIELDS],
+        ["reindex dest", destination, REINDEX_DESTINATION_FIELDS],
+    ] as const) {
+        const unsupported = Object.keys(fields).find((field) => !supported.has(field));
+        if (unsupported !== undefined)
+            throw badRequest(`[${scope}] does not support [${unsupported}]`);
+    }
+    const conflicts = body.conflicts ?? "abort";
+    if (conflicts !== "abort" && conflicts !== "proceed")
+        throw badRequest("[conflicts] must be [abort] or [proceed]");
+    const versionType = destination.version_type ?? "internal";
+    if (versionType !== "internal" && versionType !== "external" && versionType !== "external_gte")
+        throw badRequest("[version_type] must be [internal], [external], or [external_gte]");
+    const routing = destination.routing ?? "keep";
+    if (typeof routing !== "string" || routing !== "keep" && routing !== "discard" && !routing.startsWith("="))
+        throw badRequest("[routing] must be [keep], [discard], or [=<routing value>]");
+    const rawMaxDocs = url.searchParams.get("max_docs") ?? body.max_docs ?? body.size;
+    const maxDocs = rawMaxDocs === undefined ? Number.MAX_SAFE_INTEGER : Number(rawMaxDocs);
+    if (rawMaxDocs === null || rawMaxDocs === "" || !Number.isSafeInteger(maxDocs) || maxDocs < 1)
+        throw badRequest("[max_docs] must be a positive integer");
+    return { source, destination, conflicts, routing, versionType: versionType === "internal" ? undefined : versionType, maxDocs } as const;
+}
+
+interface ReindexTaskOptions {
+    sourceIndex: string;
+    destinationIndex: string;
+    documents: QueryDocumentSnapshot[];
+    opType: "index" | "create";
+    versionType: "external" | "external_gte" | undefined;
+    routing: string;
+    conflicts: "abort" | "proceed";
+    pipeline: string | undefined;
+    script: { source: string; params: Record<string, unknown> } | undefined;
+    requestsPerSecond: number;
+    retainResult: boolean;
+}
+
+function createReindexTask(context: HttpContext, options: ReindexTaskOptions): ReindexTask {
     let complete: () => void = () => {};
     const completion = new Promise<void>((resolve) => { complete = resolve; });
     const id = randomUUID();
@@ -5592,22 +5795,68 @@ function createReindexTask(context: HttpContext, sourceIndex: string, destinatio
     return {
         id,
         taskId,
-        sourceIndex,
-        destinationIndex,
-        description: `reindex from [${sourceIndex}] to [${destinationIndex}]`,
-        opType,
-        ...(pipeline === undefined ? {} : { pipeline }),
-        documents,
+        sourceIndex: options.sourceIndex,
+        destinationIndex: options.destinationIndex,
+        description: `reindex from [${options.sourceIndex}] to [${options.destinationIndex}]`,
+        opType: options.opType,
+        ...(options.versionType === undefined ? {} : { versionType: options.versionType }),
+        routing: options.routing,
+        conflicts: options.conflicts,
+        ...(options.pipeline === undefined ? {} : { pipeline: options.pipeline }),
+        ...(options.script === undefined ? {} : { script: options.script }),
+        documents: options.documents,
         startTime: Date.now(),
         running: true,
         cancelled: false,
-        progress: { ...reindexTaskProgress(), requests_per_second: requestsPerSecond },
+        progress: { ...reindexTaskProgress(), requests_per_second: options.requestsPerSecond },
         throttleWaiters: new Set<() => void>(),
         completion,
         complete,
         expiresAt: Number.MAX_SAFE_INTEGER,
-        retainResult,
+        retainResult: options.retainResult,
         resultPersisted: false,
+    };
+}
+
+const REINDEX_BATCH_DOCUMENTS = 1_000;
+
+function reindexDocumentWrite(task: ReindexTask, document: QueryDocumentSnapshot): DocumentWrite {
+    const target = {
+        index: task.destinationIndex,
+        id: document._id,
+        routing: task.routing === "keep" ? document._routing
+            : task.routing === "discard" ? undefined : task.routing.slice(1),
+        options: {
+            ...(task.pipeline === undefined ? {} : { pipeline: task.pipeline }),
+            ...(task.versionType === undefined ? {} : { version: document._version, versionType: task.versionType }),
+        },
+    };
+    if (!task.script) {
+        return {
+            ...target,
+            operation: task.opType,
+            body: document._source,
+            ...(document.semanticTextInferenceFields === undefined ? {} : { semanticTextInferenceFields: document.semanticTextInferenceFields }),
+            ...(document.sourceNumberTokens === undefined ? {} : { sourceNumberTokens: document.sourceNumberTokens }),
+        };
+    }
+    const { source, op } = executePainlessUpdateScript(task.script.source, {
+        document: cloneJsonData(document._source),
+        params: task.script.params,
+        index: document._index,
+        id: document._id,
+        version: document._version,
+        ...(document._routing === undefined ? {} : { routing: document._routing }),
+    });
+    if (op === "noop" || op === "delete")
+        return { ...target, operation: op };
+    // The script may have changed the embedded text, so stored embeddings are left behind here.
+    const sourceNumberTokens = filterJsonNumberTokens(source, document.sourceNumberTokens);
+    return {
+        ...target,
+        operation: op === "create" ? "create" : task.opType,
+        body: source,
+        ...(sourceNumberTokens === undefined ? {} : { sourceNumberTokens }),
     };
 }
 
@@ -5616,37 +5865,42 @@ async function runReindexTask(context: HttpContext, task: ReindexTask) {
     try {
         let batchStartedAt = performance.now();
         let batchSize = 0;
-        for (let documentIndex = 0; documentIndex < task.documents.length; documentIndex += 1) {
-            const document = task.documents[documentIndex]!;
-            if (task.cancelled)
-                break;
-            task.progress.total += 1;
-            batchSize += 1;
-            const queryParameters = new URLSearchParams();
-            if (task.pipeline !== undefined)
-                queryParameters.set("pipeline", task.pipeline);
-            try {
-                const result = asObject(await writeDocumentOnPrimary(context, task.destinationIndex, document._id, document._routing, "PUT", task.opType === "create" ? "_create" : "_doc", document._source, queryParameters, document.semanticTextInferenceFields, document.sourceNumberTokens));
-                if (result?.result === "created")
+        const stopsTask = (error: unknown) => task.conflicts === "abort" && bulkError(error).status === 409;
+        let position = 0;
+        let stopped = false;
+        while (!stopped && position < task.documents.length && !task.cancelled) {
+            const start = position;
+            const limit = Math.min(task.documents.length - start, REINDEX_BATCH_DOCUMENTS - batchSize);
+            const outcomes = await writeDocuments(context, limit, (offset) => reindexDocumentWrite(task, task.documents[start + offset]!), stopsTask, () => task.cancelled);
+            for (const [offset, outcome] of outcomes.entries()) {
+                task.progress.total += 1;
+                if ("error" in outcome) {
+                    const failure = bulkError(outcome.error);
+                    if (failure.status === 409)
+                        task.progress.version_conflicts += 1;
+                    if (failure.status === 409 && task.conflicts === "proceed")
+                        continue;
+                    task.progress.failures.push({
+                        _index: task.destinationIndex,
+                        _id: task.documents[start + offset]!._id,
+                        status: failure.status,
+                        cause: { type: failure.type, reason: failure.reason },
+                    });
+                    stopped ||= stopsTask(outcome.error);
+                }
+                else if (outcome.result.result === "deleted" || outcome.result.result === "not_found")
+                    task.progress.deleted += 1;
+                else if (outcome.result.result === "created")
                     task.progress.created += 1;
-                else if (result?.result === "noop")
+                else if (outcome.result.result === "noop")
                     task.progress.noops += 1;
                 else
                     task.progress.updated += 1;
             }
-            catch (error) {
-                const failure = bulkError(error);
-                if (failure.status === 409)
-                    task.progress.version_conflicts += 1;
-                task.progress.failures.push({
-                    _index: task.destinationIndex,
-                    _id: document._id,
-                    status: failure.status,
-                    cause: { type: failure.type, reason: failure.reason },
-                });
-            }
-            task.progress.batches = Math.ceil(task.progress.total / 1_000);
-            if (batchSize === 1_000 || documentIndex === task.documents.length - 1) {
+            position += outcomes.length;
+            batchSize += outcomes.length;
+            task.progress.batches = Math.ceil(task.progress.total / REINDEX_BATCH_DOCUMENTS);
+            if (batchSize >= REINDEX_BATCH_DOCUMENTS || position >= task.documents.length) {
                 await waitForReindexThrottle(task, batchStartedAt, batchSize);
                 batchStartedAt = performance.now();
                 batchSize = 0;
@@ -5671,6 +5925,8 @@ async function runReindexTask(context: HttpContext, task: ReindexTask) {
         };
     }
     catch (error) {
+        if (error instanceof ApiError)
+            task.errorStatus = error.statusCode;
         task.error = error instanceof ApiError
             ? { type: error.type, reason: error.message }
             : { type: "internal_server_error", reason: error instanceof Error ? error.message : String(error) };
@@ -7223,6 +7479,7 @@ async function handleMultiGet(context: HttpContext, request: IncomingMessage, re
                     _version: result._version,
                     _seq_no: result._seq_no,
                     _primary_term: result._primary_term,
+                    ...(result._routing === undefined ? {} : { _routing: result._routing }),
                     found: true,
                     ...(sourceSelector === false ? {} : { _source: redactWatcherHistoryDocument(result._index, result._source) }),
                 };
@@ -7254,8 +7511,9 @@ async function handleMultiSearch(context: HttpContext, request: IncomingMessage,
     for (let index = 0; index < lines.length; index += 2) {
         try {
             const header = asObject(JSON.parse(lines[index]!)) ?? {};
-            const body = JSON.parse(lines[index + 1]!);
+            const body = parseJsonWithNumberTokens(lines[index + 1]!);
             const selectedIndex = String(header.index ?? header._index ?? defaultIndex ?? "") || undefined;
+            assertSearchBody(body);
             const searchRequest = parseSearchRequest(body, url);
             if (header.routing !== undefined)
                 searchRequest.routing = String(header.routing);
@@ -7336,7 +7594,7 @@ async function handleFleetMultiSearch(context: HttpContext, request: IncomingMes
     for (let line = 0; line < lines.length; line += 2) {
         try {
             const header = asObject(JSON.parse(lines[line]!)) ?? {};
-            const body = JSON.parse(lines[line + 1]!);
+            const body = parseJsonWithNumberTokens(lines[line + 1]!);
             const selectedIndex = String(header.index ?? header._index ?? defaultIndex ?? "") || undefined;
             if (checkpoints.length > 0) {
                 if (!selectedIndex)
@@ -7827,7 +8085,7 @@ function mappedField(mappings: Record<string,unknown>|undefined, fieldName: stri
     for (const segment of fieldName.split(".")) {
         const properties = asObject(current.properties) ?? {};
         const fields = asObject(current.fields) ?? {};
-        const field = asObject(properties[segment] ?? fields[segment]);
+        const field = asObject(ownValue(properties, segment) ?? ownValue(fields, segment));
         if (!field)
             return undefined;
         current = field;
@@ -8790,6 +9048,7 @@ function redactWatcherHistorySearch(result: SearchResult) {
  * Shapes a search result for a REST response. Search keeps every hit's version, sequence number,
  * and sort values because scrolling, shard merging, and ES|QL rely on them; Elasticsearch returns
  * them only when the request asks for them through `version`, `seq_no_primary_term`, or a sort.
+ * Likewise, a search sorted by fields alone reports no scores unless it sets `track_scores`.
  */
 function presentSearchResult(result: SearchResult, request: SearchRequest | undefined) {
     redactWatcherHistorySearch(result);
@@ -8798,19 +9057,31 @@ function presentSearchResult(result: SearchResult, request: SearchRequest | unde
     const keepVersion = request.version === true;
     const keepSequence = request.seq_no_primary_term === true;
     const keepSort = request.sort !== undefined || request.pit !== undefined || request.search_after !== undefined;
-    if (keepVersion && keepSequence && keepSort)
+    const sortFields = request.sort === undefined ? ["_score"] : searchSortFields(request.sort);
+    const keepScores = request.track_scores === true || sortFields.includes("_score");
+    const keepMaxScore = request.track_scores === true || sortFields[0] === "_score";
+    if (keepVersion && keepSequence && keepSort && keepScores && keepMaxScore)
         return result;
     const hits = result.hits.hits.map((hit) => {
         const { _version, _seq_no, _primary_term, sort, ...rest } = hit;
         return {
             ...rest,
+            ...(keepScores ? {} : { _score: null }),
             ...(keepVersion && _version !== undefined ? { _version } : {}),
             ...(keepSequence && _seq_no !== undefined ? { _seq_no } : {}),
             ...(keepSequence && _primary_term !== undefined ? { _primary_term } : {}),
             ...(keepSort && sort !== undefined ? { sort } : {}),
         };
     });
-    return { ...result, hits: { ...result.hits, hits } };
+    return { ...result, hits: { ...result.hits, ...(keepMaxScore ? {} : { max_score: null }), hits } };
+}
+
+function searchSortFields(sort: unknown): string[] {
+    return (Array.isArray(sort) ? sort : [sort]).flatMap((entry) => {
+        if (typeof entry === "string")
+            return [entry.split(":")[0]!];
+        return Object.keys(asObject(entry) ?? {}).slice(0, 1);
+    });
 }
 
 function redactWatcherHistoryPayload(value: unknown): unknown {
@@ -8824,6 +9095,7 @@ function redactWatcherHistoryPayload(value: unknown): unknown {
         && asObject(object._source)) {
         result._source = redactWatcherHistoryDocument(object._index, object._source);
     }
+    attachJsonNumberTokens(result, jsonNumberTokensFor(object));
     return result;
 }
 
@@ -9423,6 +9695,14 @@ function apiErrorFromNodeRequest(error: NodeRequestError) {
     }
 }
 
+function shardSearchError(failures: readonly ShardFailure[], allFailed: boolean) {
+    const error = new ApiError(503, "search_phase_execution_exception", allFailed
+        ? "all shards failed"
+        : "one or more shards failed and partial search results are disabled");
+    error.failedShards = failures.map(({ shard, index, node, reason }) => ({ shard, index, ...(node === undefined ? {} : { node }), reason }));
+    return error;
+}
+
 function searchFailureDetails(error: unknown) {
     if (error instanceof NodeRequestError) {
         try {
@@ -9440,6 +9720,10 @@ function searchFailureDetails(error: unknown) {
             return { status: error.statusCode, reason: { type: "transport_exception", reason: error.message } };
         }
     }
+    if (error instanceof ApiError)
+        return { status: error.statusCode, reason: { type: error.type, reason: error.message } };
+    if (error instanceof TypeError || error instanceof RangeError || error instanceof ReferenceError)
+        return { status: 500, reason: { type: "exception", reason: error.message } };
     return {
         status: 503,
         reason: {
@@ -9559,9 +9843,7 @@ async function searchWithShardFanOut(context: HttpContext, patterns: string|unde
     const failures = outcomes.filter((outcome): outcome is {index: string; shard: number; node?: string; status: number; reason: {type: string; reason: string}} => "reason" in outcome);
     const allowPartial = request.allow_partial_search_results !== false;
     if (failures.length > 0 && (!allowPartial || successful.length === 0)) {
-        throw new ApiError(503, "search_phase_execution_exception", successful.length === 0
-            ? "all shards failed"
-            : "one or more shards failed and partial search results are disabled");
+        throw shardSearchError(failures, successful.length === 0);
     }
     const merged = successful.flatMap(({ index, shard, result }) => result.hits.hits.map((hit) => ({ hit, index, shard })));
     merged.sort((left, right) => compareSearchSortValues(left.hit.sort ?? [], right.hit.sort ?? [], sort)
@@ -9576,7 +9858,8 @@ async function searchWithShardFanOut(context: HttpContext, patterns: string|unde
         ? 10_000
         : typeof request.track_total_hits === "number" ? Math.max(0, request.track_total_hits) : Number.POSITIVE_INFINITY;
     const totalValue = Math.min(totalExact, totalLimit);
-    const scores = pageHits.flatMap((hit) => typeof hit._score === "number" ? [hit._score] : []);
+    const scores = pageHits.length === 0 ? []
+        : successful.flatMap(({ result }) => typeof result.hits.max_score === "number" ? [result.hits.max_score] : []);
     const result: SearchResult = {
         took: Math.max(0, Date.now() - startedAt),
         timed_out: successful.some(({ result }) => result.timed_out),
@@ -9610,9 +9893,7 @@ async function searchWithShardFanOut(context: HttpContext, patterns: string|unde
 }
 
 function eqlShardFailure(target: ShardSearchTarget, node: string | undefined, primary: boolean, error: unknown) {
-    const details = error instanceof ApiError
-        ? { status: error.statusCode, reason: { type: error.type, reason: error.message } }
-        : searchFailureDetails(error);
+    const details = searchFailureDetails(error);
     return {
         index: target.index,
         shard: target.shard,
@@ -9779,9 +10060,7 @@ async function executeEqlWithShardFanOut(context: HttpContext, patterns: string,
     const allowPartialSequences = options.allow_partial_sequence_results === true;
     try {
         if (failures.length > 0 && (!allowPartialSearch || pageStates.length === 0)) {
-            throw new ApiError(503, "search_phase_execution_exception", pageStates.length === 0
-                ? "all shards failed"
-                : "one or more shards failed and partial search results are disabled");
+            throw shardSearchError(failures, pageStates.length === 0);
         }
         let totalHits = pageStates.reduce((sum, state) => sum + state.hits.length, 0);
         if (totalHits > 1_000_000)
@@ -13130,22 +13409,38 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
     if (first === "_reindex" && method === "POST" && parts.length === 1) {
         const body = asObject(await readJson(request, context.maxRequestBytes)) ?? {};
         const requestsPerSecond = reindexRequestsPerSecond(url);
-        const source = asObject(body.source) ?? {};
-        const destination = asObject(body.dest) ?? {};
+        const { source, destination, conflicts, routing, versionType, maxDocs } = parseReindexRequest(body, url);
         const sourceIndex = Array.isArray(source.index) ? source.index.map(String).join(",") : String(source.index ?? "");
         const destinationIndex = String(destination.index ?? "");
         if (!sourceIndex || !destinationIndex)
             throw badRequest("reindex requires source.index and dest.index");
         const opType = destination.op_type === "create" ? "create" : "index";
+        const script = body.script === undefined ? undefined : resolvePainlessUpdateScript(context.engine, body.script);
+        if (script)
+            validatePainlessScript(script.source);
         const waitForCompletion = queryBooleanParameter(url, "wait_for_completion", true);
         const sourceSelector = source._source === undefined
             ? undefined
             : normalizeDocumentSourceSelector(source._source);
-        const documents = context.engine.documentsMatchingQuery(sourceIndex, source.query ?? { match_all: {} }, undefined, sourceSelector);
+        const slice = manualByQuerySlice(source.slice);
+        const matching = context.engine.documentsMatchingQuery(sourceIndex, withExactQueryIntegers(source.query) ?? { match_all: {} }, undefined, sourceSelector);
+        const documents = (slice ? matching.filter((document) => byQuerySliceId(document, slice.max, slice.field) === slice.id) : matching).slice(0, maxDocs);
         if (documents.length > 0 && !context.engine.documentWriteShard(destinationIndex, documents[0]!._id, documents[0]!._routing) && !context.engine.isDataStream(destinationIndex)) {
             await context.engine.createIndex(destinationIndex);
         }
-        const task = createReindexTask(context, sourceIndex, destinationIndex, documents, opType, requestsPerSecond, !waitForCompletion, destination.pipeline === undefined ? undefined : String(destination.pipeline));
+        const task = createReindexTask(context, {
+            sourceIndex,
+            destinationIndex,
+            documents,
+            opType,
+            versionType,
+            routing,
+            conflicts,
+            pipeline: destination.pipeline === undefined ? undefined : String(destination.pipeline),
+            script,
+            requestsPerSecond,
+            retainResult: !waitForCompletion,
+        });
         context.reindexTasks.set(task.id, task);
         if (!waitForCompletion) {
             void runReindexTask(context, task);
@@ -13154,13 +13449,13 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
         }
         await runReindexTask(context, task);
         if (task.error)
-            throw new ApiError(500, task.error.type, task.error.reason);
+            throw new ApiError(task.errorStatus ?? 500, task.error.type, task.error.reason);
         sendJson(response, 200, task.result ?? {});
         return;
     }
     if (first && second === "_explain" && third && (method === "GET" || method === "POST")) {
         const body = asObject(await readJson(request, context.maxRequestBytes)) ?? {};
-        const query = body.query ?? { match_all: {} };
+        const query = { bool: { must: [parseSearchRequest(body, url).query ?? { match_all: {} }], filter: [{ ids: { values: [third] } }] } };
         const routing = url.searchParams.get("routing") ?? undefined;
         const document = context.engine.getDocument(first, third, routing);
         const result = context.engine.search(first, { query, size: 10_000, ...(routing === undefined ? {} : { routing }) });
@@ -13990,6 +14285,7 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
         const body = method === "GET" && Number(request.headers["content-length"] ?? 0) === 0
             ? {}
             : await readJson(request, context.maxRequestBytes);
+        assertSearchBody(body);
         const searchRequest = parseSearchRequest(body, url);
         if (searchRequest.pit !== undefined && (first !== "_search" || url.searchParams.has("routing") || url.searchParams.has("preference"))) {
             throw badRequest("search requests with a point in time must not specify an index, routing, or preference");
@@ -14008,7 +14304,7 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
         const routing = url.searchParams.get("routing") ?? undefined;
         const indexOptions = resolveRequestIndexOptions(url, true);
         const countRequest = {
-            query: body.query ?? { match_all: {} },
+            query: parseSearchRequest(body, url).query ?? { match_all: {} },
             size: 0,
             track_total_hits: true,
             ...(routing === undefined ? {} : { routing }),
@@ -14078,7 +14374,7 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
             response.end();
         }
         else
-            sendJson(response, 200, indexResponse(metadata));
+            sendJson(response, 200, indexResponse(metadata, booleanParameter(url, "flat_settings", false)));
         return;
     }
     if (first && second === "_doc" && (method === "GET" || method === "HEAD") && third) {
@@ -14097,6 +14393,7 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
                     _version: result._version,
                     _seq_no: result._seq_no,
                     _primary_term: result._primary_term,
+                    ...(result._routing === undefined ? {} : { _routing: result._routing }),
                     found: true,
                     ...(sourceSelector === false ? {} : { _source: redactWatcherHistoryDocument(result._index, result._source) }),
                 });
@@ -14141,6 +14438,10 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
         });
         const refresh = url.searchParams.get("refresh");
         await refreshAfterWrite(context, result._index, refresh);
+        if (result.result === "created") {
+            const routing = url.searchParams.get("routing");
+            response.setHeader("location", `/${encodeURIComponent(result._index)}/_doc/${encodeURIComponent(result._id)}${routing === null ? "" : `?routing=${encodeURIComponent(routing)}`}`);
+        }
         sendJson(response, result.result === "created" ? 201 : 200, writeResponse(context, result, refresh, url.searchParams.get("routing") ?? undefined));
         return;
     }
@@ -14806,11 +15107,10 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
                 }
                 if (error instanceof ApiError)
                     sendJson(response, error.statusCode, error.toResponse());
-                else
-                    sendJson(response, 500, {
-                        error: { type: "internal_server_error", reason: error instanceof Error ? error.message : String(error) },
-                        status: 500,
-                    });
+                else {
+                    const cause = { type: "internal_server_error", reason: error instanceof Error ? error.message : String(error) };
+                    sendJson(response, 500, { error: { root_cause: [cause], ...cause }, status: 500 });
+                }
             }
         });
     };

@@ -1,6 +1,7 @@
 import { badRequest } from "./errors.js";
 import { analyzedTokens } from "./analysis.js";
 import { compileLuceneRegex } from "./lucene-regex.js";
+import { ownValue } from "./safe-path.js";
 import { encodeGeohash, geohashLevelsForPrecision, geohashNeighbors, parseGeoPoints, type GeoPoint } from "./geo.js";
 import type { SearchIndexState, SearchRequest } from "./types.js";
 
@@ -182,7 +183,7 @@ function fieldMapping(mappings: Record<string, unknown>, path: string): Record<s
   for (const segment of path.split(".")) {
     const properties = asObject(current.properties) ?? {};
     const fields = asObject(current.fields) ?? {};
-    const child = properties[segment] ?? fields[segment];
+    const child = ownValue(properties, segment) ?? ownValue(fields, segment);
     const mapping = asObject(child);
     if (!mapping) return undefined;
     current = mapping;

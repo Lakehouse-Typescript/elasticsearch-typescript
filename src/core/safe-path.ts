@@ -20,6 +20,11 @@ export function safePathSegments(
   return segments;
 }
 
+/** Reads an own property, so a field named `constructor` or `toString` never resolves to `Object.prototype`. */
+export function ownValue<T>(record: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
 export function setOwnValue(target: Record<string, unknown>, key: string, value: unknown): void {
   if (!isSafePathSegment(key)) {
     throw badRequest("field names must not contain [__proto__], [constructor], or [prototype]");

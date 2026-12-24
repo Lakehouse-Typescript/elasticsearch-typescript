@@ -1331,6 +1331,7 @@ export interface SearchRequest {
   size?: number;
   min_score?: number;
   sort?: unknown;
+  track_scores?: boolean;
   collapse?: unknown;
   aggs?: Record<string, unknown>;
   aggregations?: Record<string, unknown>;

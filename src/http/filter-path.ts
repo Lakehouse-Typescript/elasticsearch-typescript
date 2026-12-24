@@ -104,17 +104,15 @@ function include(value: unknown, patterns: readonly Segments[]): unknown {
     return items.length === 0 ? undefined : items;
   }
   if (!isPlainObject(value)) return undefined;
-  const result: Record<string, unknown> = {};
-  let matched = false;
+  const result: Array<[string, unknown]> = [];
   for (const [key, child] of Object.entries(value)) {
     const next = advanceField(patterns, key);
     if (next.length === 0) continue;
     const filtered = include(child, next);
     if (filtered === undefined) continue;
-    result[key] = filtered;
-    matched = true;
+    result.push([key, filtered]);
   }
-  return matched ? result : undefined;
+  return result.length > 0 ? Object.fromEntries(result) : undefined;
 }
 
 function exclude(value: unknown, patterns: readonly Segments[]): unknown {
@@ -126,15 +124,15 @@ function exclude(value: unknown, patterns: readonly Segments[]): unknown {
     });
   }
   if (!isPlainObject(value)) return value;
-  const result: Record<string, unknown> = {};
+  const result: Array<[string, unknown]> = [];
   for (const [key, child] of Object.entries(value)) {
     const next = advanceField(patterns, key);
     if (next.length === 0) {
-      result[key] = child;
+      result.push([key, child]);
       continue;
     }
     const filtered = exclude(child, next);
-    if (filtered !== undefined) result[key] = filtered;
+    if (filtered !== undefined) result.push([key, filtered]);
   }
-  return result;
+  return Object.fromEntries(result);
 }

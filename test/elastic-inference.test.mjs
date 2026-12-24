@@ -1284,10 +1284,12 @@ test("Elastic decision and document extraction endpoints match Elasticsearch 9.6
     body: JSON.stringify({ input: "Invalid input" }),
   });
   assert.equal(validationResponse.status, 422);
+  const validationReason = "Received an input validation error response for request from inference entity id [validation-error] status [422]. Error message: [input contains an unsupported value]";
   assert.deepEqual(await validationResponse.json(), {
     error: {
+      root_cause: [{ type: "status_exception", reason: validationReason }],
       type: "status_exception",
-      reason: "Received an input validation error response for request from inference entity id [validation-error] status [422]. Error message: [input contains an unsupported value]",
+      reason: validationReason,
     },
     status: 422,
   });
