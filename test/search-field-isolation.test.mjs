@@ -49,3 +49,27 @@ test("isolates nested fields and searches mapped multi-fields", async () => {
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("size-zero aggregation keeps counts, missing values, repeated keys and post filters", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "aggregation-only-"));
+  let engine;
+  try {
+    engine = await ElasticsearchEngine.open(directory, "aggregation-only", undefined, join(directory, "config"));
+    await engine.createIndex("sales", { mappings: { properties: { group: { type: "long" }, price: { type: "double" } } } });
+    await engine.indexDocument("sales", "1", { group: 1, price: 3 });
+    await engine.indexDocument("sales", "2", { group: [1, 1], price: [4, 5] });
+    await engine.indexDocument("sales", "3", {});
+    const request = { size: 0, aggs: { groups: { terms: { field: "group", missing: 2 },
+      aggs: { total: { sum: { field: "price", missing: 7 } } } } } };
+    const result = engine.search("sales", request);
+    assert.equal(result.hits.total.value, 3);
+    assert.deepEqual(result.hits.hits, []);
+    assert.deepEqual(result.aggregations.groups.buckets.map(b => [b.key, b.doc_count, b.total.value]), [[1, 2, 12], [2, 1, 7]]);
+    const filtered = engine.search("sales", { ...request, post_filter: { exists: { field: "price" } } });
+    assert.equal(filtered.hits.total.value, 2);
+    assert.deepEqual(filtered.aggregations, result.aggregations);
+  } finally {
+    await engine?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

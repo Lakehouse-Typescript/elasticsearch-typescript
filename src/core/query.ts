@@ -8284,14 +8284,20 @@ function runAggregations(
       const missingValues = uniqueValues(flatten(options.missing).filter((value) => value !== undefined && value !== null)
         .map((value) => dateField ? parseRangeDateValue(value, type, "UTC", keyFormat) : value));
       const buckets = new Map<string, { key: unknown; documents: StoredDocument[] }>();
+      const add = (value: unknown, document: StoredDocument) => {
+        const key = aggregationValueKey(value);
+        const bucket = buckets.get(key);
+        if (bucket) bucket.documents.push(document);
+        else buckets.set(key, { key: value, documents: [document] });
+      };
       for (const document of documents) {
-        const documentValues = uniqueValues(flatten(resolveFieldValue(document, field)).filter((value) => value !== undefined && value !== null));
-        for (const value of documentValues.length > 0 ? documentValues : missingValues) {
-          const key = aggregationValueKey(value);
-          const bucket = buckets.get(key) ?? { key: value, documents: [] };
-          bucket.documents.push(document);
-          buckets.set(key, bucket);
+        const raw = resolveFieldValue(document, field);
+        if (raw != null && !Array.isArray(raw)) {
+          add(raw, document);
+          continue;
         }
+        const values = uniqueValues(flatten(raw).filter((value) => value != null));
+        for (const value of values.length ? values : missingValues) add(value, document);
       }
       const minimum = includeShardAggregationState ? 0 : Number(options.min_doc_count ?? 1);
       const orderObject = asObject(options.order) ?? { _count: "desc" };
@@ -8834,12 +8840,20 @@ function runAggregations(
       const mapping = aggregationFieldMapping(field, documents, executionScope);
       const dateField = mapping?.type === "date" || mapping?.type === "date_nanos";
       const dateFormat = typeof mapping?.format === "string" ? mapping.format : undefined;
-      const values = documents.flatMap((document) => {
-        const rawValues = flatten(resolveFieldValue(document, field)).filter((value) => value !== undefined && value !== null);
-        const valuesForDocument = rawValues.length === 0 && hasMissing ? [options.missing] : rawValues;
-        return valuesForDocument.map((value) => dateField && !(rawValues.length > 0 && typeof value === "number")
-          ? parseRangeDateValue(value, type!, "UTC", dateFormat) : Number(value)).filter(Number.isFinite);
-      });
+      const values: number[] = [];
+      for (const document of documents) {
+        const raw = resolveFieldValue(document, field);
+        if (typeof raw === "number") {
+          if (Number.isFinite(raw)) values.push(raw);
+          continue;
+        }
+        const items = flatten(raw).filter((value) => value != null);
+        for (const value of !items.length && hasMissing ? [options.missing] : items) {
+          const number = dateField && !(items.length && typeof value === "number")
+            ? parseRangeDateValue(value, type!, "UTC", dateFormat) : Number(value);
+          if (Number.isFinite(number)) values.push(number);
+        }
+      }
       const stats = statsFor(values);
       if (type === "stats") results[name] = stats;
       else if (type === "sum") results[name] = { value: stats.sum };
@@ -12395,6 +12409,11 @@ export function searchIndices(
   const aggregationMappingsByDocument = new WeakMap<object, Record<string, unknown>>();
   const aggregationIndexByDocument = new WeakMap<StoredDocument, string>();
   const hasAggregations = request.aggs !== undefined || request.aggregations !== undefined;
+  // Unfiltered size-zero searches need totals and aggregation inputs, but no scored hits.
+  const collectAll = size === 0 && !hasRuntimeFields && request.query === undefined &&
+    !knnSearches.length && !rescores.length && minScore === undefined &&
+    request.post_filter === undefined && !collapsedField && request.search_after === undefined &&
+    request.sort === undefined && request.pit === undefined;
   const pureKnnRequest = !hasRuntimeFields
     && !hasAggregations
     && request.pit === undefined
@@ -12411,20 +12430,26 @@ export function searchIndices(
     runtimeMappingsByIndex.set(key, mappings);
     if (pureKnnRequest) continue;
     const scriptContext = analysisContext(index, mappings, storedScripts, resolveGeoShape, searchNow, resolveTermsLookup, resolvePercolateDocument, allowExpensiveQueries);
-    const documents = [...index.documents.values()].map((document) => {
-      aggregationMappingsByDocument.set(document, index.metadata.mappings);
-      aggregationIndexByDocument.set(document, index.metadata.name);
-      const runtimeDefinitions = asObject(mappings.runtime) ?? {};
+    const runtimeDefinitions = asObject(mappings.runtime) ?? {};
+    const prepareSource = Object.keys(runtimeDefinitions).length > 0;
+    const documents = [...index.documents.values()];
+    for (let position = 0; position < documents.length; position++) {
+      const document = documents[position]!;
+      if (hasAggregations) {
+        aggregationMappingsByDocument.set(document, index.metadata.mappings);
+        aggregationIndexByDocument.set(document, index.metadata.name);
+      }
+      if (!prepareSource) continue;
       const prepared = {
         ...document,
-        source: Object.keys(runtimeDefinitions).length > 0
-          ? runtimeSourceForDocument(document, runtimeDefinitions, mappings, scriptContext)
-          : document.source,
+        source: runtimeSourceForDocument(document, runtimeDefinitions, mappings, scriptContext),
       };
-      aggregationMappingsByDocument.set(prepared, mappings);
-      aggregationIndexByDocument.set(prepared, index.metadata.name);
-      return prepared;
-    });
+      documents[position] = prepared;
+      if (hasAggregations) {
+        aggregationMappingsByDocument.set(prepared, mappings);
+        aggregationIndexByDocument.set(prepared, index.metadata.name);
+      }
+    }
     runtimeDocumentsByIndex.set(key, documents);
     for (const document of documents) allDocuments.push(document);
   }
@@ -12445,12 +12470,12 @@ export function searchIndices(
     const key = `${index.metadata.name}\u0000${index.shardId}`;
     const documents = runtimeDocumentsByIndex.get(key) ?? [...index.documents.values()];
     const originalDocuments = index.documents;
-    const documentsById = new Map(documents.map((document) => [document.id, document]));
+    if (collectAll) continue;
     const mappings = runtimeMappingsByIndex.get(key) ?? index.metadata.mappings;
     const hasRuntimeDefinitions = Object.keys(asObject(mappings.runtime) ?? {}).length > 0;
     const candidates = hasRuntimeDefinitions
       ? documents
-      : candidateDocuments(query, index, defaultK).map((document) => documentsById.get(document.id) ?? document);
+      : candidateDocuments(query, index, defaultK);
     const matchContext = {
       ...analysisContext(index, mappings, storedScripts, resolveGeoShape, searchNow, resolveTermsLookup, resolvePercolateDocument, allowExpensiveQueries),
       documentsByIndex: indexRankFeatureDocuments,
@@ -12664,7 +12689,7 @@ export function searchIndices(
   const limit = request.track_total_hits === false
     ? 10_000
     : typeof request.track_total_hits === "number" ? Math.max(0, request.track_total_hits) : Number.POSITIVE_INFINITY;
-  const exactTotal = candidates.length;
+  const exactTotal = collectAll ? allDocuments.length : candidates.length;
   const totalValue = Math.min(exactTotal, limit);
   const collapsedCandidates = collapsedField ? (() => {
     const groups = new Set<string>();
@@ -12808,7 +12833,7 @@ export function searchIndices(
       indexByDocument: aggregationIndexByDocument,
       settingsByIndex: new Map(indices.map((index) => [index.metadata.name, index.metadata.settings])),
     };
-    const aggregationDocuments = aggregationCandidates.map((candidate) => {
+    const aggregationDocuments = collectAll ? allDocuments : aggregationCandidates.map((candidate) => {
       const document = candidate.runtimeSource
         ? { ...candidate.document, source: candidate.runtimeSource }
         : candidate.document;
@@ -12819,8 +12844,23 @@ export function searchIndices(
       aggregationIndexByDocument.set(document, candidate.index);
       return document;
     });
+    // Resolve simple numeric source paths once per mapping and field for this request.
+    const numericPaths = new WeakMap<object, Map<string, string | null>>();
     const resolveAggregationFieldValue: AggregationFieldValueResolver = (document, field) => {
       const mappings = aggregationMappingsByDocument.get(document);
+      if (mappings) {
+        let paths = numericPaths.get(mappings);
+        if (!paths) numericPaths.set(mappings, paths = new Map());
+        let path = paths.get(field);
+        if (path === undefined) {
+          const type = fieldMapping(mappings, field)?.type;
+          path = !Object.hasOwn(asObject(mappings.runtime) ?? {}, field) &&
+            (type === "long" || type === "integer" || type === "double" || type === "float")
+            ? sourceFieldPath(mappings, field) : null;
+          paths.set(field, path);
+        }
+        if (path !== null) return fieldValue(document.source, path);
+      }
       const mapping = fieldMapping(mappings, field);
       const useDecodedDocValues = !aggregationDocumentsWithRuntimeSource.has(document)
         && !aggregationExecutionScope.nestedScopes.has(document)
