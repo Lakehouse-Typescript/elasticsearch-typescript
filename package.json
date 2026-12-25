@@ -34,7 +34,6 @@
     "!dist/**/*.map",
     "resources/",
     "README.md",
-    "CHANGELOG.md",
     "ROADMAP.md",
     "docs/",
     "LICENSES/",
