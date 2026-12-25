@@ -4,6 +4,7 @@
 
 - Create indices with field mappings and write documents individually or in bulk.
 - Run search queries and use EQL to match sequences of events.
+- Request `POST /_query?format=arrow` to read ES|QL results as an Arrow IPC stream.
 
 ## Run a search service
 
