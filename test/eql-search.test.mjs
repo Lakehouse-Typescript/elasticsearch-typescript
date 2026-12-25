@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { listenElasticsearchServer } from "../dist/index.js";
+import { ElasticsearchEngine } from "../dist/core/engine.js";
 import { murmur3Hash } from "../dist/core/routing.js";
 
 async function close(server) {
@@ -1029,7 +1030,8 @@ test("EQL async results survive a server restart", async () => {
   }
 });
 
-test("EQL pages through remote shard scrolls in a two-node cluster", async () => {
+test("EQL pages through remote shard scrolls in a two-node cluster", async (t) => {
+  const { promise: holdShard, resolve: releaseShard } = Promise.withResolvers();
   const dataPaths = await Promise.all([
     mkdtemp(join(tmpdir(), "elasticsearch-ts-eql-node-one-")),
     mkdtemp(join(tmpdir(), "elasticsearch-ts-eql-node-two-")),
@@ -1062,7 +1064,7 @@ test("EQL pages through remote shard scrolls in a two-node cluster", async () =>
       } },
     });
     assert.equal(activeCreated.status, 200, JSON.stringify(activeCreated.body));
-    const activeDocuments = 2_000;
+    const activeDocuments = 24;
     const activeBulkBody = Array.from({ length: activeDocuments }, (_, position) => [
       JSON.stringify({ index: { _id: `active-${position}` } }),
       JSON.stringify({
@@ -1184,6 +1186,12 @@ test("EQL pages through remote shard scrolls in a two-node cluster", async () =>
     const missing = await request(firstUrl, asyncPath, "GET");
     assert.equal(missing.status, 404, JSON.stringify(missing.body));
 
+    // Hold only this search open while the other node polls and cancels it.
+    const searchShard = ElasticsearchEngine.prototype.searchShard;
+    t.mock.method(ElasticsearchEngine.prototype, "searchShard", async function (name, ...args) {
+      if (name === activeIndex) await holdShard;
+      return searchShard.call(this, name, ...args);
+    });
     const activeSearch = await request(firstUrl, `/${activeIndex}/_eql/search`, "POST", {
       query: 'any where status == "ready"',
       fetch_size: 10,
@@ -1209,6 +1217,7 @@ test("EQL pages through remote shard scrolls in a two-node cluster", async () =>
     assert.equal(activePoll.body.is_running, true, JSON.stringify(activePoll.body));
     const activeDelete = await request(secondUrl, activePath, "DELETE");
     assert.deepEqual(activeDelete.body, { acknowledged: true });
+    releaseShard();
     const activeMissing = await request(firstUrl, activePath, "GET");
     assert.equal(activeMissing.status, 404, JSON.stringify(activeMissing.body));
 
@@ -1246,6 +1255,7 @@ test("EQL pages through remote shard scrolls in a two-node cluster", async () =>
     const deletedStatus = await request(firstUrl, `/_eql/search/status/${retainedId}`, "GET");
     assert.equal(deletedStatus.status, 404, JSON.stringify(deletedStatus.body));
   } finally {
+    releaseShard();
     await Promise.all(servers.filter((server) => server.listening).map(close));
     await Promise.all(dataPaths.map((dataPath) => rm(dataPath, { recursive: true, force: true })));
   }
