@@ -193,3 +193,24 @@ npm pack --dry-run
 
 [lh-pkg]: https://www.npmjs.com/package/elasticsearch-typescript
 [lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
+
+## Read a shard recovery in pages
+
+Given a source `engine` and its recovery descriptor, keep the session ID and
+byte cursor together. The default page is 2 MiB. The accepted range is one
+byte through 3 MiB, measured before Base64 encoding.
+
+```js
+function* recoveryChunks(engine, descriptor) {
+  let offset = 0;
+  for (;;) {
+    const page = engine.getShardRecoveryPage(descriptor.recoveryId, offset, 256 * 1024);
+    yield Buffer.from(page.chunkBase64, "base64");
+    if (page.done) return;
+    offset = page.nextOffset;
+  }
+}
+```
+
+Consume the last chunk before stopping. Save `nextOffset` after each
+successful write so the next read starts at the first unwritten byte.
