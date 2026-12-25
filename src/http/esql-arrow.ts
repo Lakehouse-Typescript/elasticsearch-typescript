@@ -1,27 +1,7 @@
 import {
-  Binary,
-  Bool,
-  Field,
-  Float32,
-  Float64,
-  Int32,
-  Int64,
-  List,
-  Null,
-  RecordBatch,
-  Schema,
-  Struct,
-  Table,
-  TimestampMillisecond,
-  TimestampNanosecond,
-  Uint64,
-  Utf8,
-  makeData,
-  tableToIPC,
-  vectorFromArray,
-  type DataType,
-  type Vector,
-} from "apache-arrow";
+  field, schema, struct, timestamp, RecordBatch, tableToIPC, vectorFromArray,
+  type DataType, type Field, type Vector,
+} from "arrow-typescript";
 import { isIP } from "node:net";
 import { badRequest } from "../core/errors.js";
 import type { EsqlResult } from "../core/esql.js";
@@ -31,8 +11,6 @@ interface ArrowColumnType {
   convert: (value: unknown) => unknown;
   extension?: string;
 }
-
-const makeVectorFromValues = vectorFromArray as unknown as (values: readonly unknown[], type: DataType) => Vector;
 
 function unsupportedType(type: string): never {
   throw badRequest(`ES|QL type [${type}] is not supported by the Arrow format`);
@@ -45,12 +23,12 @@ function toBigInt(value: unknown, type: string): bigint {
   return unsupportedType(type);
 }
 
-function toDate(value: unknown, type: string): Date {
+function toDate(value: unknown, type: string): bigint {
   const date = value instanceof Date ? new Date(value.getTime())
     : typeof value === "number" ? new Date(value)
       : typeof value === "string" ? new Date(value) : undefined;
   if (!date || Number.isNaN(date.getTime())) return unsupportedType(type);
-  return date;
+  return BigInt(date.getTime());
 }
 
 function toEpochNanoseconds(value: unknown, type: string): bigint {
@@ -134,38 +112,38 @@ function rangeBounds(value: unknown, type: string): { from: unknown; to: unknown
 
 function arrowType(type: string): ArrowColumnType {
   switch (type) {
-    case "boolean": return { type: new Bool(), convert: (value) => Boolean(value) };
+    case "boolean": return { type: "bool", convert: (value) => Boolean(value) };
     case "integer":
-    case "counter_integer": return { type: new Int32(), convert: (value) => Number(value) };
+    case "counter_integer": return { type: "int32", convert: (value) => Number(value) };
     case "long":
     case "counter_long":
     case "geohash":
     case "geotile":
-    case "geohex": return { type: new Int64(), convert: (value) => toBigInt(value, type) };
-    case "unsigned_long": return { type: new Uint64(), convert: (value) => toBigInt(value, type) };
+    case "geohex": return { type: "int64", convert: (value) => toBigInt(value, type) };
+    case "unsigned_long": return { type: "uint64", convert: (value) => toBigInt(value, type) };
     case "double":
-    case "counter_double": return { type: new Float64(), convert: (value) => Number(value) };
+    case "counter_double": return { type: "float64", convert: (value) => Number(value) };
     case "date":
-    case "datetime": return { type: new TimestampMillisecond(), convert: (value) => toDate(value, type) };
-    case "date_nanos": return { type: new TimestampNanosecond(), convert: (value) => toEpochNanoseconds(value, type) };
+    case "datetime": return { type: timestamp("ms"), convert: (value) => toDate(value, type) };
+    case "date_nanos": return { type: timestamp("ns"), convert: (value) => toEpochNanoseconds(value, type) };
     case "keyword":
     case "text":
-    case "version": return { type: new Utf8(), convert: (value) => String(value) };
+    case "version": return { type: "utf8", convert: (value) => String(value) };
     case "_source":
     case "flattened": return {
-      type: new Utf8(),
+      type: "utf8",
       convert: (value) => typeof value === "string" ? value : JSON.stringify(value),
       extension: "arrow.json",
     };
     case "ip":
     case "_tsid":
-      return { type: new Binary(), convert: (value) => binaryValue(value, type) };
+      return { type: "binary", convert: (value) => binaryValue(value, type) };
     case "dense_vector":
-      return { type: new Float32(), convert: (value) => Number(value) };
+      return { type: "float32", convert: (value) => Number(value) };
     case "date_range": {
-      const type = new TimestampMillisecond();
+      const type = timestamp("ms");
       return {
-        type: new Struct([new Field("from", type, true), new Field("to", type, true)]),
+        type: struct([field("from", type, true), field("to", type, true)]),
         convert: (value) => {
           const bounds = rangeBounds(value, "date_range");
           return {
@@ -177,7 +155,7 @@ function arrowType(type: string): ArrowColumnType {
     }
     case "double_range":
       return {
-        type: new Struct([new Field("from", new Float64(), true), new Field("to", new Float64(), true)]),
+        type: struct([field("from", "float64", true), field("to", "float64", true)]),
         convert: (value) => {
           const bounds = rangeBounds(value, "double_range");
           return {
@@ -187,7 +165,7 @@ function arrowType(type: string): ArrowColumnType {
         },
       };
     case "null":
-    case "unsupported": return { type: new Null(), convert: () => null };
+    case "unsupported": return { type: "null", convert: () => null };
     default: return unsupportedType(type);
   }
 }
@@ -206,15 +184,15 @@ export function encodeEsqlArrow(result: Pick<EsqlResult, "columns" | "values">):
     const mapping = arrowType(type);
     const values = result.values.map((row) => row[position] ?? null);
     const multiValued = type === "dense_vector" || values.some(Array.isArray);
-    const metadata = new Map<string, string>([["elastic:type", type]]);
+    const metadata: Record<string, string> = { "elastic:type": type };
     if (mapping.extension) {
-      metadata.set("ARROW:extension:name", mapping.extension);
-      metadata.set("ARROW:extension:metadata", "");
+      metadata["ARROW:extension:name"] = mapping.extension;
+      metadata["ARROW:extension:metadata"] = "";
     }
-    const fieldType = multiValued
-      ? new List(new Field("$data$", mapping.type, false, new Map(metadata)))
+    const fieldType: DataType = multiValued
+      ? { kind: "list", child: field("$data$", mapping.type, true, { ...metadata }) }
       : mapping.type;
-    fields.push(new Field(column.name, fieldType, true, metadata));
+    fields.push(field(column.name, fieldType, true, metadata));
     const encodedValues = values.map((value) => {
       if (value === null || value === undefined) return null;
       if (multiValued) {
@@ -223,15 +201,9 @@ export function encodeEsqlArrow(result: Pick<EsqlResult, "columns" | "values">):
       }
       return convertValue(value, type, mapping.convert);
     });
-    vectors.push(makeVectorFromValues(encodedValues, fieldType));
+    vectors.push(vectorFromArray(encodedValues, fieldType));
   });
 
-  const schema = new Schema(fields);
-  const data = makeData({
-    type: new Struct(fields),
-    length: result.values.length,
-    children: vectors.map((vector) => vector.data[0]!),
-  });
-  const batch = new RecordBatch(schema, data);
-  return Buffer.from(tableToIPC(new Table([batch]), "stream"));
+  const batch = new RecordBatch(schema(fields), vectors, result.values.length);
+  return Buffer.from(tableToIPC(batch, "stream"));
 }

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { tableFromIPC } from "apache-arrow";
+import { tableFromIPC } from "arrow-typescript";
 import { latLngToCell } from "h3-js";
 import { encodeEsqlSpatialGridPoint } from "../dist/core/esql-spatial-grid.js";
 import { listenElasticsearchServer } from "../dist/index.js";
@@ -99,7 +99,7 @@ test("ES|QL spatial grid functions encode points, tile shapes, and compare geo-g
     });
     assert.equal(arrowResponse.status, 200);
     const arrowTable = tableFromIPC(new Uint8Array(await arrowResponse.arrayBuffer()));
-    assert.equal(arrowTable.schema.fields[0]?.metadata?.get("elastic:type"), "geotile");
+    assert.equal(arrowTable.schema.fields[0]?.metadata?.["elastic:type"], "geotile");
     assert.equal(String(arrowTable.getChild("tile")?.get(0)), encodeEsqlSpatialGridPoint({ lon: 0, lat: 0 }, "geotile", 29).toString());
 
     const highPrecisionExpected = [

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { decode as decodeCbor } from "cbor2";
 import { decode as decodeSmile } from "smile-js";
-import { tableFromIPC } from "apache-arrow";
+import { tableFromIPC } from "arrow-typescript";
 import { parse as parseYaml } from "yaml";
 
 import { listenElasticsearchServer } from "../dist/index.js";
@@ -82,11 +82,11 @@ test("ES|QL range functions parse, construct, extract, and compare half-open ran
     assert.equal(arrowResponse.headers.get("content-type"), "application/vnd.apache.arrow.stream");
     const arrowTable = tableFromIPC(new Uint8Array(await arrowResponse.arrayBuffer()));
     assert.deepEqual(arrowTable.schema.fields.map((field) => field.name), ["answer", "greeting", "when", "span"]);
-    assert.deepEqual(arrowTable.schema.fields.map((field) => field.metadata.get("elastic:type")), ["long", "keyword", "date", "double_range"]);
+    assert.deepEqual(arrowTable.schema.fields.map((field) => field.metadata["elastic:type"]), ["long", "keyword", "date", "double_range"]);
     assert.equal(arrowTable.getChildAt(0).get(0), 42n);
     assert.equal(arrowTable.getChildAt(1).get(0), "hello");
-    assert.equal(arrowTable.getChildAt(2).get(0), Date.parse("2024-01-01T00:00:00.123Z"));
-    assert.deepEqual(arrowTable.getChildAt(3).get(0).toJSON(), { from: 1.5, to: 4.5 });
+    assert.equal(arrowTable.getChildAt(2).get(0), BigInt(Date.parse("2024-01-01T00:00:00.123Z")));
+    assert.deepEqual(arrowTable.getChildAt(3).get(0), { from: 1.5, to: 4.5 });
 
     const markdownResponse = await fetch(`${baseUrl}/_query?format=md`, {
       method: "POST",
@@ -139,8 +139,9 @@ test("ES|QL range functions parse, construct, extract, and compare half-open ran
     assert.equal(arrowMultivalueResponse.status, 200);
     const arrowMultivalueTable = tableFromIPC(new Uint8Array(await arrowMultivalueResponse.arrayBuffer()));
     const appendedColumn = arrowMultivalueTable.getChild("appended");
-    assert.equal(arrowMultivalueTable.schema.fields.find((field) => field.name === "appended").type.toString(), "List<Int64>");
-    assert.deepEqual(Array.from(appendedColumn.get(0).toArray()), [1n, 2n, 3n]);
+    assert.equal(appendedColumn.type.kind, "list");
+    assert.equal(appendedColumn.type.child.type, "int64");
+    assert.deepEqual(appendedColumn.get(0), [1n, 2n, 3n]);
 
     const arrowDropNullResponse = await fetch(`${baseUrl}/_query?format=arrow&drop_null_columns=true`, {
       method: "POST",
