@@ -3,7 +3,7 @@ import { normalizeKeywordValue } from "./analysis.js";
 import { dateFieldFormats, isPlainUtcDate } from "./date-query.js";
 import { ApiError } from "./errors.js";
 import { parseIngestDateValue } from "./ingest-processors.js";
-import { fieldNumberTokens, filterJsonNumberTokens } from "./json-number-tokens.js";
+import { attachExactIntegerTokens, fieldNumberTokens, filterJsonNumberTokens } from "./json-number-tokens.js";
 import type { DocumentSource, StoredDocument } from "./types.js";
 
 type JsonObject = Record<string, unknown>;
@@ -467,6 +467,7 @@ function documentView(
   const cached = document[searchView];
   if (cached !== undefined && cached.node === node && cached.source === document.source) return cached.view;
   if (originals.has(document.source)) return document;
+  attachExactIntegerTokens(document.source, document.sourceNumberTokens);
   const { source } = indexedEntry(document.source, mappings, settings, false);
   let view = document;
   if (source !== document.source) {
