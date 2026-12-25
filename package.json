@@ -1,7 +1,7 @@
 {
   "name": "elasticsearch-typescript",
   "version": "0.3.0",
-  "description": "A self-hosted TypeScript search server with Elasticsearch 9.6 API compatibility.",
+  "description": "Index and search documents with a TypeScript server that supports Elasticsearch REST APIs.",
   "license": "Apache-2.0",
   "keywords": [
     "elasticsearch",
@@ -9,13 +9,15 @@
     "analytics",
     "typescript",
     "nodejs",
-    "self-hosted"
+    "self-hosted",
+    "full-text-search",
+    "search-engine"
   ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/elasticsearch-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/elasticsearch-typescript#readme",
+  "homepage": "https://github.com/Lakehouse-Typescript/elasticsearch-typescript",
   "bugs": {
     "url": "https://github.com/Lakehouse-Typescript/elasticsearch-typescript/issues"
   },
@@ -29,6 +31,7 @@
   },
   "files": [
     "dist/",
+    "!dist/**/*.map",
     "resources/",
     "README.md",
     "CHANGELOG.md",
@@ -60,7 +63,7 @@
     "test": "npm run build && node --test test/*.test.mjs && node scripts/verify-generated-tls.mjs",
     "start": "node dist/cli.js",
     "bench:bulk": "npm run build && node benchmarks/bulk-indexing.mjs",
-    "prepack": "npm run build"
+    "prepack": "npm run build -- --sourceMap false --declarationMap false"
   },
   "devDependencies": {
     "@babel/parser": ">=7.29.21",

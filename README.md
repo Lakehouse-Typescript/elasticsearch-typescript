@@ -1,5 +1,7 @@
 # Elasticsearch TypeScript
 
+Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+
 An independently implemented search server for Node.js, written in TypeScript. It provides Elasticsearch 9.6-compatible REST endpoints and stores index data on disk across restarts.
 
 [Quick start](#quick-start) · [Guides](docs/) · [Development](#build-and-package) · [License](LICENSE)
@@ -109,6 +111,8 @@ Feature areas include search, ES|QL and EQL, vector and geo queries, index and d
 Use the testing subpath to start a local server with temporary storage and an
 allocated HTTP port:
 
+Save this as `example.mjs` and run `node example.mjs`.
+
 ```js
 import { createElasticsearchTestServer } from "elasticsearch-typescript/testing";
 
@@ -186,3 +190,6 @@ npm run build
 npm run typecheck
 npm pack --dry-run
 ```
+
+[lh-pkg]: https://www.npmjs.com/package/elasticsearch-typescript
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
