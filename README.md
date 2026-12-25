@@ -214,3 +214,21 @@ function* recoveryChunks(engine, descriptor) {
 
 Consume the last chunk before stopping. Save `nextOffset` after each
 successful write so the next read starts at the first unwritten byte.
+
+## Own the HTTP listener
+
+`createElasticsearchServer` prepares a server for the caller to bind.
+`listenElasticsearchServer` also binds it. Both open their own engine using
+`dataPath`. Close the returned HTTP server and wait for the callback to
+finish cluster and engine cleanup before reusing that directory.
+
+```js
+import { listenElasticsearchServer } from 'elasticsearch-typescript';
+
+const server = await listenElasticsearchServer({ host: '127.0.0.1', port: 0, dataPath: './search-data' });
+try {
+  console.log(server.address());
+} finally {
+  await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+}
+```
