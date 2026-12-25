@@ -106,7 +106,7 @@ export function applyDocumentReadPolicy(
   if (!policy) return document;
   if (!policy.documentFilters.every((group) => group.some((query) =>
     matchesStoredQuery(document, query, [document], metadata.mappings, {
-      mappings: metadata.mappings, settings: metadata.settings,
+      mappings: metadata.mappings, settings: metadata.settings, indexName: metadata.name, indexAliases: Object.keys(metadata.aliases ?? {}),
     })))) return undefined;
   return policy.fieldGrants.length ? { ...document, source: projectDocumentSource(document.source, policy.fieldGrants) } : document;
 }

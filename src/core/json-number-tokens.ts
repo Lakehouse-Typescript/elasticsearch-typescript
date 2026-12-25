@@ -7,7 +7,47 @@ const jsonNumberPattern = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 
 type ObjectWithNumberTokens = object & { [sourceNumberTokens]?: JsonNumberTokens };
 
+/** Finds numbers that `String` may write in another way: long ones, tiny ones, and those with an exponent, a final zero or a negative zero. */
+const unusualNumber = /(?:[eE][+-]?\d+|\.\d*0|-0|\.0{5}\d*|\d[\d.]{15,})(?=[\s,}\]]|$)/;
+const anyNumber = /-?\d[\d.eE+-]*(?=[\s,}\]]|$)/g;
+
+/** Whether `String` writes every number in a JSON text as the text does. Can be false because of the contents of a string. */
+function hasOnlyPlainNumbers(text: string): boolean {
+  return !unusualNumber.test(text) || text.match(anyNumber)?.every((token) => String(Number(token)) === token) !== false;
+}
+
+/** Attaches the tokens of plain numbers to every object, and returns those of `value`. */
+function attachPlainNumberTokens(value: object): JsonNumberTokens | undefined {
+  const array = Array.isArray(value);
+  let tokens: JsonNumberTokens | undefined;
+  for (const key of Object.keys(value)) {
+    const entry = (value as Record<string, unknown>)[key];
+    const prefix = array ? "" : key;
+    if (typeof entry === "number") {
+      tokens ??= Object.create(null) as JsonNumberTokens;
+      (tokens[prefix] ??= []).push(String(entry));
+    } else if (entry !== null && typeof entry === "object") {
+      const child = attachPlainNumberTokens(entry);
+      if (!child) continue;
+      tokens ??= Object.create(null) as JsonNumberTokens;
+      for (const path of Object.keys(child)) {
+        const target = prefix ? path ? `${prefix}.${path}` : prefix : path;
+        const result = tokens[target] ??= [];
+        for (const token of child[path]!) result.push(token);
+      }
+    }
+  }
+  if (tokens && !array) Object.defineProperty(value, sourceNumberTokens, { value: tokens, configurable: true });
+  return tokens;
+}
+
 export function parseJsonWithNumberTokens(text: string): unknown {
+  // Reading the source of every number is slow, and rarely needed to know how it was written.
+  if (hasOnlyPlainNumbers(text)) {
+    const value = JSON.parse(text) as unknown;
+    if (value !== null && typeof value === "object") attachPlainNumberTokens(value);
+    return value;
+  }
   const pending = new WeakMap<object, JsonNumberTokens>();
   const tokensFor = (parent: object): JsonNumberTokens => {
     let tokens = pending.get(parent);
@@ -48,6 +88,11 @@ export function attachJsonNumberTokens<T>(value: T, tokens: JsonNumberTokens | u
     }
   }
   return value;
+}
+
+/** Reads one field without cloning the token arrays of every sibling. */
+export function fieldNumberTokens(value: object, key: string): readonly string[] | undefined {
+  return (value as ObjectWithNumberTokens)[sourceNumberTokens]?.[key];
 }
 
 export function jsonNumberTokensFor(value: unknown): JsonNumberTokens | undefined {
@@ -110,7 +155,7 @@ function isUnsafeIntegerToken(token: string): boolean {
   return token.length > 15 && /^-?\d+$/.test(token) && !Number.isSafeInteger(Number(token));
 }
 
-function hasUnsafeIntegerToken(tokens: JsonNumberTokens): boolean {
+export function hasUnsafeIntegerToken(tokens: JsonNumberTokens): boolean {
   return Object.values(tokens).some((values) => values.some(isUnsafeIntegerToken));
 }
 

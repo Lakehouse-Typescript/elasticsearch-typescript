@@ -2638,6 +2638,7 @@ function emptyVectorIndex(): InvertedIndex {
     vectorSegments: [],
     vectorDocumentSequenceNumbers: new Map(),
     vectorSegmentOwners: new Map(),
+    unmappedFields: new Set(),
   };
 }
 

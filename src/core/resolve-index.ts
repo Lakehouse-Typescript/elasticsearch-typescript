@@ -59,10 +59,12 @@ type ResolutionResource =
   | { kind: "data_stream"; name: string; hidden: boolean; indices: string[]; stream: DataStreamMetadata }
   | { kind: "failure_store"; name: string; hidden: boolean; indices: string[]; stream: DataStreamMetadata };
 
-function globMatch(pattern: string, value: string): boolean {
+function globMatcher(pattern: string): (value: string) => boolean {
+  if (!hasWildcard(pattern)) return (value) => value === pattern;
   const expression = pattern === "_all" ? "*" : pattern;
   const escaped = expression.replace(/[.+^${}()|[\]\\]/gu, "\\$&").replaceAll("*", ".*").replaceAll("?", ".");
-  return new RegExp(`^${escaped}$`, "u").test(value);
+  const regex = new RegExp(`^${escaped}$`, "u");
+  return (value) => regex.test(value);
 }
 
 function hasWildcard(pattern: string): boolean {
@@ -141,7 +143,7 @@ function selectLocalIndexResources(
   const preserveAliases = options.preserveAliases ?? true;
   const preserveDataStreams = options.preserveDataStreams ?? true;
   const modeFilter = new Set(options.modes ?? []);
-  const allIndices = engine.listIndices();
+  const allIndices = engine.viewIndices();
   const indexLookup = new Map(allIndices.map((metadata) => [metadata.name, metadata]));
   const streams = engine.getDataStreams();
   const streamByBackingIndex = new Map<string, DataStreamMetadata>();
@@ -214,8 +216,9 @@ function selectLocalIndexResources(
     const pattern = resolveDateMathIndexExpression(rawPattern, now);
     if (pattern.length === 0) throw badRequest("index expression cannot be empty after an exclusion prefix");
     const wildcard = hasWildcard(pattern);
+    const matchesName = globMatcher(pattern);
     const matches = [...resources.values()].filter((resource) => {
-      if (!globMatch(pattern, resource.name)) return false;
+      if (!matchesName(resource.name)) return false;
       const matchingIndices = resourceIndexNames(resource, indexLookup);
       if (matchingIndices.length === 0) return false;
       const preserveAbstraction = resource.kind === "alias" ? preserveAliases
@@ -319,16 +322,13 @@ export function resolveLocalIndexTargets(
   expressions: string[],
   options: ResolveIndexOptions = {},
 ): IndexMetadata[] {
-  const resolved = resolveLocalIndices(engine, expressions, {
-    ...options,
-    preserveAliases: false,
-    preserveDataStreams: false,
-  });
-  const allIndices = new Map(engine.listIndices().map((metadata) => [metadata.name, metadata]));
-  const targets = resolved.indices.flatMap((index) => {
-    const metadata = allIndices.get(index.name);
-    return metadata ? [metadata] : [];
-  });
+  const names = new Set(expressions.map((expression) => expression.trim()).filter(Boolean));
+  const named = [...names].flatMap((name) => engine.viewIndex(name) ?? []);
+  // The names of indices need no look at the other indices, aliases and data streams.
+  const targets = named.length === names.size && !options.modes?.length
+    ? named.sort((left, right) => left.name.localeCompare(right.name))
+    : resolveLocalIndices(engine, expressions, { ...options, preserveAliases: false, preserveDataStreams: false })
+      .indices.flatMap((index) => engine.viewIndex(index.name) ?? []);
   if (options.forbidClosed) {
     const closed = targets.find((metadata) => metadata.state === "closed");
     if (closed) throw new ApiError(400, "index_closed_exception", `index [${closed.name}] is closed`);

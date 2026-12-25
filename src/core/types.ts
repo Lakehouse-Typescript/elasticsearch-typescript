@@ -522,6 +522,8 @@ export interface InvertedField {
   exactPostings: Map<string, Set<string>>;
   documents: Map<string, IndexedFieldDocument>;
   totalLength: number;
+  /** Changes whenever a value is added to or removed from `exactPostings`. */
+  revision: number;
 }
 
 export interface InvertedIndex {
@@ -533,6 +535,8 @@ export interface InvertedIndex {
   vectorSegments: VectorIndexSegment[];
   vectorDocumentSequenceNumbers: Map<string, number>;
   vectorSegmentOwners: Map<string, VectorIndexSegment>;
+  /** Fields that indexed documents have but the mapping lacks. A mapping that adds one must index the documents again. */
+  unmappedFields: Set<string>;
 }
 
 export interface VectorIndexSegment {
@@ -1353,6 +1357,7 @@ export interface SearchHit {
   _score: number | null;
   _source?: DocumentSource;
   _routing?: string;
+  _ignored?: string[];
   _nested?: NestedSearchHitIdentity;
   _version?: number;
   _seq_no?: number;

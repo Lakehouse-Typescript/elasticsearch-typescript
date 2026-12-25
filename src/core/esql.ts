@@ -1,10 +1,13 @@
 import { performance } from "node:perf_hooks";
+import { indexedSource } from "./indexed-source.js";
+import { compareText } from "./text-order.js";
 import { isIP } from "node:net";
 import { createHash } from "node:crypto";
 import { ApiError, badRequest, notFound } from "./errors.js";
 import { analyzedTokens } from "./analysis.js";
-import { dateMillis } from "./date-query.js";
-import { fieldMapping, matchesQuery, queryFieldTargets, queryStringFieldTargets, shouldExcludeVectorSource, sourceForHit } from "./query.js";
+import { dateMillis, isPlainUtcTimestamp } from "./date-query.js";
+import { cloneStoredJson } from "./clone-json.js";
+import { fieldMapping, matchesQuery, queryFieldTargets, queryStringFieldTargets, shouldExcludeVectorSource, sourceForHit, wholeTable, type WholeTableRequest } from "./query.js";
 import { compileEsqlKqlQuery } from "./esql-kql.js";
 import { detectEsqlChangePoints } from "./esql-change-point.js";
 import { EsqlCategorizer, type EsqlCategorizeOptions } from "./esql-categorize.js";
@@ -26,7 +29,7 @@ import { compileQueryLuceneRegex } from "./lucene-regex.js";
 import { ownValue, safePathSegments, setOwnValue, setSafePathValue } from "./safe-path.js";
 import { isUnitVector, numericVector, storedDenseVector, vectorSimilarity } from "./vector-index.js";
 import { licenseRank } from "./license.js";
-import type { SemanticTextVector } from "./types.js";
+import type { SearchHit, SemanticTextVector } from "./types.js";
 import { geoDistanceMeters, parseDistanceMeters, parseGeoPoints, type GeoPoint } from "./geo.js";
 import { esqlRegisteredDomainFields, parseEsqlRegisteredDomain } from "./esql-registered-domain.js";
 import {
@@ -729,7 +732,7 @@ function compare(leftValue: unknown, rightValue: unknown): number {
   if (right === null) return 1;
   if (typeof left === "number" && typeof right === "number") return left < right ? -1 : 1;
   if (typeof left === "bigint" && typeof right === "bigint") return left < right ? -1 : 1;
-  return String(left).localeCompare(String(right));
+  return compareText(String(left), String(right));
 }
 
 function compareEsqlSortValues(leftValue: unknown, rightValue: unknown, type: string): number {
@@ -1746,40 +1749,67 @@ function padDatePart(value: number, width: number): string {
   return String(value).padStart(width, "0");
 }
 
+const isoDateTimePattern = "yyyy-MM-dd'T'HH:mm:ss.SSSX";
+const namedDatePatterns = new Map([
+  ["iso8601", isoDateTimePattern],
+  ["strict_date_optional_time", isoDateTimePattern],
+  ["strict_date_optional_time_nanos", isoDateTimePattern],
+  ["strict_date_time", isoDateTimePattern],
+  ["date_optional_time", isoDateTimePattern],
+  ["date_time", isoDateTimePattern],
+  ["strict_date", "yyyy-MM-dd"],
+  ["date", "yyyy-MM-dd"],
+]);
+
+const parsedDatePatterns = new Map<string, ReturnType<typeof javaDatePatternTokens>>();
+
+function parsedDatePattern(pattern: string, apiName: string): ReturnType<typeof javaDatePatternTokens> {
+  let tokens = parsedDatePatterns.get(pattern);
+  if (!tokens) {
+    tokens = javaDatePatternTokens(pattern, apiName);
+    if (parsedDatePatterns.size >= 1_000) parsedDatePatterns.clear();
+    parsedDatePatterns.set(pattern, tokens);
+  }
+  return tokens;
+}
+
+const dateNameFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function dateName(date: Date, part: "weekday" | "month", style: "long" | "short", timeZone: string): string {
+  const key = `${part}:${style}:${timeZone}`;
+  let formatter = dateNameFormatters.get(key);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-US", { [part]: style, timeZone });
+    dateNameFormatters.set(key, formatter);
+  }
+  return formatter.format(date);
+}
+
+/** The year, month, day, hour, minute and second of a date in a time zone. */
+function dateTimeFields(date: Date, timeZone: string): [number, number, number, number, number, number] {
+  // The calendar of `Date` is that of the formatter, which is much slower. Only early years are written differently.
+  if (timeZone === "UTC" && date.getUTCFullYear() >= 1_600) {
+    return [date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate(), date.getUTCHours(), date.getUTCMinutes(), date.getUTCSeconds()];
+  }
+  const values = Object.fromEntries(dateTimePartsFormatter(timeZone).formatToParts(date).map((part) => [part.type, part.value]));
+  return [Number(values.year), Number(values.month), Number(values.day), Number(values.hour), Number(values.minute), Number(values.second)];
+}
+
 export function formatJavaDate(value: Date, patternValue: unknown, apiName = "ES|QL", timeZone = "UTC"): string {
-  const pattern = patternValue == null ? "yyyy-MM-dd'T'HH:mm:ss.SSSX" : String(patternValue);
-  if (pattern.toLowerCase() === "epoch_millis") return String(value.getTime());
-  if (pattern.toLowerCase() === "epoch_second") return String(Math.floor(value.getTime() / 1_000));
-  const namedFormats: Record<string, string> = {
-    iso8601: "yyyy-MM-dd'T'HH:mm:ss.SSSX",
-    strict_date_optional_time: "yyyy-MM-dd'T'HH:mm:ss.SSSX",
-    strict_date_optional_time_nanos: "yyyy-MM-dd'T'HH:mm:ss.SSSX",
-    strict_date_time: "yyyy-MM-dd'T'HH:mm:ss.SSSX",
-    date_optional_time: "yyyy-MM-dd'T'HH:mm:ss.SSSX",
-    date_time: "yyyy-MM-dd'T'HH:mm:ss.SSSX",
-    strict_date: "yyyy-MM-dd",
-    date: "yyyy-MM-dd",
-  };
-  const selected = namedFormats[pattern.toLowerCase()] ?? pattern;
+  const pattern = patternValue == null ? isoDateTimePattern : String(patternValue);
+  const patternName = pattern.toLowerCase();
+  if (patternName === "epoch_millis") return String(value.getTime());
+  if (patternName === "epoch_second") return String(Math.floor(value.getTime() / 1_000));
+  const selected = namedDatePatterns.get(patternName) ?? pattern;
   const date = value;
   const fixedOffset = fixedTimeZoneOffsetMilliseconds(timeZone);
   const displayDate = fixedOffset === undefined ? date : new Date(date.getTime() + fixedOffset);
   const formatterTimeZone = fixedOffset === undefined ? timeZone : "UTC";
-  const localParts = Object.fromEntries(dateTimePartsFormatter(formatterTimeZone).formatToParts(displayDate).map((part) => [part.type, part.value]));
-  const year = Number(localParts.year);
-  const month = Number(localParts.month);
-  const day = Number(localParts.day);
-  const hour = Number(localParts.hour);
-  const minute = Number(localParts.minute);
-  const second = Number(localParts.second);
-  const dayOfYear = Math.floor((Date.UTC(year, month - 1, day) - Date.UTC(year, 0, 1)) / 86_400_000) + 1;
-  const weekday = new Intl.DateTimeFormat("en-US", { weekday: "long", timeZone: formatterTimeZone }).format(displayDate);
-  const monthName = new Intl.DateTimeFormat("en-US", { month: "long", timeZone: formatterTimeZone }).format(displayDate);
-  const shortMonthName = new Intl.DateTimeFormat("en-US", { month: "short", timeZone: formatterTimeZone }).format(displayDate);
-  const shortWeekday = new Intl.DateTimeFormat("en-US", { weekday: "short", timeZone: formatterTimeZone }).format(displayDate);
+  const [year, month, day, hour, minute, second] = dateTimeFields(displayDate, formatterTimeZone);
+  if (selected === isoDateTimePattern && (timeZone === "UTC" || fixedOffset === 0) && year >= 1_600 && year <= 9_999) return date.toISOString();
   const parts: Record<string, number> = {
     y: year, u: year, M: month, L: month,
-    d: day, D: dayOfYear, H: hour, k: hour || 24,
+    d: day, D: Math.floor((Date.UTC(year, month - 1, day) - Date.UTC(year, 0, 1)) / 86_400_000) + 1, H: hour, k: hour || 24,
     K: hour % 12, h: hour % 12 || 12, m: minute, s: second,
   };
   const offsetMinutes = Math.trunc(timeZoneOffsetMilliseconds(date.getTime(), timeZone) / 60_000);
@@ -1797,13 +1827,13 @@ export function formatJavaDate(value: Date, patternValue: unknown, apiName = "ES
       .formatToParts(date).find((part) => part.type === "timeZoneName")?.value;
     return zoneName ?? timeZone;
   };
-  return javaDatePatternTokens(selected, apiName).map(({ token, literal }) => {
+  return parsedDatePattern(selected, apiName).map(({ token, literal }) => {
     if (literal) return token;
     const symbol = token[0]!;
     const width = token.length;
     if (["y", "u"].includes(symbol)) return width === 2 ? padDatePart(parts[symbol]! % 100, 2) : padDatePart(parts[symbol]!, width);
-    if (["M", "L"].includes(symbol)) return width >= 4 ? monthName : width === 3 ? shortMonthName : padDatePart(parts[symbol]!, width);
-    if (symbol === "E") return width >= 4 ? weekday : shortWeekday;
+    if (["M", "L"].includes(symbol)) return width >= 3 ? dateName(displayDate, "month", width === 3 ? "short" : "long", formatterTimeZone) : padDatePart(parts[symbol]!, width);
+    if (symbol === "E") return dateName(displayDate, "weekday", width >= 4 ? "long" : "short", formatterTimeZone);
     if (["H", "k", "K", "h", "m", "s", "d", "D"].includes(symbol)) return padDatePart(parts[symbol]!, width);
     if (symbol === "S") return padDatePart(displayDate.getUTCMilliseconds(), 3).slice(0, width).padEnd(width, "0");
     if (symbol === "a") return hour < 12 ? "AM" : "PM";
@@ -1814,7 +1844,7 @@ export function formatJavaDate(value: Date, patternValue: unknown, apiName = "ES
     if (symbol === "V" && width === 2) return timeZone;
     if (symbol === "z") return localizedZoneName(width);
     if (symbol === "G") return "AD";
-    if (["e", "c"].includes(symbol)) return width >= 3 ? (width === 3 ? shortWeekday : weekday) : padDatePart((displayDate.getUTCDay() + 6) % 7 + 1, width);
+    if (["e", "c"].includes(symbol)) return width >= 3 ? dateName(displayDate, "weekday", width === 3 ? "short" : "long", formatterTimeZone) : padDatePart((displayDate.getUTCDay() + 6) % 7 + 1, width);
     throw badRequest(`${apiName} date pattern contains unsupported field [${token}]`);
   }).join("");
 }
@@ -1845,10 +1875,29 @@ function dateTimePartsFormatter(timeZone: string): Intl.DateTimeFormat {
   return formatter;
 }
 
-function timeZoneOffsetMilliseconds(timestamp: number, timeZone: string): number {
+const offsetPeriodMilliseconds = 6 * 60 * 60_000;
+const offsetPeriodsByTimeZone = new Map<string, Map<number, number | undefined>>();
+
+/** The offset of a named time zone, remembered for each period of six hours in which it does not change. */
+export function timeZoneOffsetMilliseconds(timestamp: number, timeZone: string): number {
   if (timeZone === "UTC") return 0;
   const fixedOffset = fixedTimeZoneOffsetMilliseconds(timeZone);
   if (fixedOffset !== undefined) return fixedOffset;
+  const period = Math.floor(timestamp / offsetPeriodMilliseconds);
+  if (!Number.isFinite(period)) return namedTimeZoneOffsetMilliseconds(timestamp, timeZone);
+  let periods = offsetPeriodsByTimeZone.get(timeZone);
+  if (!periods) offsetPeriodsByTimeZone.set(timeZone, periods = new Map());
+  if (!periods.has(period)) {
+    if (periods.size >= 20_000) periods.clear();
+    const start = period * offsetPeriodMilliseconds;
+    // Before 1973, offsets had seconds and could change at any time.
+    const offset = start < 94_694_400_000 ? undefined : namedTimeZoneOffsetMilliseconds(start, timeZone);
+    periods.set(period, offset !== undefined && offset === namedTimeZoneOffsetMilliseconds(start + offsetPeriodMilliseconds - 1, timeZone) ? offset : undefined);
+  }
+  return periods.get(period) ?? namedTimeZoneOffsetMilliseconds(timestamp, timeZone);
+}
+
+function namedTimeZoneOffsetMilliseconds(timestamp: number, timeZone: string): number {
   const date = new Date(timestamp);
   const fields = dateTimePartsFormatter(timeZone).formatToParts(date);
   const values = Object.fromEntries(fields.map((field) => [field.type, field.value]));
@@ -1859,6 +1908,8 @@ function timeZoneOffsetMilliseconds(timestamp: number, timeZone: string): number
 export function zonedLocalDateTimeToEpoch(localDateTime: Date, timeZone: string, preferredOffset?: number): number {
   const localAsUtc = localDateTime.getTime();
   if (!Number.isFinite(localAsUtc)) throw badRequest("ES|QL TRANGE date period is outside the supported range");
+  const fixedOffset = timeZone === "UTC" ? 0 : fixedTimeZoneOffsetMilliseconds(timeZone);
+  if (fixedOffset !== undefined) return localAsUtc - fixedOffset;
   const offsets = new Set<number>();
   for (const probe of [localAsUtc - 36 * 60 * 60_000, localAsUtc, localAsUtc + 36 * 60 * 60_000]) {
     offsets.add(timeZoneOffsetMilliseconds(probe, timeZone));
@@ -6379,6 +6430,7 @@ function isDateColumn(expression: Expr, options: ExpressionEvaluationOptions): b
 
 /** Reads a document's date in its mapping format, so that expressions only see UTC timestamps. */
 export function esqlDateFieldValue(value: unknown, format?: unknown): unknown {
+  if (isPlainUtcTimestamp(value)) return value;
   if (Array.isArray(value)) return value.map((entry) => esqlDateFieldValue(entry, format));
   const date = new Date(dateMillis(value, format));
   return Number.isNaN(date.getTime()) ? value : date.toISOString();
@@ -8347,13 +8399,17 @@ function fetchFromTable(
     const type = esqlMetadataFieldType(field);
     if (!columns.some((column) => column.name === field)) columns.push({ name: field, type });
   }
+  const rangeColumns = columns.flatMap(({ name, type }) => type === "date_range" || type === "double_range" ? [{ name, type } as const] : []);
   const rows: Array<Record<string, unknown>> = [];
   let searchAfter: unknown[] | undefined;
   let total = Number.POSITIVE_INFINITY;
   let shards: EsqlTable["shards"];
   while (rows.length < maxRows && rows.length < total) {
-    const pageSize = Math.min(10_000, maxRows - rows.length);
-    const result = engine.search(pattern, {
+    // The first page shows whether the table fits. Each page searches all documents again, so the second reads the rest.
+    const pageSize = Math.min(searchAfter ? total : 10_000, maxRows - rows.length);
+    const storedHits = new WeakSet<SearchHit>();
+    const request: WholeTableRequest = {
+      [wholeTable]: storedHits,
       query: filter ?? { match_all: {} },
       size: pageSize,
       sort: [{ _shard_doc: { order: "asc" } }],
@@ -8361,12 +8417,16 @@ function fetchFromTable(
       ...(metadataFields.includes("_tsid") ? { fields: ["_tsid"] } : {}),
       ...(loadDenseVectorFields ? { _source: { exclude_vectors: false } } : {}),
       ...(searchAfter ? { search_after: searchAfter } : {}),
-    });
+    };
+    const result = engine.search(pattern, request);
     shards ??= result._shards;
     total = result.hits.total.value;
     if (total > maxRows) throw badRequest(`ES|QL source [${pattern}] exceeds the maximum row count [${maxRows}]`);
     for (const hit of result.hits.hits) {
-      const row: Record<string, unknown> = { ...(hit._source ?? {}) };
+      const metadata = indexMetadataByName.get(hit._index);
+      const { source: indexedValues, ignored } = indexedSource(hit._source ?? {}, metadata?.mappings, metadata?.settings);
+      // Later stages may change the values of a row, but not those of a stored document.
+      const row: Record<string, unknown> = storedHits.has(hit) ? cloneStoredJson(indexedValues) : { ...indexedValues };
       const denseVectorFields = denseVectorFieldsByIndex.get(hit._index);
       if (denseVectorFields) {
         Object.defineProperty(row, esqlDenseVectorMappingsKey, { value: denseVectorFields, enumerable: true });
@@ -8379,26 +8439,25 @@ function fetchFromTable(
       }
       for (const [field, format] of dateFieldsByIndex.get(hit._index) ?? []) {
         const value = sourceField(row, field);
+        if (value === undefined || value === null) continue;
+        const date = esqlDateFieldValue(value, format);
         // The row's own key hides the document's value without changing the document.
-        if (value !== undefined && value !== null) setOwnValue(row, field, esqlDateFieldValue(value, format));
+        if (date !== value || !Object.hasOwn(row, field)) setOwnValue(row, field, date);
       }
-      for (const column of columns) {
-        if (column.type === "date_range" || column.type === "double_range") {
-          const value = sourceField(row, column.name);
-          if (value !== undefined) assignFieldValue(row, column.name, rangeValue(value, column.type));
-        }
+      for (const column of rangeColumns) {
+        const value = sourceField(row, column.name);
+        if (value !== undefined) assignFieldValue(row, column.name, rangeValue(value, column.type));
       }
       if (metadataFields.includes("_id")) row._id = hit._id;
       if (metadataFields.includes("_index")) row._index = hit._index;
       if (metadataFields.includes("_score")) row._score = hit._score;
       if (metadataFields.includes("_version")) row._version = hit._version;
       if (metadataFields.includes("_source")) {
-        const metadata = indexMetadataByName.get(hit._index);
         row._source = metadata
           ? sourceForHit(hit._source ?? {}, undefined, metadata.mappings, shouldExcludeVectorSource(metadata.settings)) ?? null
-          : hit._source ?? null;
+          : structuredClone(hit._source) ?? null;
       }
-      if (metadataFields.includes("_ignored")) row._ignored = [];
+      if (metadataFields.includes("_ignored")) row._ignored = ignored.length > 0 ? ignored : null;
       if (metadataFields.includes("_index_mode")) row._index_mode = indexModes.get(hit._index) ?? "standard";
       if (metadataFields.includes("_tsid")) row._tsid = hit.fields?._tsid?.[0] ?? null;
       if (metadataFields.includes("_size")) row._size = hit.fields?._size?.[0] ?? null;
@@ -11279,6 +11338,7 @@ function isEsqlCategorizeGroupKey(value: unknown): value is EsqlCategorizeGroupK
 }
 
 function esqlGroupKey(values: unknown[]): string {
+  if (values.every((value) => typeof value === "string" || typeof value === "number")) return JSON.stringify(values);
   return JSON.stringify(values.map((value) => isEsqlCategorizeGroupKey(value)
     ? { __esqlCategorizeGroupKey: value[esqlCategorizeGroupKeyBrand] }
     : value === undefined ? { __undefined: true } : value), (_key, value: unknown) =>

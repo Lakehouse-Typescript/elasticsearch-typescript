@@ -1197,6 +1197,11 @@ export class ClusterMembership {
     await this.#transitionVotingConfiguration(nextVoters, [], timeoutMs);
   }
 
+  /** The id of `localNode`, without collecting the rest of what describes the node. */
+  get localNodeId(): string {
+    return this.#identity.id;
+  }
+
   get localNode(): ClusterNodeInfo {
     const host = this.#advertiseHost;
     const httpHost = this.#httpAdvertiseHost;
@@ -1438,11 +1443,11 @@ export class ClusterMembership {
     const dataRequirement = this.#dataReplicationRequirementProvider?.(entry.event);
     const peers = this.#activeNodes.size === 0
       ? []
-      : this.nodes().filter((node) => node.id !== this.localNode.id);
+      : this.nodes().filter((node) => node.id !== this.#identity.id);
     const preparedVoters = new Set<string>();
-    const preparedNodes = new Set<string>([this.localNode.id]);
-    if ((this.#voters.has(this.localNode.id) || this.#committedVoters.has(this.localNode.id))
-      && this.#roles.includes("master")) preparedVoters.add(this.localNode.id);
+    const preparedNodes = new Set<string>([this.#identity.id]);
+    if ((this.#voters.has(this.#identity.id) || this.#committedVoters.has(this.#identity.id))
+      && this.#roles.includes("master")) preparedVoters.add(this.#identity.id);
     await Promise.all(peers.map(async (node) => {
       const address = { host: node.host, port: node.port };
       const request: ReplicationRequest = {
@@ -1495,7 +1500,7 @@ export class ClusterMembership {
   async commitReplicatedEvents(position: number): Promise<void> {
     const adapter = this.#replicationLog;
     if (!adapter) return;
-    const peers = this.nodes().filter((node) => node.id !== this.localNode.id);
+    const peers = this.nodes().filter((node) => node.id !== this.#identity.id);
     if (peers.length === 0) {
       if (!Number.isSafeInteger(position) || position < 0 || position > adapter.position()) {
         throw new Error(`committed event log position [${position}] is unavailable`);
@@ -1537,7 +1542,7 @@ export class ClusterMembership {
   }
 
   async abortReplicatedEvents(position: number): Promise<void> {
-    const peers = this.nodes().filter((node) => node.id !== this.localNode.id);
+    const peers = this.nodes().filter((node) => node.id !== this.#identity.id);
     await Promise.all(peers.map(async (node) => {
       const request: ReplicationRequest = {
         type: "abort-events",

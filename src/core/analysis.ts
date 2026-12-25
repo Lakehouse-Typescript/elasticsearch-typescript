@@ -35,9 +35,15 @@ const stemmers = new Map<string, { stem(word: string): string }>();
 const maximumSynonymPaths = 256;
 const tokenVariantCache = new WeakMap<object, Map<string, string[][]>>();
 
+/** The documents of each index. Few queries read them, so they can be collected when one does. */
+export interface IndexDocuments {
+  has(index: string): boolean;
+  get(index: string): StoredDocument[] | undefined;
+}
+
 export interface SynonymAnalysisContext {
   now?: number;
-  documentsByIndex?: ReadonlyMap<string, StoredDocument[]>;
+  documentsByIndex?: IndexDocuments;
   indexAnalysisContextsByName?: ReadonlyMap<string, SearchIndexAnalysisContext>;
   settings?: Record<string, unknown>;
   mappings?: Record<string, unknown>;
@@ -45,6 +51,8 @@ export interface SynonymAnalysisContext {
   geoShapeIndexEnabled?: boolean;
   synonymSets?: ReadonlyMap<string, SynonymRuleDefinition[]>;
   indexName?: string;
+  /** Other names that a query on `_index` accepts for the index. */
+  indexAliases?: readonly string[];
   storedScripts?: ReadonlyMap<string, StoredScriptDefinition>;
   resolveGeoShape?: (reference: { index: string; id: string; path: string; routing?: string }) => GeoShapeGeometry;
   resolveTermsLookup?: (reference: { index: string; id: string; path: string; routing?: string }) => unknown[];
@@ -97,6 +105,8 @@ function edgeNgrams(token: string, definition: Record<string, unknown>): string[
   return grams;
 }
 
+const standardTokenPattern = /[\p{L}\p{N}_]+(?:['’＇][\p{L}\p{N}_]+)*/gu;
+
 function tokenizerEntries(text: string, tokenizer: string, settings?: Record<string, unknown>): Array<{ token: string; start: number; end: number }> {
   const definition = objectValue(analysisDefinitions(settings, "tokenizer")[tokenizer]) ?? {};
   const type = String(definition.type ?? tokenizer);
@@ -134,7 +144,7 @@ function tokenizerEntries(text: string, tokenizer: string, settings?: Record<str
   if (tokenizer === "keyword") return [{ token: text, start: 0, end: text.length }];
   const expression = tokenizer === "whitespace" ? /\S+/gu
     : tokenizer === "simple" ? /[\p{L}]+/gu
-      : /[\p{L}\p{N}_]+(?:['’＇][\p{L}\p{N}_]+)*/gu;
+      : standardTokenPattern;
   return [...text.matchAll(expression)].map((match) => ({
     token: match[0],
     start: match.index,
@@ -517,16 +527,24 @@ export function analyzedTokenVariants(
   return tokenVariants(text, analyzer, context, extraFilters);
 }
 
-function mappingAtPath(mappings: Record<string, unknown> | undefined, path: string): Record<string, unknown> | undefined {
+/** The mapping of a field that is no multi-field. Only these have an analyzer of their own in a search. */
+export function mappingAtPath(mappings: Record<string, unknown> | undefined, path: string): Record<string, unknown> | undefined {
   if (!mappings) return undefined;
   let current: Record<string, unknown> = mappings;
   for (const segment of path.split(".")) {
-    const properties = objectValue(current.properties) ?? {};
-    const field = objectValue(ownValue(properties, segment));
+    const field = objectValue(ownValue(objectValue(current.properties) ?? {}, segment))
+      ?? objectValue(ownValue(objectValue(current.fields) ?? {}, segment));
     if (!field) return undefined;
     current = field;
   }
   return current;
+}
+
+/** Whether the terms that the index holds for a field are the tokens that `indexedTokenVariants` finds. */
+export function indexedTermsMatchSearch(mapping: Record<string, unknown>, settings: Record<string, unknown> | undefined): boolean {
+  const analyzer = String(mapping.analyzer ?? (mapping.type === "keyword" ? "keyword" : "standard"));
+  const { filters } = analyzerConfiguration(analyzer, settings);
+  return !resolveFilters(filters, settings).some(({ type }) => type === "synonym" || type === "synonym_graph" || type === "shingle");
 }
 
 export function queryTokenVariants(
@@ -537,6 +555,9 @@ export function queryTokenVariants(
 ): string[][] {
   const mapping = mappingAtPath(context.mappings, field);
   const analyzer = String(options.analyzer ?? mapping?.search_analyzer ?? mapping?.analyzer ?? (mapping?.type === "keyword" ? "keyword" : "standard"));
+  if (options.analyzer === undefined && mapping?.type === "keyword" && typeof mapping.normalizer === "string") {
+    text = normalizeKeywordValue(String(text ?? ""), mapping.normalizer, context.settings);
+  }
   return cachedTokenVariants(String(text ?? ""), analyzer, context, "search");
 }
 
@@ -548,6 +569,30 @@ export function indexedTokenVariants(
   const mapping = mappingAtPath(context.mappings, field);
   const analyzer = String(mapping?.analyzer ?? (mapping?.type === "keyword" ? "keyword" : "standard"));
   return cachedTokenVariants(text, analyzer, context, "index");
+}
+
+/** Whether an analyzer only splits text and lowers its case. Settings are never changed in place. */
+const plainAnalyzers = new WeakMap<Record<string, unknown>, Map<string, "standard" | "keyword" | undefined>>();
+const defaultSettings: Record<string, unknown> = {};
+
+function plainAnalyzer(analyzer: string, settings: Record<string, unknown>): "standard" | "keyword" | undefined {
+  let analyzers = plainAnalyzers.get(settings);
+  if (!analyzers) plainAnalyzers.set(settings, analyzers = new Map());
+  if (!analyzers.has(analyzer)) {
+    const { tokenizer, filters } = analyzerConfiguration(analyzer, settings);
+    const plain = filters.length === 0 && !Object.hasOwn(analysisDefinitions(settings, "tokenizer"), tokenizer)
+      && (tokenizer === "standard" || tokenizer === "keyword");
+    analyzers.set(analyzer, plain ? tokenizer : undefined);
+  }
+  return analyzers.get(analyzer);
+}
+
+/** The terms of `analyzedTokens`, without their positions. */
+export function indexedTerms(text: string, analyzer: string, settings: Record<string, unknown> = defaultSettings): string[] {
+  const tokenizer = plainAnalyzer(analyzer, settings);
+  if (tokenizer === "keyword") return [text];
+  if (tokenizer === "standard") return (text.match(standardTokenPattern) ?? []).map((token) => token.toLocaleLowerCase());
+  return analyzedTokens(text, analyzer, [], settings).map(({ token }) => token);
 }
 
 export function analyzedTokens(

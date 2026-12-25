@@ -31,6 +31,11 @@ function matchesPath(pattern: string, path: string): boolean {
  * no `includes` means every field. Arrays keep their shape: a path addresses the fields of the
  * objects inside an array, and objects left without any field are dropped from it.
  */
+function pathAndParents(prefix: string, name: string): string[] {
+  const segments = name.split(".");
+  return segments.map((_, index) => prefix + segments.slice(0, index + 1).join("."));
+}
+
 export function filterSource(
   source: Record<string, unknown>,
   includes: readonly string[],
@@ -57,8 +62,10 @@ export function filterSource(
   const filterObject = (object: Record<string, unknown>, prefix: string, included: boolean): Record<string, unknown> =>
     Object.fromEntries(Object.entries(object).flatMap(([name, value]) => {
       const path = `${prefix}${name}`;
-      if (matches(excludes, path)) return [];
-      const filtered = filterValue(value, path, included || matches(includes, path));
+      // `log` also selects `{"log.level": …}`, which holds the same object.
+      const paths = name.includes(".") ? pathAndParents(prefix, name) : [path];
+      if (paths.some((candidate) => matches(excludes, candidate))) return [];
+      const filtered = filterValue(value, path, included || paths.some((candidate) => matches(includes, candidate)));
       return filtered === undefined ? [] : [[name, filtered] as const];
     }));
 

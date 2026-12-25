@@ -1,4 +1,5 @@
 import { performance } from "node:perf_hooks";
+import { indexedSource } from "./indexed-source.js";
 import { badRequest, ApiError } from "./errors.js";
 import { dateMillis } from "./date-query.js";
 import { epochNanoseconds, esqlDateFieldValue, evaluateEqlWhere, eqlFieldReferences } from "./esql.js";
@@ -143,6 +144,7 @@ function eqlMappingAtPath(
 
 interface EqlMappingContext {
   mappingsByIndex: Map<string, Record<string, unknown>>;
+  settingsByIndex: Map<string, Record<string, unknown>>;
   queryFields: string[];
 }
 
@@ -292,7 +294,9 @@ function validateEqlMappings(
     throw error;
   }
   const mappingsByIndex = new Map<string, Record<string, unknown>>();
+  const settingsByIndex = new Map<string, Record<string, unknown>>();
   for (const [index, entry] of Object.entries(indexMappings)) {
+    settingsByIndex.set(index, engine.getIndex(index).settings);
     const mappings = asObject(asObject(entry)?.mappings);
     if (mappings) mappingsByIndex.set(index, {
       ...mappings,
@@ -300,7 +304,7 @@ function validateEqlMappings(
     });
   }
   const mappingRoots = [...mappingsByIndex.values()];
-  if (mappingRoots.length === 0) return { mappingsByIndex, queryFields: [] };
+  if (mappingRoots.length === 0) return { mappingsByIndex, settingsByIndex, queryFields: [] };
 
   const conditions = [query.event, ...query.clauses, query.until].flatMap((clause) => clause ? [clause.condition] : []);
   const references = new Map<string, boolean>();
@@ -359,7 +363,7 @@ function validateEqlMappings(
   }
   if (query.kind !== "sample") queryFields.add(options.timestamp_field ?? "@timestamp");
   if (options.tiebreaker_field) queryFields.add(options.tiebreaker_field);
-  return { mappingsByIndex, queryFields: [...queryFields] };
+  return { mappingsByIndex, settingsByIndex, queryFields: [...queryFields] };
 }
 
 function eqlSourceFieldPath(
@@ -771,12 +775,12 @@ function normalizeDocuments(
   const documents = hits.flatMap((hit) => {
     const source = hit._source;
     if (!source) return [];
-    const querySource = structuredClone(source);
+    const mappings = mappingContext.mappingsByIndex.get(hit._index);
+    const querySource = structuredClone(indexedSource(source, mappings, mappingContext.settingsByIndex.get(hit._index)).source);
     for (const name of Object.keys(options.runtime_mappings ?? {})) {
       const values = hit.fields?.[name];
       if (values !== undefined) setSafePathValue(querySource, name, values);
     }
-    const mappings = mappingContext.mappingsByIndex.get(hit._index);
     if (mappings) for (const field of mappingContext.queryFields) {
       if (readPath(querySource, field) !== undefined) continue;
       const sourcePath = eqlSourceFieldPath(mappings, field);

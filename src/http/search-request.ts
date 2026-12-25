@@ -60,6 +60,16 @@ export function parseSearchRequest(body: unknown, url: URL): SearchRequest {
     const value = url.searchParams.get("track_total_hits");
     request.track_total_hits = value === "true" ? true : value === "false" ? false : Number(value);
   }
+  if (request.scroll !== undefined && request.track_total_hits === false) {
+    throw badRequest("disabling [track_total_hits] is not allowed in a scroll context");
+  }
+  if (queryBooleanParameter(url, "rest_total_hits_as_int", false)) {
+    if (request.track_total_hits !== undefined && request.track_total_hits !== true) {
+      throw badRequest(`[rest_total_hits_as_int] cannot be used if the tracking of total hits is not accurate, got ${
+        request.track_total_hits === false ? -1 : request.track_total_hits}`);
+    }
+    request.track_total_hits = true;
+  }
   for (const name of ["version", "seq_no_primary_term"] as const) {
     if (request[name] === undefined && url.searchParams.has(name)) request[name] = queryBooleanParameter(url, name, false);
   }

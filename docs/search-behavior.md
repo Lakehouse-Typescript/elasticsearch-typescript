@@ -10,11 +10,29 @@ Reads use the concrete indices resolved from the request. Document queries and f
 
 Field grants support field patterns and an `except` list. Document restrictions support `match_all`, `match_none`, `bool`, `term`, `terms`, `match`, `prefix`, `wildcard`, `range`, `exists`, `ids` and `simple_query_string` queries. Restricted reads use the coordinator's replicated state.
 
+## Indexed values
+
+Searches see the values that the mapping indexes, not the JSON of the document. `copy_to`, `null_value`, coercion, `ignore_above`, `ignore_malformed` and keyword normalizers therefore apply to queries, sorts, aggregations, `fields`, SQL, ES|QL and EQL. A key with dots, such as `"log.level"`, is the same field as `level` inside a `log` object. `_source` is always returned as it was sent.
+
+Hits list the fields whose values were left out in `_ignored`, which can also be queried. Values of fields that the mapping lacks, or below `enabled: false`, cannot be searched.
+
+Queries, sorts and aggregations can use `_index` and `_routing`, and queries can use `_id`. `_index` matches the name of an index, its aliases and its data stream.
+
+Strings sort by code point, so uppercase letters come before lowercase ones. Add a sub-field with a `lowercase` normalizer to sort without regard to case.
+
+## Totals
+
+Searches count up to 10,000 hits. Larger totals are reported as `{ "value": 10000, "relation": "gte" }`. Set `track_total_hits` to `true` for the exact number, to another limit, or to `false` to leave the total out. Scrolls and `_count` are always exact.
+
 ## Search fields and buckets
 
-Searches support mapped multi-fields, IP ranges and CIDR terms, and field collapse on keyword, numeric, date, IP and boolean fields. Collapse selects the first hit per field value in sort order while retaining the original total hit count. With `search_after`, sort by the collapse field alone.
+Searches support mapped multi-fields, IP ranges and CIDR terms, and field collapse on keyword, numeric, date, IP and boolean fields. Collapse selects the first hit per field value in sort order while retaining the original total hit count, and returns the shared value in `fields`. With `search_after`, sort by the collapse field alone.
 
 The `ip_range`, `geohash_grid` and `significant_terms` aggregations produce buckets with child aggregations. Date `min` and `max` results include a formatted value. Unknown query, aggregation and analyzer names return a 400 response.
+
+Sorts and aggregations need the values of a field. `text` fields without `fielddata: true` and fields with `doc_values: false` return a 400 response, as does a sort on a field that no searched index maps. Use a keyword sub-field, or set `unmapped_type` in the sort.
+
+`collapse` does not support `inner_hits`, and `adjacency_matrix` aggregations are not available. Both return a 400 response.
 
 Search bodies are validated: an unknown top-level key, an unknown query or a query object with more than one key returns `parsing_exception`. Hits sorted only by fields have a null `_score` unless the request sets `track_scores`.
 

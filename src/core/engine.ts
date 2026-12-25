@@ -1,4 +1,6 @@
 import { dateFieldFormats, dateMillis } from "./date-query.js";
+import { indexedDocument, indexedDocuments, indexedSource, validateIndexedSource } from "./indexed-source.js";
+import { inferMappings, normalizeMappings, openStoredMapping } from "./dynamic-mapping.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -41,7 +43,7 @@ import { applyDocumentReadPolicy, applyIndexReadPolicy, projectMappings, type In
 import { buildTermVectors, type TermVectorOptions } from "./termvectors.js";
 import { parseEsqlUriParts } from "./esql-uri-parts.js";
 import { parseEsqlRegisteredDomain } from "./esql-registered-domain.js";
-import { aggregateDocuments, matchesStoredQuery, moreLikeThisReferenceIndices, searchIndices, shouldExcludeVectorSource, sourceForHit, validatePercolateQueries, validateTermsLookups, vectorSimilarity, type AggregationDocumentContext } from "./query.js";
+import { aggregateDocuments, fieldMapping, mappedSourceFieldValue, matchesStoredQuery, moreLikeThisReferenceIndices, searchIndices, shouldExcludeVectorSource, sourceForHit, validatePercolateQueries, validateTermsLookups, vectorSimilarity, type AggregationDocumentContext } from "./query.js";
 import { DEFAULT_MAX_BUCKETS, searchMaxBuckets } from "./aggregation-budget.js";
 import { emptyFieldUsageCounter, incrementFieldUsageCounter, searchFieldUsage, sumFieldUsageCounters, type FieldUsageCounter } from "./field-usage.js";
 import { aggregationUsageResponse, recordAggregationUsage, type AggregationUsage } from "./aggregation-usage.js";
@@ -151,7 +153,7 @@ import { normalizeQueryRule, normalizeQueryRules, orderQueryRules, queryRuleMatc
 import { normalizeSecurityRoleMapping, resolveSecurityRoleMappingRoles } from "./security-role-mappings.js";
 import { BUILT_IN_SERVICE_ACCOUNTS, encodeServiceAccountToken, isBuiltInServiceAccount, parseServiceAccountToken, qualifiedServiceTokenName } from "./security-service-accounts.js";
 import { crossClusterRoleDescriptors, normalizeSecurityCrossClusterAccess } from "./cross-cluster-api-keys.js";
-import type { SearchIndexAnalysisContext, SynonymAnalysisContext } from "./analysis.js";
+import type { IndexDocuments, SearchIndexAnalysisContext, SynonymAnalysisContext } from "./analysis.js";
 import { normalizeRemoteClusterSetting, validateRemoteClusterSettings } from "./remote-clusters.js";
 import { normalizeCcrAutoFollowPattern } from "./ccr.js";
 import { chunkEsqlValue } from "./esql-chunking.js";
@@ -845,9 +847,23 @@ async function retryStalePrimaryProposal<T>(operation: () => Promise<T>): Promis
   }
 }
 
+/** Reads a field that identifies or orders the documents of a transform, including multi-fields such as `user.keyword`. */
+function transformFieldValue(source: DocumentSource, field: string, index: IndexMetadata | undefined): unknown {
+  const value = index
+    ? mappedSourceFieldValue(indexedSource(source, index.mappings, index.settings).source, index.mappings, field, index.settings)
+    : getFieldValue(source, field);
+  return value ?? null;
+}
+
+/** The names that a query on the `_index` field can use for an index. */
+function indexIdentity(metadata: IndexMetadata): { indexName: string; indexAliases: string[] } {
+  return { indexName: metadata.name, indexAliases: Object.keys(metadata.aliases ?? {}) };
+}
+
 function createIndexState(metadata: IndexMetadata): IndexState {
   const versionedMetadata: IndexMetadata = {
     ...metadata,
+    mappings: openStoredMapping(metadata.mappings),
     metadataVersion: metadata.metadataVersion ?? 1,
     mappingVersion: metadata.mappingVersion ?? 1,
     settingsVersion: metadata.settingsVersion ?? 1,
@@ -915,7 +931,7 @@ function queryContextsForIndices(
   loadedSynonymSets?: ReadonlyMap<string, ReadonlyMap<string, SynonymRuleDefinition[]>>,
   referencedIndices: ReadonlySet<string> = new Set(),
 ): {
-  documentsByIndex: Map<string, StoredDocument[]>;
+  documentsByIndex: IndexDocuments;
   indexAnalysisContextsByName: Map<string, SearchIndexAnalysisContext>;
 } {
   const selectedNames = new Set([...preferredIndices.map((state) => state.metadata.name), ...referencedIndices]);
@@ -924,8 +940,17 @@ function queryContextsForIndices(
     .map((state) => [state.metadata.name, state]));
   for (const state of preferredIndices) indicesByName.set(state.metadata.name, state);
   const selectedIndices = [...indicesByName.values()];
+  const documentsByIndex = new Map<string, StoredDocument[]>();
   return {
-    documentsByIndex: new Map(selectedIndices.map((state) => [state.metadata.name, documentsForIndex(state)])),
+    documentsByIndex: {
+      has: (name) => indicesByName.has(name),
+      get: (name) => {
+        const state = indicesByName.get(name);
+        let documents = documentsByIndex.get(name);
+        if (state && !documents) documentsByIndex.set(name, documents = documentsForIndex(state));
+        return documents;
+      },
+    },
     indexAnalysisContextsByName: new Map(selectedIndices.map((state) => {
       const synonymSets = loadedSynonymSets?.get(state.metadata.name);
       return [state.metadata.name, {
@@ -2744,73 +2769,6 @@ function analyzerNamesUsingSynonymSet(settings: Record<string, unknown>, id: str
     .sort();
 }
 
-function inferFieldMapping(value: unknown, dynamic: unknown): Record<string, unknown> | undefined {
-  if (Array.isArray(value)) {
-    if (value.length >= 128 && value.length <= 4096 && value.every((entry) => typeof entry === "number" && Number.isFinite(entry))) {
-      return { type: "dense_vector", dims: value.length };
-    }
-    const first = value.find((entry) => entry !== null && entry !== undefined);
-    return first === undefined ? undefined : inferFieldMapping(first, dynamic);
-  }
-  if (value === null || value === undefined) return undefined;
-  if (typeof value === "string") {
-    if (/^\d{4}-\d{2}-\d{2}(?:T.*)?$/.test(value) && parseIngestDateValue(value, ["ISO8601"], "UTC")) return { type: "date" };
-    return { type: "text", fields: { keyword: { type: "keyword", ignore_above: 256 } } };
-  }
-  if (typeof value === "boolean") return { type: "boolean" };
-  if (typeof value === "number") return { type: Number.isInteger(value) ? "long" : "double" };
-  if (typeof value === "object") {
-    const child = inferProperties({}, value as Record<string, unknown>, dynamic);
-    return { type: "object", properties: child.properties };
-  }
-  return undefined;
-}
-
-function inferProperties(
-  existing: Record<string, unknown>,
-  source: Record<string, unknown>,
-  inheritedDynamic: unknown,
-  addedFields?: string[],
-  prefix = "",
-): { properties: Record<string, unknown>; changed: boolean } {
-  let properties = existing;
-  let changed = false;
-  for (const [field, value] of Object.entries(source)) {
-    const current = ownValue(properties, field);
-    if (current === undefined) {
-      if (inheritedDynamic === false) continue;
-      if (inheritedDynamic === "strict") throw new ApiError(400, "strict_dynamic_mapping_exception", `mapping set to strict, dynamic introduction of [${field}] is not allowed`);
-      const mapping = inferFieldMapping(value, inheritedDynamic);
-      if (mapping) {
-        if (properties === existing) properties = { ...existing };
-        properties[field] = mapping;
-        addedFields?.push(prefix ? `${prefix}.${field}` : field);
-        changed = true;
-      }
-      continue;
-    }
-    const fieldMapping = current !== null && typeof current === "object" && !Array.isArray(current)
-      ? current as Record<string, unknown>
-      : {};
-    const type = fieldMapping.type;
-    const nestedDynamic = fieldMapping.dynamic ?? inheritedDynamic;
-    const objectValue = Array.isArray(value) ? value.find((entry) => entry !== null && typeof entry === "object" && !Array.isArray(entry)) : value;
-    if ((type === undefined || type === "object" || type === "nested") && objectValue !== null && typeof objectValue === "object" && !Array.isArray(objectValue)) {
-      const previousProperties = (fieldMapping.properties !== null && typeof fieldMapping.properties === "object" && !Array.isArray(fieldMapping.properties))
-        ? fieldMapping.properties as Record<string, unknown>
-        : {};
-      const nested = inferProperties(previousProperties, objectValue as Record<string, unknown>, nestedDynamic,
-        addedFields, prefix ? `${prefix}.${field}` : field);
-      if (nested.changed) {
-        if (properties === existing) properties = { ...existing };
-        properties[field] = { ...fieldMapping, properties: nested.properties };
-        changed = true;
-      }
-    }
-  }
-  return { properties, changed };
-}
-
 const basicIngestMappingTypes = new Set([
   "text", "keyword", "wildcard", "boolean", "byte", "short", "integer", "long",
   "unsigned_long", "half_float", "float", "double", "scaled_float", "date",
@@ -2835,72 +2793,6 @@ function isBasicIngestMapping(mappings: Record<string, unknown>): boolean {
   const basic = visit(mappings);
   basicIngestMappings.set(mappings, basic);
   return basic;
-}
-
-function inferMappings(mappings: Record<string, unknown>, source: DocumentSource): {
-  mappings: Record<string, unknown>; changed: boolean; addedFields: string[];
-} {
-  const dynamic = mappings.dynamic ?? true;
-  const existing = mappings.properties !== null && typeof mappings.properties === "object" && !Array.isArray(mappings.properties)
-    ? mappings.properties as Record<string, unknown>
-    : {};
-  const addedFields: string[] = [];
-  const inferred = inferProperties(existing, source, dynamic, addedFields);
-  return inferred.changed
-    ? { mappings: { ...mappings, properties: inferred.properties }, changed: true, addedFields }
-    : { mappings, changed: false, addedFields };
-}
-
-function validateMappedDocumentValues(mappings: Record<string, unknown>, source: DocumentSource): void {
-  const validateProperties = (properties: Record<string, unknown>, value: Record<string, unknown>, prefix = ""): void => {
-    for (const [field, rawValue] of Object.entries(value)) {
-      const rawMapping = ownValue(properties, field);
-      if (rawMapping === undefined || rawValue === null || rawValue === undefined) continue;
-      const mapping = objectRecord(rawMapping) ?? {};
-      if (mapping.enabled === false || mapping.type === "alias") continue;
-      const path = prefix ? `${prefix}.${field}` : field;
-      const fieldValues = Array.isArray(rawValue) ? rawValue : [rawValue];
-      for (const fieldValue of fieldValues) {
-        if (fieldValue === null || fieldValue === undefined) continue;
-        if (mapping.type === "object" || mapping.type === "nested" || mapping.type === undefined) {
-          if (typeof fieldValue !== "object" || Array.isArray(fieldValue)) {
-            throw new ApiError(400, "document_parsing_exception", `failed to parse field [${path}] of type [${mapping.type ?? "object"}]`);
-          }
-          validateProperties(objectRecord(mapping.properties) ?? {}, fieldValue as Record<string, unknown>, path);
-          continue;
-        }
-        if (["byte", "short", "integer", "long", "unsigned_long", "half_float", "float", "double", "scaled_float"].includes(String(mapping.type))) {
-          const numeric = typeof fieldValue === "number"
-            ? fieldValue
-            : typeof fieldValue === "string" && fieldValue.trim() !== "" ? Number(fieldValue) : Number.NaN;
-          if (!Number.isFinite(numeric)) {
-            throw new ApiError(400, "document_parsing_exception", `failed to parse field [${path}] of type [${String(mapping.type)}]`);
-          }
-          if (mapping.type === "unsigned_long" && numeric < 0) {
-            throw new ApiError(400, "document_parsing_exception", `failed to parse field [${path}] of type [unsigned_long]`);
-          }
-          continue;
-        }
-        if (mapping.type === "boolean") {
-          const valid = typeof fieldValue === "boolean"
-            || fieldValue === "true" || fieldValue === "false" || fieldValue === "1" || fieldValue === "0"
-            || fieldValue === 1 || fieldValue === 0;
-          if (!valid) throw new ApiError(400, "document_parsing_exception", `failed to parse field [${path}] of type [boolean]`);
-          continue;
-        }
-        if (mapping.type === "date" || mapping.type === "date_nanos") {
-          const valid = (typeof fieldValue === "number" || typeof fieldValue === "string")
-            && parseIngestDateValue(fieldValue, dateFieldFormats(mapping.format), "UTC", "en", true) !== undefined;
-          if (!valid) throw new ApiError(400, "document_parsing_exception", `failed to parse field [${path}] of type [${String(mapping.type)}]`);
-          continue;
-        }
-        if (mapping.type === "ip" && (typeof fieldValue !== "string" || isIP(fieldValue) === 0)) {
-          throw new ApiError(400, "document_parsing_exception", `failed to parse field [${path}] of type [ip]`);
-        }
-      }
-    }
-  };
-  validateProperties(objectRecord(mappings.properties) ?? {}, source);
 }
 
 function validateExistingFieldTypes(previous: Record<string, unknown>, updated: Record<string, unknown>, prefix = ""): void {
@@ -3802,18 +3694,19 @@ export class ElasticsearchEngine {
   }
 
   hasRestrictedIndexReads(selector?: string, options?: ResolveIndexOptions): boolean {
-    const indices = this.listIndices(selector ?? "*", options);
+    const indices = this.viewIndices(selector ?? "*", options);
     return this.#queryIndexReadPolicies(selector, indices).size > 0;
   }
 
+  /** Lists the indices that the current user can read, with the fields they can see. Like those of `viewIndices`, they must not be changed. */
   listReadableIndices(
     selector?: string,
     privilege: IndexReadPrivilege = "read",
     options?: ResolveIndexOptions,
   ): IndexMetadata[] {
     const indices = options === undefined
-      ? this.listIndices(selector)
-      : this.listIndices(selector ?? "*", options);
+      ? this.viewIndices(selector)
+      : this.viewIndices(selector ?? "*", options);
     const policies = this.#authorizeIndexRead(selector, indices, privilege);
     return indices.map((index) => ({ ...index, mappings: projectMappings(index.mappings, policies.get(index.name)) }));
   }
@@ -4069,8 +3962,9 @@ export class ElasticsearchEngine {
     this.#startNextVectorSegmentMerge();
   }
 
+  /** Lists the indices that the current user can read. Like those of `viewIndices`, they must not be changed. */
   resolveAuthorizedIndices(selector?: string, options?: ResolveIndexOptions): IndexMetadata[] {
-    const indices = this.listIndices(selector ?? "*", options);
+    const indices = this.viewIndices(selector ?? "*", options);
     this.#authorizeIndexRead(selector, indices);
     return indices;
   }
@@ -5730,7 +5624,9 @@ export class ElasticsearchEngine {
       case "update-index-metadata": {
         const state = this.#indices.get(event.metadata.name);
         if (!state) throw new Error(`Event log updates missing index [${event.metadata.name}]`);
-        const metadata = updateIndexMetadataVersions(state.metadata, { ...event.metadata, state: event.metadata.state ?? "open" });
+        const metadata = updateIndexMetadataVersions(state.metadata, {
+          ...event.metadata, mappings: openStoredMapping(event.metadata.mappings), state: event.metadata.state ?? "open",
+        });
         if (primaryShardCount(metadata) !== state.shards.length) {
           throw new Error(`Index [${metadata.name}] changed its primary shard count after creation`);
         }
@@ -6713,7 +6609,7 @@ export class ElasticsearchEngine {
         createdAt: new Date().toISOString(),
         state: "open",
         settings: indexSettingsWithDefaults(resolved.settings, "data_content"),
-        mappings: clone(resolved.mappings ?? { dynamic: true, properties: {} }),
+        mappings: normalizeMappings(clone(resolved.mappings ?? { dynamic: true, properties: {} })),
         aliases,
       };
       validateCompletionContextMappings(metadata.mappings);
@@ -7121,6 +7017,14 @@ export class ElasticsearchEngine {
     const state = this.#indices.get(name);
     if (!state) throw notFound("index_not_found_exception", `no such index [${name}]`);
     return clone(state.metadata);
+  }
+
+  /**
+   * The metadata of an index as the engine holds it, without copying its mappings and settings like `getIndex`.
+   * Callers must not change it. The engine never does either: an update replaces the whole object.
+   */
+  viewIndex(name: string): IndexMetadata | undefined {
+    return this.#indices.get(name)?.metadata;
   }
 
   async listDanglingIndexMetadata(): Promise<IndexMetadata[]> {
@@ -7531,7 +7435,7 @@ export class ElasticsearchEngine {
       if (requested.length === 0) throw notFound("index_not_found_exception", `no such index [${patterns}]`);
       for (const metadata of requested) {
         this.#assertIndexMetadataMutable(metadata);
-        const mergedMappings = mergeRecords(metadata.mappings, mapping);
+        const mergedMappings = mergeRecords(metadata.mappings, normalizeMappings(mapping));
         validateExistingFieldTypes(objectRecord(metadata.mappings.properties) ?? {}, objectRecord(mergedMappings.properties) ?? {});
         const normalizedConstants = normalizeConstantKeywordMappings(mergedMappings);
         const defaultedVectors = normalizeDenseVectorIndexOptions(normalizedConstants.mappings, this.#licenseState);
@@ -10795,10 +10699,11 @@ export class ElasticsearchEngine {
   previewDataTransform(rawConfig: unknown, limit = 100): { preview: DocumentSource[]; generated_dest_index: Record<string, unknown> } {
     const config = normalizeDataTransformConfig("_preview", rawConfig);
     const result = this.#calculateDataTransform("_preview", config, limit);
-    const properties: Record<string, unknown> = {};
+    const properties = this.#transformDestinationProperties(config);
+    const deduced = new Set(Object.keys(properties).map((name) => name.split(".", 1)[0]!));
     for (const document of result.outputs) {
       for (const [name, value] of Object.entries(document.source)) {
-        properties[name] ??= typeof value === "number" ? { type: "double" }
+        if (!deduced.has(name)) properties[name] ??= typeof value === "number" ? { type: "double" }
           : typeof value === "boolean" ? { type: "boolean" }
             : typeof value === "string" ? { type: "keyword" }
               : { type: "object", dynamic: true };
@@ -10818,6 +10723,45 @@ export class ElasticsearchEngine {
         settings: {},
       },
     };
+  }
+
+  /**
+   * Deduces the mapping of a pivot's destination from its groups and metrics. Without it, dynamic mapping would turn
+   * grouped keywords into text, which can neither be sorted nor aggregated.
+   */
+  #transformDestinationProperties(config: DataTransformConfig): Record<string, Record<string, unknown>> {
+    if (!config.pivot) return {};
+    const indices = this.listIndices(transformSourceIndices(config));
+    const sourceMapping = (field: unknown): Record<string, unknown> | undefined => {
+      const mapping = indices.map((index) => fieldMapping(index.mappings, String(field))).find((candidate) => candidate?.type !== undefined);
+      if (!mapping) return undefined;
+      const type = mapping.type === "scaled_float" ? "double" : mapping.type;
+      return { type, ...((type === "date" || type === "date_nanos") && mapping.format !== undefined ? { format: mapping.format } : {}) };
+    };
+    const properties: Record<string, Record<string, unknown>> = {};
+    const add = (name: string, mapping: Record<string, unknown> | undefined) => { if (mapping) properties[name] = mapping; };
+    for (const [name, definition] of Object.entries(config.pivot.group_by ?? {})) {
+      const [type, options] = Object.entries(objectRecord(definition) ?? {})[0] ?? [];
+      add(name, type === "date_histogram" ? { type: "date" } : type === "histogram" ? { type: "double" }
+        : type === "geotile_grid" ? { type: "keyword" } : sourceMapping(objectRecord(options)?.field));
+    }
+    for (const [name, definition] of Object.entries(config.pivot.aggregations ?? {})) {
+      const [type, rawOptions] = Object.entries(objectRecord(definition) ?? {}).find(([key]) => !["aggs", "aggregations", "meta"].includes(key)) ?? [];
+      const options = objectRecord(rawOptions);
+      if (type === "avg" || type === "sum" || type === "median_absolute_deviation") add(name, { type: "double" });
+      else if (type === "value_count" || type === "cardinality") add(name, { type: "long" });
+      else if (type === "min" || type === "max") {
+        const mapping = sourceMapping(options?.field);
+        // The value of a date is its epoch time, which a custom format may not read.
+        add(name, mapping?.type === "date" || mapping?.type === "date_nanos" ? { type: mapping.type } : mapping);
+      } else if (type === "top_metrics") {
+        for (const metric of [options?.metrics].flat()) {
+          const field = objectRecord(metric)?.field;
+          if (typeof field === "string") add(`${name}.${field}`, sourceMapping(field));
+        }
+      }
+    }
+    return properties;
   }
 
   async executeDataTransform(id: string, now = Date.now()): Promise<boolean> {
@@ -10841,7 +10785,10 @@ export class ElasticsearchEngine {
     try {
       const calculated = this.#calculateDataTransform(snapshot.id, snapshot.config);
       const destination = snapshot.config.dest.index;
-      if (!this.listIndices().some((index) => index.name === destination)) await this.createIndex(destination);
+      if (!this.listIndices().some((index) => index.name === destination)) {
+        const properties = this.#transformDestinationProperties(snapshot.config);
+        await this.createIndex(destination, Object.keys(properties).length > 0 ? { mappings: { properties } } : {});
+      }
       const aliasActions: AliasAction[] = [];
       for (const rawAlias of Array.isArray(snapshot.config.dest.aliases) ? snapshot.config.dest.aliases : []) {
         const alias = objectRecord(rawAlias);
@@ -10857,6 +10804,7 @@ export class ElasticsearchEngine {
       }
       if (aliasActions.length > 0) await this.updateAliases(aliasActions);
       const previousDocuments = this.documentsMatchingQuery(destination, { match_all: {} });
+      const destinationMappings = new Map(this.listIndices(destination).map((index) => [index.name, index]));
       const expectedIds = new Set(calculated.outputs.map((document) => document.id));
       for (const document of calculated.outputs) {
         await this.indexDocument(destination, document.id, document.source, {
@@ -10872,7 +10820,10 @@ export class ElasticsearchEngine {
       const retentionAge = retention?.max_age === undefined ? undefined : dataTransformDuration(retention.max_age, Number.NaN);
       const retentionCutoff = retentionField && Number.isFinite(retentionAge) ? Date.now() - retentionAge! : undefined;
       for (const document of previousDocuments) {
-        const key = Object.fromEntries(identityFields.map((field) => [field, getFieldValue(document._source, field) ?? null]));
+        const destinationIndex = destinationMappings.get(document._index);
+        const key = Object.fromEntries(identityFields.map((field) => [field, snapshot.config.pivot
+          ? getFieldValue(document._source, field) ?? null
+          : transformFieldValue(document._source, field, destinationIndex)]));
         const ownId = transformDocumentId(snapshot.id, key);
         const rawRetentionValue = retentionField ? getFieldValue(document._source, retentionField) : undefined;
         const retentionTimestamp = typeof rawRetentionValue === "number" ? rawRetentionValue
@@ -10969,15 +10920,15 @@ export class ElasticsearchEngine {
       };
       const buckets = new Map<string, { keys: Record<string, unknown>; documents: StoredDocument[] }>();
       for (const hit of documents) {
-        const stored: StoredDocument = {
+        const sourceMetadata = sourceMetadataByName.get(hit._index);
+        const stored = indexedDocument({
           id: hit._id,
           source: hit._source,
           version: 1,
           seqNo: 0,
           primaryTerm: 1,
           indexedAt: "",
-        };
-        const sourceMetadata = sourceMetadataByName.get(hit._index);
+        }, sourceMetadata?.mappings, sourceMetadata?.settings);
         if (sourceMetadata) {
           aggregationContext.mappingsByDocument!.set(stored, sourceMetadata.mappings);
           aggregationContext.indexByDocument!.set(stored, sourceMetadata.name);
@@ -10987,14 +10938,16 @@ export class ElasticsearchEngine {
           const definition = groupBy[name];
           const group = objectRecord(definition) ?? {};
           const options = objectRecord(Object.values(group)[0]) ?? {};
-          const values = transformGroupValues(getFieldValue(hit._source, String(options.field)), definition);
+          const values = transformGroupValues(
+            mappedSourceFieldValue(stored.source, sourceMetadata?.mappings, String(options.field), sourceMetadata?.settings), definition,
+          );
           combinations = combinations.flatMap((combination) => values.map((value) => ({ ...combination, [name]: value })));
           if (combinations.length === 0) break;
         }
         for (const keys of combinations) {
           const encoded = JSON.stringify(keys);
           const bucket = buckets.get(encoded) ?? { keys, documents: [] };
-          if (!bucket.documents.some((document) => document.id === stored.id)) bucket.documents.push(stored);
+          bucket.documents.push(stored);
           buckets.set(encoded, bucket);
         }
       }
@@ -11062,10 +11015,12 @@ export class ElasticsearchEngine {
       if (Number.isFinite(leftDate) && Number.isFinite(rightDate)) return leftDate - rightDate;
       return String(left).localeCompare(String(right));
     };
+    const indexByName = new Map(this.listIndices(source).map((index) => [index.name, index]));
     for (const hit of documents) {
-      const key = Object.fromEntries(latest.unique_key.map((field) => [field, getFieldValue(hit._source, field) ?? null]));
+      const index = indexByName.get(hit._index);
+      const key = Object.fromEntries(latest.unique_key.map((field) => [field, transformFieldValue(hit._source, field, index)]));
       const encoded = JSON.stringify(key);
-      const sortValue = getFieldValue(hit._source, latest.sort);
+      const sortValue = transformFieldValue(hit._source, latest.sort, index);
       const current = latestByKey.get(encoded);
       if (!current || compare(sortValue, current.sort) > 0
         || (compare(sortValue, current.sort) === 0 && hit._id.localeCompare(current.id) < 0)) {
@@ -12732,7 +12687,10 @@ export class ElasticsearchEngine {
             policy.config.query,
             sourceDocuments,
             index.mappings,
-            { resolveGeoShape, resolveTermsLookup, resolvePercolateDocument },
+            {
+              mappings: index.mappings, settings: index.settings, ...indexIdentity(index),
+              resolveGeoShape, resolveTermsLookup, resolvePercolateDocument,
+            },
           )) continue;
           const matchValue = getFieldValue(document.source, policy.config.match_field);
           if (matchValue === undefined || matchValue === null) continue;
@@ -15128,6 +15086,7 @@ export class ElasticsearchEngine {
         }
 
         const inferred = inferMappings(effectiveMappings, source);
+        validateIndexedSource(source, inferred.mappings, simulationTarget.settings);
         const normalizedVectors = normalizeDenseVectorMappings(inferred.mappings, source);
         const normalizedRankVectors = normalizeRankVectorMappings(normalizedVectors.mappings, source);
         const defaultedVectors = normalizeDenseVectorIndexOptions(normalizedRankVectors.mappings, this.#licenseState);
@@ -17309,7 +17268,7 @@ export class ElasticsearchEngine {
       state: "open",
       settings: indexSettingsWithDefaults(definition.settings, defaultTierPreference),
       mappings: normalizeDenseVectorIndexOptions(
-        normalizeConstantKeywordMappings(clone(definition.mappings ?? { dynamic: true, properties: {} })).mappings,
+        normalizeConstantKeywordMappings(normalizeMappings(clone(definition.mappings ?? { dynamic: true, properties: {} }))).mappings,
         this.#licenseState,
       ).mappings,
       aliases: clone(definition.aliases ?? {}),
@@ -17336,6 +17295,7 @@ export class ElasticsearchEngine {
     }
     const mappings = objectRecord(template.template?.mappings);
     if (mappings) {
+      normalizeMappings(mappings);
       validateCompletionContextMappings(mappings);
       validateSemanticTextMappings(mappings);
       validateSparseVectorMappings(mappings);
@@ -17433,6 +17393,7 @@ export class ElasticsearchEngine {
     }
     const mappings = objectRecord(template.template.mappings);
     if (mappings) {
+      normalizeMappings(mappings);
       validateCompletionContextMappings(mappings);
       validateSemanticTextMappings(mappings);
       validateDenseVectorMappings(mappings);
@@ -17473,12 +17434,14 @@ export class ElasticsearchEngine {
   }
 
   listIndices(patterns?: string, options: ResolveIndexOptions = {}): IndexMetadata[] {
-    if (patterns === undefined) {
-      return [...this.#indices.values()].map((state) => clone(state.metadata)).sort((left, right) => left.name.localeCompare(right.name));
-    }
+    return this.viewIndices(patterns, options).map((metadata) => clone(metadata));
+  }
+
+  /** Lists indices like `listIndices`, but without copying them. Callers must not change them, as with `viewIndex`. */
+  viewIndices(patterns?: string, options: ResolveIndexOptions = {}): IndexMetadata[] {
     const requested = patterns?.split(",").map((part) => part.trim()).filter(Boolean);
     if (!requested?.length) {
-      return [...this.#indices.values()].map((state) => clone(state.metadata)).sort((left, right) => left.name.localeCompare(right.name));
+      return [...this.#indices.values()].map((state) => state.metadata).sort((left, right) => left.name.localeCompare(right.name));
     }
     return resolveLocalIndexTargets(this, requested, options);
   }
@@ -17514,7 +17477,7 @@ export class ElasticsearchEngine {
       state: "open",
       settings: indexSettingsWithDefaults(resolved.settings, "data_content"),
       mappings: normalizeDenseVectorIndexOptions(
-        normalizeConstantKeywordMappings(clone(resolved.mappings ?? { dynamic: true, properties: {} })).mappings,
+        normalizeConstantKeywordMappings(normalizeMappings(clone(resolved.mappings ?? { dynamic: true, properties: {} }))).mappings,
         this.#licenseState,
       ).mappings,
       aliases,
@@ -17837,6 +17800,7 @@ export class ElasticsearchEngine {
       throw conflict("version_conflict_engine_exception", `document [${documentId}] already exists`);
     }
     const inferred = inferMappings(state.metadata.mappings, documentSource);
+    validateIndexedSource(documentSource, inferred.mappings, state.metadata.settings);
     const basicMapping = isBasicIngestMapping(inferred.mappings);
     const unchanged = { mappings: inferred.mappings, changed: false };
     const normalizedConstants = basicMapping ? unchanged : normalizeConstantKeywordMappings(inferred.mappings, documentSource);
@@ -17844,7 +17808,6 @@ export class ElasticsearchEngine {
     const normalizedVectors = basicMapping ? unchanged : normalizeDenseVectorMappings(normalizedConstants.mappings, documentSource);
     const normalizedRankVectors = basicMapping ? unchanged : normalizeRankVectorMappings(normalizedVectors.mappings, documentSource);
     const defaultedVectors = basicMapping ? unchanged : normalizeDenseVectorIndexOptions(normalizedRankVectors.mappings, this.#licenseState);
-    validateMappedDocumentValues(defaultedVectors.mappings, documentSource);
     if (!basicMapping) {
       validateGeoPointMappings(defaultedVectors.mappings, documentSource);
       validateGeoShapeMappings(defaultedVectors.mappings, documentSource);
@@ -18093,9 +18056,10 @@ export class ElasticsearchEngine {
       }
     }
     if (!target || !selectedShard) throw notFound("index_not_found_exception", `no such index [${indexName}]`);
-    const source = artificialDocument ?? storedDocument?.source ?? {};
+    const { mappings, settings } = target.metadata;
+    const { source } = indexedSource(artificialDocument ?? storedDocument?.source ?? {}, mappings, settings);
     const startedAt = performance.now();
-    const termVectors = buildTermVectors(source, [...selectedShard.documents.values()], target.metadata, options);
+    const termVectors = buildTermVectors(source, indexedDocuments([...selectedShard.documents.values()], mappings, settings), target.metadata, options);
     return {
       _index: target.metadata.name,
       ...(id === undefined ? {} : { _id: id }),
@@ -18142,6 +18106,7 @@ export class ElasticsearchEngine {
         if (!matchesStoredQuery(document, query, documents, metadata.mappings, {
           mappings: metadata.mappings,
           settings: metadata.settings,
+          ...indexIdentity(metadata),
           ...(this.#loadedSynonymSetsByIndex.has(metadata.name)
             ? { synonymSets: this.#loadedSynonymSetsByIndex.get(metadata.name)! }
             : {}),
@@ -19240,7 +19205,7 @@ export class ElasticsearchEngine {
       result.pit_id = id;
       return result;
     }
-    const metadata = this.listIndices(patterns ?? "*", indexOptions);
+    const metadata = this.viewIndices(patterns ?? "*", indexOptions);
     const states = metadata.flatMap((item) => {
       const state = this.#indices.get(item.name);
       return state ? [state] : [];
@@ -19753,6 +19718,7 @@ export class ElasticsearchEngine {
         {
           mappings: state.metadata.mappings,
           settings: state.metadata.settings,
+          ...indexIdentity(state.metadata),
           ...(this.#loadedSynonymSetsByIndex.has(state.metadata.name)
             ? { synonymSets: this.#loadedSynonymSetsByIndex.get(state.metadata.name)! }
             : {}),
@@ -19777,7 +19743,8 @@ export class ElasticsearchEngine {
           });
         } else if (multiField) {
           const sourceField = field.split(".").slice(0, -1).join(".");
-          available = documents.flatMap((document) => flattenValues(getFieldValue(document.source, sourceField)))
+          available = indexedDocuments(documents, state.metadata.mappings, state.metadata.settings)
+            .flatMap((document) => flattenValues(getFieldValue(document.source, sourceField)))
             .filter((value): value is string => typeof value === "string");
         }
       } else {
@@ -19920,6 +19887,7 @@ export class ElasticsearchEngine {
       count += documents.filter((document) => matchesStoredQuery(document, query, documents, item.mappings, {
         mappings: item.mappings,
         settings: item.settings,
+        ...indexIdentity(item),
         ...(this.#loadedSynonymSetsByIndex.has(item.name)
           ? { synonymSets: this.#loadedSynonymSetsByIndex.get(item.name)! }
           : {}),
@@ -20119,6 +20087,7 @@ export class ElasticsearchEngine {
           if (!matchesStoredQuery(document, query, documents, metadata.mappings, {
             mappings: metadata.mappings,
             settings: metadata.settings,
+            ...indexIdentity(metadata),
             ...(this.#loadedSynonymSetsByIndex.has(metadata.name)
               ? { synonymSets: this.#loadedSynonymSetsByIndex.get(metadata.name)! }
               : {}),
@@ -20189,6 +20158,7 @@ export class ElasticsearchEngine {
           if (!matchesStoredQuery(document, query, documents, metadata.mappings, {
             mappings: metadata.mappings,
             settings: metadata.settings,
+            ...indexIdentity(metadata),
             ...(this.#loadedSynonymSetsByIndex.has(metadata.name)
               ? { synonymSets: this.#loadedSynonymSetsByIndex.get(metadata.name)! }
               : {}),
@@ -20277,6 +20247,7 @@ export class ElasticsearchEngine {
       if (query && !matchesStoredQuery(document, query, sourceDocuments, state.metadata.mappings, {
         mappings: state.metadata.mappings,
         settings: state.metadata.settings,
+        ...indexIdentity(state.metadata),
         ...(this.#loadedSynonymSetsByIndex.has(state.metadata.name)
           ? { synonymSets: this.#loadedSynonymSetsByIndex.get(state.metadata.name)! }
           : {}),

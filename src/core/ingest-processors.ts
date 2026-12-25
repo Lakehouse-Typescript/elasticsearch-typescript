@@ -475,7 +475,7 @@ export function parseIngestCsv(input: string, separator: string, quote: string, 
   if (state === "unquoted") {
     if (trim) value = value.replace(/[ \t]+$/u, "");
     fields.push(value);
-  } else if (state === "quoted_end") fields.push(value);
+  } else if (state === "quoted_end" || fields.length > 0) fields.push(value);
   return fields;
 }
 
@@ -486,6 +486,8 @@ export interface ParsedIngestDate {
 }
 
 export function normalizeIngestLocale(value: string): string {
+  const cached = ingestDateLocaleCache.get(value);
+  if (cached !== undefined) return cached;
   const aliases: Record<string, string> = {
     english: "en", french: "fr", german: "de", italian: "it", spanish: "es", dutch: "nl",
     japanese: "ja", chinese: "zh", korean: "ko", portuguese: "pt", russian: "ru",
@@ -495,11 +497,12 @@ export function normalizeIngestLocale(value: string): string {
   if (!locale) throw new RangeError(`invalid locale [${value}]`);
   if (Intl.DateTimeFormat.supportedLocalesOf([locale]).length === 0) throw new RangeError(`invalid locale [${value}]`);
   new Intl.DateTimeFormat(locale);
-  return locale;
+  return cacheIngestDateValue(ingestDateLocaleCache, value, locale);
 }
 
-function zonedDateParts(date: Date, timezone: string): ZonedDateParts & { weekday: string } {
-  const parts = new Intl.DateTimeFormat("en-US", {
+/** Fails with a RangeError when the time zone does not exist. */
+function zonedDateFormatter(timezone: string): Intl.DateTimeFormat {
+  return ingestDateZoneFormatterCache.get(timezone) ?? cacheIngestDateValue(ingestDateZoneFormatterCache, timezone, new Intl.DateTimeFormat("en-US", {
     timeZone: timezone,
     year: "numeric",
     month: "2-digit",
@@ -509,7 +512,26 @@ function zonedDateParts(date: Date, timezone: string): ZonedDateParts & { weekda
     minute: "2-digit",
     second: "2-digit",
     weekday: "short",
-  }).formatToParts(date);
+  }));
+}
+
+const utcWeekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+function zonedDateParts(date: Date, timezone: string): ZonedDateParts & { weekday: string } {
+  // Formatting is slow. It is still needed for earlier years, which it counts backwards.
+  if (timezone === "UTC" && date.getUTCFullYear() >= 1) {
+    return {
+      year: date.getUTCFullYear(),
+      month: date.getUTCMonth() + 1,
+      day: date.getUTCDate(),
+      hour: date.getUTCHours(),
+      minute: date.getUTCMinutes(),
+      second: date.getUTCSeconds(),
+      millisecond: date.getUTCMilliseconds(),
+      weekday: utcWeekdays[date.getUTCDay()]!,
+    };
+  }
+  const parts = zonedDateFormatter(timezone).formatToParts(date);
   const value = (name: Intl.DateTimeFormatPartTypes): string => parts.find((part) => part.type === name)?.value ?? "0";
   return {
     year: Number(value("year")),
@@ -579,7 +601,7 @@ function parseIngestIso8601(value: string, timezone: string): ParsedIngestDate |
     const aliases: Record<string, string> = { PST: "America/Los_Angeles", PDT: "America/Los_Angeles", MST: "America/Denver", MDT: "America/Denver", CST: "America/Chicago", CDT: "America/Chicago", EST: "America/New_York", EDT: "America/New_York", CET: "Europe/Paris", CEST: "Europe/Paris", JST: "Asia/Tokyo" };
     const namedZone = aliases[zone.toUpperCase()] ?? zone;
     try {
-      new Intl.DateTimeFormat("en-US", { timeZone: namedZone });
+      zonedDateFormatter(namedZone);
       return { date: dateFromZonedParts(parts, namedZone), nanosecond };
     } catch {
       return undefined;
@@ -592,7 +614,7 @@ function parseIngestIso8601(value: string, timezone: string): ParsedIngestDate |
     return Number.isFinite(utcBase.getTime()) ? { date: new Date(utcBase.getTime() - offset!), nanosecond } : undefined;
   }
   try {
-    new Intl.DateTimeFormat("en-US", { timeZone: timezone });
+    zonedDateFormatter(timezone);
     const date = dateFromZonedParts(parts, timezone);
     return Number.isFinite(date.getTime()) ? { date, nanosecond } : undefined;
   } catch {
@@ -866,6 +888,9 @@ function weekOfMonth(epochDay: number, year: number, month: number, firstDay: nu
 type IngestDateInputField = { symbol: string; width: number; group: string; padding?: number };
 type CompiledIngestDateInputPattern = { regex: RegExp; fields: IngestDateInputField[] };
 
+const ingestDateLocaleCache = new Map<string, string>();
+const ingestDateZoneFormatterCache = new Map<string, Intl.DateTimeFormat>();
+const ingestDateLocaleWeekCache = new Map<string, { firstDay: number; minimalDays: number }>();
 const ingestDateInputPatternCache = new Map<string, CompiledIngestDateInputPattern>();
 const ingestDateLocalizedFieldCache = new Map<string, Map<string, number>>();
 const ingestDateLocalizedDigitCache = new Map<string, Map<string, string>>();
@@ -1001,12 +1026,14 @@ function ingestAsciiDateDigits(value: string, digits: Map<string, string>): stri
 }
 
 function ingestDateLocaleWeekInfo(locale: string): { firstDay: number; minimalDays: number } {
+  const cached = ingestDateLocaleWeekCache.get(locale);
+  if (cached) return cached;
   const localized = new Intl.Locale(locale) as Intl.Locale & { weekInfo?: { firstDay: number; minimalDays: number } };
   const info = localized.weekInfo;
-  return {
+  return cacheIngestDateValue(ingestDateLocaleWeekCache, locale, {
     firstDay: info?.firstDay ?? 1,
     minimalDays: info?.minimalDays ?? (ingestDateMinimumFourDayRegions.has(localized.region ?? "") ? 4 : 1),
-  };
+  });
 }
 
 function ingestDateLocalizedFieldValue(symbol: string, width: number, rawValue: string, locale: string): number | undefined {
@@ -1376,7 +1403,7 @@ function parseIngestDatePattern(value: string, pattern: string, timezone: string
       timestamp = new Date(utcBase.getTime() - explicitOffset);
     } else {
       const zone = typeof parsedZone === "string" ? parsedZone : timezone;
-      new Intl.DateTimeFormat("en-US", { timeZone: zone });
+      zonedDateFormatter(zone);
       timestamp = dateFromZonedParts(dateParts, zone);
     }
     return Number.isFinite(timestamp.getTime()) ? { date: timestamp, nanosecond } : undefined;

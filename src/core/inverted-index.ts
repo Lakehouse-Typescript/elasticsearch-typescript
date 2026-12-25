@@ -1,5 +1,6 @@
 import type { DocumentSource, IndexedFieldDocument, InvertedField, InvertedIndex } from "./types.js";
-import { analyzedTokens, hasCustomTokenization } from "./analysis.js";
+import { indexedSource } from "./indexed-source.js";
+import { hasCustomTokenization, indexedTerms } from "./analysis.js";
 import { ownValue } from "./safe-path.js";
 import { indexDenseVectorFields, removeVectorDocument } from "./vector-index.js";
 import { parseGeoPoints } from "./geo.js";
@@ -15,12 +16,13 @@ export function createInvertedIndex(): InvertedIndex {
     vectorSegments: [],
     vectorDocumentSequenceNumbers: new Map(),
     vectorSegmentOwners: new Map(),
+    unmappedFields: new Set(),
   };
 }
 
 export function hasIndexedFieldOverlap(index: InvertedIndex, addedFields: readonly string[]): boolean {
   const fields: Iterable<string>[] = [
-    index.fields.keys(), index.geoShapeFields.keys(), index.vectorFields.keys(),
+    index.fields.keys(), index.unmappedFields, index.geoShapeFields.keys(), index.vectorFields.keys(),
     index.diskBbqFields.keys(), index.scalarQuantizedFlatFields.keys(),
   ];
   for (const segment of index.vectorSegments) {
@@ -139,6 +141,39 @@ function mappedField(mappings: Record<string, unknown> | undefined, path: string
   return mapping;
 }
 
+interface FieldTarget {
+  /** Whether a structure other than the posting lists holds the field. */
+  separate: boolean;
+  mapped: boolean;
+  mapping: Record<string, unknown> | undefined;
+}
+
+function findFieldTarget(mappings: Record<string, unknown> | undefined, path: string): FieldTarget {
+  const mapping = mappedField(mappings, path);
+  return {
+    separate: isDenseVectorField(mappings, path) || isGeoPointField(mappings, path)
+      || isGeoShapeField(mappings, path) || isCompletionField(mappings, path)
+      || mapping?.type === "semantic_text" || mapping?.type === "semantic" || mapping?.type === "sparse_vector",
+    mapped: isMappedField(mappings, path),
+    mapping,
+  };
+}
+
+/** Mappings are never changed in place, so what they say about a path is only looked up for the first document. */
+const fieldTargets = new WeakMap<Record<string, unknown>, Map<string, FieldTarget>>();
+
+function fieldTarget(mappings: Record<string, unknown> | undefined, path: string): FieldTarget {
+  if (!mappings) return findFieldTarget(mappings, path);
+  let targets = fieldTargets.get(mappings);
+  if (!targets) fieldTargets.set(mappings, targets = new Map());
+  let target = targets.get(path);
+  if (!target) {
+    if (targets.size >= 10_000) targets.clear();
+    targets.set(path, target = findFieldTarget(mappings, path));
+  }
+  return target;
+}
+
 function collectFieldValue(
   value: unknown,
   path: string,
@@ -158,7 +193,7 @@ function collectFieldValue(
     const valueTokens = typeof value === "number" && Number.isSafeInteger(value) && value >= 0
       && mapping?.analyzer === undefined && !customTokenization
       ? [String(value)]
-      : analyzedTokens(String(value), analyzer, [], settings).map((entry) => entry.token);
+      : indexedTerms(String(value), analyzer, settings);
     field.length += valueTokens.length;
     for (const term of valueTokens) field.terms.set(term, (field.terms.get(term) ?? 0) + 1);
     fields.set(path, field);
@@ -180,11 +215,8 @@ function collectFields(
   settings?: Record<string, unknown>,
   customTokenization = false,
 ): void {
-  if (path && (isDenseVectorField(mappings, path) || isGeoPointField(mappings, path)
-    || isGeoShapeField(mappings, path) || isCompletionField(mappings, path)
-    || mappedField(mappings, path)?.type === "semantic_text"
-    || mappedField(mappings, path)?.type === "semantic"
-    || mappedField(mappings, path)?.type === "sparse_vector")) return;
+  const target = path ? fieldTarget(mappings, path) : undefined;
+  if (target?.separate) return;
   if (Array.isArray(value)) {
     for (const entry of value) collectFields(entry, path, fields, mappings, settings, customTokenization);
     return;
@@ -195,14 +227,14 @@ function collectFields(
     }
     return;
   }
-  if (!path || value === null || value === undefined || !isMappedField(mappings, path)) return;
-  collectFieldValue(value, path, fields, mappedField(mappings, path), settings, customTokenization);
+  if (!target?.mapped || value === null || value === undefined) return;
+  collectFieldValue(value, path, fields, target.mapping, settings, customTokenization);
 }
 
 function addToPosting(index: Map<string, Set<string>>, key: string, id: string): void {
-  const posting = index.get(key) ?? new Set<string>();
+  let posting = index.get(key);
+  if (!posting) index.set(key, posting = new Set());
   posting.add(id);
-  index.set(key, posting);
 }
 
 function removeFromPosting(index: Map<string, Set<string>>, key: string, id: string): void {
@@ -285,6 +317,10 @@ export function indexDocument(
   sequenceNumber = -1,
 ): void {
   removeDocument(index, id);
+  // Vectors and shapes are indexed from the same values that a search compares them with.
+  const indexed = indexedSource(source, mappings, settings);
+  source = indexed.source;
+  for (const path of indexed.unmapped) index.unmappedFields.add(path);
   const collected = new Map<string, IndexedFieldDocument>();
   collectFields(source, "", collected, mappings, settings, hasCustomTokenization(settings));
   for (const [path, document] of collected) {
@@ -293,11 +329,14 @@ export function indexDocument(
       exactPostings: new Map(),
       documents: new Map(),
       totalLength: 0,
+      revision: 0,
     };
     field.documents.set(id, document);
     field.totalLength += document.length;
     for (const term of document.terms.keys()) addToPosting(field.postings, term, id);
+    const values = field.exactPostings.size;
     for (const value of document.exactValues) addToPosting(field.exactPostings, value, id);
+    if (field.exactPostings.size !== values) field.revision += 1;
     index.fields.set(path, field);
   }
   indexGeoShapeFields(index, id, source, mappings);
@@ -313,7 +352,9 @@ export function removeDocument(index: InvertedIndex, id: string): void {
     field.documents.delete(id);
     field.totalLength -= document.length;
     for (const term of document.terms.keys()) removeFromPosting(field.postings, term, id);
+    const values = field.exactPostings.size;
     for (const value of document.exactValues) removeFromPosting(field.exactPostings, value, id);
+    if (field.exactPostings.size !== values) field.revision += 1;
     if (field.documents.size === 0) index.fields.delete(path);
   }
 }

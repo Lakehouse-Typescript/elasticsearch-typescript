@@ -1,4 +1,5 @@
 import { badRequest } from "./errors.js";
+import { indexedDocument } from "./indexed-source.js";
 import { analyzedTokens } from "./analysis.js";
 import { compileLuceneRegex } from "./lucene-regex.js";
 import { ownValue } from "./safe-path.js";
@@ -731,7 +732,8 @@ function completionSuggestions(
     const inputAnalyzer = mapping.analyzer ?? "simple";
     const searchAnalyzer = options.analyzer ?? mapping.search_analyzer ?? inputAnalyzer;
     const normalizedQuery = query.type === "prefix" ? normalizeCompletionText(query.value, searchAnalyzer, preserveSeparators) : undefined;
-    for (const document of index.documents.values()) {
+    for (const stored of index.documents.values()) {
+      const document = indexedDocument(stored, index.metadata.mappings, index.metadata.settings);
       const inputs = completionInputs(fieldValue(document.source, field));
       const bestByText = new Map<string, { input: CompletionInput; score: number; queryQuality: number }>();
       for (const input of inputs) {
@@ -768,7 +770,7 @@ function completionSuggestions(
           id: document.id,
           score,
           queryQuality,
-          source: document.source,
+          source: stored.source,
         });
       }
     }
@@ -1013,7 +1015,8 @@ function phraseLanguageModel(indices: SearchIndexState[], field: string, separat
     const sourcePath = sourceFieldPath(index.metadata.mappings, field);
     const analyzer = phraseIndexAnalyzer(index, field);
     const shingles = phraseShingleSettings(index, analyzer);
-    for (const document of index.documents.values()) {
+    for (const stored of index.documents.values()) {
+      const document = indexedDocument(stored, index.metadata.mappings, index.metadata.settings);
       const rawValue = fieldValue(document.source, sourcePath);
       for (const value of flatten(rawValue)) {
         if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") continue;

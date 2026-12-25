@@ -8,15 +8,63 @@ const isoFormats = new Set([
 ]);
 const utcDate = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?Z)?$/;
 
-/** Splits a mapping `format` into the names and patterns that `parseIngestDateValue` understands. */
+const splitFormats = new Map<string, string[]>();
+
+/** Splits a mapping `format` into the names and patterns that `parseIngestDateValue` understands. Callers must not change the list. */
 export function dateFieldFormats(format: unknown): string[] {
-  return String(format ?? defaultDateFormat).split("||").map((entry) => {
+  const text = String(format ?? defaultDateFormat);
+  const known = splitFormats.get(text);
+  if (known) return known;
+  const formats = text.split("||").map((entry) => {
     const name = entry.trim();
     if (isoFormats.has(name)) return "ISO8601";
     if (name === "strict_date" || name === "date") return "yyyy-MM-dd";
     if (name === "basic_date") return "yyyyMMdd";
     return name;
   });
+  // Requests can name any format, so the list of known ones must not grow forever.
+  if (splitFormats.size >= 1_000) splitFormats.clear();
+  splitFormats.set(text, formats);
+  return formats;
+}
+
+function digits(value: string, start: number, count: number): number {
+  let number = 0;
+  for (let index = start; index < start + count; index += 1) {
+    const digit = value.charCodeAt(index) - 48;
+    if (digit < 0 || digit > 9) return Number.NaN;
+    number = number * 10 + digit;
+  }
+  return number;
+}
+
+/** Reads the most common dates, `2024-01-31` and `2024-01-31T10:20:30.123Z`, or returns NaN. Most of the time of a date aggregation goes into this. */
+function plainUtcMillis(value: string): number {
+  const length = value.length;
+  if (length !== 10 && length !== 20 && length !== 24 || value.charCodeAt(4) !== 45 || value.charCodeAt(7) !== 45) return Number.NaN;
+  const year = digits(value, 0, 4);
+  const month = digits(value, 5, 2);
+  const day = digits(value, 8, 2);
+  // `Date.UTC` reads years below 100 differently, and the last days of a month need a calendar.
+  if (!(year >= 100 && month >= 1 && month <= 12 && day >= 1 && day <= 28)) return Number.NaN;
+  if (length === 10) return Date.UTC(year, month - 1, day);
+  if (value.charCodeAt(10) !== 84 || value.charCodeAt(13) !== 58 || value.charCodeAt(16) !== 58 || value.charCodeAt(length - 1) !== 90) return Number.NaN;
+  const hour = digits(value, 11, 2);
+  const minute = digits(value, 14, 2);
+  const second = digits(value, 17, 2);
+  if (!(hour <= 23 && minute <= 59 && second <= 59)) return Number.NaN;
+  if (length === 20) return Date.UTC(year, month - 1, day, hour, minute, second);
+  return value.charCodeAt(19) === 46 ? Date.UTC(year, month - 1, day, hour, minute, second, digits(value, 20, 3)) : Number.NaN;
+}
+
+/** Whether a value is a date that every ISO 8601 format accepts. A false answer means nothing. */
+export function isPlainUtcDate(value: unknown): boolean {
+  return typeof value === "string" && !Number.isNaN(plainUtcMillis(value));
+}
+
+/** Whether a date already looks the way `Date.toISOString` writes it. */
+export function isPlainUtcTimestamp(value: unknown): boolean {
+  return typeof value === "string" && value.length === 24 && !Number.isNaN(plainUtcMillis(value));
 }
 
 /** Reads a document date as epoch milliseconds, or NaN. Dates without a time zone are UTC. */
@@ -29,6 +77,8 @@ export function dateMillis(value: unknown, format?: unknown): number {
   }
   if (value instanceof Date) return value.getTime();
   if (typeof value !== "string") return Number.NaN;
+  const plain = plainUtcMillis(value);
+  if (!Number.isNaN(plain)) return plain;
   const timestamp = utcDate.test(value) ? Date.parse(value) : Number.NaN;
   if (Number.isFinite(timestamp)) return timestamp;
   return parseIngestDateValue(value, dateFieldFormats(format), "UTC", "en", true)?.date.getTime()

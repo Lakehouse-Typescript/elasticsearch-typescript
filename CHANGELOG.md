@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Support `include`, `exclude`, `order` lists, `min_doc_count: 0`, `format` and `script` in `terms` aggregations, and `script` in metric aggregations.
+- Support `sort`, `from`, `fields`, `docvalue_fields`, `highlight` and scores in `top_hits`.
+- Return `meta` with every aggregation, and `*_as_string` values for metrics of dates or with a `format`.
+- Support `_script` and `_geo_distance` sorts, and `nested` with a `filter` in sorts.
+- Support queries, sorts and aggregations on `_index`, `_routing` and `_ignored`, and queries on `_id`. `_index` also matches aliases and data streams.
+- Support `typed_keys` and `rest_total_hits_as_int` in searches. The official Java and .NET clients need `typed_keys` to read aggregations.
+- Return `_ignored` with hits, and the shared value with collapsed hits.
+
+### Changed
+
+- Searches count up to 10,000 hits unless `track_total_hits` is set, and report larger totals as `"relation": "gte"`. `track_total_hits: false` leaves the total out. Scrolls and `_count` stay exact.
+- Aggregating or sorting on `text` fields without `fielddata`, or on fields without `doc_values`, returns a 400 error. So do numeric aggregations on keywords, sorts on unmapped fields without `unmapped_type`, and queries on fields that are neither indexed nor have doc values.
+- `terms` aggregations reject unknown options, a `size` of 0 and unknown `order` paths. Keys of boolean fields are `1` and `0`, with `key_as_string`.
+- Strings sort by code point instead of by language rules, and `ip` fields sort by address.
+- Pivot transforms create their destination with mappings deduced from the source, so that grouped keywords stay keywords.
+- Searches, sorts, aggregations and highlighting are several times faster. Queries read matching documents from the index instead of testing every document, and only the hits of the requested page are sorted.
+- Requests no longer copy the mappings of every index on the node, so they stay fast on nodes with many indices.
+- Dates in custom formats, such as `yyyy/MM/dd`, are parsed much faster when documents are indexed and in ES|QL.
+- ES|QL reads tables of more than 10,000 rows in two searches instead of one for every 10,000 rows, and `index.max_result_window` no longer limits it.
+- `match` with `operator: and` requires all terms and ignores `minimum_should_match`.
+
+### Fixed
+
+- Searches use the indexed values of a document instead of its JSON. `copy_to`, `null_value`, coercion, `ignore_malformed`, `ignore_above`, `enabled: false` and `normalizer` now apply to queries, sorts, aggregations, SQL, ES|QL and EQL alike. `_source` is returned as it was sent.
+- Field names with dots, such as `"log.level"`, are mapped as objects and can be searched.
+- Queries on `_id` and `_index` matched nothing, so `_delete_by_query` with `must_not` on `_id` deleted the documents that it should keep.
+- `filter` and `filters` aggregations use the mapping, so multi-fields, aliases, IP ranges and nested fields match.
+- Transforms can group and select by multi-fields such as `user.keyword`. They produced no documents before.
+- `date_histogram` keys use the format of the date field.
+- `exists` finds values in objects, aliases, and geo, vector, range, completion and flattened fields. It returned no hits for them unless it was combined with other clauses.
+- `match` on a multi-field, such as `title.en`, analyzes the query with the analyzer of that multi-field.
+- Sorts on `long` and `unsigned_long` fields order integers beyond 2^53 by value when they were sent as strings.
+- `prefix` queries with an empty value and `wildcard` queries for `*` no longer match documents without the field.
+- A `date_histogram` or `histogram` with sub-aggregations works inside other bucket aggregations. Such searches could fail with a 503 error.
+
 ## 0.3.0 — 2026-12-24
 
 ### Added

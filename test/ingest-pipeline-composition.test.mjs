@@ -1014,6 +1014,34 @@ test("dissect supports delimited fields, skipped keys, ordered appends, and dyna
   });
 });
 
+test("CSV applies empty_value to trailing empty fields but leaves missing fields unset", async (t) => {
+  const baseUrl = await startServer(t);
+  await putPipeline(baseUrl, "csv-orders", {
+    processors: [{ csv: {
+      field: "message",
+      target_fields: ["id", "status", "region"],
+      empty_value: "UNKNOWN",
+      trim: true,
+    } }],
+  });
+  const cases = [
+    ["42,paid,", { id: "42", status: "paid", region: "UNKNOWN" }],
+    ['42,paid,""', { id: "42", status: "paid", region: "UNKNOWN" }],
+    ["42,paid,  ", { id: "42", status: "paid", region: "UNKNOWN" }],
+    ["42,,", { id: "42", status: "UNKNOWN", region: "UNKNOWN" }],
+    ["42,paid", { id: "42", status: "paid" }],
+    ["", {}],
+  ];
+  const result = await request(baseUrl, "/_ingest/pipeline/csv-orders/_simulate", "POST", {
+    docs: cases.map(([message]) => ({ _source: { message } })),
+  });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.deepEqual(
+    result.body.docs.map(({ doc }) => doc._source),
+    cases.map(([message, fields]) => ({ message, ...fields })),
+  );
+});
+
 test("CSV parses escaped quotes, custom separators, trimming, and empty values", async (t) => {
   const baseUrl = await startServer(t);
   await putPipeline(baseUrl, "csv-events", {

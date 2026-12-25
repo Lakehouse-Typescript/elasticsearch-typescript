@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { indexedSource } from "./indexed-source.js";
 import { zstdCompressSync } from "node:zlib";
 import { analyzedTokens } from "./analysis.js";
 import { ownValue } from "./safe-path.js";
@@ -1048,7 +1049,7 @@ function collectLucenePostingFields(
         addLuceneMappedValue(fields, docValuesFields, path, undefined, value, documentId, settings, positionOffsets);
       }
     };
-    visit(document.source, "");
+    visit(indexedSource(document.source, mappings, settings).source, "");
   });
   return { postings: fields, docValues: docValuesFields };
 }

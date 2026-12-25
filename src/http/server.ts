@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { indexedSource } from "../core/indexed-source.js";
 import {
   type Server as HttpServer,
   type IncomingMessage,
@@ -292,6 +293,7 @@ import {
 } from "./request-parameters.js";
 import { sendBinary, sendJson, sendText, setResponseFormatting, stringifyJsonWithBigInts } from "./response.js";
 import { assertSearchBody, parseSearchRequest } from "./search-request.js";
+import { typedAggregations, typedSuggestions } from "./typed-keys.js";
 import {
   authenticateRequest,
   authorizeGeoShapeReferences,
@@ -1855,7 +1857,7 @@ function clusterAllocationSettingsKey(engine: ElasticsearchEngine) {
         .filter(([name]) => name.startsWith("cluster.routing.allocation.") || name.startsWith("cluster.routing.rebalance."))));
 }
 
-function shardAllocationPlan(engine: ElasticsearchEngine, cluster: ClusterMembership, indices = engine.listIndices(), nodes = eligibleDataNodes(engine, cluster), assignments = engine.getShardAllocationAssignments(), awarenessNodes = clusterDataNodes(cluster), rebalance = true, diskRelocationAllowed = true) {
+function shardAllocationPlan(engine: ElasticsearchEngine, cluster: ClusterMembership, indices = engine.viewIndices(), nodes = eligibleDataNodes(engine, cluster), assignments = engine.getShardAllocationAssignments(), awarenessNodes = clusterDataNodes(cluster), rebalance = true, diskRelocationAllowed = true) {
     const shardSizes = new Map();
     for (const metadata of indices) {
         if (metadata.state === "closed")
@@ -2309,7 +2311,7 @@ async function reconcileClusterShardAllocationsOnce(context: HttpContext) {
     const clusterSettings = effectiveClusterSettings(engine);
     const dataNodes = clusterDataNodes(cluster);
     const nodeById = new Map(dataNodes.map((node) => [node.id, node]));
-    const metadataByName = new Map(engine.listIndices().map((metadata) => [metadata.name, metadata]));
+    const metadataByName = new Map(engine.viewIndices().map((metadata) => [metadata.name, metadata]));
     const diskPressure = current.some((assignment) => {
         if (assignment.state !== "STARTED" || !assignment.nodeId)
             return false;
@@ -2326,7 +2328,7 @@ async function reconcileClusterShardAllocationsOnce(context: HttpContext) {
         return;
     const currentByKey = new Map(current.map((assignment) => [allocationAssignmentKey(assignment), assignment]));
     const eligibleNodeIds = new Set(nodes.map((node) => node.id));
-    const desired = assignmentsFromPlan(shardAllocationPlan(engine, cluster, engine.listIndices(), nodes, current, dataNodes, true, diskRelocationAllowed));
+    const desired = assignmentsFromPlan(shardAllocationPlan(engine, cluster, engine.viewIndices(), nodes, current, dataNodes, true, diskRelocationAllowed));
     const desiredByKey = new Map(desired.map((assignment) => [allocationAssignmentKey(assignment), assignment]));
     const primaryTerms = [];
     for (const assignment of desired) {
@@ -2397,7 +2399,7 @@ function allocationDiskMetricsKey(nodes: ClusterNodeInfo[]) {
 }
 
 async function reconcileDiskWatermarkBlocks(engine: ElasticsearchEngine, cluster: ClusterMembership) {
-    const changes = diskWatermarkBlockChanges(engine.listIndices(), engine.getShardAllocationAssignments(), clusterDataNodes(cluster), effectiveClusterSettings(engine));
+    const changes = diskWatermarkBlockChanges(engine.viewIndices(), engine.getShardAllocationAssignments(), clusterDataNodes(cluster), effectiveClusterSettings(engine));
     if (changes.set.length > 0) {
         await engine.putSettings(changes.set.join(","), { "index.blocks.read_only_allow_delete": true });
     }
@@ -7057,15 +7059,15 @@ async function handleAsyncSearchSubmit(context: HttpContext, request: IncomingMe
         keepAlive: url.searchParams.get("keep_alive") ?? undefined,
         keepOnCompletion: url.searchParams.get("keep_on_completion") === "true",
     });
-    sendJson(response, 200, presentAsyncSearch(result, searchRequest));
+    sendJson(response, 200, presentAsyncSearch(result, searchRequest, url));
 }
 
-function presentAsyncSearch(result: Record<string, unknown>, request: SearchRequest | undefined) {
+function presentAsyncSearch(result: Record<string, unknown>, request: SearchRequest | undefined, url: URL) {
     const searchResponse = asObject(result.response);
     const hits = asObject(searchResponse?.hits);
     if (!searchResponse || !Array.isArray(hits?.hits))
         return redactWatcherHistoryPayload(result);
-    return redactWatcherHistoryPayload({ ...result, response: presentSearchResult(searchResponse as unknown as SearchResult, request) });
+    return redactWatcherHistoryPayload({ ...result, response: presentSearchResult(searchResponse as unknown as SearchResult, request, url) });
 }
 
 function bulkError(error: unknown) {
@@ -7261,7 +7263,7 @@ async function handleBulk(context: HttpContext, request: IncomingMessage, respon
                         const primary = canRoute && id
                             ? primaryNodeForDocumentWrite(context, indexName, id, routing, action === "delete" || (action === "update" && updateBody?.upsert === undefined && updateBody?.doc_as_upsert !== true), localOnly ? localAllocationPlans : undefined)
                             : undefined;
-                        if (primary && primary.id !== context.cluster.localNode.id && id) {
+                        if (primary && primary.id !== context.cluster.localNodeId && id) {
                             const parameters = new URLSearchParams();
                             if (routing !== undefined)
                                 parameters.set("routing", routing);
@@ -7517,7 +7519,7 @@ async function handleMultiSearch(context: HttpContext, request: IncomingMessage,
             const searchRequest = parseSearchRequest(body, url);
             if (header.routing !== undefined)
                 searchRequest.routing = String(header.routing);
-            responses.push(presentSearchResult(await executeSearchWithShardFallback(context, selectedIndex, searchRequest), searchRequest));
+            responses.push(presentSearchResult(await executeSearchWithShardFallback(context, selectedIndex, searchRequest), searchRequest, url));
         }
         catch (error) {
             responses.push({ error: bulkError(error), status: error instanceof ApiError ? error.statusCode : 500 });
@@ -7604,7 +7606,7 @@ async function handleFleetMultiSearch(context: HttpContext, request: IncomingMes
             const searchRequest = parseSearchRequest(body, url);
             if (header.routing !== undefined)
                 searchRequest.routing = String(header.routing);
-            responses.push(presentSearchResult(await executeSearchWithShardFallback(context, selectedIndex, searchRequest), searchRequest));
+            responses.push(presentSearchResult(await executeSearchWithShardFallback(context, selectedIndex, searchRequest), searchRequest, url));
         }
         catch (error) {
             responses.push({ error: bulkError(error), status: error instanceof ApiError ? error.statusCode : 500 });
@@ -7633,7 +7635,7 @@ async function dispatchFleetRequest(context: HttpContext, request: IncomingMessa
         const hasBody = Number(request.headers["content-length"] ?? 0) > 0 || request.headers["transfer-encoding"] !== undefined;
         const body = method === "GET" && !hasBody ? {} : await readJson(request, context.maxRequestBytes);
         const searchRequest = parseSearchRequest(body, url);
-        sendJson(response, 200, presentSearchResult(await executeSearchWithShardFallback(context, first, searchRequest), searchRequest));
+        sendJson(response, 200, presentSearchResult(await executeSearchWithShardFallback(context, first, searchRequest), searchRequest, url));
         return true;
     }
     if (first && !first.startsWith("_") && second === "_fleet" && third === "global_checkpoints"
@@ -7668,7 +7670,7 @@ async function handleMultiSearchTemplate(context: HttpContext, request: Incoming
             const searchRequest = parseSearchRequest(rendered.template_output, url);
             if (header.routing !== undefined)
                 searchRequest.routing = String(header.routing);
-            responses.push(presentSearchResult(await executeSearchWithShardFallback(context, selectedIndex, searchRequest), searchRequest));
+            responses.push(presentSearchResult(await executeSearchWithShardFallback(context, selectedIndex, searchRequest), searchRequest, url));
         }
         catch (error) {
             responses.push({ error: bulkError(error), status: error instanceof ApiError ? error.statusCode : 500 });
@@ -9050,10 +9052,37 @@ function redactWatcherHistorySearch(result: SearchResult) {
  * them only when the request asks for them through `version`, `seq_no_primary_term`, or a sort.
  * Likewise, a search sorted by fields alone reports no scores unless it sets `track_scores`.
  */
-function presentSearchResult(result: SearchResult, request: SearchRequest | undefined) {
-    redactWatcherHistorySearch(result);
-    if (!request)
+/** Totals are counted up to this number unless a search asks for more. */
+const defaultTotalHitsLimit = 10_000;
+
+/** Writes the total like Elasticsearch: left out, as an object with a relation, or as a plain number for old clients. */
+function presentTotalHits(result: SearchResult, request: SearchRequest, url: URL) {
+    const { total, ...hits } = result.hits;
+    if (request.track_total_hits === false)
+        return { ...result, hits };
+    if (url.searchParams.get("rest_total_hits_as_int") === "true")
+        return { ...result, hits: { total: total.value, ...hits } };
+    return request.track_total_hits === undefined && request.scroll === undefined && total.value > defaultTotalHitsLimit
+        ? { ...result, hits: { total: { value: defaultTotalHitsLimit, relation: "gte" }, ...hits } } : result;
+}
+
+function presentTypedKeys<Result extends { aggregations?: unknown; suggest?: unknown }>(result: Result, request: SearchRequest, url: URL): Result {
+    if (!queryBooleanParameter(url, "typed_keys", false))
         return result;
+    const aggregations = asObject(result.aggregations);
+    const suggestions = asObject(result.suggest);
+    return {
+        ...result,
+        ...(aggregations ? { aggregations: typedAggregations(aggregations, asObject(request.aggs ?? request.aggregations) ?? {}) } : {}),
+        ...(suggestions ? { suggest: typedSuggestions(suggestions, asObject(request.suggest) ?? {}) } : {}),
+    };
+}
+
+function presentSearchResult(searchResult: SearchResult, request: SearchRequest | undefined, url: URL) {
+    redactWatcherHistorySearch(searchResult);
+    if (!request)
+        return searchResult;
+    const result = presentTypedKeys(presentTotalHits(searchResult, request, url), request, url);
     const keepVersion = request.version === true;
     const keepSequence = request.seq_no_primary_term === true;
     const keepSort = request.sort !== undefined || request.pit !== undefined || request.search_after !== undefined;
@@ -10262,7 +10291,7 @@ function rankFeaturesFieldMapping(metadata: IndexMetadata, field: string) {
 }
 
 async function prepareSemanticTextSearch(context: HttpContext, patterns: string|undefined, request: SearchRequest, options: {rewriteSemanticTextMatch?: boolean} = {}, indexOptions: ResolveIndexOptions = {}) {
-    const indices = context.engine.listIndices(patterns ?? "*", indexOptions);
+    const indices = context.engine.viewIndices(patterns ?? "*", indexOptions);
     const embeddingCache = new Map();
     const automaticPrefilterKnnQueries = new WeakSet();
     const queryClauses = (value: unknown) => Array.isArray(value)
@@ -11160,7 +11189,7 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
             const rendered = context.engine.renderSearchApplication(third, searchApplicationParams(body, url));
             authorizeGeoShapeReferences(context, principal, rendered);
             const searchRequest = parseSearchRequest(rendered, url);
-            sendJson(response, 200, presentSearchResult(context.engine.search(third, searchRequest), searchRequest));
+            sendJson(response, 200, presentSearchResult(context.engine.search(third, searchRequest), searchRequest, url));
             return;
         }
         throw notFound("no_handler_found_exception", "no handler found for " + method + " " + url.pathname);
@@ -14117,7 +14146,7 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
             if (!document)
                 throw badRequest("context_setup.document is required and must be an object");
             const indexMetadata = context.engine.getIndex(setup.index);
-            const docValues = painlessDocValuesForDocument(document, indexMetadata.mappings, (id) => context.engine.getStoredScriptDefinition(id), indexMetadata.settings);
+            const docValues = painlessDocValuesForDocument(indexedSource(document, indexMetadata.mappings, indexMetadata.settings).source, indexMetadata.mappings, (id) => context.engine.getStoredScriptDefinition(id), indexMetadata.settings);
             mappedDocValues = docValues.values;
             rankVectorFields = docValues.rankVectorFields;
             dateFields = docValues.dateFields;
@@ -14125,7 +14154,9 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
             if (scriptContext === "score" && setup.query !== undefined) {
                 if (!asObject(setup.query))
                     throw badRequest("context_setup.query must be an object");
-                scriptScore = scoreQuery(document, "_execute", setup.query, indexMetadata.mappings);
+                scriptScore = scoreQuery(document, "_execute", setup.query, indexMetadata.mappings, {
+                    mappings: indexMetadata.mappings, settings: indexMetadata.settings, indexName: indexMetadata.name,
+                });
             }
         }
         const params = asObject(scriptBody.params) ?? {};
@@ -14189,7 +14220,7 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
         const rendered = context.engine.renderSearchTemplate(body);
         const searchRequest = parseSearchRequest(rendered.template_output, url);
         authorizeGeoShapeReferences(context, principal, searchRequest);
-        sendJson(response, 200, presentSearchResult(await executeSearchWithShardFallback(context, first === "_search" ? undefined : first, searchRequest, resolveRequestIndexOptions(url, true)), searchRequest));
+        sendJson(response, 200, presentSearchResult(await executeSearchWithShardFallback(context, first === "_search" ? undefined : first, searchRequest, resolveRequestIndexOptions(url, true)), searchRequest, url));
         return;
     }
     if (first === "_async_search" && parts.length === 1 && method === "POST") {
@@ -14206,7 +14237,7 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
             ...(url.searchParams.has("wait_for_completion_timeout") ? { waitForCompletionTimeout: url.searchParams.get("wait_for_completion_timeout") } : {}),
             ...(url.searchParams.has("return_intermediate_results") ? { returnIntermediateResults: url.searchParams.get("return_intermediate_results") === "true" } : {}),
         });
-        sendJson(response, 200, presentAsyncSearch(result, context.engine.asyncSearchRequest(second)));
+        sendJson(response, 200, presentAsyncSearch(result, context.engine.asyncSearchRequest(second), url));
         return;
     }
     if (first === "_async_search" && second && parts.length === 2 && method === "DELETE") {
@@ -14234,7 +14265,7 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
                 throw badRequest("scroll request requires a scroll_id");
             const keepAlive = body.scroll ?? url.searchParams.get("scroll") ?? "1d";
             const page = context.engine.scroll(scrollId, keepAlive);
-            sendJson(response, 200, presentSearchResult(page, context.engine.scrollSearchRequest(scrollId)));
+            sendJson(response, 200, presentSearchResult(page, { track_total_hits: true, ...context.engine.scrollSearchRequest(scrollId) }, url));
             return;
         }
     }
@@ -14292,7 +14323,7 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
         }
         authorizeGeoShapeReferences(context, principal, searchRequest);
         const searchPattern = first === "_search" ? undefined : first;
-        const result = presentSearchResult(await executeSearchWithShardFallback(context, searchPattern, searchRequest, resolveRequestIndexOptions(url, true)), searchRequest);
+        const result = presentSearchResult(await executeSearchWithShardFallback(context, searchPattern, searchRequest, resolveRequestIndexOptions(url, true)), searchRequest, url);
         sendJson(response, 200, result);
         return;
     }
@@ -14817,22 +14848,23 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
         abortOnPeers: (generationId) => cluster.abortInferenceEncryptionKeyOnPeers(generationId),
     });
     cluster.setDataReplicationRequirementProvider((event) => {
-        let metadata;
+        let indexName: string;
         let shardId;
         if (event.type === "put-document") {
-            metadata = engine.getIndex(event.index);
+            indexName = event.index;
             shardId = event.document.shardId;
         }
         else if (event.type === "delete-document") {
-            metadata = engine.getIndex(event.index);
+            indexName = event.index;
             shardId = event.shardId;
         }
         else if (event.type === "update-index-metadata" && event.documentShardId !== undefined) {
-            metadata = engine.getIndex(event.metadata.name);
+            indexName = event.metadata.name;
             shardId = event.documentShardId;
         }
         else
             return undefined;
+        const metadata = engine.viewIndex(indexName) ?? engine.getIndex(indexName);
         if (shardId === undefined)
             return { primaryAssigned: false, nodeIds: [] };
         const allocationVersion = `${engine.allocationGeneration}:${cluster.nodeCount}:${cluster.masterNodeId}`;
@@ -14879,7 +14911,7 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
     engine.setEventPublisher((entry) => cluster.replicateEvent(entry));
     engine.setEventCommitPublisher((position) => cluster.commitReplicatedEvents(position));
     engine.setEventAbortPublisher((position) => cluster.abortReplicatedEvents(position));
-    engine.setLocalEventBatchAllowed(() => cluster.nodeCount === 1 && cluster.masterNodeId === cluster.localNode.id);
+    engine.setLocalEventBatchAllowed(() => cluster.nodeCount === 1 && cluster.masterNodeId === cluster.localNodeId);
     try {
         await cluster.start();
         if (cluster.masterNodeId === cluster.localNode.id)
