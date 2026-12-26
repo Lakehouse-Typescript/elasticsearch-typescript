@@ -12,7 +12,7 @@ test("CLI help lists options and exits without starting the server", () => {
 		timeout: 2_000,
 	});
 
-	assert.match(output, /Usage: elasticsearch-ts \[options\]/);
+	assert.match(output, /Usage: elasticsearch \[options\]/);
 	assert.match(output, /--security <true\|false>/);
 	assert.match(output, /--version/);
 	assert.doesNotMatch(output, /server listening on/);
@@ -32,6 +32,7 @@ test("CLI version matches the package manifest and exits without starting the se
 
 test("CLI rejects unknown options, missing values, and invalid ports with a usage error", () => {
 	for (const [args, message] of [
+		[["--prot"], /unknown option \[--prot\]/],
 		[["--prot", "9201"], /unknown option \[--prot\]/],
 		[["--data"], /--data requires a value/],
 		[["--port", "--security", "false"], /--port requires a value/],

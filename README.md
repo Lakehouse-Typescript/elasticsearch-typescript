@@ -12,6 +12,8 @@ See the [API inventory](docs/api-inventory.md) for endpoint coverage.
 
 ## Install from npm
 
+The installed command is `elasticsearch`. Its aliases are `elasticsearch-ts` and `elasticsearch-typescript`.
+
 Requirements: Node.js 22.15 or newer and npm.
 
 Install the server globally, choose a password for the built-in elastic user, and start it:
@@ -19,10 +21,10 @@ Install the server globally, choose a password for the built-in elastic user, an
 ```sh
 npm install --global elasticsearch-typescript
 export ELASTICSEARCH_PASSWORD='choose-a-local-password'
-elasticsearch-ts --data ./data --host 127.0.0.1 --port 9200
+elasticsearch --data ./data --host 127.0.0.1 --port 9200
 ```
 
-Run `elasticsearch-ts --help` to list options or `elasticsearch-ts --version` to check the installed version.
+Run `elasticsearch --help` to list options or `elasticsearch --version` to check the installed version.
 
 The server creates local certificates and prints the CA path at startup. Trust that CA when connecting over HTTPS:
 

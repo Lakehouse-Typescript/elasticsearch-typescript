@@ -2,6 +2,11 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
+const invokedName = process.argv[1]?.split(/[\\/]/).pop();
+const cliName = invokedName === "elasticsearch-ts" || invokedName === "elasticsearch-typescript"
+  ? invokedName
+  : "elasticsearch";
+
 /** A command-line mistake: reported as a one-line message rather than a stack trace. */
 class UsageError extends Error {}
 
@@ -74,38 +79,37 @@ function readOptions(args: string[]): {
     if (!argument.startsWith("--")) throw new UsageError(`unexpected argument [${argument}]`);
     const separator = argument.indexOf("=");
     const name = separator === -1 ? argument : argument.slice(0, separator);
-    let value: string | undefined;
-    if (separator !== -1) value = argument.slice(separator + 1);
-    else {
-      value = args[index + 1];
+    const readValue = (): string => {
+      if (separator !== -1) return argument.slice(separator + 1);
+      const value = args[++index];
       if (value === undefined || value.startsWith("--")) throw new UsageError(`${name} requires a value`);
-      index += 1;
-    }
-    if (name === "--data") options.dataPath = value;
-    else if (name === "--config") options.configPath = value;
-    else if (name === "--host") options.host = value;
-    else if (name === "--port") options.port = portValue(name, value);
-    else if (name === "--http-advertise-host") options.httpAdvertiseHost = value;
-    else if (name === "--cluster-name") options.clusterName = value;
-    else if (name === "--node-name") options.nodeName = value;
-    else if (name === "--node-roles") options.nodeRoles = listValue(value);
-    else if (name === "--transport-host") options.transportHost = value;
-    else if (name === "--transport-advertise-host") options.transportAdvertiseHost = value;
-    else if (name === "--transport-port") options.transportPort = portValue(name, value);
-    else if (name === "--transport-tls") options.transportTls = booleanValue(name, value);
-    else if (name === "--transport-tls-certificate") options.transportTlsCertificate = value;
-    else if (name === "--transport-tls-private-key") options.transportTlsPrivateKey = value;
-    else if (name === "--transport-tls-ca") options.transportTlsCa = value;
-    else if (name === "--transport-tls-enrollment-ca-certificate") options.transportTlsEnrollmentCaCertificate = value;
-    else if (name === "--discovery-seed-hosts") options.discoverySeedHosts = listValue(value);
-    else if (name === "--path-repo") options.pathRepo = listValue(value);
-    else if (name === "--http-tls") options.httpTls = booleanValue(name, value);
-    else if (name === "--http-tls-certificate") options.httpTlsCertificate = value;
-    else if (name === "--http-tls-private-key") options.httpTlsPrivateKey = value;
-    else if (name === "--http-tls-ca") options.httpTlsCa = value;
-    else if (name === "--http-tls-enrollment-ca-certificate") options.httpTlsEnrollmentCaCertificate = value;
-    else if (name === "--http-tls-enrollment-ca-private-key") options.httpTlsEnrollmentCaPrivateKey = value;
-    else if (name === "--security") options.securityEnabled = booleanValue(name, value);
+      return value;
+    };
+    if (name === "--data") options.dataPath = readValue();
+    else if (name === "--config") options.configPath = readValue();
+    else if (name === "--host") options.host = readValue();
+    else if (name === "--port") options.port = portValue(name, readValue());
+    else if (name === "--http-advertise-host") options.httpAdvertiseHost = readValue();
+    else if (name === "--cluster-name") options.clusterName = readValue();
+    else if (name === "--node-name") options.nodeName = readValue();
+    else if (name === "--node-roles") options.nodeRoles = listValue(readValue());
+    else if (name === "--transport-host") options.transportHost = readValue();
+    else if (name === "--transport-advertise-host") options.transportAdvertiseHost = readValue();
+    else if (name === "--transport-port") options.transportPort = portValue(name, readValue());
+    else if (name === "--transport-tls") options.transportTls = booleanValue(name, readValue());
+    else if (name === "--transport-tls-certificate") options.transportTlsCertificate = readValue();
+    else if (name === "--transport-tls-private-key") options.transportTlsPrivateKey = readValue();
+    else if (name === "--transport-tls-ca") options.transportTlsCa = readValue();
+    else if (name === "--transport-tls-enrollment-ca-certificate") options.transportTlsEnrollmentCaCertificate = readValue();
+    else if (name === "--discovery-seed-hosts") options.discoverySeedHosts = listValue(readValue());
+    else if (name === "--path-repo") options.pathRepo = listValue(readValue());
+    else if (name === "--http-tls") options.httpTls = booleanValue(name, readValue());
+    else if (name === "--http-tls-certificate") options.httpTlsCertificate = readValue();
+    else if (name === "--http-tls-private-key") options.httpTlsPrivateKey = readValue();
+    else if (name === "--http-tls-ca") options.httpTlsCa = readValue();
+    else if (name === "--http-tls-enrollment-ca-certificate") options.httpTlsEnrollmentCaCertificate = readValue();
+    else if (name === "--http-tls-enrollment-ca-private-key") options.httpTlsEnrollmentCaPrivateKey = readValue();
+    else if (name === "--security") options.securityEnabled = booleanValue(name, readValue());
     else throw new UsageError(`unknown option [${name}]`);
   }
   return {
@@ -137,7 +141,7 @@ function readOptions(args: string[]): {
   };
 }
 
-const usage = `Usage: elasticsearch-ts [options]
+const usage = `Usage: ${cliName} [options]
 
 Options:
   --data <path>                                  Data directory (default: ./data)
@@ -184,7 +188,7 @@ try {
   options = readOptions(args);
 } catch (error) {
   if (!(error instanceof UsageError)) throw error;
-  console.error(`elasticsearch-ts: ${error.message}\nRun elasticsearch-ts --help to list the available options.`);
+  console.error(`${cliName}: ${error.message}\nRun ${cliName} --help to list the available options.`);
   process.exit(2);
 }
 const { listenElasticsearchServer } = await import("./http/server.js");
@@ -192,7 +196,7 @@ let server: Awaited<ReturnType<typeof listenElasticsearchServer>>;
 try {
   server = await listenElasticsearchServer(options);
 } catch (error) {
-  console.error(`elasticsearch-ts: failed to start: ${error instanceof Error ? error.message : String(error)}`);
+  console.error(`${cliName}: failed to start: ${error instanceof Error ? error.message : String(error)}`);
   process.exit(1);
 }
 const address = server.address();

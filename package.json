@@ -27,7 +27,9 @@
     "node": ">=22.15.0"
   },
   "bin": {
-    "elasticsearch-ts": "dist/cli.js"
+    "elasticsearch": "dist/cli.js",
+    "elasticsearch-ts": "dist/cli.js",
+    "elasticsearch-typescript": "dist/cli.js"
   },
   "files": [
     "dist/",
