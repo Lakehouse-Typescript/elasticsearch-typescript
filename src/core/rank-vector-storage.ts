@@ -117,8 +117,14 @@ export function serializeStoreEvent(event: StoreEvent): string {
   return JSON.stringify(storeEventForPersistence(event));
 }
 
+/** Only for freshly parsed, unshared events. Validate the stored bytes before calling this. */
+export function restoreParsedStoreEvent(event: StoreEvent): StoreEvent {
+  if (event.type === "put-document" && event.document.rankVectorValues !== undefined) {
+    restoreRankVectorSource(event.document);
+  }
+  return event;
+}
+
 export function restoreStoreEvent(event: StoreEvent): StoreEvent {
-  const result = cloneStoreEvent(event);
-  if (result.type === "put-document") restoreRankVectorSource(result.document);
-  return result;
+  return restoreParsedStoreEvent(cloneStoreEvent(event));
 }

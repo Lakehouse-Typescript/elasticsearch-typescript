@@ -11,7 +11,7 @@ import {
   cloneStoreEvent,
   isStoredRankVectorValuesMap,
   restoreStoredDocumentSource,
-  restoreStoreEvent,
+  restoreParsedStoreEvent,
   serializeStoreEvent,
   storedDocumentForPersistence,
 } from "./rank-vector-storage.js";
@@ -140,26 +140,32 @@ function applyDocumentEvent(documents: Map<string, StoredDocument>, event: Store
 }
 
 function restoreShardSnapshotSource(snapshot: ShardSnapshot): ShardSnapshot {
+  // The snapshot just came from JSON.parse. Only vector fields need reconstruction.
+  const restore = (document: StoredDocument) =>
+    document.rankVectorValues === undefined ? document : restoreStoredDocumentSource(document);
   return {
     ...snapshot,
-    documents: snapshot.documents.map((document) => restoreStoredDocumentSource(document)),
+    documents: snapshot.documents.map(restore),
     ...(snapshot.luceneSegments === undefined ? {} : {
       luceneSegments: snapshot.luceneSegments.map((segment) => ({
         ...segment,
-        documents: segment.documents.map((document) => restoreStoredDocumentSource(document)),
+        documents: segment.documents.map(restore),
       })),
     }),
   };
 }
 
 function storedShardSnapshot(snapshot: ShardSnapshot): ShardSnapshot {
+  // This view is only checksummed and serialized. Leave the in-memory source intact.
+  const store = (document: StoredDocument) =>
+    document.rankVectorValues === undefined ? document : storedDocumentForPersistence(document);
   return {
     ...snapshot,
-    documents: snapshot.documents.map((document) => storedDocumentForPersistence(document)),
+    documents: snapshot.documents.map(store),
     ...(snapshot.luceneSegments === undefined ? {} : {
       luceneSegments: snapshot.luceneSegments.map((segment) => ({
         ...segment,
-        documents: segment.documents.map((document) => storedDocumentForPersistence(document)),
+        documents: segment.documents.map(store),
       })),
     }),
   };
@@ -686,7 +692,7 @@ export class ShardDataStore {
       }
       state.lastSequenceNumber = sequenceNumber;
       applyDocumentEvent(state.documents, event);
-      state.pendingEvents.push(restoreStoreEvent(event));
+      state.pendingEvents.push(restoreParsedStoreEvent(event));
     });
     try {
       state.translogBytes = (await stat(state.translogPath)).size;
@@ -737,7 +743,7 @@ export class ShardDataStore {
         throw new Error(`Invalid CCR history sequence [${sequenceNumber}] in [${state.historyPath}]`);
       }
       expectedSequenceNumber += 1;
-      state.historyEvents.push(restoreStoreEvent(event));
+      state.historyEvents.push(restoreParsedStoreEvent(event));
     });
     if (foundFile) {
       if (firstLine || expectedSequenceNumber > state.lastSequenceNumber + 1) {

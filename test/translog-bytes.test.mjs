@@ -26,3 +26,21 @@ test("Translog byte counts include pending writes and survive flush and recovery
   assert.equal(await recovered.translogBytes(metadata, 0), 0);
   assert.equal((await stat(path)).size, 0);
 });
+
+test("replay and snapshot consumers cannot mutate the stored document view", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "elastic-translog-copy-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const metadata = { name: "items", uuid: "items-uuid", settings: {}, mappings: {} };
+  const document = { id: "1", shardId: 0, source: { nested: { values: ["original"] } }, version: 1, seqNo: 0,
+    primaryTerm: 1, indexedAt: "2026-01-01T00:00:00.000Z" };
+  await new ShardDataStore(root).appendIfNew(metadata, 0, { type: "put-document", index: "items", document });
+  const replayed = new ShardDataStore(root);
+  const [{ events }] = await replayed.loadIndex(metadata);
+  events[0].document.source.nested.values.push("changed");
+  assert.deepEqual((await replayed.readDocuments(metadata, 0)).documents.get("1").source, document.source);
+  await replayed.flushShard(metadata, 0, 1, 1, [document]);
+  const reopened = new ShardDataStore(root);
+  const [{ snapshot }] = await reopened.loadIndex(metadata);
+  snapshot.documents[0].source.nested.values.push("changed");
+  assert.deepEqual((await reopened.readDocuments(metadata, 0)).documents.get("1").source, document.source);
+});

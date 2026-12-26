@@ -10,6 +10,7 @@ import { AsyncMutex } from "./mutex.js";
 import {
   cloneStoreEvent,
   restoreStoredDocumentSource,
+  restoreParsedStoreEvent,
   restoreStoreEvent,
   serializeStoreEvent,
   storedDocumentForPersistence,
@@ -276,7 +277,7 @@ export class EventLog {
         const sequence = this.#basePosition + locations.length;
         const previousHash = hashes.at(-1) ?? this.#baseHash;
         hashes.push(hashEvent(sequence, previousHash, storedEvent));
-        if (!replay) events.push(restoreStoreEvent(storedEvent));
+        if (!replay) events.push(restoreParsedStoreEvent(storedEvent));
         locations.push({ offset, length: Buffer.byteLength(line, "utf8") });
       } catch (error) {
         throw new Error(`Invalid event log entry at line ${lineNumber}`, { cause: error });
@@ -323,7 +324,7 @@ export class EventLog {
       try {
         for await (const line of lines) {
           if (!line) continue;
-          await replay(restoreStoreEvent(JSON.parse(line) as StoreEvent));
+          await replay(restoreParsedStoreEvent(JSON.parse(line) as StoreEvent));
           if (++position === this.#committedPosition) break;
         }
       } finally {
@@ -910,7 +911,7 @@ export class EventLog {
       if (hashEvent(sequence, previousHash, event) !== this.hashAt(sequence + 1)) {
         throw new Error(`event [${sequence}] does not match its stored hash`);
       }
-      return restoreStoreEvent(event);
+      return restoreParsedStoreEvent(event);
     } finally {
       closeSync(file);
     }
