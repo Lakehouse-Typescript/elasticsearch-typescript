@@ -1,4 +1,6 @@
-# Elasticsearch features
+# Elasticsearch TypeScript features
+
+[Quick start](README.md#quick-start) · [elasticsearch-typescript](README.md)
 
 ## Index and search documents
 

@@ -14,7 +14,7 @@ Field grants support field patterns and an `except` list. Document restrictions 
 
 Searches see the values that the mapping indexes, not the JSON of the document. `copy_to`, `null_value`, coercion, `ignore_above`, `ignore_malformed` and keyword normalizers therefore apply to queries, sorts, aggregations, `fields`, SQL, ES|QL and EQL. A key with dots, such as `"log.level"`, is the same field as `level` inside a `log` object. `_source` is always returned as it was sent.
 
-Hits list the fields whose values were left out in `_ignored`, which can also be queried. Values of fields that the mapping lacks, or below `enabled: false`, cannot be searched.
+Hits list the fields whose values were left out in `_ignored`, which can also be queried. To search a field, include it in the mapping and enable indexing on its parent objects.
 
 Queries, sorts and aggregations can use `_index` and `_routing`, and queries can use `_id`. `_index` matches the name of an index, its aliases and its data stream.
 

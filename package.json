@@ -1,7 +1,7 @@
 {
   "name": "elasticsearch-typescript",
   "version": "0.5.0",
-  "description": "Index and search documents with a TypeScript server that supports Elasticsearch REST APIs.",
+  "description": "Index and search documents in Node.js through Elasticsearch 9.6-compatible REST APIs.",
   "license": "Apache-2.0",
   "keywords": [
     "elasticsearch",

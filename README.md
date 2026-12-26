@@ -1,11 +1,10 @@
-# Elasticsearch TypeScript
+# Elasticsearch TypeScript — Document search server
 
-Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+Index and search documents in Node.js through Elasticsearch 9.6-compatible REST APIs. This independent TypeScript server stores indexes on disk so your data stays available across restarts.
 
-An independently implemented search server for Node.js, written in TypeScript. It provides Elasticsearch 9.6-compatible REST endpoints and stores index data on disk across restarts.
+Node.js 22.15.0+ · [`elasticsearch-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
 [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/FEATURES.md) · [Guides](docs/) · [Development](#build-and-package) · [License](LICENSE)
-
 
 The npm package is [`elasticsearch-typescript`](https://www.npmjs.com/package/elasticsearch-typescript).
 See the [API inventory](docs/api-inventory.md) for endpoint coverage.
