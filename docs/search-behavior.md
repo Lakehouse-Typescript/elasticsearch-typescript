@@ -32,7 +32,7 @@ The `ip_range`, `geohash_grid` and `significant_terms` aggregations produce buck
 
 Sorts and aggregations need the values of a field. `text` fields without `fielddata: true` and fields with `doc_values: false` return a 400 response, as does a sort on a field that no searched index maps. Use a keyword sub-field, or set `unmapped_type` in the sort.
 
-`collapse` does not support `inner_hits`, and `adjacency_matrix` aggregations are not available. Both return a 400 response.
+Use `collapse` on its own to select one hit per value. Combining it with `inner_hits` returns HTTP 400, as do `adjacency_matrix` aggregations.
 
 Search bodies are validated: an unknown top-level key, an unknown query or a query object with more than one key returns `parsing_exception`. Hits sorted only by fields have a null `_score` unless the request sets `track_scores`.
 
