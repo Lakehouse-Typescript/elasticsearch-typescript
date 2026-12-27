@@ -8,3 +8,4 @@ export {
   SamlAuthenticationError,
   ShardWriteBatchFlushError,
 } from './error-definitions.js';
+export { isApiError } from './error-definitions.js';

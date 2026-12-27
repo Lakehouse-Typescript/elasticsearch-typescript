@@ -115,3 +115,19 @@ export class ShardWriteBatchFlushError extends Error {
     this.name = 'ShardWriteBatchFlushError';
   }
 }
+
+/** Match ApiError and optionally narrow its statusCode. */
+export function isApiError<
+  Value extends ApiError['statusCode'],
+>(
+  error: unknown, status: Value, ...others: Value[]
+): error is ApiError & { readonly statusCode: Value };
+export function isApiError(
+  error: unknown, ...statuses: ApiError['statusCode'][]
+): error is ApiError;
+export function isApiError(
+  error: unknown, ...statuses: ApiError['statusCode'][]
+): error is ApiError {
+  return error instanceof ApiError &&
+    (statuses.length === 0 || statuses.includes(error.statusCode));
+}

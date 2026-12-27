@@ -28,3 +28,4 @@ export type {
   SnapshotContents,
   SnapshotRepositoryDefinition,
 } from "./core/types.js";
+export { isApiError } from "./error-definitions.js";

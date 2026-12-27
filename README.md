@@ -256,3 +256,10 @@ try {
   });
 }
 ```
+
+## Narrow caught errors
+
+Import `isApiError` from `elasticsearch-typescript` or
+`elasticsearch-typescript/errors`. `isApiError(error, 404)` narrows
+`error.statusCode` to `404`. Pass several values to match any of them, or just
+`error` to match the class.
