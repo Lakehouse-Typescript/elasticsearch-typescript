@@ -4,18 +4,13 @@ Index and search documents in Node.js through Elasticsearch 9.6-compatible REST 
 
 Node.js 22.15.0+ · [`elasticsearch-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
-[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/FEATURES.md) · [Guides](docs/) · [Development](#build-and-package) · [License](LICENSE)
-
-The npm package is [`elasticsearch-typescript`](https://www.npmjs.com/package/elasticsearch-typescript).
-See the [API inventory](docs/api-inventory.md) for endpoint coverage.
+[Quick start](#quick-start) · [Search](#create-and-search-data) · [Snapshots](#snapshots) · [Features](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/FEATURES.md) · [Guides](docs/) · [Development](#build-and-package) · [License](LICENSE)
 
 ## Install from npm
 
 The installed command is `elasticsearch`. Its aliases are `elasticsearch-ts` and `elasticsearch-typescript`.
 
-Requirements: Node.js 22.15 or newer and npm.
-
-Install the server globally, choose a password for the built-in elastic user, and start it:
+Install the server globally and choose a password for the built-in `elastic` user.
 
 ```sh
 npm install --global elasticsearch-typescript
@@ -25,7 +20,9 @@ elasticsearch --data ./data --host 127.0.0.1 --port 9200
 
 Run `elasticsearch --help` to list options or `elasticsearch --version` to check the installed version.
 
-The server creates local certificates and prints the CA path at startup. Trust that CA when connecting over HTTPS:
+The server creates local certificates and prints the CA path at startup.
+Open a second terminal in the same directory and set `ELASTICSEARCH_PASSWORD`
+to the same value there. Use the printed CA path for HTTPS requests.
 
 ```sh
 curl --cacert ./data/security/http/http-ca.crt \
@@ -35,9 +32,10 @@ curl --cacert ./data/security/http/http-ca.crt \
 
 ## Quick start
 
-Requirements: Node.js 22.15 or newer and npm.
-
-Clone the repository, install dependencies, build the server, and choose a password for the built-in elastic user:
+If you started the [npm server](#install-from-npm), go straight to
+[creating an index](#create-and-search-data). To run from source, build the
+server and choose a password for the built-in `elastic` user. For an isolated
+test with automatic cleanup, use the [embedded server](#embedded-test-server).
 
 ```sh
 git clone https://github.com/Lakehouse-Typescript/elasticsearch-typescript.git
@@ -48,11 +46,13 @@ export ELASTICSEARCH_PASSWORD='choose-a-local-password'
 npm start -- --data ./data --host 127.0.0.1 --port 9200
 ```
 
-Set --config ./config or ES_PATH_CONF to choose the secure settings directory. See [secure settings](docs/secure-settings.md) for Elasticsearch and TypeScript keystore support.
+Set `--config ./config` or `ES_PATH_CONF` to choose the secure settings directory. See [secure settings](docs/secure-settings.md) for Elasticsearch and TypeScript keystore support.
 
 Recover or remove retained shard data with the [dangling indices API](docs/dangling-indices.md).
 
-A new data directory starts with security and HTTPS enabled. The server creates local certificates under ./data/security/. Trust the HTTP CA certificate when you connect:
+A new data directory starts with security and HTTPS enabled. The server creates
+local certificates under `./data/security/`. Open a second terminal in the
+repository root and set `ELASTICSEARCH_PASSWORD` there to the value you chose.
 
 Generated certificates use ECDSA P-256 and include subject and authority key identifiers for strict TLS validation. Valid CA certificates are reused, and refreshed node certificates keep the same CA. When upgrading from an earlier source build, the server refreshes generated CA files once; clients that keep a copied CA certificate should load the updated path printed at startup.
 
@@ -62,7 +62,7 @@ curl --cacert ./data/security/http/http-ca.crt \
   https://127.0.0.1:9200/
 ```
 
-If ELASTICSEARCH_PASSWORD is not set on first startup, the server creates a password and prints it once. Save it for later requests. Use --http-tls false for local HTTP development.
+Set `ELASTICSEARCH_PASSWORD` before the first start to supply your own password. By default, the server generates one and prints it once. Save it for later requests. Use `--http-tls false` for local HTTP development.
 
 ## Create and search data
 
@@ -112,10 +112,9 @@ Feature areas include search, ES|QL and EQL, vector and geo queries, index and d
 
 ## Embedded test server
 
-Use the testing subpath to start a local server with temporary storage and an
-allocated HTTP port:
-
-Save this as `example.mjs` and run `node example.mjs`.
+Run `npm install elasticsearch-typescript` in the project containing your test.
+Save this as `example.mjs` and run `node example.mjs`. The testing entry point
+starts its own HTTP listener on an available port and uses temporary storage.
 
 ```js
 import { createElasticsearchTestServer } from "elasticsearch-typescript/testing";

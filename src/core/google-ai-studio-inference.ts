@@ -1,3 +1,4 @@
+import { inferenceEvents } from "./inference-events.js";
 import { ApiError, badRequest } from "./errors.js";
 import { honorInferenceRateLimit } from "./inference-service.js";
 import { safeHttpRequest } from "./safe-http.js";
@@ -207,14 +208,9 @@ export async function googleAiStudioCompletionStream(
 }
 
 export async function* wrapGoogleAiStudioCompletionStream(body: ReadableStream<Uint8Array>): AsyncGenerator<Uint8Array> {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
   const encoder = new TextEncoder();
-  let pending = "";
-  const processFrame = (frame: string): Uint8Array | undefined => {
-    const data = frame.split(/\r?\n/).filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trimStart()).join("\n");
-    if (!data || data === "[DONE]") return undefined;
+  const processFrame = (data: string): Uint8Array | undefined => {
+    if (!data) return undefined;
     try {
       const delta = completionText(JSON.parse(data) as unknown);
       return delta.length > 0
@@ -225,22 +221,8 @@ export async function* wrapGoogleAiStudioCompletionStream(body: ReadableStream<U
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    pending += decoder.decode(value, { stream: !done });
-    let boundary = pending.search(/\r?\n\r?\n/);
-    while (boundary >= 0) {
-      const frame = pending.slice(0, boundary);
-      const delimiter = /^\r?\n\r?\n/.exec(pending.slice(boundary))?.[0].length ?? 2;
-      pending = pending.slice(boundary + delimiter);
-      const chunk = processFrame(frame);
-      if (chunk) yield chunk;
-      boundary = pending.search(/\r?\n\r?\n/);
-    }
-    if (done) break;
-  }
-  if (pending.trim()) {
-    const chunk = processFrame(pending);
+  for await (const { data } of inferenceEvents(body)) {
+    const chunk = processFrame(data);
     if (chunk) yield chunk;
   }
   yield encoder.encode("event: message\ndata: [DONE]\n\n");

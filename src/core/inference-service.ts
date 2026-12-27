@@ -1,3 +1,4 @@
+import { inferenceEvents, type InferenceEvent } from "./inference-events.js";
 import { createHash } from "node:crypto";
 import { ApiError, badRequest } from "./errors.js";
 import { safeHttpRequest } from "./safe-http.js";
@@ -1076,11 +1077,7 @@ export async function anthropicChatCompletionStream(
   return sendAnthropicRequest(endpoint, anthropicPayload(endpoint, request, true), timeoutMs, true);
 }
 
-function anthropicStreamFrame(frame: string): { event: string; data: Record<string, unknown> | undefined } {
-  const lines = frame.split(/\r?\n/);
-  const event = lines.find((line) => line.startsWith("event:"))?.slice(6).trim() ?? "";
-  const data = lines.filter((line) => line.startsWith("data:"))
-    .map((line) => line.slice(5).trimStart()).join("\n");
+function anthropicStreamFrame({ event, data }: InferenceEvent): { event: string; data: Record<string, unknown> | undefined } {
   if (!data) return { event, data: undefined };
   try {
     return { event, data: object(JSON.parse(data) as unknown) };
@@ -1094,11 +1091,8 @@ function anthropicStreamingError(): ApiError {
 }
 
 export async function* wrapAnthropicCompletionStream(body: ReadableStream<Uint8Array>): AsyncGenerator<Uint8Array> {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
   const encoder = new TextEncoder();
-  let pending = "";
-  const processFrame = (frame: string): { chunk?: Uint8Array; done: boolean } => {
+  const processFrame = (frame: InferenceEvent): { chunk?: Uint8Array; done: boolean } => {
     const { event, data } = anthropicStreamFrame(frame);
     if (event === "error" || data?.type === "error") throw anthropicStreamingError();
     if (!data) return { done: false };
@@ -1119,26 +1113,8 @@ export async function* wrapAnthropicCompletionStream(body: ReadableStream<Uint8A
     }
     return { done: false };
   };
-  while (true) {
-    const { done, value } = await reader.read();
-    pending += decoder.decode(value, { stream: !done });
-    let boundary = pending.search(/\r?\n\r?\n/);
-    while (boundary >= 0) {
-      const frame = pending.slice(0, boundary);
-      const delimiter = /^\r?\n\r?\n/.exec(pending.slice(boundary))?.[0].length ?? 2;
-      pending = pending.slice(boundary + delimiter);
-      const result = processFrame(frame);
-      if (result.chunk) yield result.chunk;
-      if (result.done) {
-        await reader.cancel();
-        return;
-      }
-      boundary = pending.search(/\r?\n\r?\n/);
-    }
-    if (done) break;
-  }
-  if (pending.trim()) {
-    const result = processFrame(pending);
+  for await (const frame of inferenceEvents(body)) {
+    const result = processFrame(frame);
     if (result.chunk) yield result.chunk;
     if (result.done) return;
   }
@@ -1146,11 +1122,8 @@ export async function* wrapAnthropicCompletionStream(body: ReadableStream<Uint8A
 }
 
 export async function* wrapAnthropicChatCompletionStream(body: ReadableStream<Uint8Array>): AsyncGenerator<Uint8Array> {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   const toolCallIndices = new Map<number, number>();
-  let pending = "";
   let id = "";
   let model = "";
   let inputTokens = 0;
@@ -1172,7 +1145,7 @@ export async function* wrapAnthropicChatCompletionStream(body: ReadableStream<Ui
     delta,
     finish_reason: finishReason,
   });
-  const processFrame = (frame: string): { chunks: Uint8Array[]; done: boolean } => {
+  const processFrame = (frame: InferenceEvent): { chunks: Uint8Array[]; done: boolean } => {
     const { event, data } = anthropicStreamFrame(frame);
     if (event === "error" || data?.type === "error") throw anthropicStreamingError();
     if (!data) return { chunks: [], done: false };
@@ -1247,27 +1220,9 @@ export async function* wrapAnthropicChatCompletionStream(body: ReadableStream<Ui
     }
     return { chunks: [], done: false };
   };
-  while (true) {
-    const { done, value } = await reader.read();
-    pending += decoder.decode(value, { stream: !done });
-    let boundary = pending.search(/\r?\n\r?\n/);
-    while (boundary >= 0) {
-      const frame = pending.slice(0, boundary);
-      const delimiter = /^\r?\n\r?\n/.exec(pending.slice(boundary))?.[0].length ?? 2;
-      pending = pending.slice(boundary + delimiter);
-      const result = processFrame(frame);
-      for (const value of result.chunks) yield value;
-      if (result.done) {
-        await reader.cancel();
-        return;
-      }
-      boundary = pending.search(/\r?\n\r?\n/);
-    }
-    if (done) break;
-  }
-  if (pending.trim()) {
-    const result = processFrame(pending);
-    for (const value of result.chunks) yield value;
+  for await (const frame of inferenceEvents(body)) {
+    const result = processFrame(frame);
+    for (const chunk of result.chunks) yield chunk;
     if (result.done) return;
   }
   yield encoder.encode("event: message\ndata: [DONE]\n\n");
@@ -2085,14 +2040,9 @@ export async function cohereCompletionStream(
 }
 
 export async function* wrapCohereCompletionStream(body: ReadableStream<Uint8Array>): AsyncGenerator<Uint8Array> {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
   const encoder = new TextEncoder();
-  let pending = "";
-  const processFrame = (frame: string): { chunk?: Uint8Array; done: boolean } => {
-    const event = frame.split(/\r?\n/).find((line) => line.startsWith("event:"))?.slice(6).trim();
-    const data = frame.split(/\r?\n/).filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trimStart()).join("\n");
+  const processFrame = (frame: InferenceEvent): { chunk?: Uint8Array; done: boolean } => {
+    const { event, data } = frame;
     if (!data) return { done: false };
     try {
       const parsed = object(JSON.parse(data));
@@ -2117,27 +2067,10 @@ export async function* wrapCohereCompletionStream(body: ReadableStream<Uint8Arra
     return { done: false };
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    pending += decoder.decode(value, { stream: !done });
-    let boundary = pending.search(/\r?\n\r?\n/);
-    while (boundary >= 0) {
-      const frame = pending.slice(0, boundary);
-      const delimiter = /^\r?\n\r?\n/.exec(pending.slice(boundary))?.[0].length ?? 2;
-      pending = pending.slice(boundary + delimiter);
-      const result = processFrame(frame);
-      if (result.chunk) yield result.chunk;
-      if (result.done) {
-        await reader.cancel();
-        return;
-      }
-      boundary = pending.search(/\r?\n\r?\n/);
-    }
-    if (done) break;
-  }
-  if (pending.trim()) {
-    const result = processFrame(pending);
+  for await (const frame of inferenceEvents(body)) {
+    const result = processFrame(frame);
     if (result.chunk) yield result.chunk;
+    if (result.done) return;
   }
   yield encoder.encode("event: message\ndata: [DONE]\n\n");
 }
@@ -2235,56 +2168,28 @@ export async function openAiCompletionStream(
 }
 
 export async function* wrapOpenAiChatCompletionStream(body: ReadableStream<Uint8Array>): AsyncGenerator<Uint8Array> {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let pending = "";
   const encoder = new TextEncoder();
-  const processFrame = (frame: string): Array<{ chunk: Uint8Array; done: boolean }> => {
-    const data = frame.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n");
-    if (!data) return [];
-    if (data === "[DONE]") return [{ chunk: encoder.encode("event: message\ndata: [DONE]\n\n"), done: true }];
+  const processFrame = (data: string): Uint8Array | undefined => {
+    if (!data) return undefined;
     try {
       const parsed = JSON.parse(data) as unknown;
-      return [{ chunk: encoder.encode(`event: message\ndata: ${JSON.stringify({ chat_completion: parsed })}\n\n`), done: false }];
+      return encoder.encode(`event: message\ndata: ${JSON.stringify({ chat_completion: parsed })}\n\n`);
     } catch {
-      return [];
+      return undefined;
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    pending += decoder.decode(value, { stream: !done });
-    let boundary = pending.search(/\r?\n\r?\n/);
-    while (boundary >= 0) {
-      const frame = pending.slice(0, boundary);
-      const delimiter = /^\r?\n\r?\n/.exec(pending.slice(boundary))?.[0].length ?? 2;
-      pending = pending.slice(boundary + delimiter);
-      for (const { chunk, done: frameDone } of processFrame(frame)) {
-        yield chunk;
-        if (frameDone) {
-          await reader.cancel();
-          return;
-        }
-      }
-      boundary = pending.search(/\r?\n\r?\n/);
-    }
-    if (done) break;
-  }
-  if (pending.trim()) {
-    for (const { chunk } of processFrame(pending)) yield chunk;
+  for await (const { data } of inferenceEvents(body)) {
+    const chunk = processFrame(data);
+    if (chunk) yield chunk;
   }
   yield encoder.encode("event: message\ndata: [DONE]\n\n");
 }
 
 export async function* wrapOpenAiCompletionStream(body: ReadableStream<Uint8Array>): AsyncGenerator<Uint8Array> {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
   const encoder = new TextEncoder();
-  let pending = "";
-  const processFrame = (frame: string): Array<{ chunk: Uint8Array; done: boolean }> => {
-    const data = frame.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n");
-    if (!data) return [];
-    if (data === "[DONE]") return [{ chunk: encoder.encode("event: message\ndata: [DONE]\n\n"), done: true }];
+  const processFrame = (data: string): Uint8Array | undefined => {
+    if (!data) return undefined;
     try {
       const parsed = object(JSON.parse(data));
       const choices = Array.isArray(parsed?.choices)
@@ -2294,36 +2199,17 @@ export async function* wrapOpenAiCompletionStream(body: ReadableStream<Uint8Arra
         const delta = object(choice.delta)?.content ?? choice.text;
         return typeof delta === "string" && delta.length > 0 ? [{ delta }] : [];
       });
-      return completion.length === 0 ? [] : [{
-        chunk: encoder.encode(`event: message\ndata: ${JSON.stringify({ completion })}\n\n`),
-        done: false,
-      }];
+      return completion.length === 0
+        ? undefined
+        : encoder.encode(`event: message\ndata: ${JSON.stringify({ completion })}\n\n`);
     } catch {
-      return [];
+      return undefined;
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    pending += decoder.decode(value, { stream: !done });
-    let boundary = pending.search(/\r?\n\r?\n/);
-    while (boundary >= 0) {
-      const frame = pending.slice(0, boundary);
-      const delimiter = /^\r?\n\r?\n/.exec(pending.slice(boundary))?.[0].length ?? 2;
-      pending = pending.slice(boundary + delimiter);
-      for (const { chunk, done: frameDone } of processFrame(frame)) {
-        yield chunk;
-        if (frameDone) {
-          await reader.cancel();
-          return;
-        }
-      }
-      boundary = pending.search(/\r?\n\r?\n/);
-    }
-    if (done) break;
-  }
-  if (pending.trim()) {
-    for (const { chunk } of processFrame(pending)) yield chunk;
+  for await (const { data } of inferenceEvents(body)) {
+    const chunk = processFrame(data);
+    if (chunk) yield chunk;
   }
   yield encoder.encode("event: message\ndata: [DONE]\n\n");
 }
