@@ -9,6 +9,18 @@ import {
 } from '../error-definitions.js';
 
 
+function extremeValue(values: readonly number[], minimum: boolean, ignoreNaN = false): number {
+  let result = Number.NaN;
+  for (const value of values) {
+    if (Number.isNaN(value)) {
+      if (ignoreNaN) continue;
+      return Number.NaN;
+    }
+    result = Number.isNaN(result) ? value : minimum ? Math.min(result, value) : Math.max(result, value);
+  }
+  return result;
+}
+
 export interface PromQLPoint {
   labels: Record<string, string>;
   timestamp: number;
@@ -1546,8 +1558,8 @@ function evalFunction(
       if (values.length > 0 || name === "count_over_time" || name === "present_over_time") {
         if (name === "sum_over_time") value = values.reduce((sum, item) => sum + item, 0);
         else if (name === "avg_over_time") value = values.reduce((sum, item) => sum + item, 0) / values.length;
-        else if (name === "min_over_time") value = Math.min(...values);
-        else if (name === "max_over_time") value = Math.max(...values);
+        else if (name === "min_over_time") value = extremeValue(values, true);
+        else if (name === "max_over_time") value = extremeValue(values, false);
         else if (name === "count_over_time") value = series.samples.length;
         else if (name === "stddev_over_time" || name === "stdvar_over_time") {
           const mean = values.reduce((sum, item) => sum + item, 0) / values.length;
@@ -1564,8 +1576,8 @@ function evalFunction(
         else if (name === "ts_of_first_over_time") value = series.samples[0]!.timestamp / 1_000;
         else if (name === "ts_of_last_over_time") value = series.samples.at(-1)!.timestamp / 1_000;
         else if (name === "ts_of_min_over_time" || name === "ts_of_max_over_time") {
-          const extreme = name === "ts_of_min_over_time" ? Math.min(...values) : Math.max(...values);
-          const sample = [...floatSamples].reverse().find((entry) => entry.value === extreme);
+          const extreme = extremeValue(values, name === "ts_of_min_over_time");
+          const sample = floatSamples.findLast((entry) => entry.value === extreme);
           value = sample ? sample.timestamp / 1_000 : Number.NaN;
         }
       }
@@ -1749,16 +1761,10 @@ function evalAggregate(
       case "sum": value = values.reduce((sum, item) => sum + item, 0); break;
       case "avg": value = values.reduce((sum, item) => sum + item, 0) / values.length; break;
       case "count": value = group.samples.length; break;
-      case "min": {
-        const orderedValues = values.some((item) => !Number.isNaN(item)) ? values.filter((item) => !Number.isNaN(item)) : values;
-        value = Math.min(...orderedValues);
+      case "min":
+      case "max":
+        value = extremeValue(values, expression.name === "min", true);
         break;
-      }
-      case "max": {
-        const orderedValues = values.some((item) => !Number.isNaN(item)) ? values.filter((item) => !Number.isNaN(item)) : values;
-        value = Math.max(...orderedValues);
-        break;
-      }
       case "group": value = 1; break;
       case "stddev": {
         const mean = values.reduce((sum, item) => sum + item, 0) / values.length;

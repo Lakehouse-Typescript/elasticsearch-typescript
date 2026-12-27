@@ -7890,8 +7890,8 @@ function aggregateTimeSeriesValues(operation: string, values: number[]): number 
   if (values.length === 0) return null;
   if (operation === "SUM") return values.reduce((sum, value) => sum + value, 0);
   if (operation === "AVG") return values.reduce((sum, value) => sum + value, 0) / values.length;
-  if (operation === "MIN") return Math.min(...values);
-  if (operation === "MAX") return Math.max(...values);
+  if (operation === "MIN") return values.reduce((best, value) => Math.min(best, value));
+  if (operation === "MAX") return values.reduce((best, value) => Math.max(best, value));
   const sorted = values.slice().sort((left, right) => left - right);
   const middle = Math.floor(sorted.length / 2);
   return sorted.length % 2 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2;

@@ -18824,8 +18824,12 @@ export class ElasticsearchEngine {
         return score ? [{ key: document.key, score: score.score, exactScore: score.score }] : [];
       });
       if (searchSettings.exact !== true && hits.length > 1) {
-        const minScore = Math.min(...hits.map((hit) => hit.score));
-        const maxScore = Math.max(...hits.map((hit) => hit.score));
+        let minScore = Infinity;
+        let maxScore = -Infinity;
+        for (const { score } of hits) {
+          minScore = Math.min(minScore, score);
+          maxScore = Math.max(maxScore, score);
+        }
         for (const hit of hits) {
           const normalized = maxScore === minScore ? 1 : (hit.score - minScore) / (maxScore - minScore);
           hit.score = Math.round(normalized * 255) / 255;
@@ -19122,12 +19126,15 @@ export class ElasticsearchEngine {
       ? diversifiedHits
       : diversifiedHits.filter((hit) => hit._score !== null && hit._score >= effectiveMinScore);
     const page = minScoredHits.slice(from, from + requestSize);
-    const pageScores = page.flatMap((hit) => hit._score === null ? [] : [hit._score]);
+    let maxScore: number | null = null;
+    for (const { _score } of page) {
+      if (_score !== null) maxScore = Math.max(maxScore ?? -Infinity, _score);
+    }
     return {
       ...childResult,
       hits: {
         ...childResult.hits,
-        max_score: pageScores.length > 0 ? Math.max(...pageScores) : null,
+        max_score: maxScore,
         hits: page,
       },
     };

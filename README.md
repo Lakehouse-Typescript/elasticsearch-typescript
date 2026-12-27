@@ -76,11 +76,15 @@ curl --cacert ./data/security/http/http-ca.crt \
 curl --cacert ./data/security/http/http-ca.crt \
   -u "elastic:$ELASTICSEARCH_PASSWORD" \
   -H 'content-type: application/json' \
-  -X PUT https://127.0.0.1:9200/products/_doc/1 \
+  -X PUT 'https://127.0.0.1:9200/products/_doc/1?refresh=true' \
   -d '{"name":"Trail shoe","category":"running","price":89}'
 ```
 
-Search with Query DSL:
+The example requests an immediate refresh so the next search finds
+`Trail shoe`. For bulk ingestion, group writes into a batch and refresh
+once when the batch is ready to search.
+
+Search with Query DSL.
 
 ```sh
 curl --cacert ./data/security/http/http-ca.crt \

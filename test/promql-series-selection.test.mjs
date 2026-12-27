@@ -18,6 +18,18 @@ function query(expression, input = points) {
   return evaluatePromQL(parsePromQL(expression), input, timestamp);
 }
 
+test("range extrema use the last timestamp when samples tie", () => {
+  const series = [4, 1, 4, 1].map((value, i) => ({
+    labels: { __name__: "queue_size" }, timestamp: timestamp - (3 - i) * 1000, value,
+  }));
+  for (const [fn, expected] of [
+    ["min_over_time", 1], ["max_over_time", 4],
+    ["ts_of_min_over_time", timestamp / 1000], ["ts_of_max_over_time", timestamp / 1000 - 1],
+  ]) {
+    assert.equal(query(`${fn}(queue_size[1m])`, series).samples[0].value, expected);
+  }
+});
+
 test("PromQL limitk selects the first k series and supports by grouping", () => {
   const first = query("limitk(3, requests_total)");
   assert.equal(first.type, "vector");
