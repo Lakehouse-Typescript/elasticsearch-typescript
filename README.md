@@ -202,6 +202,17 @@ npm run typecheck
 npm pack --dry-run
 ```
 
+### Replay an event batch
+
+The local event log tests reopen a committed batch and verify the hash chain.
+A second case checks which successful appends reach disk when a later
+operation fails.
+
+```sh
+npm run build
+node --test test/event-log-batch.test.mjs
+```
+
 [lh-pkg]: https://www.npmjs.com/package/elasticsearch-typescript
 [lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
 

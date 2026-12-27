@@ -131,6 +131,8 @@ export interface EsqlExecutionOptions {
   ) => Promise<EsqlFederationTable | undefined>;
 }
 
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 const esqlSourceIndex = Symbol("esqlSourceIndex");
 const esqlSourceId = Symbol("esqlSourceId");
 const esqlSourceDocument = Symbol("esqlSourceDocument");
@@ -2776,7 +2778,7 @@ function evaluateCall(
         return null;
       }
       try {
-        return new TextDecoder("utf-8", { fatal: true }).decode(decoded);
+        return utf8Decoder.decode(decoded);
       } catch {
         return null;
       }

@@ -46,6 +46,10 @@ test("ES|QL string functions follow Unicode and UTF-8 string semantics", async (
     assert.equal(transforms.status, 200, JSON.stringify(transforms.body));
     assert.deepEqual(transforms.body.values, [["  Alpha;Beta;", "Alpha;Beta;", "  Alpha;Beta;", ["Alpha", "Beta", ""], "xyxyxy", "   ", "elastic", "SEARCH"]]);
 
+    const leading = await query(baseUrl, 'ROW decoded = FROM_BASE64("77u/YQ==")');
+    assert.equal(leading.status, 200, JSON.stringify(leading.body));
+    assert.deepEqual(leading.body.values, [["\ufeffa"]]);
+
     const encodings = await query(baseUrl, 'ROW value = "a b+c" | EVAL base64 = TO_BASE64(value), decoded = FROM_BASE64(TO_BASE64(value)), url = URL_ENCODE(value), component = URL_ENCODE_COMPONENT(value), punctuation = URL_ENCODE("~*\'()"), url_decoded = URL_DECODE("a+b%2Bc"), invalid_url = URL_DECODE("%"), invalid_base64 = FROM_BASE64("not base64"), md5 = MD5("abc"), sha1 = SHA1("abc"), sha256 = SHA256("abc")');
     assert.equal(encodings.status, 200, JSON.stringify(encodings.body));
     assert.deepEqual(encodings.body.values, [[
