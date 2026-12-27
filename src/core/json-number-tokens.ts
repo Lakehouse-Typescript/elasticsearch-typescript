@@ -164,6 +164,19 @@ export function exactInteger(token: string, value: number): number | bigint {
   return isUnsafeIntegerToken(token) && Number(token) === value ? BigInt(token) : value;
 }
 
+/** Match unsafe numbers in order. Coercion can add safe numbers to a field, e.g. "5" in a mixed array. */
+export function exactIntegerValues(values: unknown[], tokens: readonly string[] | undefined): unknown[] {
+  if (!tokens || !values.some((value) => typeof value === "number" && !Number.isSafeInteger(value))) return values;
+  const unsafe = tokens.filter((token) => !Number.isSafeInteger(Number(token)));
+  let position = 0;
+  const restored = values.map((value) => {
+    if (typeof value !== "number" || Number.isSafeInteger(value)) return value;
+    const token = unsafe[position++];
+    return token === undefined ? value : exactInteger(token, value);
+  });
+  return position === unsafe.length ? restored : values;
+}
+
 /** Attaches `tokens` to a copied source, but only when it holds an integer that a number cannot represent. */
 export function attachExactIntegerTokens(source: Record<string, unknown>, tokens: JsonNumberTokens | undefined): void {
   if (tokens && hasUnsafeIntegerToken(tokens)) attachJsonNumberTokens(source, filterJsonNumberTokens(source, tokens));
@@ -193,10 +206,19 @@ export function withExactIntegers(value: unknown): unknown {
   return visit(value, "", undefined);
 }
 
-const exactValueClauses = new Set(["term", "terms", "terms_set", "match", "range"]);
+/** Serialize exact integer values as JSON numbers for REST responses and stored search results. */
+export function stringifyJsonWithBigInts(value: unknown, indent?: number): string {
+  const json = JSON as typeof JSON & { rawJSON(value: string): unknown };
+  return json.stringify(value, (_key, entry: unknown) => {
+    if (typeof entry === "bigint") return json.rawJSON(entry.toString());
+    return entry !== null && typeof entry === "object" && hasExactIntegers(entry) ? withExactIntegers(entry) : entry;
+  }, indent);
+}
+
+const exactValueClauses = new Set(["term", "terms", "terms_set", "match", "range", "search_after"]);
 
 /**
- * Keeps the exact digits of large integers in the term-level clauses of a parsed query, as strings.
+ * Keeps the exact digits of large integers in term-level clauses and retriever cursors as strings.
  * Queries travel between nodes as JSON, where neither a number nor a BigInt would survive.
  */
 export function withExactQueryIntegers<T>(query: T): T {

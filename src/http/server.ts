@@ -151,6 +151,8 @@ import {
 import {
   type JsonNumberTokens,
   attachJsonNumberTokens,
+  exactIntegerValues,
+  fieldNumberTokens,
   filterJsonNumberTokens,
   isJsonNumberTokens,
   jsonNumberTokensAtPath,
@@ -9840,6 +9842,12 @@ async function searchWithShardFanOut(context: HttpContext, patterns: string|unde
                 const result = node.id === context.cluster.localNode.id
                     ? await context.engine.searchShard(target.index, target.shard, shardRequest)
                     : await requestNodeJson<SearchResult>(node, `/_internal/search/shard/${encodeURIComponent(target.index)}/${target.shard}`, internalToken, 30_000, "POST", { request: shardRequest }, maxSearchResponseBytes);
+                // The coordinator needs the original integer sort keys before merging remote hits.
+                if (node.id !== context.cluster.localNode.id) {
+                    for (const hit of result.hits.hits) {
+                        if (hit.sort) hit.sort = exactIntegerValues(hit.sort, fieldNumberTokens(hit, "sort"));
+                    }
+                }
                 return { index: target.index, shard: target.shard, result };
             }
             catch (error) {

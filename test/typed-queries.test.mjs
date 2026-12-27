@@ -18,7 +18,8 @@ async function withServer(run) {
         body: typeof body === "string" ? body : JSON.stringify(body),
       }),
     });
-    return { status: response.status, body: await response.json() };
+    const text = await response.text();
+    return { status: response.status, body: JSON.parse(text), text };
   };
   const search = async (index, body) => {
     const response = await request("POST", `/${index}/_search`, body);
@@ -125,6 +126,52 @@ test("dates in any mapped format sort, page, and aggregate as milliseconds", { t
         assert.deepEqual(next.hits.hits.map((hit) => hit._id), ["1"], `${index} after ${after}`);
       }
     }
+  });
+});
+
+test("sort and search_after keep adjacent 64-bit integers distinct", { timeout: 30_000 }, async () => {
+  await withServer(async ({ request, search }) => {
+    const properties = {
+      signed: { type: "long" }, counter: { type: "unsigned_long" }, values: { type: "long" },
+      tag: { type: "keyword" }, ratio: { type: "double" },
+    };
+    await request("PUT", "/counters", { settings: { number_of_shards: 2 }, mappings: { properties } });
+    const min = -(1n << 63n);
+    const max = (1n << 64n) - 1n;
+    for (const i of [0n, 1n, 2n]) {
+      const counter = i === 1n ? `"${max - i}"` : max - i;
+      const ratio = (9n + i) * 10n ** 15n;
+      const doc = `{"signed":${min + i},"counter":${counter},"values":[${min + i},"0",${-min - i - 1n}],"tag":"x","ratio":${ratio}}`;
+      const indexed = await request("PUT", `/counters/_doc/${2n - i}?refresh=true`, doc);
+      assert.equal(indexed.status, 201);
+    }
+
+    for (const [field, order, start, step] of [
+      ["signed", "asc", min, 1n], ["counter", "desc", max, -1n],
+      ["values", "asc", min, 1n], ["values", "desc", -min - 1n, -1n],
+    ]) {
+      const sort = [{ [field]: order }];
+      const page = await request("POST", "/counters/_search", { sort, _source: false });
+      // Inspect the JSON number tokens before the client rounds them.
+      const hits = JSON.parse(page.text, (_key, value, context) =>
+        typeof value === "number" && !Number.isSafeInteger(value) ? BigInt(context.source) : value).hits.hits;
+      assert.deepEqual(hits.map((hit) => [hit._id, ...hit.sort]), [
+        ["2", start], ["1", start + step], ["0", start + 2n * step],
+      ], field);
+      for (const cursor of [String(start + step), `"${start + step}"`]) {
+        const next = await search("counters", `{"sort":${JSON.stringify(sort)},"search_after":[${cursor}]}`);
+        assert.deepEqual(next.hits.hits.map((hit) => hit._id), ["0"], field);
+      }
+    }
+    const after = `{"sort":["tag","counter"],"search_after":["x",${max - 1n}]}`;
+    const multiple = await request("POST", "/counters/_msearch", `{}\n${after}\n`, "application/x-ndjson");
+    assert.deepEqual(multiple.body.responses[0].hits.hits.map((hit) => hit._id), ["2"]);
+    const retrieved = await search("counters", `{"retriever":{"standard":${after}}}`);
+    assert.deepEqual(retrieved.hits.hits.map((hit) => hit._id), ["2"]);
+    const collapsed = await search("counters", { sort: ["signed"], collapse: { field: "signed" } });
+    assert.deepEqual(collapsed.hits.hits.map((hit) => hit._id), ["2", "1", "0"]);
+    const decimal = await search("counters", '{"sort":["ratio"],"search_after":[9007199254740992]}');
+    assert.deepEqual(decimal.hits.hits.map((hit) => hit._id), ["1", "0"]);
   });
 });
 

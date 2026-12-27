@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { ElasticsearchEngine } from "../dist/core/engine.js";
 import { executeEql } from "../dist/core/eql.js";
+import { parseJsonWithNumberTokens } from "../dist/core/json-number-tokens.js";
 
 async function withEngine(run) {
   const path = await mkdtemp(join(tmpdir(), "elastic-indexed-values-"));
@@ -140,6 +141,19 @@ test("text sorts by code point and addresses sort by value", async () => {
     assert.deepEqual(sorted("ip"), byAddress);
     assert.deepEqual(sorted("ip", { search_after: ["10.0.0.9"] }), byAddress.slice(3));
     assert.deepEqual(terms(engine, "ip").map(([key]) => key), byAddress);
+  });
+});
+
+test("async search snapshots preserve exact sort keys across restore and restart", async () => {
+  await withEngine(async (engine, restart) => {
+    await engine.createIndex("docs", { mappings: { properties: { id: { type: "long" } } } });
+    await engine.indexDocument("docs", "1", parseJsonWithNumberTokens('{"id":9007199254740993}'));
+    const { id } = await engine.submitAsyncSearch("docs", { sort: ["id"] }, { keepOnCompletion: true, waitForCompletionTimeout: -1 });
+    const snapshot = JSON.parse(JSON.stringify(engine.captureSnapshotContents(undefined, true, ["async_search"])));
+    await engine.resetSnapshotFeatureStates();
+    await engine.restoreSnapshotContents(snapshot, { featureStates: ["async_search"], renamePattern: "^docs$", renameReplacement: "copy" });
+    const restored = await (await restart()).getAsyncSearch(id);
+    assert.deepEqual(restored.response.hits.hits[0].sort, [9007199254740993n]);
   });
 });
 

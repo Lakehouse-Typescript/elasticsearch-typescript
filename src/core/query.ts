@@ -13,7 +13,7 @@ import {
   attachExactIntegerTokens,
   attachJsonNumberTokens,
   jsonNumberTokensAtPath,
-  exactInteger,
+  exactIntegerValues,
   hasUnsafeIntegerToken,
   jsonNumberTokensFor,
   type JsonNumberTokens,
@@ -295,6 +295,9 @@ function compareIpValues(left: unknown, right: unknown): number {
 /** Compares two values of a `long` field. Those beyond 2^53 can be strings, which keep all of their digits. */
 function compareLongValues(left: unknown, right: unknown): number {
   if (typeof left === "number" && typeof right === "number") return left - right;
+  if ((typeof left === "bigint" || typeof left === "number") && (typeof right === "bigint" || typeof right === "number")) {
+    return left < right ? -1 : left > right ? 1 : 0;
+  }
   const [first, second] = [left, right].map((value) => typeof value === "number" && Number.isInteger(value) ? BigInt(value) : matchIntegerValue(value));
   if (first === undefined || second === undefined) return compareValues(left, right);
   return first < second ? -1 : first > second ? 1 : 0;
@@ -409,11 +412,8 @@ function mappedValuesEqual(actual: unknown, expected: unknown, mapping: Record<s
 /** Restores the exact digits of the `long` values that a JavaScript number has rounded. */
 function exactDocumentValues(document: StoredDocument, values: unknown[], mapping: Record<string, unknown> | undefined, sourceField: string): unknown[] {
   if (mapping?.type !== "long" && mapping?.type !== "unsigned_long") return values;
-  if (!values.some((value) => typeof value === "number" && !Number.isSafeInteger(value))) return values;
   const tokens = document.sourceNumberTokens && ownValue(document.sourceNumberTokens, sourceField);
-  if (tokens?.length !== values.filter((value) => typeof value === "number").length) return values;
-  let position = 0;
-  return values.map((value) => typeof value === "number" ? exactInteger(tokens[position++]!, value) : value);
+  return exactIntegerValues(values, tokens);
 }
 
 function matchesIpQuery(actual: unknown, expected: unknown): boolean {
@@ -12224,6 +12224,15 @@ export function finalizeHistogramAggregations(
   return finalizeChildren(definitions, aggregations);
 }
 
+/** Sorting and collapse must agree on the value of a key, including a long indexed as a decimal string. */
+function sortFieldValues(document: StoredDocument, mappings: Record<string, unknown> | undefined, field: string, value: unknown): unknown[] {
+  const values = flatten(value);
+  const mapping = fieldMapping(mappings, field);
+  if (mapping?.type !== "long" && mapping?.type !== "unsigned_long") return values;
+  const exact = exactDocumentValues(document, values, mapping, sourceFieldPath(mappings, field));
+  return exact.map((entry) => typeof entry === "string" ? matchIntegerValue(entry) ?? entry : entry);
+}
+
 function sortValue(
   sorting: SearchSortField,
   candidate: Candidate,
@@ -12267,7 +12276,7 @@ function sortValue(
     : useDecodedDocValues
     ? Object.hasOwn(candidate.document.docValues!, docValuePath) ? candidate.document.docValues![docValuePath] : []
     : mappedSourceFieldValue(candidate.runtimeSource ?? candidate.document.source, mappings, field, settings);
-  return selectSortValue(sorting, flatten(value));
+  return selectSortValue(sorting, sortFieldValues(document, mappings, field, value));
 }
 
 /** Prepares `sortValue` for the documents of one shard. A field with a single value is read without looking its mapping up again. */
@@ -12287,10 +12296,12 @@ function sortValueReader(
     || sorting.mode !== undefined && sorting.mode !== "min" && sorting.mode !== "max"
     || mapping.fields !== undefined || ["semantic", "token_count", "constant_keyword"].includes(String(mapping.type))
     || sourceFieldPath(mappings, field) !== field || mappingIsRuntimeField(mappings, field) || isNestedField(mappings, field)) return read;
+  const long = mapping.type === "long" || mapping.type === "unsigned_long";
   return (candidate) => {
     if (candidate.document.docValues !== undefined) return read(candidate);
     const value = fieldValue(candidate.runtimeSource ?? candidate.document.source, field);
     if (typeof value !== "string" && typeof value !== "number") return read(candidate);
+    if (long && !Number.isSafeInteger(value)) return read(candidate);
     return mapping.type === "date" ? dateSourceValue(value, mapping.format) : value;
   };
 }
@@ -13589,9 +13600,11 @@ export function searchIndices(
     return [...candidates].sort(compareCandidates).filter((candidate) => {
       const index = indicesByName.get(candidate.index);
       const mappings = runtimeMappingsByIndex.get(`${candidate.index}\u0000${candidate.shardId}`) ?? index?.metadata.mappings;
-      const values = uniqueValues(flatten(mappedSourceFieldValue(
+      const raw = mappedSourceFieldValue(
         candidate.runtimeSource ?? candidate.document.source, mappings, collapsedField, index?.metadata.settings,
-      )).filter((value) => value !== undefined && value !== null));
+      );
+      const values = uniqueValues(sortFieldValues(candidate.document, mappings, collapsedField, raw)
+        .filter((value) => value !== undefined && value !== null));
       if (values.length > 1) throw badRequest(`cannot collapse on multi-valued field [${collapsedField}]`);
       const key = aggregationValueKey(values[0]);
       if (groups.has(key)) return false;
@@ -13600,9 +13613,16 @@ export function searchIndices(
     });
   })() : candidates;
   const searchAfter = Array.isArray(request.search_after) ? request.search_after.map((value, position) => {
-    const mapping = indices.map((index) => fieldMapping(index.metadata.mappings, sorting[position]!.field)).find((entry) => entry?.type === "date");
     if (typeof value === "boolean") return Number(value);
-    return mapping && typeof value === "string" ? dateSourceValue(value, mapping.format) : value;
+    if (typeof value !== "string") return value;
+    const sort = sorting[position]!;
+    if (sort.long) return matchIntegerValue(value) ?? value;
+    const mapping = indices.map((index) => fieldMapping(index.metadata.mappings, sort.field)).find((entry) => entry !== undefined);
+    if (mapping?.type === "date") return dateSourceValue(value, mapping.format);
+    if (decimalTypes.has(String(mapping?.type)) || wholeNumberTypes.has(String(mapping?.type)) || sort.script?.type === "number" || sort.field === "_score") {
+      return Number(value);
+    }
+    return value;
   }) : undefined;
   const pageCandidates = searchAfter
     ? collapsedCandidates.filter((candidate) => compareSortValues(candidate.sortValues, searchAfter, sorting) > 0)

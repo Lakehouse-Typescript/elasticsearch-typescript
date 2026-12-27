@@ -2,18 +2,12 @@ import type { ServerResponse } from "node:http";
 import { encode as encodeCbor } from "cbor2";
 import { encode as encodeSmile } from "smile-js";
 import type { EsqlResult } from "../core/esql.js";
-import { hasExactIntegers, withExactIntegers } from "../core/json-number-tokens.js";
+import { stringifyJsonWithBigInts, withExactIntegers } from "../core/json-number-tokens.js";
 import { encodeEsqlArrow } from "./esql-arrow.js";
 import { applyFilterPath, parseFilterPath } from "./filter-path.js";
 import type { FilterPath } from "./filter-path.js";
 
-export function stringifyJsonWithBigInts(value: unknown, indent?: number): string {
-  const json = JSON as typeof JSON & { rawJSON(value: string): unknown };
-  return json.stringify(value, (_key, entry: unknown) => {
-    if (typeof entry === "bigint") return json.rawJSON(entry.toString());
-    return entry !== null && typeof entry === "object" && hasExactIntegers(entry) ? withExactIntegers(entry) : entry;
-  }, indent);
-}
+export { stringifyJsonWithBigInts };
 
 interface ResponseFormatting {
   readonly filterPath?: FilterPath;

@@ -38,7 +38,11 @@ Search bodies are validated: an unknown top-level key, an unknown query or a que
 
 ## Large integers
 
-Documents keep integers beyond 2^53 exactly as they were indexed. `_source`, `fields`, partial updates and `_reindex` return the original digits. `term`, `terms`, `match` and `range` queries on `long` and `unsigned_long` fields compare every digit. Search templates, scripts, sort values and aggregations use double precision, so larger values are rounded there. Index such identifiers as `keyword` when you sort, page or aggregate on them. JavaScript clients also round these numbers when they parse a response with `JSON.parse`, and can send them in queries as strings.
+Documents keep integers beyond 2^53 exactly as they were indexed. `_source`, `fields`, partial updates and `_reindex` return the original digits. `term`, `terms`, `match` and `range` queries on `long` and `unsigned_long` fields compare every digit.
+
+Sorting on these fields returns exact JSON numbers, including when selecting the minimum or maximum of an array. Use a lossless JSON parser to read the last hit's `sort` values in JavaScript. Plain `JSON.parse` can round them before you send the next request. For `search_after`, you can send each integer as a JSON number or a decimal string, for example `"search_after": ["18446744073709551614"]`.
+
+Search templates, scripts, aggregations and calculated sort modes (`sum`, `avg`, `median`) can still round large integers. Use a `keyword` field to group large identifiers exactly.
 
 ## Dates
 

@@ -36,6 +36,9 @@ import {
   jsonNumberTokensAtPath,
   jsonNumberTokensFor,
   mergeJsonNumberTokens,
+  parseJsonWithNumberTokens,
+  stringifyJsonWithBigInts,
+  withExactIntegers,
   type JsonNumberTokens,
 } from "./json-number-tokens.js";
 import { normalizeAutoscalingPolicy } from "./autoscaling.js";
@@ -5066,7 +5069,8 @@ export class ElasticsearchEngine {
                   startTime: context.startTime,
                   expiresAt: context.expiresAt,
                   state: context.state,
-                  ...(context.response === undefined ? {} : { response: clone(context.response) }),
+                  // The snapshot itself uses plain JSON, which cannot encode BigInt sort keys.
+                  ...(context.response === undefined ? {} : { responseJson: stringifyJsonWithBigInts(context.response) }),
                   ...(context.error === undefined ? {} : { error: clone(context.error) }),
                   ...(context.completionStatus === undefined ? {} : { completionStatus: context.completionStatus }),
                   ...(context.completionTime === undefined ? {} : { completionTime: context.completionTime }),
@@ -5486,6 +5490,15 @@ export class ElasticsearchEngine {
           if (!search || (search.state !== "completed" && search.state !== "failed")
             || search.request === null || typeof search.request !== "object" || Array.isArray(search.request)
             || typeof search.startTime !== "number" || typeof search.expiresAt !== "number") continue;
+          // Older snapshots stored the response directly.
+          let response = search.response;
+          if (typeof search.responseJson === "string") {
+            try {
+              response = withExactIntegers(parseJsonWithNumberTokens(search.responseJson));
+            } catch {
+              continue;
+            }
+          }
           const context: AsyncSearchContext = {
             id: typeof search.id === "string" ? search.id : id,
             ...(typeof search.owner === "string" ? { owner: search.owner } : {}),
@@ -5494,7 +5507,7 @@ export class ElasticsearchEngine {
             startTime: search.startTime,
             expiresAt: search.expiresAt,
             state: search.state,
-            ...(objectRecord(search.response) === undefined ? {} : { response: clone(search.response as unknown as SearchResult) }),
+            ...(objectRecord(response) === undefined ? {} : { response: clone(response as SearchResult) }),
             ...(objectRecord(search.error) === undefined ? {} : { error: clone(search.error as { type: string; reason: string }) }),
             ...(typeof search.completionStatus === "number" ? { completionStatus: search.completionStatus } : {}),
             ...(typeof search.completionTime === "number" ? { completionTime: search.completionTime } : {}),

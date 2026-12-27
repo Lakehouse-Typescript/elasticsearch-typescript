@@ -1,5 +1,5 @@
 import { badRequest, parsingError } from "../core/errors.js";
-import { withExactQueryIntegers } from "../core/json-number-tokens.js";
+import { exactIntegerValues, fieldNumberTokens, withExactQueryIntegers } from "../core/json-number-tokens.js";
 import type { SearchRequest } from "../core/types.js";
 import { queryBooleanParameter } from "./request-parameters.js";
 
@@ -33,6 +33,11 @@ export function parseSearchRequest(body: unknown, url: URL): SearchRequest {
   const request: SearchRequest = { ...parsed };
   for (const name of ["query", "post_filter", "knn", "retriever"] as const) {
     if (parsed[name] !== undefined) Object.assign(request, { [name]: withExactQueryIntegers(parsed[name]) });
+  }
+  if (Array.isArray(request.search_after)) {
+    // Decimal strings survive JSON forwarding to a shard. The sort mapping determines how to compare them.
+    const cursor = exactIntegerValues(request.search_after, fieldNumberTokens(parsed, "search_after"));
+    request.search_after = cursor.map((value) => typeof value === "bigint" ? String(value) : value);
   }
   if (url.searchParams.has("q")) {
     request.query = {
