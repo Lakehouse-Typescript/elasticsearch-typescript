@@ -122,11 +122,11 @@ interface Candidate {
   index: string;
   shardId: number;
   document: StoredDocument;
-  runtimeSource?: DocumentSource;
+  runtimeSource?: DocumentSource | undefined;
   score: number;
   sortValues: unknown[];
-  inner_hits?: Record<string, SearchInnerHits>;
-  fields?: Record<string, unknown[]>;
+  inner_hits?: Record<string, SearchInnerHits> | undefined;
+  fields?: Record<string, unknown[]> | undefined;
 }
 
 interface InnerHitCandidate {
@@ -1552,13 +1552,14 @@ interface VectorSourceCandidate {
   approximate?: VectorScore;
 }
 
+/** Returns the discarded item, if any, so a collector can reuse its storage. */
 function retainTopCandidates<T>(
   heap: T[],
   candidate: T,
   maximum: number,
   compare: (left: T, right: T) => number,
-): void {
-  if (maximum < 1) return;
+): T | undefined {
+  if (maximum < 1) return candidate;
   if (heap.length < maximum) {
     heap.push(candidate);
     let position = heap.length - 1;
@@ -1570,7 +1571,8 @@ function retainTopCandidates<T>(
     }
     return;
   }
-  if (compare(candidate, heap[0]!) >= 0) return;
+  const discarded = heap[0]!;
+  if (compare(candidate, discarded) >= 0) return candidate;
   heap[0] = candidate;
   let position = 0;
   while (true) {
@@ -1583,6 +1585,7 @@ function retainTopCandidates<T>(
     [heap[position], heap[worst]] = [heap[worst]!, heap[position]!];
     position = worst;
   }
+  return discarded;
 }
 
 function compareVectorCandidate(left: VectorCandidate, right: VectorCandidate): number {
@@ -6672,7 +6675,7 @@ function semanticQueryVectors(value: unknown, field: string, vectors: unknown[] 
   return vectors;
 }
 
-function isMatchAllHighlightQuery(query: unknown): boolean {
+function isMatchAllQuery(query: unknown): boolean {
   const object = asObject(query);
   return object !== undefined && Object.keys(object).length === 1 && object.match_all !== undefined;
 }
@@ -6717,7 +6720,7 @@ function semanticHighlightForField(
   const similarity = inference.similarity ?? (queryVector && !Array.isArray(queryVector) ? "dot_product" : "cosine");
   const dimensions = candidates.find((candidate) => Array.isArray(candidate.embedding))?.embedding.length
     ?? (Array.isArray(queryVector) ? queryVector.length : 0);
-  const ranked = queryVector === undefined || isMatchAllHighlightQuery(highlightQuery)
+  const ranked = queryVector === undefined || isMatchAllQuery(highlightQuery)
     ? candidates
     : candidates.map((candidate) => ({
       ...candidate,
@@ -6729,7 +6732,7 @@ function semanticHighlightForField(
         dimensions,
       )?.rawSimilarity ?? Number.NEGATIVE_INFINITY,
     }));
-  if (queryVector !== undefined && fieldOptions.order === "score" && !isMatchAllHighlightQuery(highlightQuery)) {
+  if (queryVector !== undefined && fieldOptions.order === "score" && !isMatchAllQuery(highlightQuery)) {
     ranked.sort((left, right) => Number("score" in right ? right.score : 0) - Number("score" in left ? left.score : 0)
       || left.position - right.position);
   }
@@ -12306,9 +12309,74 @@ function sortValueReader(
   };
 }
 
+// Use a stable full sort when the requested window covers at least a quarter of the hits.
+const fullSortLimit = (size: number): number => size * 4;
+
+/** Keep the best hits as they arrive. Count and score every match, including hits before the cursor. */
+function createSearchWindow(
+  size: number,
+  compare: (left: Candidate, right: Candidate) => number,
+  afterCursor: (candidate: Candidate) => boolean,
+) {
+  type Entry = Candidate & { position: number };
+  const heap: Entry[] = [];
+  let buffered: Entry[] | undefined = [];
+  const stableCompare = (left: Entry, right: Entry): number => compare(left, right) || left.position - right.position;
+  let spare: Entry | undefined;
+  let total = 0;
+  let bestScore = -Infinity;
+  return {
+    get total() { return total; },
+    get maxScore() { return total ? bestScore : null; },
+    sorted: () => buffered ? buffered.sort(compare).slice(0, size) : heap.sort(stableCompare),
+    add(
+      index: SearchIndexState,
+      readers: Array<(candidate: Candidate) => unknown> | undefined,
+      original: StoredDocument,
+      document: StoredDocument,
+      score: number,
+      result?: MatchResult,
+    ) {
+      total++;
+      if (score > bestScore) bestScore = score;
+      if (!readers) return;
+
+      // Reuse a rejected or evicted entry and its sort keys.
+      const entry = spare ?? {
+        index: index.metadata.name, shardId: index.shardId, document: original, score, sortValues: [], position: total,
+      };
+      entry.index = index.metadata.name;
+      entry.shardId = index.shardId;
+      entry.document = original;
+      entry.runtimeSource = document.source === original.source ? undefined : document.source;
+      entry.score = score;
+      entry.position = total;
+      entry.inner_hits = result?.inner_hits;
+      entry.fields = result?.fields;
+      for (let i = 0; i < readers.length; i++) entry.sortValues[i] = readers[i]!(entry);
+      if (size === 0 || !afterCursor(entry)) {
+        spare = entry;
+        return;
+      }
+      // Match firstCandidates' choice of algorithm based on hits after the cursor.
+      // A selective query can have very few hits even on a large index.
+      if (buffered) {
+        if (buffered.length < fullSortLimit(size)) {
+          buffered.push(entry);
+          spare = undefined;
+          return;
+        }
+        for (const hit of buffered) retainTopCandidates(heap, hit, size, stableCompare);
+        buffered = undefined;
+      }
+      spare = retainTopCandidates(heap, entry, size, stableCompare);
+    },
+  };
+}
+
 /** The first `count` candidates in order. Finds them without sorting the others. */
 function firstCandidates(candidates: Candidate[], count: number, compare: (left: Candidate, right: Candidate) => number): Candidate[] {
-  if (count * 4 >= candidates.length) return [...candidates].sort(compare).slice(0, count);
+  if (fullSortLimit(count) >= candidates.length) return [...candidates].sort(compare).slice(0, count);
   // Equal candidates keep their order, as they do in a stable sort.
   const comparePositions = (left: number, right: number): number => compare(candidates[left]!, candidates[right]!) || left - right;
   const first: number[] = [];
@@ -13282,7 +13350,8 @@ export function searchIndices(
     ? new SharedDocumentValues(sharedMetadata.name) : new WeakMap();
   const hasAggregations = request.aggs !== undefined || request.aggregations !== undefined;
   // Unfiltered size-zero searches need totals and aggregation inputs, but no scored hits.
-  const collectAll = size === 0 && !hasRuntimeFields && request.query === undefined &&
+  const collectAll = size === 0 && !hasRuntimeFields &&
+    (request.query === undefined || !hasAggregations && isMatchAllQuery(query)) &&
     !knnSearches.length && !rescores.length && minScore === undefined &&
     request.post_filter === undefined && !collapsedField && request.search_after === undefined &&
     request.sort === undefined && request.pit === undefined;
@@ -13338,6 +13407,64 @@ export function searchIndices(
       return documents;
     },
   };
+  const sorting = normalizeSort(request.sort);
+  if (sorting.length === 0) sorting.push(request.pit === undefined ? { field: "_score", order: "desc" } : { field: "_shard_doc", order: "asc" });
+  else if (request.pit !== undefined && !sorting.some(({ field }) => field === "_shard_doc")) sorting.push({ field: "_shard_doc", order: "asc" });
+  requireSortableFields(sorting, indices.map((index) => [
+    index.metadata.name, runtimeMappingsByIndex.get(`${index.metadata.name}\u0000${index.shardId}`) ?? index.metadata.mappings,
+  ]));
+  const shardDocOrder = new Map<string, Map<string, number>>();
+  if (sorting.some(({ field }) => field === "_shard_doc")) {
+    let nextShardDoc = 0;
+    for (const index of indices) {
+      const order = new Map<string, number>();
+      for (const id of index.documents.keys()) order.set(id, nextShardDoc++);
+      shardDocOrder.set(`${index.metadata.name}\u0000${index.shardId}`, order);
+    }
+  }
+  const sortContext: SynonymAnalysisContext = { now: searchNow, ...(storedScripts ? { storedScripts } : {}) };
+  const sortReaders = (key: string): Array<(candidate: Candidate) => unknown> => {
+    const metadata = indicesByShardKey.get(key)?.metadata;
+    const mappings = runtimeMappingsByIndex.get(key) ?? metadata?.mappings;
+    return sorting.map((entry) => sortValueReader(entry, shardDocOrder.get(key), mappings, metadata?.settings, sortContext));
+  };
+  const compareCandidates = (left: Candidate, right: Candidate): number => compareSortValues(left.sortValues, right.sortValues, sorting)
+    || left.index.localeCompare(right.index)
+    || left.shardId - right.shardId
+    || left.document.id.localeCompare(right.document.id);
+
+  if (request.search_after !== undefined && !Array.isArray(request.search_after)) throw badRequest("search_after must be an array of sort values");
+  if (request.search_after !== undefined && from > 0) throw badRequest("from must be [0] when using search_after");
+  if (collapsedField && request.search_after !== undefined
+    && (sorting.length !== 1 || sorting[0]?.field !== collapsedField)) {
+    throw badRequest("search_after with collapse requires sorting on the collapse field without secondary sorts");
+  }
+  if (Array.isArray(request.search_after) && request.search_after.length !== sorting.length) {
+    throw badRequest(`search_after requires [${sorting.length}] sort values`);
+  }
+  const searchAfter = Array.isArray(request.search_after) ? request.search_after.map((value, position) => {
+    if (typeof value === "boolean") return Number(value);
+    if (typeof value !== "string") return value;
+    const sort = sorting[position]!;
+    if (sort.long) return matchIntegerValue(value) ?? value;
+    const mapping = indices.map((index) => fieldMapping(index.metadata.mappings, sort.field)).find((entry) => entry !== undefined);
+    if (mapping?.type === "date") return dateSourceValue(value, mapping.format);
+    if (decimalTypes.has(String(mapping?.type)) || wholeNumberTypes.has(String(mapping?.type)) || sort.script?.type === "number" || sort.field === "_score") {
+      return Number(value);
+    }
+    return value;
+  }) : undefined;
+  const afterCursor = (candidate: Candidate): boolean =>
+    !searchAfter || compareSortValues(candidate.sortValues, searchAfter, sorting) > 0;
+
+  // Bound collection when no later stage can change a match or needs every match.
+  const documentCount = indices.reduce((total, index) => total + index.documents.size, 0);
+  const windowSize = size === 0 ? 0 : from + size;
+  const needsSortValues = size > 0 || request.sort !== undefined || collapsedField !== undefined;
+  const collectWindow = !collectAll && !hasAggregations && !collapsedField && request.post_filter === undefined
+    && !rescores.length && !knnSearches.length && directKnn === undefined
+    && fullSortLimit(windowSize) < documentCount;
+  const page = collectWindow ? createSearchWindow(windowSize, compareCandidates, afterCursor) : undefined;
   const matches: Candidate[] = [];
   const defaultK = Number(request.size ?? 10);
   for (const index of indices) {
@@ -13350,7 +13477,13 @@ export function searchIndices(
       documentsByIndex: indexRankFeatureDocuments,
       ...(indexAnalysisContextsByName ? { indexAnalysisContextsByName } : {}),
     };
-    const addMatch = (original: StoredDocument, document: StoredDocument, { score, inner_hits, fields }: Omit<MatchResult, "matched">): void => {
+    const readers = page && needsSortValues ? sortReaders(key) : undefined;
+    const addMatch = (original: StoredDocument, document: StoredDocument, score: number, result?: MatchResult): void => {
+      if (page) {
+        if (minScore === undefined || score >= minScore) page.add(index, readers, original, document, score, result);
+        return;
+      }
+      const { inner_hits, fields } = result ?? {};
       matches.push({
         index: index.metadata.name,
         shardId: index.shardId,
@@ -13370,7 +13503,7 @@ export function searchIndices(
         if (!original) continue;
         const document = indexed(original);
         const score = plan.score(document);
-        if (score !== undefined) addMatch(original, document, { score });
+        if (score !== undefined) addMatch(original, document, score);
       }
       continue;
     }
@@ -13381,7 +13514,7 @@ export function searchIndices(
       : indexedDocuments(candidateDocuments(query, index, defaultK), index.metadata.mappings, index.metadata.settings);
     for (const document of candidates) {
       const result = matchClause(query, document, documents, index.invertedIndex, mappings, matchContext);
-      if (result.matched) addMatch(index.documents.get(document.id) ?? document, document, result);
+      if (result.matched) addMatch(index.documents.get(document.id) ?? document, document, result.score, result);
     }
   }
   const candidateKey = (candidate: { index: string; shardId: number; document: StoredDocument }): string =>
@@ -13540,24 +13673,8 @@ export function searchIndices(
     candidates.splice(limit);
   }
 
-  const sorting = normalizeSort(request.sort);
-  if (sorting.length === 0) sorting.push(request.pit === undefined ? { field: "_score", order: "desc" } : { field: "_shard_doc", order: "asc" });
-  else if (request.pit !== undefined && !sorting.some(({ field }) => field === "_shard_doc")) sorting.push({ field: "_shard_doc", order: "asc" });
-  requireSortableFields(sorting, indices.map((index) => [
-    index.metadata.name, runtimeMappingsByIndex.get(`${index.metadata.name}\u0000${index.shardId}`) ?? index.metadata.mappings,
-  ]));
-  const shardDocOrder = new Map<string, Map<string, number>>();
-  if (sorting.some(({ field }) => field === "_shard_doc")) {
-    let nextShardDoc = 0;
-    for (const index of indices) {
-      const order = new Map<string, number>();
-      for (const id of index.documents.keys()) order.set(id, nextShardDoc++);
-      shardDocOrder.set(`${index.metadata.name}\u0000${index.shardId}`, order);
-    }
-  }
-  const sortContext: SynonymAnalysisContext = { now: searchNow, ...(storedScripts ? { storedScripts } : {}) };
-  // A search that returns no hits needs no order, unless its sort can fail.
-  if (size > 0 || request.sort !== undefined || collapsedField) {
+  // Even a size-zero request must still evaluate explicit sorts that can fail.
+  if (!page && needsSortValues) {
     const readersByShard = new Map<string, Array<(candidate: Candidate) => unknown>>();
     let readers: Array<(candidate: Candidate) => unknown> | undefined;
     let previous: Candidate | undefined;
@@ -13566,9 +13683,7 @@ export function searchIndices(
         const key = `${candidate.index}\u0000${candidate.shardId}`;
         readers = readersByShard.get(key);
         if (!readers) {
-          const metadata = indicesByName.get(candidate.index)?.metadata;
-          const mappings = runtimeMappingsByIndex.get(key) ?? metadata?.mappings;
-          readers = sorting.map((entry) => sortValueReader(entry, shardDocOrder.get(key), mappings, metadata?.settings, sortContext));
+          readers = sortReaders(key);
           readersByShard.set(key, readers);
         }
       }
@@ -13576,24 +13691,10 @@ export function searchIndices(
       candidate.sortValues = readers.map((read) => read(candidate));
     }
   }
-  const compareCandidates = (left: Candidate, right: Candidate): number => compareSortValues(left.sortValues, right.sortValues, sorting)
-    || left.index.localeCompare(right.index)
-    || left.shardId - right.shardId
-    || left.document.id.localeCompare(right.document.id);
-
-  if (request.search_after !== undefined && !Array.isArray(request.search_after)) throw badRequest("search_after must be an array of sort values");
-  if (request.search_after !== undefined && from > 0) throw badRequest("from must be [0] when using search_after");
-  if (collapsedField && request.search_after !== undefined
-    && (sorting.length !== 1 || sorting[0]?.field !== collapsedField)) {
-    throw badRequest("search_after with collapse requires sorting on the collapse field without secondary sorts");
-  }
-  if (Array.isArray(request.search_after) && request.search_after.length !== sorting.length) {
-    throw badRequest(`search_after requires [${sorting.length}] sort values`);
-  }
   const limit = request.track_total_hits === false
     ? 10_000
     : typeof request.track_total_hits === "number" ? Math.max(0, request.track_total_hits) : Number.POSITIVE_INFINITY;
-  const exactTotal = collectAll ? indices.reduce((total, index) => total + index.documents.size, 0) : candidates.length;
+  const exactTotal = collectAll ? documentCount : page?.total ?? candidates.length;
   const totalValue = Math.min(exactTotal, limit);
   const collapsedCandidates = collapsedField ? (() => {
     const groups = new Set<string>();
@@ -13612,22 +13713,9 @@ export function searchIndices(
       return true;
     });
   })() : candidates;
-  const searchAfter = Array.isArray(request.search_after) ? request.search_after.map((value, position) => {
-    if (typeof value === "boolean") return Number(value);
-    if (typeof value !== "string") return value;
-    const sort = sorting[position]!;
-    if (sort.long) return matchIntegerValue(value) ?? value;
-    const mapping = indices.map((index) => fieldMapping(index.metadata.mappings, sort.field)).find((entry) => entry !== undefined);
-    if (mapping?.type === "date") return dateSourceValue(value, mapping.format);
-    if (decimalTypes.has(String(mapping?.type)) || wholeNumberTypes.has(String(mapping?.type)) || sort.script?.type === "number" || sort.field === "_score") {
-      return Number(value);
-    }
-    return value;
-  }) : undefined;
-  const pageCandidates = searchAfter
-    ? collapsedCandidates.filter((candidate) => compareSortValues(candidate.sortValues, searchAfter, sorting) > 0)
-    : collapsedCandidates;
-  const window = size === 0 ? [] : collapsedField ? pageCandidates.slice(0, from + size) : firstCandidates(pageCandidates, from + size, compareCandidates);
+  const pageCandidates = searchAfter ? collapsedCandidates.filter(afterCursor) : collapsedCandidates;
+  const window = size === 0 ? [] : page ? page.sorted()
+    : collapsedField ? pageCandidates.slice(0, windowSize) : firstCandidates(pageCandidates, windowSize, compareCandidates);
   const selected = window.slice(from);
   const hits: SearchHit[] = selected.map((candidate) => {
     const index = indicesByName.get(candidate.index);
@@ -13686,9 +13774,13 @@ export function searchIndices(
     return hit;
   });
   // Later pages report the best score of the whole result, not of their own hits.
-  const scored = size === 0 ? [] : request.track_scores === true ? candidates.map((candidate) => candidate.score)
-    : window.map((candidate) => candidate.score);
-  const maxScore = scored.length ? maximumNumber(scored) : null;
+  const scored = request.track_scores === true ? candidates : window;
+  let maxScore: number | null = null;
+  if (size > 0 && page && request.track_scores === true) maxScore = page.maxScore;
+  else if (size > 0 && scored.length) {
+    maxScore = -Infinity;
+    for (const { score } of scored) if (score > maxScore) maxScore = score;
+  }
   const result: SearchResult = {
     took: Math.max(0, Math.floor(performance.now() - startedAt)),
     timed_out: false,

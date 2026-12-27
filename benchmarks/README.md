@@ -51,3 +51,21 @@ node benchmarks/compare-bulk.mjs baseline.json candidate.json
 The comparison reports median throughput and p95 latency across runs. Add
 `--max-regression-percent=20` to return a failure when throughput falls by more
 than 20%. The comparison checks that the workload and recorded environment match.
+
+## Search window benchmark
+
+Build the package, then run the in-memory search benchmark with a document count and iteration count.
+
+```sh
+npm run build
+node benchmarks/search-window.mjs 200000 15
+```
+
+Pass a second build's `dist` directory as the last argument to alternate both builds and check identical hits, totals and scores.
+
+```sh
+node benchmarks/search-window.mjs 200000 15 ../baseline/dist
+```
+
+The benchmark searches four synthetic shards. It measures match-all scoring, field sorting, cursor pagination,
+a two-field sort with tracked scores, and a size-zero count. It excludes indexing, storage, HTTP and four warm-up runs per query.
