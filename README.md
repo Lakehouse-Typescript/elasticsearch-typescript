@@ -186,6 +186,13 @@ curl --cacert ./data/security/http/http-ca.crt \
 
 The [Elasticsearch API Specification](https://github.com/elastic/elasticsearch-specification) is the reference for endpoint names and request and response shapes. The [API inventory](docs/api-inventory.md) lists endpoint status, and the [roadmap](ROADMAP.md) shows planned work.
 
+## Resource cleanup
+
+Use `await using` with `ElasticsearchEngine` to call `close()` on scope exit.
+
+Keep the engine in scope while handling requests. On exit, the engine waits for its
+background work to finish.
+
 ## Build and package
 
 ```sh
