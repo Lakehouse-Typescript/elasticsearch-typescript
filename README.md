@@ -233,6 +233,8 @@ const server = await listenElasticsearchServer({ host: '127.0.0.1', port: 0, dat
 try {
   console.log(server.address());
 } finally {
-  await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  await new Promise((resolve, reject) => {
+    server.close(error => error ? reject(error) : resolve(undefined));
+  });
 }
 ```
