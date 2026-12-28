@@ -18,4 +18,4 @@
 - Keep indexed data on disk across restarts and manage snapshots.
 - Page through shard recovery information to follow progress on a larger cluster.
 
-[Create and search data](README.md#create-and-search-data) · [Run multiple nodes](README.md#run-multiple-nodes) · [Snapshots](README.md#snapshots) · [API inventory](docs/api-inventory.md)
+[Create and search data](README.md#create-and-search-data) · [Run multiple nodes](GUIDE.md#run-multiple-nodes) · [Snapshots](GUIDE.md#snapshots) · [API inventory](docs/api-inventory.md)
