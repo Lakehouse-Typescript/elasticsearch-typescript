@@ -17,7 +17,7 @@
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/elasticsearch-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/elasticsearch-typescript",
+  "homepage": "https://github.com/Lakehouse-Typescript/elasticsearch-typescript#readme",
   "bugs": {
     "url": "https://github.com/Lakehouse-Typescript/elasticsearch-typescript/issues"
   },
@@ -36,6 +36,8 @@
     "!dist/**/*.map",
     "resources/",
     "README.md",
+    "FEATURES.md",
+    "GUIDE.md",
     "ROADMAP.md",
     "docs/",
     "LICENSES/",

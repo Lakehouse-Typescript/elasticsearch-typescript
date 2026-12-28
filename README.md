@@ -2,11 +2,9 @@
 
 Index JSON documents and search them through Elasticsearch-compatible REST APIs in Node.js. Run an embedded server for tests or keep indices on disk across restarts. This independent implementation targets Elasticsearch 9.6.
 
-[`elasticsearch-typescript` on npm](https://www.npmjs.com/package/elasticsearch-typescript) · [Features](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs)
+Node.js 22.15+ · [`elasticsearch-typescript` on npm](https://www.npmjs.com/package/elasticsearch-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
 
 ## Quick start
-
-Use Node.js 22.15+ and install the package.
 
 ```sh
 npm install elasticsearch-typescript
@@ -47,5 +45,3 @@ The search prints `Trail shoe`. The refresh makes the document searchable immedi
 For persistent data, [start the HTTPS server](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/GUIDE.md#install-from-npm) and use the generated CA certificate for local requests.
 
 [Server guide](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/GUIDE.md) · [Query behavior](docs/search-behavior.md) · [API inventory](docs/api-inventory.md) · [Snapshots](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/GUIDE.md#snapshots)
-
-[Apache 2.0](LICENSE) · [NOTICE](NOTICE)
