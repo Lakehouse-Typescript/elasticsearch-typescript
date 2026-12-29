@@ -1,6 +1,6 @@
-# Elasticsearch TypeScript — Document indexing and full-text search
+# Elasticsearch TypeScript
 
-Index JSON documents and search them through Elasticsearch-compatible REST APIs in Node.js. Run an embedded server for tests or keep indices on disk across restarts. This independent implementation targets Elasticsearch 9.6.
+Search JSON documents in Node.js through an Elasticsearch-compatible REST API. Run a temporary server in a test or keep indexes on disk between runs. This independent implementation targets Elasticsearch 9.6.
 
 Node.js 22.15+ · [`elasticsearch-typescript` on npm](https://www.npmjs.com/package/elasticsearch-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
 
@@ -12,7 +12,7 @@ npm install elasticsearch-typescript
 
 ### Create and search data
 
-Save this as `search.mjs` and run `node search.mjs`. The test server chooses an available port and uses temporary storage.
+Save this as `search.mjs`. The test server picks a free port, indexes a product called `Trail shoe` and searches for `trail`.
 
 ```js
 import { createElasticsearchTestServer } from 'elasticsearch-typescript/testing';
@@ -40,7 +40,7 @@ try {
 }
 ```
 
-The search prints `Trail shoe`. The refresh makes the document searchable immediately. Closing the server removes its temporary files.
+Run `node search.mjs` to print `Trail shoe`. The search works immediately because the write includes `refresh=true`. Closing the server cleans up its temporary files.
 
 For persistent data, [start the HTTPS server](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/GUIDE.md#install-from-npm) and use the generated CA certificate for local requests.
 

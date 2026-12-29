@@ -174,6 +174,7 @@ import { cloneJsonData } from "../core/clone-json.js";
 import { loadPkiRealms } from "../core/pki.js";
 import {
   compareSearchSortValues,
+  shardSortKeys,
   finalizeHistogramAggregations,
   moreLikeThisReferenceIndices,
   painlessDocValuesForDocument,
@@ -9882,8 +9883,9 @@ async function searchWithShardFanOut(context: HttpContext, patterns: string|unde
     if (failures.length > 0 && (!allowPartial || successful.length === 0)) {
         throw shardSearchError(failures, successful.length === 0);
     }
-    const merged = successful.flatMap(({ index, shard, result }) => result.hits.hits.map((hit) => ({ hit, index, shard })));
-    merged.sort((left, right) => compareSearchSortValues(left.hit.sort ?? [], right.hit.sort ?? [], sort)
+    const sortKeys = shardSortKeys(sort, indices.map((index) => index.mappings));
+    const merged = successful.flatMap(({ index, shard, result }) => result.hits.hits.map((hit) => ({ hit, index, shard, keys: sortKeys(hit.sort ?? []) })));
+    merged.sort((left, right) => compareSearchSortValues(left.keys, right.keys, sort)
         || left.index.localeCompare(right.index)
         || left.shard - right.shard
         || left.hit._id.localeCompare(right.hit._id));
@@ -14557,7 +14559,7 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
 }
 
 export async function createElasticsearchServer(options: ElasticsearchServerOptions = {}): Promise<ElasticsearchHttpServer> {
-    const dataPath = options.dataPath ?? "./data";
+    const dataPath = resolve(options.dataPath ?? "./data");
     const configPath = resolve(options.configPath ?? process.env.ES_PATH_CONF ?? "config");
     const clusterFaultDetectionSettings = await loadClusterFaultDetectionSettings(configPath);
     const nodeAttributes = await loadNodeAttributes(configPath);
@@ -14626,8 +14628,8 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
     engine.setSemanticFieldEmbeddingExecutor((inferenceId, inputs, inputType, timeoutMs) => executeSemanticEmbeddingInference(engine, inferenceId, inputs, inputType, timeoutMs));
     let inboundEqlRequestContext: HttpContext | undefined;
     const ccrRestoreSources = new CcrRestoreSourceService();
-    const cluster = await ClusterMembership.open({
-        dataPath,
+    const cluster: ClusterMembership = await ClusterMembership.open({
+        dataPath: engine.dataPath,
         clusterName: options.clusterName ?? "elasticsearch-ts",
         httpHost: options.host ?? "127.0.0.1",
         ...(options.httpAdvertiseHost ? { httpAdvertiseHost: options.httpAdvertiseHost } : {}),
@@ -14828,6 +14830,9 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
             }
             return undefined;
         },
+    }).catch(async (error: unknown) => {
+        await engine.close();
+        throw error;
     });
     cluster.setReplicationLog({
         position: () => engine.eventLogPosition,
@@ -15019,39 +15024,42 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
     };
     inboundEqlRequestContext = context;
     const configuredElasticPassword = options.elasticPassword ?? process.env.ELASTICSEARCH_PASSWORD;
-    if (context.securityEnabled && configuredElasticPassword !== undefined && configuredElasticPassword.length < 6) {
-        context.remoteClusters.close();
-        await Promise.all([engine.close(), cluster.close()]);
-        throw new Error("ELASTICSEARCH_PASSWORD must be at least 6 characters long");
-    }
-    const secureSettingsPassword = options.secureSettingsPassword
-        ?? process.env.ELASTICSEARCH_TS_KEYSTORE_PASSWORD
-        ?? process.env.ES_KEYSTORE_PASSPHRASE
-        ?? "";
-    const initialSecureSettings = await reloadSecureSettingsOnLocalNode(context, secureSettingsPassword);
-    const initialSecureSettingsError = asObject(initialSecureSettings.reload_exception);
-    if (initialSecureSettingsError) {
-        const reason = typeof initialSecureSettingsError.reason === "string" ? initialSecureSettingsError.reason : "secure settings could not be loaded";
-        if (reason !== "secure settings keystore was not found in the configured directory") {
-            context.remoteClusters.close();
-            await Promise.all([engine.close(), cluster.close()]);
-            throw new Error(reason);
+    const closeServices = async () => {
+        try {
+            await Promise.all([context.ccrFollowers.close(), context.remoteClusters.close()]);
+        } finally {
+            try {
+                await cluster.close();
+            } finally {
+                await engine.close();
+            }
         }
-    }
+    };
     try {
+        if (context.securityEnabled && configuredElasticPassword !== undefined && configuredElasticPassword.length < 6) {
+            throw new Error("ELASTICSEARCH_PASSWORD must be at least 6 characters long");
+        }
+        const secureSettingsPassword = options.secureSettingsPassword
+            ?? process.env.ELASTICSEARCH_TS_KEYSTORE_PASSWORD
+            ?? process.env.ES_KEYSTORE_PASSPHRASE
+            ?? "";
+        const initialSecureSettings = await reloadSecureSettingsOnLocalNode(context, secureSettingsPassword);
+        const initialSecureSettingsError = asObject(initialSecureSettings.reload_exception);
+        if (initialSecureSettingsError) {
+            const reason = typeof initialSecureSettingsError.reason === "string" ? initialSecureSettingsError.reason : "secure settings could not be loaded";
+            if (reason !== "secure settings keystore was not found in the configured directory") throw new Error(reason);
+        }
         context.pkiRealms = context.securityEnabled ? await loadPkiRealms(configPath, context.secureSettings) : [];
         context.oidcRealms = context.securityEnabled ? await loadOidcRealms(configPath, context.secureSettings) : [];
         context.samlRealms = context.securityEnabled ? await loadSamlRealms(configPath, context.secureSettings) : [];
         context.enrollmentEnabled = context.securityEnabled ? await loadEnrollmentEnabled(configPath) : false;
+        await context.remoteClusters.start();
+        context.ccrFollowers.start();
     }
     catch (error) {
-        await context.ccrFollowers.close();
-        context.remoteClusters.close();
-        await Promise.all([engine.close(), cluster.close()]);
+        await closeServices();
         throw error;
     }
-    await context.remoteClusters.start();
-    context.ccrFollowers.start();
     const bootstrapElasticPassword = configuredElasticPassword ?? randomBytes(24).toString("base64url");
     let securityBootstrapRunning = false;
     let lastSecurityBootstrapErrorAt = 0;
@@ -15444,11 +15452,12 @@ export async function createElasticsearchServer(options: ElasticsearchServerOpti
         clearInterval(slmRunnerTimer);
         ccrRestoreSources.close();
         cleanup ??= (async () => {
-            if (allocationReconciliationTask)
-                await allocationReconciliationTask;
-            await Promise.all([context.ccrFollowers.close(), context.remoteClusters.close()]);
-            await cluster.close();
-            await engine.close();
+            try {
+                if (allocationReconciliationTask)
+                    await allocationReconciliationTask;
+            } finally {
+                await closeServices();
+            }
         })();
         return cleanup;
     };
@@ -15474,11 +15483,16 @@ export async function listenElasticsearchServer(options: ElasticsearchServerOpti
     const host = options.host ?? "127.0.0.1";
     const port = options.port ?? 9200;
     await new Promise<void>((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(port, host, () => {
-            server.off("error", reject);
-            resolve();
-        });
+        const failed = (error: Error) => server.close(() => reject(error));
+        server.once("error", failed);
+        try {
+            server.listen(port, host, () => {
+                server.off("error", failed);
+                resolve();
+            });
+        } catch (error) {
+            server.close(() => reject(error));
+        }
     });
     return server;
 }

@@ -5,7 +5,7 @@ import { createElasticsearchTestServer } from "../dist/testing/index.js";
 
 async function withServer(run) {
   const elasticsearch = await createElasticsearchTestServer();
-  const ok = async (method, path, body) => {
+  const ok = async (method, path, body, reviver) => {
     const response = await fetch(`${elasticsearch.url}${path}`, {
       method,
       ...(body === undefined ? {} : {
@@ -15,7 +15,7 @@ async function withServer(run) {
     });
     const text = await response.text();
     assert.ok(response.ok, `${method} ${path}: ${response.status} ${text}`);
-    return JSON.parse(text);
+    return JSON.parse(text, reviver);
   };
   const bulk = async (index, documents) => {
     const response = await ok("POST", `/${index}/_bulk?refresh=true`, documents.map((source, id) =>
@@ -171,5 +171,42 @@ test("ES|QL reads tables that are larger than a result window without changing d
     assert.deepEqual(await query("FROM rows | EVAL inner.x = inner.x + 1 | STATS s = SUM(inner.x)"), [[count * 2]]);
     assert.deepEqual(await query("FROM rows | WHERE n == 10 | KEEP day, inner.x"), [["2024-01-02T00:00:00.000Z", 1]]);
     assert.deepEqual((await ok("GET", "/rows/_doc/10"))._source, { n: 10, day: "2024/01/02", inner: { x: 1 } });
+  });
+});
+
+test("date_nanos sort and search_after retain sub-millisecond order across shards", async () => {
+  await withServer(async ({ ok, bulk }) => {
+    await ok("PUT", "/receipts", {
+      settings: { number_of_shards: 3 },
+      mappings: { properties: { stamp: { type: "date_nanos" }, receipt: { type: "unsigned_long" } } },
+    });
+    const stamps = [
+      "2024-02-29T12:34:56.123456001Z",
+      "2024-02-29T12:34:56.123456Z",
+      "2024-02-29T13:34:56.123455999+01:00",
+      "2024-02-29T12:34:56.123457Z",
+      "2024-02-29T12:34:56.123456000Z",
+      ["2024-02-29T12:34:56.123458Z", "2024-02-29T12:34:56.123454Z"],
+      1709210096123,
+    ];
+    await bulk("receipts", stamps.map((stamp, i) => ({ stamp, receipt: String(9007199254740993n + BigInt(i)) })));
+    for (const [order, expected] of [["asc", [6, 5, 2, 1, 4, 0, 3]], ["desc", [5, 3, 0, 1, 4, 2, 6]]]) {
+      const sort = [{ stamp: { order, format: "strict_date_optional_time_nanos" } }, "receipt"];
+      const search = (body) => ok("POST", "/receipts/_search", { sort, ...body },
+        (_, value, context) => Number.isInteger(value) && !Number.isSafeInteger(value) ? context.source : value,
+      ).then((result) => result.hits.hits);
+      const all = await search({ size: stamps.length });
+      assert.deepEqual(all.map((hit) => Number(hit._id)), expected);
+      let search_after;
+      for (const id of expected) {
+        const [hit] = await search({ size: 1, search_after });
+        assert.equal(hit?._id, String(id));
+        const stamp = stamps[id];
+        assert.equal(hit.sort[0], Array.isArray(stamp) ? stamp[order === "asc" ? 1 : 0] : stamp);
+        assert.equal(hit.sort[1], hit._source.receipt);
+        search_after = hit.sort;
+      }
+      assert.deepEqual(await search({ size: 1, search_after }), []);
+    }
   });
 });

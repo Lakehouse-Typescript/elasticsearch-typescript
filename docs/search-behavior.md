@@ -50,6 +50,8 @@ Dates without a time zone are UTC. Queries accept the mapping `format`, or the `
 
 A query date stands for the whole unit that it names. `term` on `2024-01-31` matches any time that day, `lte` includes the day and `gt` starts after it. Date math that rounds, such as `2024-01-31||/M`, works the same way. Sort values and `terms` bucket keys of `date` fields are epoch milliseconds, and `fields` returns dates in the mapping format.
 
+Sort a mapped `date_nanos` field to keep the order of events within a millisecond. ISO 8601 timestamps with different UTC offsets compare by instant, including all nine fractional digits. For equal instants, add a unique second sort key, for example `"sort": ["stamp", "receipt"]`. Use the complete `sort` array from the last hit as the next page’s `search_after`. The timestamp keeps its original spelling.
+
 SQL, ES|QL and EQL return dates as ISO 8601 timestamps in any mapping format. A date literal such as `'2024-01-31'` is the start of that day there, not the whole day.
 
 ## Reindex and query-driven writes

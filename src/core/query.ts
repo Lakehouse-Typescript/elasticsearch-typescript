@@ -6909,7 +6909,7 @@ function renderInnerHits(
       hit._seq_no = candidate.document.seqNo;
       hit._primary_term = candidate.document.primaryTerm;
     }
-    if (definition.sort !== undefined) hit.sort = searchCandidate.sortValues;
+    if (definition.sort !== undefined) hit.sort = searchCandidate.sortValues.map(displayedSortValue);
     if (candidate.inner_hits) hit.inner_hits = candidate.inner_hits;
     return hit;
   });
@@ -6937,6 +6937,7 @@ interface SearchSortField {
   ip?: boolean;
   /** Set for a `long` field, whose values can be numbers and strings of digits. */
   long?: boolean;
+  dateNanos?: boolean;
   geoDistance?: { field: string; points: GeoPoint[]; metersPerUnit: number; distanceType: string; ignoreUnmapped: boolean };
 }
 
@@ -6959,8 +6960,26 @@ function geoDistanceSort(options: Record<string, unknown>): NonNullable<SearchSo
   }
 }
 
+/** Parse the instant once per candidate, keeping the original cursor for the next request. */
+class DateNanosSortKey {
+  constructor(readonly source: unknown, readonly instant: bigint) {}
+}
+
+function dateNanosSortKey(value: unknown): unknown {
+  const instant = dateFeatureValueNanos(value);
+  return instant === undefined ? value : new DateNanosSortKey(value, instant);
+}
+
+function compareSortKeys(left: unknown, right: unknown): number {
+  if (left instanceof DateNanosSortKey && right instanceof DateNanosSortKey) {
+    return left.instant < right.instant ? -1 : left.instant > right.instant ? 1 : 0;
+  }
+  return compareValues(left instanceof DateNanosSortKey ? left.source : left, right instanceof DateNanosSortKey ? right.source : right);
+}
+
 /** JSON has no infinity, so the distance of a document without a location is written as text. */
 function displayedSortValue(value: unknown): unknown {
+  if (value instanceof DateNanosSortKey) return value.source;
   return value === Number.POSITIVE_INFINITY ? "Infinity" : value;
 }
 
@@ -12262,11 +12281,12 @@ function sortValue(
   // The values of a nested object belong to a document of its own, which only the [nested] option looks into.
   const sources = sorting.nested ? nestedSortSources(sorting.nested, document, mappings, settings, scope.context) : [document.source];
   if (sorting.geoDistance) return geoDistanceSortValue(sorting, sources, mappings);
+  const mapping = fieldMapping(mappings, field);
+  const nanos = sorting.dateNanos || mapping?.type === "date_nanos";
   if (sorting.nested || mappings && scope.nestedPath === undefined && isNestedField(mappings, field)) {
     const values = sorting.nested ? sources.flatMap((source) => flatten(mappedSourceFieldValue(source, mappings, field, settings))) : [];
-    return selectSortValue(sorting, values);
+    return selectSortValue(sorting, values, nanos);
   }
-  const mapping = fieldMapping(mappings, field);
   if (mapping?.type === "semantic") throw badRequest(`semantic field [${field}] does not support sorting`);
   const useDecodedDocValues = candidate.runtimeSource === undefined
     && candidate.document.docValues !== undefined
@@ -12279,7 +12299,7 @@ function sortValue(
     : useDecodedDocValues
     ? Object.hasOwn(candidate.document.docValues!, docValuePath) ? candidate.document.docValues![docValuePath] : []
     : mappedSourceFieldValue(candidate.runtimeSource ?? candidate.document.source, mappings, field, settings);
-  return selectSortValue(sorting, sortFieldValues(document, mappings, field, value));
+  return selectSortValue(sorting, sortFieldValues(document, mappings, field, value), nanos);
 }
 
 /** Prepares `sortValue` for the documents of one shard. A field with a single value is read without looking its mapping up again. */
@@ -12305,6 +12325,7 @@ function sortValueReader(
     const value = fieldValue(candidate.runtimeSource ?? candidate.document.source, field);
     if (typeof value !== "string" && typeof value !== "number") return read(candidate);
     if (long && !Number.isSafeInteger(value)) return read(candidate);
+    if (sorting.dateNanos) return dateNanosSortKey(value);
     return mapping.type === "date" ? dateSourceValue(value, mapping.format) : value;
   };
 }
@@ -12398,6 +12419,7 @@ function requireSortableFields(sorting: SearchSortField[], mappings: Array<[stri
       throw new ApiError(400, "query_shard_exception", `No mapping found for [${field}] in order to sort on`);
     }
     if (mapped.some(({ mapping }) => mapping.type === "ip")) entry.ip = true;
+    if (mapped.some(({ mapping }) => mapping.type === "date_nanos")) entry.dateNanos = true;
     if (mapped.some(({ mapping }) => mapping.type === "long" || mapping.type === "unsigned_long")) entry.long = true;
     for (const { index, mapping, runtime } of mapped) {
       const error = runtime ? undefined : fielddataError(field, mapping, index);
@@ -12448,12 +12470,12 @@ function geoDistanceSortValue(
 }
 
 /** Picks the value of a field with several values that decides the position of the document. */
-function selectSortValue(sorting: SearchSortField, candidates: unknown[]): unknown {
+function selectSortValue(sorting: SearchSortField, candidates: unknown[], nanos = false): unknown {
   const values = candidates.filter((entry) => entry !== null && entry !== undefined)
     .map((entry) => typeof entry === "boolean" ? Number(entry) : entry);
   if (values.length === 0) {
     return sorting.missing === undefined || sorting.missing === "_first" || sorting.missing === "_last"
-      ? null : sorting.missing;
+      ? null : nanos ? dateNanosSortKey(sorting.missing) : sorting.missing;
   }
   const mode = sorting.mode ?? (sorting.order === "asc" ? "min" : "max");
   if (["sum", "avg", "median"].includes(mode)) {
@@ -12466,7 +12488,8 @@ function selectSortValue(sorting: SearchSortField, candidates: unknown[]): unkno
     const sum = numbers.reduce((total, number) => total + number, 0);
     return mode === "avg" ? sum / numbers.length : sum;
   }
-  return values.reduce((best, entry) => (mode === "max" ? compareValues(entry, best) > 0 : compareValues(entry, best) < 0) ? entry : best);
+  const keys = nanos ? values.map(dateNanosSortKey) : values;
+  return keys.reduce((best, entry) => (mode === "max" ? compareSortKeys(entry, best) > 0 : compareSortKeys(entry, best) < 0) ? entry : best);
 }
 
 function compareSortValues(left: unknown[], right: unknown[], sorting: SearchSortField[]): number {
@@ -12483,10 +12506,17 @@ function compareSortValues(left: unknown[], right: unknown[], sorting: SearchSor
     }
     if (leftMissing) continue;
     const direction = sorting[position]?.order === "asc" ? 1 : -1;
-    const difference = (sorting[position]?.ip ? compareIpValues : sorting[position]?.long ? compareLongValues : compareValues)(left[position], right[position]);
+    const difference = (sorting[position]?.ip ? compareIpValues : sorting[position]?.long ? compareLongValues : compareSortKeys)(left[position], right[position]);
     if (difference !== 0) return difference * direction;
   }
   return 0;
+}
+
+/** The coordinator receives the displayed sort values from each shard, including the original timestamp text. */
+export function shardSortKeys(sort: unknown, mappings: Record<string, unknown>[]) {
+  const nanos = normalizeSort(sort).map(({ field }) => mappings.some((mapping) => fieldMapping(mapping, field)?.type === "date_nanos"));
+  if (!nanos.some(Boolean)) return (values: unknown[]) => values;
+  return (values: unknown[]) => values.map((value, position) => nanos[position] ? dateNanosSortKey(value) : value);
 }
 
 export function compareSearchSortValues(left: unknown[], right: unknown[], sort: unknown): number {
@@ -13443,9 +13473,10 @@ export function searchIndices(
     throw badRequest(`search_after requires [${sorting.length}] sort values`);
   }
   const searchAfter = Array.isArray(request.search_after) ? request.search_after.map((value, position) => {
+    const sort = sorting[position]!;
+    if (sort.dateNanos) return dateNanosSortKey(value);
     if (typeof value === "boolean") return Number(value);
     if (typeof value !== "string") return value;
-    const sort = sorting[position]!;
     if (sort.long) return matchIntegerValue(value) ?? value;
     const mapping = indices.map((index) => fieldMapping(index.metadata.mappings, sort.field)).find((entry) => entry !== undefined);
     if (mapping?.type === "date") return dateSourceValue(value, mapping.format);

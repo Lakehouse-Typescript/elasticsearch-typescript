@@ -1,3 +1,4 @@
+import { engineHandle, ownDirectory } from "./engine-lifetime.js";
 import { dateFieldFormats, dateMillis } from "./date-query.js";
 import { indexedDocument, indexedDocuments, indexedSource, validateIndexedSource } from "./indexed-source.js";
 import { inferMappings, normalizeMappings, openStoredMapping } from "./dynamic-mapping.js";
@@ -4126,25 +4127,30 @@ export class ElasticsearchEngine {
     inferenceEncryptionKey?: string,
     configPath = "config",
   ): Promise<ElasticsearchEngine> {
-    const keyMaterial = await loadInferenceEncryptionKey(dataPath, inferenceEncryptionKey);
-    const userAgentParsers = await loadEsqlUserAgentParsers(configPath);
-    const geoIpDatabases = await GeoIpDatabaseService.open(join(configPath, "ingest-geoip"), join(dataPath, "geoip-databases"));
-    const geoIpDownloader = new GeoIpDatabaseDownloader(join(dataPath, "geoip-databases"), geoIpDatabases);
-    const engine = new ElasticsearchEngine(dataPath, clusterName, keyMaterial, geoIpDatabases, geoIpDownloader, userAgentParsers);
+    const { directory, release } = await ownDirectory(dataPath);
+    // Keep every file operation on the locked directory even if cwd or a link changes.
+    dataPath = directory;
+    let opened: ElasticsearchEngine | undefined;
     try {
+      const keyMaterial = await loadInferenceEncryptionKey(dataPath, inferenceEncryptionKey);
+      const userAgentParsers = await loadEsqlUserAgentParsers(configPath);
+      const geoIpDatabases = await GeoIpDatabaseService.open(join(configPath, "ingest-geoip"), join(dataPath, "geoip-databases"));
+      const geoIpDownloader = new GeoIpDatabaseDownloader(join(dataPath, "geoip-databases"), geoIpDatabases);
+      const engine = new ElasticsearchEngine(dataPath, clusterName, keyMaterial, geoIpDatabases, geoIpDownloader, userAgentParsers);
+      opened = engine;
       await engine.#eventLog.load(async (event) => {
-      engine.#applyEvent(event);
-      if (event.type === "create-index" || event.type === "import-dangling-index" || event.type === "create-ccr-follower-index") {
-        await engine.#loadShardData(event.metadata);
-      }
-      else if (event.type === "put-data-stream") {
-        if (event.backingIndex) await engine.#loadShardData(event.backingIndex);
-        if (event.failureStoreIndex) await engine.#loadShardData(event.failureStoreIndex);
-      }
-      else if (event.type === "rollover-alias") await engine.#loadShardData(event.newMetadata);
-      else if (event.type === "put-document" || event.type === "delete-document" || event.type === "advance-shard-sequence") {
-        await engine.#persistShardEvent(event);
-      }
+        engine.#applyEvent(event);
+        if (event.type === "create-index" || event.type === "import-dangling-index" || event.type === "create-ccr-follower-index") {
+          await engine.#loadShardData(event.metadata);
+        }
+        else if (event.type === "put-data-stream") {
+          if (event.backingIndex) await engine.#loadShardData(event.backingIndex);
+          if (event.failureStoreIndex) await engine.#loadShardData(event.failureStoreIndex);
+        }
+        else if (event.type === "rollover-alias") await engine.#loadShardData(event.newMetadata);
+        else if (event.type === "put-document" || event.type === "delete-document" || event.type === "advance-shard-sequence") {
+          await engine.#persistShardEvent(event);
+        }
       }, async (checkpoint) => {
         for (const event of checkpoint.events) engine.#applyEvent(event);
         engine.#restoreLogCheckpoint(checkpoint.state);
@@ -4154,38 +4160,41 @@ export class ElasticsearchEngine {
       for (const state of engine.#indices.values()) {
         for (const shard of state.shards) await engine.#syncCcrHistoryRetention(state, shard);
       }
+      if (engine.#latestInferenceEncryptionGenerationId !== undefined) {
+        if (engine.#pendingInferenceEncryptionKey?.generationId === engine.#latestInferenceEncryptionGenerationId) {
+          await engine.#activateInferenceEncryptionKey(engine.#latestInferenceEncryptionGenerationId);
+        } else if (engine.#inferenceEncryptionGenerationId !== engine.#latestInferenceEncryptionGenerationId) {
+          engine.#inferenceEncryptionKeyNeedsSync = true;
+        } else {
+          engine.#inferenceEncryptionKeyNeedsSync = false;
+        }
+      }
+      if (engine.#pendingInferenceEncryptionKey
+        && engine.#pendingInferenceEncryptionKey.generationId !== engine.#latestInferenceEncryptionGenerationId) {
+        await discardStagedInferenceEncryptionKey(dataPath, engine.#pendingInferenceEncryptionKey.generationId);
+        engine.#pendingInferenceEncryptionKey = undefined;
+      }
+      engine.#reloadAllSynonymSets();
+      engine.#geoIpDownloader.setSettings(engine.#geoIpDownloaderSettings());
+      engine.#geoIpDownloader.setConfigurations([...engine.#geoIpDatabaseConfigurations.values()]);
+      engine.#geoIpDownloader.setPipelines(Object.fromEntries(engine.#ingestPipelines));
+      engine.#geoIpDownloader.start();
+      engine.#compactionTimer = setInterval(() => {
+        if (engine.#eventLog.position - engine.#eventLog.checkpointPosition < 10_000) return;
+        void engine.compactEventLog().catch((error: unknown) => {
+          process.emitWarning(`Event log compaction failed: ${String(error)}`);
+        });
+      }, 60_000);
+      engine.#compactionTimer.unref();
+      return engineHandle(engine, release, () => engine.#shardWriteBatchContext.getStore()?.active === true);
     } catch (error) {
-      await geoIpDownloader.close();
-      await geoIpDatabases.close();
+      try {
+        await opened?.close();
+      } finally {
+        release();
+      }
       throw error;
     }
-    if (engine.#latestInferenceEncryptionGenerationId !== undefined) {
-      if (engine.#pendingInferenceEncryptionKey?.generationId === engine.#latestInferenceEncryptionGenerationId) {
-        await engine.#activateInferenceEncryptionKey(engine.#latestInferenceEncryptionGenerationId);
-      } else if (engine.#inferenceEncryptionGenerationId !== engine.#latestInferenceEncryptionGenerationId) {
-        engine.#inferenceEncryptionKeyNeedsSync = true;
-      } else {
-        engine.#inferenceEncryptionKeyNeedsSync = false;
-      }
-    }
-    if (engine.#pendingInferenceEncryptionKey
-      && engine.#pendingInferenceEncryptionKey.generationId !== engine.#latestInferenceEncryptionGenerationId) {
-      await discardStagedInferenceEncryptionKey(dataPath, engine.#pendingInferenceEncryptionKey.generationId);
-      engine.#pendingInferenceEncryptionKey = undefined;
-    }
-    engine.#reloadAllSynonymSets();
-    engine.#geoIpDownloader.setSettings(engine.#geoIpDownloaderSettings());
-    engine.#geoIpDownloader.setConfigurations([...engine.#geoIpDatabaseConfigurations.values()]);
-    engine.#geoIpDownloader.setPipelines(Object.fromEntries(engine.#ingestPipelines));
-    engine.#geoIpDownloader.start();
-    engine.#compactionTimer = setInterval(() => {
-      if (engine.#eventLog.position - engine.#eventLog.checkpointPosition < 10_000) return;
-      void engine.compactEventLog().catch((error: unknown) => {
-        process.emitWarning(`Event log compaction failed: ${String(error)}`);
-      });
-    }, 60_000);
-    engine.#compactionTimer.unref();
-    return engine;
   }
 
   #captureLogCheckpoint(): EngineLogCheckpoint {
@@ -4466,7 +4475,7 @@ export class ElasticsearchEngine {
     this.#eventLog.setLocalBatchAllowed(allowed);
   }
 
-  withShardWriteBatch<T>(operation: () => Promise<T>): Promise<T> {
+  async withShardWriteBatch<T>(operation: () => Promise<T>): Promise<T> {
     if (this.#shardWriteBatchContext.getStore()?.active) return operation();
     if (!this.#eventLog.supportsLocalAppendBatch) return this.#shardDataStore.withWriteBatch(operation);
     return this.#mutex.runExclusive(async () => {
@@ -20359,7 +20368,10 @@ export class ElasticsearchEngine {
     this.#activeVectorMergeKeys.clear();
     await Promise.all(vectorMergeWorkers.map((worker) => worker.terminate()));
     await this.#mutex.runExclusive(async () => undefined);
-    await this.#geoIpDownloader.close();
-    await this.#geoIpDatabases.close();
+    try {
+      await this.#geoIpDownloader.close();
+    } finally {
+      await this.#geoIpDatabases.close();
+    }
   }
 }
