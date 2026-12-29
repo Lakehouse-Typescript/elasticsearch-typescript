@@ -76,7 +76,6 @@
     "@elastic/elasticsearch": ">=9.6.1",
     "@types/node": ">=24.19.4",
     "@types/xml-encryption": ">=1.2.4",
-    "hyparquet-writer": ">=0.18.9",
     "typescript": ">=7.0.2",
     "xml-crypto": ">=6.4.0",
     "xml-encryption": ">=3.1.0"
@@ -91,8 +90,7 @@
     "cbor2": ">=2.4.2",
     "earcut": ">=3.2.4",
     "h3-js": ">=4.5.0",
-    "hyparquet": ">=1.35.1",
-    "hyparquet-compressors": ">=1.1.5",
+    "parquet-typescript": ">=0.4.0",
     "jks-js": ">=1.1.7",
     "jsts": ">=2.12.1",
     "maxmind": ">=5.1.1",

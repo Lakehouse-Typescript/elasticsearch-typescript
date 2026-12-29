@@ -5,8 +5,7 @@ import { join } from "node:path";
 import { TextDecoder } from "node:util";
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
 import { DOMParser, type Document as XmlDocument, type Element as XmlElement } from "@xmldom/xmldom";
-import { parquetMetadata, parquetReadObjects, parquetSchema } from "hyparquet";
-import { compressors as parquetCompressors } from "hyparquet-compressors";
+import { readParquet, readParquetLayout, type ParquetFileLayout } from "parquet-typescript";
 import { parse as parseYaml } from "yaml";
 import { ApiError, badRequest } from "./errors.js";
 import type { EsqlResourceDefinition } from "./types.js";
@@ -1882,38 +1881,74 @@ function parseDelimitedRows(
   };
 }
 
-function normalizeParquetValue(value: unknown): unknown {
-  if (typeof value === "bigint") return value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value.toString();
-  if (value instanceof Date) return value.toISOString();
+type ParquetNode = ParquetFileLayout["tree"];
+type ParquetTimeUnit = "days" | "micros" | "nanos";
+
+function parquetTimestamp(value: bigint, unit: "micros" | "nanos"): string {
+  // The reader expands millisecond timestamps to microseconds. BigInt division
+  // truncates toward zero, so move negative fractions into the preceding millisecond.
+  const scale = unit === "nanos" ? 1_000_000n : 1_000n;
+  const remainder = (value % scale + scale) % scale;
+  const iso = new Date(Number((value - remainder) / scale)).toISOString();
+  if (remainder === 0n) return iso;
+  return iso.slice(0, -1) + remainder.toString().padStart(unit === "nanos" ? 6 : 3, "0") + "Z";
+}
+
+function normalizeParquetValue(value: unknown, units: ReadonlyMap<string, ParquetTimeUnit>, path = ""): unknown {
+  if (typeof value === "bigint") {
+    const unit = units.get(path);
+    if (unit === "micros" || unit === "nanos") return parquetTimestamp(value, unit);
+    return value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value.toString();
+  }
+  if (typeof value === "number" && units.get(path) === "days") return new Date(value * 86_400_000).toISOString();
   if (value instanceof Uint8Array) return Buffer.from(value).toString("base64");
-  if (Array.isArray(value)) return value.map(normalizeParquetValue);
-  if (isRecord(value)) return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, normalizeParquetValue(entry)]));
+  if (Array.isArray(value)) return value.map((entry) => normalizeParquetValue(entry, units, path));
+  if (isRecord(value)) {
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [
+      key, normalizeParquetValue(entry, units, path ? `${path}.${key}` : key),
+    ]));
+  }
   return value;
 }
 
-function parquetSchemaColumns(bytes: Buffer): EsqlFederationColumn[] {
-  const root = parquetSchema(parquetMetadata(bytes));
+function parquetSchemaColumns(root: ParquetNode) {
   const columns: EsqlFederationColumn[] = [];
-  const visit = (node: ReturnType<typeof parquetSchema>): void => {
+  const units = new Map<string, ParquetTimeUnit>();
+  const visit = (node: ParquetNode, name = node.path.join(".")): void => {
+    const element = node.element;
+    const logical = element.logical_type;
+    const annotation = logical?.type ?? element.converted_type;
+    if (annotation === "LIST") {
+      // Primitive lists decode as an array at the field name, with no wrapper keys.
+      const repeated = node.children[0];
+      const item = repeated?.element.type ? repeated : repeated?.children[0];
+      if (item?.element.type && (item === repeated || repeated?.children.length === 1)) {
+        visit(item, name);
+        return;
+      }
+    }
     if (node.children.length > 0) {
       for (const child of node.children) visit(child);
       return;
     }
-    const element = node.element;
-    const logical = element.logical_type?.type;
-    const type = logical === "DATE" || logical === "TIMESTAMP" || ["DATE", "TIMESTAMP_MILLIS", "TIMESTAMP_MICROS"].includes(element.converted_type ?? "")
-      ? "date"
-      : logical === "INTEGER" ? (element.logical_type?.type === "INTEGER" && "bitWidth" in element.logical_type && element.logical_type.bitWidth > 32 ? "long" : "integer")
-        : logical === "STRING" || logical === "ENUM" || ["UTF8", "ENUM"].includes(element.converted_type ?? "") ? "keyword"
-          : logical === "DECIMAL" || element.type === "FLOAT" || element.type === "DOUBLE" ? "double"
-            : element.type === "BOOLEAN" ? "boolean"
-              : element.type === "INT64" ? "long"
-                : element.type === "INT32" ? "integer"
-                  : "keyword";
-    columns.push({ name: node.path.join("."), type });
+    let type = "keyword";
+    if (annotation === "DATE") {
+      units.set(name, "days");
+      type = "date";
+    } else if (annotation === "TIMESTAMP" || annotation === "TIMESTAMP_MILLIS" || annotation === "TIMESTAMP_MICROS" || element.type === "INT96") {
+      units.set(name, logical?.type === "TIMESTAMP" && logical.unit === "NANOS" ? "nanos" : "micros");
+      type = "date";
+    } else if (logical?.type === "INTEGER") {
+      type = logical.bitWidth > 32 ? "long" : "integer";
+    } else if (annotation === "DECIMAL" || element.type === "FLOAT" || element.type === "DOUBLE") {
+      type = "double";
+    } else if (element.type === "BOOLEAN") type = "boolean";
+    else if (element.type === "INT64") type = "long";
+    else if (element.type === "INT32") type = "integer";
+    columns.push({ name, type });
   };
   for (const child of root.children) visit(child);
-  return columns;
+  return { columns, units };
 }
 
 function enforceEsqlFederationSchemaLimit(columns: EsqlFederationColumn[], key: string, maxFields?: number): void {
@@ -1923,26 +1958,21 @@ function enforceEsqlFederationSchemaLimit(columns: EsqlFederationColumn[], key: 
 }
 
 async function parseParquetObject(bytes: Buffer, maxRows: number, key: string, schemaMaxFields?: number): Promise<ParsedEsqlFederationFile> {
-  let columns: EsqlFederationColumn[];
+  let schema: ReturnType<typeof parquetSchemaColumns>;
   try {
-    columns = parquetSchemaColumns(bytes);
-    enforceEsqlFederationSchemaLimit(columns, key, schemaMaxFields);
+    schema = parquetSchemaColumns((await readParquetLayout(bytes)).tree);
+    enforceEsqlFederationSchemaLimit(schema.columns, key, schemaMaxFields);
   } catch (error) {
     if (error instanceof ApiError) throw error;
     throw errorResponse(`S3 object [${key}] schema could not be read from Parquet: ${error instanceof Error ? error.message : String(error)}`, 400);
   }
-  const file = {
-    byteLength: bytes.byteLength,
-    slice: (start: number, end = bytes.byteLength) => bytes.buffer.slice(bytes.byteOffset + start, bytes.byteOffset + end) as ArrayBuffer,
-  };
-  let rows: Array<Record<string, unknown>>;
   try {
-    rows = await parquetReadObjects({ file, compressors: parquetCompressors, rowStart: 0, rowEnd: maxRows }) as Array<Record<string, unknown>>;
+    const objects = await readParquet(bytes, { limit: maxRows });
+    const rows = objects.map((row) => flattenObject(normalizeParquetValue(row, schema.units) as Record<string, unknown>));
+    return { columns: schema.columns, rows, malformedRows: 0, recordCount: rows.length };
   } catch (error) {
     throw errorResponse(`S3 object [${key}] could not be read as Parquet: ${error instanceof Error ? error.message : String(error)}`, 400);
   }
-  const normalizedRows = rows.map((row) => flattenObject(normalizeParquetValue(row) as Record<string, unknown>));
-  return { columns, rows: normalizedRows, malformedRows: 0, recordCount: normalizedRows.length };
 }
 
 function parseTextObject(

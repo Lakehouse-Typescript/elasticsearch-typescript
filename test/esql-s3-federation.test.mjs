@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { parquetWriteBuffer } from "hyparquet-writer";
+import { writeParquet } from "parquet-typescript";
 
 import { listenElasticsearchServer } from "../dist/index.js";
 import { readEsqlS3Dataset } from "../dist/core/esql-federation.js";
@@ -87,14 +87,16 @@ function verifyS3Signature(url, headers, method = "GET") {
   return expected === signatureMatch[1] && headers["x-amz-security-token"] === "test-session-token";
 }
 
-function openS3Mock() {
-  const parquet = Buffer.from(parquetWriteBuffer({
-    columnData: [
-      { name: "service", data: ["api", "web"], type: "STRING" },
-      { name: "status", data: [503, 200], type: "INT32" },
-    ],
-  }));
+function openS3Mock(extraRecords = []) {
+  const parquet = writeParquet([
+    { name: "service", type: "string" },
+    { name: "status", type: "int" },
+  ], [
+    { service: "api", status: 503 },
+    { service: "web", status: 200 },
+  ], { compression: "snappy" });
   const records = [
+    ...extraRecords,
     { key: "logs/one.ndjson.gz", bytes: gzipSync('{"service":"api","status":503}\n{"service":"web","status":200}\n') },
     { key: "logs/two.ndjson.gz", bytes: gzipSync('{"service":"worker","status":201}\n') },
     { key: "logs/service.csv.gz", bytes: gzipSync("service,status\napi,503\nweb,200\n") },
@@ -205,6 +207,56 @@ function openS3Mock() {
     });
   });
 }
+
+test("ES|QL reads compressed Parquet logical types, exact IDs and bounded rows from S3", async () => {
+  const bytes = writeParquet([
+    { name: "id", type: "long" },
+    { name: "day", type: "date" },
+    { name: "event", type: { type: "struct", fields: [
+      { name: "at", type: "timestamptz" },
+      { name: "precise", type: "timestamp_ns" },
+    ] } },
+    { name: "payload", type: "binary" },
+    { name: "days", type: { type: "list", element: "date" } },
+  ], [
+    { id: 9007199254740993n, day: -1, event: { at: -1n, precise: -1000001n }, payload: Uint8Array.of(0, 255), days: [0, null, 1] },
+    { id: 42n, day: null, event: { at: 1234567n, precise: 1234567890n }, payload: null, days: [] },
+    { id: -9007199254740993n, day: 1, event: null, payload: null, days: null },
+  ], { compression: "zstd", pageRowLimit: 1 });
+  const s3 = await openS3Mock([{ key: "advanced/typed.parquet", bytes }]);
+  try {
+    const read = (limit, settings = {}) => readEsqlS3Dataset(
+      "typed",
+      { name: "typed", data_source: "s3", resource: "s3://logs-bucket/advanced/typed.parquet", settings },
+      { name: "s3", type: "s3", settings: { endpoint: s3.endpoint, auth: "anonymous" } },
+      [`127.0.0.1:${s3.port}`],
+      limit,
+    );
+    const result = await read(2);
+    assert.deepEqual(result.columns, [
+      { name: "id", type: "long" },
+      { name: "day", type: "date" },
+      { name: "event.at", type: "date" },
+      { name: "event.precise", type: "date" },
+      { name: "payload", type: "keyword" },
+      { name: "days", type: "date" },
+    ]);
+    assert.deepEqual(result.rows, [
+      {
+        id: 9007199254740993n, day: "1969-12-31T00:00:00.000Z",
+        "event.at": "1969-12-31T23:59:59.999999Z", "event.precise": "1969-12-31T23:59:59.998999999Z",
+        payload: "AP8=", days: ["1970-01-01T00:00:00.000Z", null, "1970-01-02T00:00:00.000Z"],
+      },
+      {
+        id: 42, day: null, "event.at": "1970-01-01T00:00:01.234567Z",
+        "event.precise": "1970-01-01T00:00:01.234567890Z", payload: null, days: [],
+      },
+    ]);
+    await assert.rejects(read(1, { schema_max_fields: 5 }), /has \[6\] columns, exceeding \[schema_max_fields\] \[5\]/);
+  } finally {
+    await close(s3.server);
+  }
+});
 
 test("ES|QL reads compressed NDJSON from an allowlisted S3 endpoint", async () => {
   const dataPath = await mkdtemp(join(tmpdir(), "elasticsearch-ts-esql-s3-"));
