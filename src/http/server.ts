@@ -13230,7 +13230,7 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
             ? {}
             : asObject(await readJson(request, context.maxRequestBytes)) ?? {};
         const defaultIndex = first === "_mtermvectors" ? undefined : first;
-        const sharedOptions = parseTermVectorOptions(body, url);
+        const parameters = { ...body, ...asObject(body.parameters) };
         const rawDocs = Array.isArray(body.docs)
             ? body.docs
             : (Array.isArray(body.ids) ? body.ids : url.searchParams.get("ids")?.split(",") ?? []).map((id) => ({ _id: id }));
@@ -13243,9 +13243,9 @@ async function dispatch(context: HttpContext, request: IncomingMessage, response
             try {
                 if (!indexName)
                     throw badRequest("multi-term-vectors document requires an index");
-                const options = parseTermVectorOptions({ ...body, ...item }, url);
+                const options = parseTermVectorOptions({ ...parameters, ...item }, url);
                 const artificialDocument = asObject(item.doc);
-                docs.push(context.engine.getTermVectors(indexName, id, artificialDocument, { ...sharedOptions, ...options }));
+                docs.push(context.engine.getTermVectors(indexName, id, artificialDocument, options));
             }
             catch (error) {
                 const failure = bulkError(error);

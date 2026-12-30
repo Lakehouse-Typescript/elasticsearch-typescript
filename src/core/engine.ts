@@ -15689,7 +15689,7 @@ export class ElasticsearchEngine {
     const { mappings, settings } = target.metadata;
     const { source } = indexedSource(artificialDocument ?? storedDocument?.source ?? {}, mappings, settings);
     const startedAt = performance.now();
-    const termVectors = buildTermVectors(source, indexedDocuments([...selectedShard.documents.values()], mappings, settings), target.metadata, options);
+    const termVectors = buildTermVectors(source, selectedShard.documents.values(), target.metadata, options);
     return {
       _index: target.metadata.name,
       ...(id === undefined ? {} : { _id: id }),

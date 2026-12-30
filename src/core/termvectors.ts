@@ -1,4 +1,5 @@
-import { analyzedTokens } from "./analysis.js";
+import { analyzedFieldValues, type AnalyzedToken } from "./analysis.js";
+import { indexedDocuments } from "./indexed-source.js";
 import type { DocumentSource, IndexMetadata, StoredDocument } from "./types.js";
 
 export interface TermVectorOptions {
@@ -20,29 +21,10 @@ interface TermVectorField {
   mapping: Record<string, unknown>;
 }
 
-interface TermToken {
-  token: string;
-  start_offset: number;
-  end_offset: number;
-  position: number;
-}
-
-interface AnalyzerConfig {
-  analyzer: string;
-  filters?: unknown[];
-}
-
 function asObject(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : undefined;
-}
-
-function setting(settings: Record<string, unknown>, path: string): unknown {
-  if (settings[path] !== undefined) return settings[path];
-  let value: unknown = settings;
-  for (const segment of path.split(".")) value = asObject(value)?.[segment];
-  return value;
 }
 
 function collectMappingFields(mappings: Record<string, unknown>): TermVectorField[] {
@@ -95,42 +77,10 @@ function sourceValues(source: DocumentSource): Map<string, unknown[]> {
   return values;
 }
 
-function analyzerFor(field: TermVectorField, metadata: IndexMetadata, options: TermVectorOptions): AnalyzerConfig {
+function tokensForField(values: Map<string, unknown[]>, field: TermVectorField, metadata: IndexMetadata, options: TermVectorOptions): AnalyzedToken[] {
   const requested = options.per_field_analyzer?.[field.name] ?? field.mapping.analyzer;
-  const name = typeof requested === "string" ? requested : field.type === "keyword" ? "keyword" : "standard";
-  if (["standard", "keyword", "whitespace", "simple", "stop"].includes(name)) return { analyzer: name };
-  const definitions = asObject(setting(metadata.settings, "index.analysis.analyzer"))
-    ?? asObject(setting(metadata.settings, "analysis.analyzer"));
-  const definition = asObject(definitions?.[name]);
-  if (!definition) return { analyzer: field.type === "keyword" ? "keyword" : "standard" };
-  const tokenizer = String(definition.tokenizer ?? "standard");
-  const analyzer = ["keyword", "whitespace", "simple"].includes(tokenizer) ? tokenizer : "standard";
-  return { analyzer, ...(Array.isArray(definition.filter) ? { filters: definition.filter } : {}) };
-}
-
-function tokensForField(valuesBySourcePath: Map<string, unknown[]>, field: TermVectorField, metadata: IndexMetadata, options: TermVectorOptions): TermToken[] {
-  const values = valuesBySourcePath.get(field.sourceName) ?? [];
-  const analyzer = analyzerFor(field, metadata, options);
-  const tokens: TermToken[] = [];
-  let positionBase = 0;
-  let offsetBase = 0;
-  for (const value of values) {
-    const text = String(value);
-    const ignoreAbove = Number(field.mapping.ignore_above);
-    if (field.type === "keyword" && Number.isFinite(ignoreAbove) && text.length > ignoreAbove) continue;
-    const analyzed = analyzedTokens(text, analyzer.analyzer, analyzer.filters);
-    for (const token of analyzed) {
-      tokens.push({
-        token: token.token,
-        start_offset: token.start_offset + offsetBase,
-        end_offset: token.end_offset + offsetBase,
-        position: token.position + positionBase,
-      });
-    }
-    positionBase += analyzed.length + 100;
-    offsetBase += text.length + 1;
-  }
-  return tokens;
+  const analyzer = typeof requested === "string" ? requested : field.type === "keyword" ? "keyword" : "standard";
+  return analyzedFieldValues(values.get(field.sourceName) ?? [], analyzer, field.mapping, metadata.settings);
 }
 
 function numberOption(value: unknown, fallback: number): number {
@@ -153,17 +103,20 @@ function matchesField(name: string, patterns: string[] | undefined): boolean {
 
 export function buildTermVectors(
   source: DocumentSource,
-  shardDocuments: StoredDocument[],
+  shardDocuments: Iterable<StoredDocument>,
   metadata: IndexMetadata,
   options: TermVectorOptions = {},
 ): Record<string, unknown> {
   const fields = collectMappingFields(metadata.mappings).filter((field) => matchesField(field.name, fieldPatterns(options.fields)));
   const currentValues = sourceValues(source);
-  const shardValues = shardDocuments.map((document) => sourceValues(document.source));
-  const output: Record<string, unknown> = {};
+  const needsStatistics = options.field_statistics !== false || options.term_statistics === true || options.filter !== undefined;
+  const shardValues = needsStatistics
+    ? indexedDocuments(shardDocuments, metadata.mappings, metadata.settings).map((document) => sourceValues(document.source))
+    : [];
+  const output: Record<string, unknown> = Object.create(null);
   for (const field of fields) {
     const currentTokens = tokensForField(currentValues, field, metadata, options);
-    const currentTerms = new Map<string, TermToken[]>();
+    const currentTerms = new Map<string, AnalyzedToken[]>();
     for (const token of currentTokens) {
       const terms = currentTerms.get(token.token) ?? [];
       terms.push(token);
@@ -209,7 +162,7 @@ export function buildTermVectors(
     const limitedCandidates = filter
       ? candidates.slice(0, Math.max(0, Math.floor(numberOption(filter.max_num_terms, 25))))
       : candidates.sort((left, right) => left.term.localeCompare(right.term));
-    const terms: Record<string, unknown> = {};
+    const terms: Record<string, unknown> = Object.create(null);
     for (const candidate of limitedCandidates) {
       const termInfo: Record<string, unknown> = { term_freq: candidate.tokens.length };
       if (options.term_statistics === true) {

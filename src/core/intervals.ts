@@ -1,4 +1,4 @@
-import { analyzedTokens, queryTokenVariants, type SynonymAnalysisContext } from "./analysis.js";
+import { analyzedFieldValues, queryTokenVariants, type SynonymAnalysisContext } from "./analysis.js";
 import { badRequest } from "./errors.js";
 import { compileLuceneRegex } from "./lucene-regex.js";
 import type { StoredDocument } from "./types.js";
@@ -138,21 +138,7 @@ function documentTokens(
   const analyzer = String(analyzerOverride ?? mapping?.analyzer ?? "standard");
   const values = flatten(fieldValue(document.source, sourceFieldPath(mappings, field)))
     .filter((value) => value !== undefined && value !== null);
-  const positionGap = Number(mapping?.position_increment_gap ?? 100);
-  let positionOffset = 0;
-  const result: IntervalToken[] = [];
-  for (const value of values) {
-    const tokens = analyzedTokens(String(value), analyzer, [], context.settings ?? {}, context.synonymSets);
-    for (const token of tokens) {
-      result.push({
-        token: token.token,
-        position: token.position + positionOffset,
-        positionLength: token.positionLength,
-      });
-    }
-    if (tokens.length > 0) positionOffset = Math.max(...tokens.map((token) => token.position + token.positionLength - 1)) + positionOffset + positionGap + 1;
-  }
-  return result;
+  return analyzedFieldValues(values, analyzer, mapping, context.settings, context.synonymSets);
 }
 
 function tokenInterval(token: IntervalToken, field: string): TextInterval {

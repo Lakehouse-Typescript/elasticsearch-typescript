@@ -768,3 +768,36 @@ export function analyzedTokenPositionCount(
     ? tokens.reduce((total, token) => total + token.positionIncrement, trailingPositionIncrement)
     : tokens.reduce((total, token) => total + Math.min(1, token.positionIncrement), 0);
 }
+
+/** Positions include trailing stop words and a gap after each value, even an empty one. */
+export function analyzedFieldValues(
+  values: readonly unknown[],
+  analyzer: string,
+  mapping: Record<string, unknown> | undefined,
+  settings: Record<string, unknown> = defaultSettings,
+  synonymSets?: ReadonlyMap<string, SynonymRuleDefinition[]>,
+): AnalyzedToken[] {
+  const definition = objectValue(analysisDefinitions(settings, "analyzer")[analyzer]);
+  const gap = Number(mapping?.position_increment_gap ?? definition?.position_increment_gap ?? 100);
+  if (!Number.isSafeInteger(gap) || gap < 0) throw badRequest("[position_increment_gap] must be a non-negative integer");
+  const result: AnalyzedToken[] = [];
+  let position = 0;
+  let offset = 0;
+  for (let i = 0; i < values.length; i += 1) {
+    const text = String(values[i]);
+    if (mapping?.type === "keyword" && text.length > Number(mapping.ignore_above)) continue;
+    const tokens = analyzedTokens(text, analyzer, [], settings, synonymSets);
+    for (const token of tokens) {
+      token.position += position;
+      token.start_offset += offset;
+      token.end_offset += offset;
+      result.push(token);
+    }
+    if (i + 1 < values.length) {
+      position += gap + (plainAnalyzer(analyzer, settings) ? tokens.length
+        : analyzedTokenPositionCount(text, analyzer, settings, true, synonymSets));
+      offset += text.length + 1;
+    }
+  }
+  return result;
+}
