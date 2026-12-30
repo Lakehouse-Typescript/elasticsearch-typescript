@@ -1,5 +1,6 @@
 import { performance } from "node:perf_hooks";
 import { indexedSource } from "./indexed-source.js";
+import { exactInteger, exactIntegerValues, fieldNumberTokens, stringifyJsonWithBigInts } from "./json-number-tokens.js";
 import { compareText } from "./text-order.js";
 import { isIP } from "node:net";
 import { createHash } from "node:crypto";
@@ -462,7 +463,11 @@ class ExpressionParser {
     }
     if (this.#consumeSymbol("{")) return this.#map();
     const token = this.#take();
-    if (token.kind === "number") return { kind: "literal", value: Number(token.value) };
+    if (token.kind === "number") {
+      const value = exactInteger(token.value, Number(token.value));
+      if (typeof value === "bigint" && value > maxUnsignedLongValue) throw badRequest("Integer literal exceeds the unsigned long range");
+      return { kind: "literal", value };
+    }
     if (token.kind === "string") return { kind: "literal", value: token.value };
     if (token.kind === "parameter" || token.kind === "identifier_parameter") {
       return this.#parameter(token.value, token.kind === "identifier_parameter") as Expr;
@@ -632,8 +637,16 @@ class ExpressionParser {
   #expression(minimum: number): Expr {
     let left: Expr;
     if (this.#consumeWord("NOT")) left = { kind: "unary", operator: "NOT", value: this.#expression(3) };
-    else if (this.#consumeSymbol("-")) left = { kind: "unary", operator: "-", value: this.#expression(6) };
-    else if (this.#consumeSymbol("+")) left = { kind: "unary", operator: "+", value: this.#expression(6) };
+    else if (this.#consumeSymbol("-")) {
+      const value = this.#expression(6);
+      if (value.kind === "literal" && typeof value.value === "bigint") {
+        if (-value.value < minLongValue) throw badRequest("Integer literal is below the signed long range");
+        left = { kind: "literal", value: -value.value };
+      } else left = { kind: "unary", operator: "-", value };
+    } else if (this.#consumeSymbol("+")) {
+      const value = this.#expression(6);
+      left = value.kind === "literal" && typeof value.value === "bigint" ? value : { kind: "unary", operator: "+", value };
+    }
     else left = this.#primary();
 
     while (true) {
@@ -723,7 +736,7 @@ function fieldValue(row: Record<string, unknown>, name: string): unknown {
 function comparable(value: unknown): string | number | boolean | bigint | null {
   if (value instanceof Date) return value.getTime();
   if (typeof value === "number" || typeof value === "boolean" || typeof value === "string" || typeof value === "bigint" || value === null) return value;
-  return value === undefined ? null : JSON.stringify(value);
+  return value === undefined ? null : stringifyJsonWithBigInts(value);
 }
 
 function compare(leftValue: unknown, rightValue: unknown): number {
@@ -732,8 +745,10 @@ function compare(leftValue: unknown, rightValue: unknown): number {
   if (left === right) return 0;
   if (left === null) return -1;
   if (right === null) return 1;
-  if (typeof left === "number" && typeof right === "number") return left < right ? -1 : 1;
-  if (typeof left === "bigint" && typeof right === "bigint") return left < right ? -1 : 1;
+  // Relational comparison keeps the integer operand exact when the other value is a Number.
+  if ((typeof left === "number" || typeof left === "bigint") && (typeof right === "number" || typeof right === "bigint")) {
+    return left < right ? -1 : left > right ? 1 : 0;
+  }
   return compareText(String(left), String(right));
 }
 
@@ -932,9 +947,24 @@ function castValue(value: unknown, target: string): unknown {
 function esqlLongValue(value: unknown): unknown {
   if (value === null || value === undefined) return null;
   if (Array.isArray(value)) return value.map(esqlLongValue);
-  if (typeof value === "bigint") return value;
+  if (typeof value === "string") {
+    const integer = integerFromDecimal(value);
+    return integer === null ? null : signedLongInRange(integer);
+  }
+  if (typeof value === "bigint") return signedLongInRange(value);
   const number = Number(value);
-  return Number.isFinite(number) ? Math.trunc(number) : null;
+  if (!Number.isFinite(number)) return null;
+  const integer = Math.trunc(number);
+  return Number.isSafeInteger(integer) ? integer : signedLongInRange(BigInt(integer));
+}
+
+const minLongValue = -(1n << 63n);
+const maxLongValue = (1n << 63n) - 1n;
+
+function signedLongInRange(value: bigint): number | bigint | null {
+  if (value < minLongValue || value > maxLongValue) return null;
+  const number = Number(value);
+  return Number.isSafeInteger(number) ? number : value;
 }
 
 const maxUnsignedLongValue = (1n << 64n) - 1n;
@@ -943,14 +973,14 @@ function unsignedLongInRange(value: bigint): bigint | null {
   return value >= 0n && value <= maxUnsignedLongValue ? value : null;
 }
 
-function unsignedLongFromDecimal(value: string): bigint | null {
+function integerFromDecimal(value: string): bigint | null {
   const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(value.trim());
   if (!match) return null;
   const integerPart = match[2] ?? "0";
   const fractionalPart = match[3] ?? match[4] ?? "";
   const exponent = Number(match[5] ?? "0");
-  const digits = `${integerPart}${fractionalPart}`;
-  if (/^0+$/.test(digits)) return 0n;
+  const digits = `${integerPart}${fractionalPart}`.replace(/^0+/, "");
+  if (!digits) return 0n;
   if (!Number.isSafeInteger(exponent)) return exponent > 0 ? null : 0n;
   const scale = fractionalPart.length - exponent;
   let integerDigits: string;
@@ -962,8 +992,14 @@ function unsignedLongFromDecimal(value: string): bigint | null {
     const integerLength = digits.length - scale;
     integerDigits = integerLength <= 0 ? "0" : digits.slice(0, integerLength);
   }
+  if (integerDigits.length > 20) return null;
   const magnitude = BigInt(integerDigits || "0");
-  return unsignedLongInRange(match[1] === "-" ? -magnitude : magnitude);
+  return match[1] === "-" ? -magnitude : magnitude;
+}
+
+function unsignedLongFromDecimal(value: string): bigint | null {
+  const integer = integerFromDecimal(value);
+  return integer === null ? null : unsignedLongInRange(integer);
 }
 
 function toEsqlUnsignedLong(value: unknown): unknown {
@@ -1206,7 +1242,9 @@ function roundTo(value: unknown, points: unknown[]): unknown {
 }
 
 function compareConditionalValues(left: unknown, right: unknown): number {
-  if (typeof left === "number" && typeof right === "number") return left < right ? -1 : left > right ? 1 : 0;
+  if ((typeof left === "number" || typeof left === "bigint") && (typeof right === "number" || typeof right === "bigint")) {
+    return compare(left, right);
+  }
   if (typeof left === "boolean" && typeof right === "boolean") return Number(left) - Number(right);
   if (typeof left === "string" && typeof right === "string") return Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8"));
   throw badRequest("ES|QL conditional function arguments must have matching scalar types");
@@ -2732,7 +2770,7 @@ function evaluateCall(
       if (!tokens) return null;
       const value = jsonExtractValue(root, tokens);
       if (value == null) return null;
-      return typeof value === "string" ? value : typeof value === "number" || typeof value === "boolean" ? String(value) : JSON.stringify(value);
+      return typeof value === "string" ? value : typeof value === "number" || typeof value === "boolean" ? String(value) : stringifyJsonWithBigInts(value);
     }
     case "JSON_STRING": {
       if (values.length < 2 || values.length % 2 !== 0) return null;
@@ -3835,7 +3873,9 @@ function evaluate(
     case "unary": {
       const value = evaluate(expression.value, row, options);
       if (expression.operator === "NOT") return value == null ? null : !truth(value);
-      return value == null ? null : expression.operator === "-" ? -Number(value) : Number(value);
+      if (value === null || value === undefined) return null;
+      if (typeof value === "bigint") return expression.operator === "-" ? -value : value;
+      return expression.operator === "-" ? -Number(value) : Number(value);
     }
     case "binary": {
       let left = evaluate(expression.left, row, options);
@@ -6206,6 +6246,7 @@ function inferredExpressionType(expression: Expr, columns: EsqlColumn[]): string
       return (expression.value as EsqlTimeSpan).type;
     }
     if (typeof expression.value === "boolean") return "boolean";
+    if (typeof expression.value === "bigint") return expression.value > maxLongValue ? "unsigned_long" : "long";
     if (typeof expression.value === "number") return Number.isInteger(expression.value) ? "long" : "double";
     return expression.value === null ? "null" : "keyword";
   }
@@ -8393,6 +8434,9 @@ function fetchFromTable(
       if (!fieldTypes.has(field)) fieldTypes.set(field, normalizedFieldType(type));
     }
   }
+  const integerFieldsByIndex = new Map(indexMetadata.map((metadata) => [metadata.name, [...mappingFieldTypes(metadata.mappings)]
+    .filter(([, type]) => type === "long" || type === "unsigned_long")
+    .map(([field]) => field)]));
   const dateFieldsByIndex = new Map(indexMetadata.map((metadata) => [metadata.name, [...mappingFieldTypes(metadata.mappings)]
     .filter(([, type]) => type === "date")
     .map(([field]) => [field, fieldMapping(metadata.mappings, field)?.format] as const)]));
@@ -8438,6 +8482,15 @@ function fetchFromTable(
         if (value === null || value === undefined) continue;
         const vector = storedDenseVector(value, mapping.elementType, mapping.dimensions);
         if (vector) assignFieldValue(row, field, vector);
+      }
+      for (const field of integerFieldsByIndex.get(hit._index) ?? []) {
+        const value = sourceField(row, field);
+        if (value == null || Number.isSafeInteger(value)) continue;
+        // Mapped longs can arrive as decimal strings or as exact JSON number tokens.
+        const tokens = hit._source && fieldNumberTokens(hit._source, field);
+        const restored = exactIntegerValues(Array.isArray(value) ? value : [value], tokens)
+          .map((item) => typeof item === "string" && /^[+-]?\d+$/.test(item) ? BigInt(item) : item);
+        setOwnValue(row, field, Array.isArray(value) ? restored : restored[0]);
       }
       for (const [field, format] of dateFieldsByIndex.get(hit._index) ?? []) {
         const value = sourceField(row, field);
@@ -8665,6 +8718,7 @@ function evaluatePartitionPredicateExpression(
       if (value === unknownPartitionPredicateValue || isEsqlPartitionDateRange(value)) return unknownPartitionPredicateValue;
       if (expression.operator === "NOT") return value === null || value === undefined ? null : !truth(value);
       if (value === null || value === undefined) return null;
+      if (typeof value === "bigint") return expression.operator === "-" ? -value : value;
       return expression.operator === "-" ? -Number(value) : Number(value);
     }
     case "binary": {

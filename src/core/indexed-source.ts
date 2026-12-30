@@ -256,6 +256,8 @@ function compiledMapping(mappings: JsonObject, settings: JsonObject = noSettings
 }
 
 interface WalkState {
+  source?: DocumentSource;
+  nestedNumbers?: Map<FieldNode, NumberCursor>;
   validate: boolean;
   ignored: Set<string>;
   unmapped: Set<string>;
@@ -304,7 +306,7 @@ function convertLeaf(node: FieldNode, value: unknown, state: WalkState, cursor?:
   if ((node.type === "long" || node.type === "unsigned_long") && converted !== malformed &&
       (typeof converted === "string" || typeof converted === "number" && !Number.isSafeInteger(converted))) {
     // JSON numbers at the upper limit round to the first out-of-range integer.
-    const exact = token && /^-?\d+$/u.test(token) ? BigInt(token) : BigInt(converted);
+    const exact = token && Number(token) === value && /^-?\d+$/u.test(token) ? BigInt(token) : BigInt(converted);
     const bounded = node.type === "long" ? BigInt.asIntN(64, exact) : BigInt.asUintN(64, exact);
     if (bounded !== exact) {
       rejected(node, state);
@@ -364,6 +366,23 @@ function walkObjects(value: unknown, node: FieldNode, scope: CopyScope, state: W
   return result;
 }
 
+// Cloning for indexing keeps number tokens on the root. Objects in an array
+// share one ordered list of tokens for each mapped field path.
+function numberCursor(object: JsonObject, key: string, field: FieldNode, state: WalkState): NumberCursor | undefined {
+  if (field.type !== "long" && field.type !== "unsigned_long") return undefined;
+  if (state.source && state.source !== object) {
+    const tokens = fieldNumberTokens(state.source, field.path);
+    if (tokens) {
+      const cursors = state.nestedNumbers ??= new Map();
+      let cursor = cursors.get(field);
+      if (!cursor) cursors.set(field, cursor = { tokens, index: 0 });
+      return cursor;
+    }
+  }
+  const tokens = fieldNumberTokens(object, key);
+  return tokens ? { tokens, index: 0 } : undefined;
+}
+
 function walkObject(object: JsonObject, node: FieldNode, scope: CopyScope, state: WalkState): JsonObject {
   const source = node.subobjects ? expandDottedKeys(object) : object;
   let result: JsonObject | undefined = source === object ? undefined : source;
@@ -373,9 +392,8 @@ function walkObject(object: JsonObject, node: FieldNode, scope: CopyScope, state
     let converted: unknown;
     if (child?.enabled) {
       if (child.copyTo.length > 0) for (const target of child.copyTo) scope.copies.push({ target, value });
-      const tokens = child.type === "long" || child.type === "unsigned_long" ? fieldNumberTokens(object, key) : undefined;
       converted = child.children ? walkObjects(value, child, scope, state)
-        : convertLeaf(child, value, state, tokens ? { tokens, index: 0 } : undefined);
+        : convertLeaf(child, value, state, numberCursor(object, key, child, state));
     } else if (!child && value !== null && value !== undefined) {
       state.unmapped.add(node.path ? `${node.path}.${key}` : key);
     }
@@ -405,7 +423,7 @@ function indexedEntry(
   const node = compiledMapping(mappings, settings);
   const cached = cachedSources.get(source);
   if (cached?.node === node && !validate) return cached;
-  const state: WalkState = { validate, ignored: new Set(), unmapped: new Set() };
+  const state: WalkState = { source, validate, ignored: new Set(), unmapped: new Set() };
   const scope: CopyScope = { prefix: "", copies: [] };
   let view = walkObject(source, node, scope, state);
   if (scope.copies.length > 0) view = applyCopies(view, node, scope, state);
