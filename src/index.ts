@@ -27,5 +27,8 @@ export type {
   SearchResult,
   SnapshotContents,
   SnapshotRepositoryDefinition,
+  ClusterSettings,
 } from "./core/types.js";
 export { isApiError } from "./error-definitions.js";
+export type { ResolveIndexOptions } from "./core/resolve-index.js";
+export type { EventLogCheckpoint, EventLogEntry } from "./core/storage.js";

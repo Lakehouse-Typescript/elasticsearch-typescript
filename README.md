@@ -2,7 +2,7 @@
 
 Search JSON documents in Node.js through an Elasticsearch-compatible REST API. Run a temporary server in a test or keep indexes on disk between runs. This independent implementation targets Elasticsearch 9.6.
 
-Node.js 22.15+ · [`elasticsearch-typescript` on npm](https://www.npmjs.com/package/elasticsearch-typescript) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
+Node.js 22.15+ · [`elasticsearch-typescript` on npm](https://www.npmjs.com/package/elasticsearch-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
 
 ## Quick start
 
@@ -51,3 +51,15 @@ Use `npx elasticsearch --help` for options and `npx elasticsearch --version` to 
 For a server you can return to, choose a data directory and port with `npx elasticsearch --data ./search-data --port 9201`. The quick start uses a temporary server, so index the product again on the new endpoint.
 
 [Server guide](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/GUIDE.md) · [Query behavior](docs/search-behavior.md) · [API inventory](docs/api-inventory.md) · [Snapshots](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/GUIDE.md#snapshots)
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `elasticsearch` CLI.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+"$app/node_modules/.bin/elasticsearch" --version
+```
