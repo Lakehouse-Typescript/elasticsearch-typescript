@@ -6,13 +6,15 @@ Node.js 22.15+ · [`elasticsearch-typescript` on npm](https://www.npmjs.com/pack
 
 ## Quick start
 
+Index a product called `Trail shoe` on a local test server and find it by searching for `trail`.
+
 ```sh
 npm install elasticsearch-typescript
 ```
 
 ### Create and search data
 
-Save this as `search.mjs`. The test server picks a free port, indexes a product called `Trail shoe` and searches for `trail`.
+Save this as `search.mjs`. The test server picks a free port.
 
 ```js
 import { createElasticsearchTestServer } from 'elasticsearch-typescript/testing';
@@ -46,15 +48,30 @@ For persistent data, [start the HTTPS server](https://github.com/Lakehouse-Types
 
 ## Command line
 
-Use `npx elasticsearch --help` for options and `npx elasticsearch --version` to check the installed version.
+Run `npx elasticsearch --help` to see available options. Run `npx elasticsearch --version` to check the installed version.
 
 For a server you can return to, choose a data directory and port with `npx elasticsearch --data ./search-data --port 9201`. The quick start uses a temporary server, so index the product again on the new endpoint.
 
 [Server guide](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/GUIDE.md) · [Query behavior](docs/search-behavior.md) · [API inventory](docs/api-inventory.md) · [Snapshots](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/GUIDE.md#snapshots)
 
+## Run the example locally
+
+From the repository root, run `npm run demo` after installing dependencies to try the [local example](examples/quickstart.mjs). The search returns `Trail shoe`.
+
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `elasticsearch` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `elasticsearch`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `elasticsearch` from that project.
 
 ```sh
 npm install

@@ -170,7 +170,7 @@ Options:
   --http-tls-enrollment-ca-certificate <path>    HTTP enrollment CA certificate
   --http-tls-enrollment-ca-private-key <path>    HTTP enrollment CA private key
   -h, --help                                     Show this help and exit
-  -v, --version                                  Show the installed version and exit
+  -v, --version                                  Print the installed version and exit
 
 Example:
   ${cliName} --data ./search-data --port 9201`;

@@ -1,6 +1,8 @@
 # Elasticsearch server setup and operations
 
-[Quick start](README.md) · [Source setup](#run-from-source) · [Search](#create-and-search-data) · [Multiple nodes](#run-multiple-nodes) · [Snapshots](#snapshots) · [Development](#build-and-package)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Features](FEATURES.md)
+
+[Source setup](#run-from-source) · [Search](#create-and-search-data) · [Multiple nodes](#run-multiple-nodes) · [Snapshots](#snapshots) · [Development](#build-and-package)
 
 ## Install from npm
 
@@ -253,5 +255,4 @@ try {
 
 Import `isApiError` from `elasticsearch-typescript` or
 `elasticsearch-typescript/errors`. `isApiError(error, 404)` narrows
-`error.statusCode` to `404`. Pass several values to match any of them, or just
-`error` to match the class.
+`error.statusCode` to `404`. Pass `error` alone to match the class. Pass several values to match any one of them.

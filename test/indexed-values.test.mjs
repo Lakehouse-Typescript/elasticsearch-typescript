@@ -99,6 +99,23 @@ test("ignored values are reported in _ignored and cannot be found", async () => 
   });
 });
 
+test("ASCII folding expands sharp S and preserves case across restart", async () => {
+  await withEngine(async (engine, restart) => {
+    await engine.createIndex("docs", {
+      settings: { analysis: { normalizer: { fold: { type: "custom", filter: ["asciifolding"] } } } },
+      mappings: { properties: { tag: { type: "keyword", normalizer: "fold" } } },
+    });
+    await engine.indexDocument("docs", "1", { tag: "Straße" });
+    await engine.indexDocument("docs", "2", { tag: "STRASSE" });
+    const check = (current) => {
+      assert.deepEqual(ids(current, { term: { tag: "Strasse" } }), ["1"]);
+      assert.deepEqual(ids(current, { term: { tag: "STRAẞE" } }), ["2"]);
+    };
+    check(engine);
+    check(await restart());
+  });
+});
+
 test("keyword normalizers apply to values and to the terms of every query", async () => {
   await withEngine(async (engine, restart) => {
     await engine.createIndex("docs", {

@@ -1,5 +1,7 @@
 # Implemented features
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 This guide summarizes the feature areas available in the server. The [API inventory](api-inventory.md) lists support by endpoint. The [roadmap](../ROADMAP.md) describes planned work.
 
 ## Search and analytics

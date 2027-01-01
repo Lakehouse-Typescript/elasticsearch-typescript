@@ -1,5 +1,7 @@
 # Secure settings
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Secure settings live in the server's configuration directory. Set the directory with --config, the configPath server option, or ES_PATH_CONF. The default is ./config.
 
 The server reads standard Elasticsearch 9.6 elasticsearch.keystore files and encrypted TypeScript keystores named elasticsearch-typescript.keystore. Existing Elasticsearch keystores remain compatible with the Elasticsearch keystore command line tool.

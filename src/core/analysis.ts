@@ -211,7 +211,7 @@ function applyBasicFilter(tokens: string[], filter: AnalysisFilter, marked: Read
   if (filter.type === "edge_ngram") return tokens.flatMap((token) => edgeNgrams(token, filter.definition));
   if (filter.type === "lowercase") return tokens.map((token) => token.toLocaleLowerCase());
   if (filter.type === "uppercase") return tokens.map((token) => token.toLocaleUpperCase());
-  if (filter.type === "asciifolding") return tokens.map((token) => token.normalize("NFD").replace(/\p{M}+/gu, ""));
+  if (filter.type === "asciifolding") return tokens.map((token) => token.normalize("NFD").replace(/\p{M}+/gu, "").replaceAll("ß", "ss").replaceAll("ẞ", "SS"));
   if (filter.type === "trim") return tokens.map((token) => token.trim());
   if (filter.type === "cjk_width") return tokens.map((token) => token.normalize("NFKC"));
   if (filter.type === "stop") {

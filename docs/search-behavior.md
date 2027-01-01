@@ -1,5 +1,7 @@
 # Search behavior
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 ## Search contexts
 
 Scrolls and points in time share a limit of 64 open contexts. Clear scrolls and close points in time when finished to make room for new searches. Both retain a consistent view of the indexed documents.

@@ -582,23 +582,48 @@ function parseEventFrame(frame: Buffer): BedrockEvent {
 
 async function* bedrockEvents(body: ReadableStream<Uint8Array>): AsyncGenerator<BedrockEvent> {
   const reader = body.getReader();
-  let buffer = Buffer.alloc(0);
+  let pending = Buffer.alloc(12);
+  let used = 0;
   let ended = false;
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (value) buffer = buffer.length === 0 ? Buffer.from(value) : Buffer.concat([buffer, value]);
-      while (buffer.length >= 12) {
-        const length = buffer.readUInt32BE(0);
-        if (length < 16 || length > 16 * 1024 * 1024) throw new Error("invalid AWS EventStream frame length");
-        if (buffer.length < length) break;
-        const frame = buffer.subarray(0, length);
-        buffer = buffer.subarray(length);
-        yield parseEventFrame(frame);
-      }
       if (done) { ended = true; break; }
+      const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      let offset = 0;
+      while (offset < chunk.length) {
+        const available = chunk.length - offset;
+        if (used < 12 && (used !== 0 || available < 12)) {
+          const count = Math.min(12 - used, available);
+          chunk.copy(pending, used, offset, offset + count);
+          used += count;
+          offset += count;
+          if (used < 12) break;
+        }
+        const length = used === 0 ? chunk.readUInt32BE(offset) : pending.readUInt32BE(0);
+        if (length < 16 || length > 16 * 1024 * 1024) throw new Error("invalid AWS EventStream frame length");
+        if (used === 0 && available >= length) {
+          yield parseEventFrame(chunk.subarray(offset, offset + length));
+          offset += length;
+          continue;
+        }
+        // Grow with received bytes, even when the prelude advertises a large frame.
+        const count = Math.min(length - used, chunk.length - offset);
+        if (used + count > pending.length) {
+          const larger = Buffer.allocUnsafe(Math.min(length, Math.max(used + count, pending.length * 2)));
+          pending.copy(larger, 0, 0, used);
+          pending = larger;
+        }
+        chunk.copy(pending, used, offset, offset + count);
+        offset += count;
+        used += count;
+        if (used === length) {
+          used = 0;
+          yield parseEventFrame(pending.subarray(0, length));
+        }
+      }
     }
-    if (buffer.length !== 0) throw new Error("truncated AWS EventStream response");
+    if (used !== 0) throw new Error("truncated AWS EventStream response");
   } finally {
     if (!ended) await reader.cancel().catch(() => undefined);
     reader.releaseLock();

@@ -1,5 +1,7 @@
 # Dangling index recovery
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 The dangling indices API finds shard data that is present on live nodes while its index is absent from current cluster metadata. The response includes the original index name, UUID, creation time, and the nodes holding the retained data.
 
 List dangling indices:
