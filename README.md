@@ -1,6 +1,6 @@
-# Elasticsearch TypeScript
+# Elasticsearch TypeScript - Index JSON documents and run full-text searches
 
-Search JSON documents in Node.js through an Elasticsearch-compatible REST API. Run a temporary server in a test or keep indexes on disk between runs. This independent implementation targets Elasticsearch 9.6.
+Start a temporary search server in a Node.js test or keep indexes on disk between runs. This independent implementation targets the Elasticsearch 9.6 REST API.
 
 Node.js 22.15+ · [`elasticsearch-typescript` on npm](https://www.npmjs.com/package/elasticsearch-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/elasticsearch-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
 

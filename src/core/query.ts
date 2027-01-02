@@ -18,7 +18,8 @@ import {
   jsonNumberTokensFor,
   type JsonNumberTokens,
 } from "./json-number-tokens.js";
-import { epochNanoseconds, esqlQuantizeSpatialPoint, esqlShapeCentroidTerm, formatJavaDate, parseJavaDate, timeZoneOffsetMilliseconds, zonedLocalDateTimeToEpoch } from "./esql.js";
+import { esqlQuantizeSpatialPoint, esqlShapeCentroidTerm } from "./esql-spatial.js";
+import { epochNanoseconds, formatJavaDate, parseJavaDate, timeZoneOffsetMilliseconds, zonedLocalDateTimeToEpoch } from "./esql-dates.js";
 import { intervalsQueryScore, spanQueryScore } from "./intervals.js";
 import { evaluateParentJoinQuery, parentJoinChildrenForAggregation } from "./parent-join.js";
 import { analyzedTokenPositionCount, analyzedTokens, indexedTokenVariants, normalizeKeywordValue, queryTokenVariants, type IndexDocuments, type SearchIndexAnalysisContext, type SynonymAnalysisContext } from "./analysis.js";
