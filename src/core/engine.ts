@@ -1,3 +1,5 @@
+import { documentProcessors } from "./engine/ingest/document-processors.js";
+import { fail, processorInput } from "./engine/ingest/processor.js";
 import { engineHandle, ownDirectory } from "./engine-lifetime.js";
 import { dateFieldFormats, dateMillis } from "./date-query.js";
 import { indexedDocument, indexedDocuments, indexedSource, validateIndexedSource } from "./indexed-source.js";
@@ -41,8 +43,6 @@ import {
 import { normalizeAutoscalingPolicy } from "./autoscaling.js";
 import { applyDocumentReadPolicy, applyIndexReadPolicy, projectMappings, type IndexReadPolicy } from "./index-read-policy.js";
 import { buildTermVectors, type TermVectorOptions } from "./termvectors.js";
-import { parseEsqlUriParts } from "./esql-uri-parts.js";
-import { parseEsqlRegisteredDomain } from "./esql-registered-domain.js";
 import { aggregateDocuments, fieldMapping, mappedSourceFieldValue, matchesStoredQuery, moreLikeThisReferenceIndices, searchIndices, shouldExcludeVectorSource, sourceForHit, validatePercolateQueries, validateTermsLookups, vectorSimilarity, type AggregationDocumentContext } from "./query.js";
 import { searchMaxBuckets } from "./aggregation-budget.js";
 import { emptyFieldUsageCounter, incrementFieldUsageCounter, searchFieldUsage, sumFieldUsageCounters, type FieldUsageCounter } from "./field-usage.js";
@@ -56,23 +56,7 @@ import { validateCompletionContextDocument, validateCompletionContextMappings } 
 import { validateParentJoinDocument, validateParentJoinMappingUpdate, validateParentJoinMappings } from "./parent-join.js";
 import { renderSearchTemplateSource } from "./templates.js";
 import { renderSearchApplicationQuery, validateSearchApplicationDefinition } from "./search-applications.js";
-import { extractGrokFields } from "./grok.js";
-import {
-  dissectIngestFields,
-  fingerprintIngestFields,
-  formatIngestIndexDate,
-  ingestDateParseFailureCause,
-  ingestDateIndexName,
-  normalizeIngestLocale,
-  parseIngestCsv,
-  parseIngestDateValue,
-  parseIngestJson,
-  resolveIngestDateMathIndexName,
-  validateIngestDateOutputFormat,
-} from "./ingest-processors.js";
-import { networkDirection } from "./network-direction.js";
-import { communityId } from "./community-id.js";
-import { stripIngestHtml } from "./html-strip.js";
+import { resolveIngestDateMathIndexName, validateIngestDateOutputFormat } from "./ingest-processors.js";
 import { validateSolrSynonymRule } from "./synonyms.js";
 import { primaryShardCount, shardForDocument } from "./routing.js";
 import { validateIndexAllocationFilterSettings } from "./allocation-filters.js";
@@ -190,10 +174,17 @@ import type {
   WatcherRecord, WatcherServiceState, WatcherSettings,
 } from "./types.js";
 import {
-  type IngestDocumentIdentity, type IngestPipelineExecution, droppedIngestDocumentKey,
-  ingestDocumentIdentity, ingestDocumentIdentityKey, ingestDocumentWasDropped,
-  ingestDocumentWasTerminated, ingestJavaTypeName, markIngestDocumentDropped,
-  markIngestDocumentTerminated, parseIngestByteSize, terminatedIngestDocumentKey,
+  type IngestDocumentIdentity,
+  type IngestPipelineExecution,
+  droppedIngestDocumentKey,
+  ingestDocumentIdentity,
+  ingestDocumentIdentityKey,
+  ingestDocumentWasDropped,
+  ingestDocumentWasTerminated,
+  ingestJavaTypeName,
+  markIngestDocumentDropped,
+  markIngestDocumentTerminated,
+  terminatedIngestDocumentKey,
 } from "./engine/ingest-documents.js";
 import {
   appendLuceneSegmentDocument, createLuceneSegmentsFromDocuments, luceneSegmentsForSnapshot,
@@ -214,10 +205,7 @@ import {
   assertDocumentIdLength, assertSource, assertWriteConditions, nextDocumentVersion,
   validateWriteOptions,
 } from "./engine/versioning.js";
-import {
-  ingestJsonNumberTokensAtTarget, mergeEnrichFields, mergeIngestJsonRoot, mergeObjects,
-  mergeRecords, replaceIngestDocumentSource,
-} from "./engine/ingest-json.js";
+import { mergeEnrichFields, mergeObjects, mergeRecords } from "./engine/ingest-json.js";
 import {
   CLUSTER_SETTING_DEFAULTS, durationMilliseconds, flattenSettings,
   indexSettingsMissingFromCurrent, mergeClusterSettingsScope, mergeIndexSettingsUpdate,
@@ -230,8 +218,14 @@ import {
   parseIngestPipelineByteSize, serializedIngestPipelineSize, validateIngestPipelineLimits,
 } from "./engine/ingest-limits.js";
 import {
-  asAliasOptions, clone, flattenValues, getFieldValue, getSetting, mappingAtPath,
-  objectRecord, removeFieldValue, setFieldValue,
+  asAliasOptions,
+  clone,
+  flattenValues,
+  getFieldValue,
+  getSetting,
+  mappingAtPath,
+  objectRecord,
+  setFieldValue,
 } from "./engine/fields.js";
 import {
   semanticFieldInferenceInput, semanticFieldMappings, semanticFieldValues,
@@ -12928,7 +12922,6 @@ export class ElasticsearchEngine {
   }
 
   #runGeoIpProcessor(source: DocumentSource, processorType: "geoip" | "ip_location", config: Record<string, unknown>): void {
-    const fail = (reason: string): never => { throw new ApiError(400, "ingest_processor_exception", reason); };
     const field = typeof config.field === "string" ? config.field : "";
     if (!field) return fail(`processor [${processorType}] requires field`);
     const databaseFile = typeof config.database_file === "string" && config.database_file.length > 0
@@ -13037,7 +13030,6 @@ export class ElasticsearchEngine {
     pipelineStats?: IngestPipelineRuntimeStats,
     processorPath = "",
   ): void {
-    const fail = (reason: string): never => { throw new ApiError(400, "ingest_processor_exception", reason); };
     if (name === "recover_failure_document") {
       if (!Object.hasOwn(source, "document")) {
         return fail("failure store document has unexpected structure, missing required [document] field");
@@ -13084,207 +13076,12 @@ export class ElasticsearchEngine {
       markIngestDocumentTerminated(source);
       return;
     }
-    const field = typeof config.field === "string" ? config.field : undefined;
-    const value = field ? getFieldValue(source, field) : undefined;
-    const requiredField = (): string => {
-      if (!field) throw badRequest(`processor [${name}] requires a field`);
-      return field;
-    };
-    if (name === "date_index_name") {
-      const target = requiredField();
-      if (value === undefined || value === null) return fail(`field [${target}] is null, cannot process it.`);
-      const dateFormats = config.date_formats === undefined
-        ? ["yyyy-MM-dd'T'HH:mm:ss.SSSXX"]
-        : Array.isArray(config.date_formats) && config.date_formats.every((entry) => typeof entry === "string")
-          ? config.date_formats as string[]
-          : undefined;
-      if (!dateFormats?.length) return fail("processor [date_index_name] [date_formats] must be a non-empty array of strings");
-      const timezone = typeof config.timezone === "string" ? config.timezone : "UTC";
-      const renderTemplate = (template: string): string => template.replace(/\{\{([^{}]+)\}\}/gu, (_match, path: string) => String(getFieldValue(source, path.trim()) ?? ""));
-      const dateRounding = typeof config.date_rounding === "string" ? renderTemplate(config.date_rounding) : "";
-      if (!dateRounding) return fail("processor [date_index_name] requires [date_rounding]");
-      const indexNameFormat = renderTemplate(typeof config.index_name_format === "string" ? config.index_name_format : "yyyy-MM-dd");
-      const prefixTemplate = renderTemplate(typeof config.index_name_prefix === "string" ? config.index_name_prefix : "");
-      try {
-        new Intl.DateTimeFormat("en-US", { timeZone: timezone });
-        const targetIndex = ingestDateIndexName(value, dateFormats, dateRounding, indexNameFormat, timezone, prefixTemplate);
-        const metadata = asAliasOptions(source._ingest) ?? {};
-        metadata.index = targetIndex;
-        source._ingest = metadata;
-      } catch (error) {
-        return fail(error instanceof Error ? error.message : String(error));
-      }
-    } else if (name === "reroute") {
-      const destination = config.destination;
-      if (destination !== undefined) {
-        if (typeof destination !== "string") return fail("processor [reroute] [destination] must be a string");
-        if (config.type !== undefined || config.dataset !== undefined || config.namespace !== undefined) {
-          return fail("processor [reroute] [destination] cannot be combined with [type], [dataset], or [namespace]");
-        }
-        const metadata = asAliasOptions(source._ingest) ?? {};
-        metadata.index = destination;
-        metadata.rerouted = true;
-        source._ingest = metadata;
-        return;
-      }
-      const metadata = asAliasOptions(source._ingest) ?? {};
-      const currentIndex = typeof metadata.index === "string" ? metadata.index : "";
-      const firstDash = currentIndex.indexOf("-");
-      const secondDash = firstDash < 0 ? -1 : currentIndex.indexOf("-", firstDash + 1);
-      if (firstDash < 0 || secondDash < 0) {
-        return fail(`invalid data stream name: [${currentIndex}]; must follow naming scheme <type>-<dataset>-<namespace>`);
-      }
-      const fallback = {
-        type: currentIndex.slice(0, firstDash),
-        dataset: currentIndex.slice(firstDash + 1, secondDash),
-        namespace: currentIndex.slice(secondDash + 1),
-      };
-      const readDataStreamPart = (part: "type" | "dataset" | "namespace"): string => {
-        const raw = config[part];
-        const sources = raw === undefined ? [`{{data_stream.${part}}}`] : Array.isArray(raw) ? raw : [raw];
-        for (const sourceValue of sources) {
-          if (typeof sourceValue !== "string") return fail(`processor [reroute] [${part}] values must be strings`);
-          let resolved: string | undefined;
-          let isFieldReference = false;
-          if (sourceValue.startsWith("{{") && sourceValue.endsWith("}}")) {
-            isFieldReference = true;
-            let fieldReference = sourceValue.slice(2, -2).trim();
-            if (fieldReference.startsWith("{") && fieldReference.endsWith("}")) fieldReference = fieldReference.slice(1, -1).trim();
-            const fieldValue = getFieldValue(source, fieldReference) ?? source[fieldReference];
-            if (fieldValue === undefined || fieldValue === null) continue;
-            if (typeof fieldValue !== "string") return fail(`field [${fieldReference}] of type [${typeof fieldValue}] cannot be cast to a string`);
-            resolved = fieldValue;
-          } else {
-            if (sourceValue.includes("{{") || sourceValue.includes("}}")) return fail(`invalid field reference [${sourceValue}] for processor [reroute]`);
-            resolved = sourceValue;
-          }
-          const disallowed = part === "namespace" ? /[\\/*?"<>| ,#:]/gu : /[\\/*?"<>| ,#:-]/gu;
-          const sanitized = resolved.toLowerCase().slice(0, 100).replace(disallowed, "_");
-          if (!isFieldReference && sanitized !== resolved) return fail(`processor [reroute] [${part}] value [${resolved}] contains disallowed characters`);
-          return isFieldReference ? sanitized : resolved;
-        }
-        return fallback[part];
-      };
-      try {
-        const parts = {
-          type: readDataStreamPart("type"),
-          dataset: readDataStreamPart("dataset"),
-          namespace: readDataStreamPart("namespace"),
-        };
-        const targetIndex = `${parts.type}-${parts.dataset}-${parts.namespace}`;
-        const setDataStreamField = (path: string, fieldValue: string): void => {
-          if (Object.hasOwn(source, path)) source[path] = fieldValue;
-          else setFieldValue(source, path, fieldValue);
-        };
-        setDataStreamField("data_stream.type", parts.type);
-        setDataStreamField("data_stream.dataset", parts.dataset);
-        setDataStreamField("data_stream.namespace", parts.namespace);
-        if (getFieldValue(source, "event.dataset") !== undefined || Object.hasOwn(source, "event.dataset")) {
-          setDataStreamField("event.dataset", parts.dataset);
-        }
-        metadata.index = targetIndex;
-        metadata.rerouted = true;
-        source._ingest = metadata;
-      } catch (error) {
-        return fail(error instanceof Error ? error.message : String(error));
-      }
-    } else if (name === "dot_expander") {
-      const target = field;
-      if (!target) return fail("processor [dot_expander] requires a field");
-      const path = typeof config.path === "string" ? config.path : undefined;
-      const override = config.override === true;
-      let map: DocumentSource = source;
-      if (path !== undefined) {
-        if (path.length === 0) return fail("path cannot be empty");
-        const pathValue = getFieldValue(source, path);
-        if (pathValue === undefined || pathValue === null || typeof pathValue !== "object" || Array.isArray(pathValue)) {
-          if (pathValue === undefined) return fail(`field [${path}] not present as part of path [${path}]`);
-          return fail(`field [${path}] of type [${Array.isArray(pathValue) ? "list" : typeof pathValue}] cannot be cast to a map`);
-        }
-        map = pathValue as DocumentSource;
-      }
-      const appendFieldValue = (destination: string, valueToAppend: unknown): void => {
-        const values = Array.isArray(valueToAppend) ? valueToAppend : [valueToAppend];
-        if (values.length === 0) return;
-        const existing = getFieldValue(source, destination);
-        const combined = existing === undefined ? [] : Array.isArray(existing) ? existing : [existing];
-        setFieldValue(source, destination, [...combined, ...values]);
-      };
-      const expandDot = (pathToExpand: string, fieldName: string): void => {
-        if (!Object.hasOwn(map, fieldName)) return;
-        const existing = getFieldValue(source, pathToExpand);
-        if (existing !== undefined) {
-          const expandedValue = map[fieldName];
-          delete map[fieldName];
-          if (override) setFieldValue(source, pathToExpand, expandedValue);
-          else appendFieldValue(pathToExpand, expandedValue);
-          return;
-        }
-        for (let index = pathToExpand.indexOf("."); index !== -1; index = pathToExpand.indexOf(".", index + 1)) {
-          const partialPath = pathToExpand.slice(0, index);
-          const partialValue = getFieldValue(source, partialPath);
-          if (partialValue === undefined) break;
-          if (partialValue === null || typeof partialValue !== "object" || Array.isArray(partialValue)) {
-            return fail(`cannot expand [${pathToExpand}], because [${partialPath}] is not an object field, but a value field`);
-          }
-        }
-        const expandedValue = map[fieldName];
-        delete map[fieldName];
-        setFieldValue(source, pathToExpand, expandedValue);
-      };
-      if (target === "*") {
-        for (const key of Object.keys(map)) {
-          if (key.indexOf(".") > 0) expandDot(path === undefined ? key : `${path}.${key}`, key);
-        }
-      } else {
-        expandDot(path === undefined ? target : `${path}.${target}`, target);
-      }
-    } else if (name === "dissect") {
-      const target = requiredField();
-      const pattern = config.pattern;
-      if (typeof pattern !== "string") return fail("processor [dissect] requires a string [pattern]");
-      if (config.ignore_missing !== undefined && typeof config.ignore_missing !== "boolean") return fail("processor [dissect] [ignore_missing] must be a boolean");
-      if (config.append_separator !== undefined && typeof config.append_separator !== "string") return fail("processor [dissect] [append_separator] must be a string");
-      if (value === undefined || value === null) {
-        if (config.ignore_missing === true) return;
-        return fail(`field [${target}] is null, cannot process it.`);
-      }
-      if (typeof value !== "string") return fail(`field [${target}] of type [${typeof value}] cannot be cast to a string`);
-      try {
-        const fields = dissectIngestFields(value, pattern, typeof config.append_separator === "string" ? config.append_separator : "");
-        if (!fields) return fail(`Unable to find match for dissect pattern [${pattern}]`);
-        for (const [fieldName, fieldValue] of Object.entries(fields)) setFieldValue(source, fieldName, fieldValue);
-      } catch (error) {
-        return fail(error instanceof Error ? error.message : String(error));
-      }
-    } else if (name === "csv") {
-      const target = requiredField();
-      const targetFields = config.target_fields;
-      if (!Array.isArray(targetFields) || targetFields.length === 0 || !targetFields.every((entry) => typeof entry === "string")) {
-        return fail("processor [csv] requires a non-empty [target_fields] array of strings");
-      }
-      const separator = config.separator ?? ",";
-      const quote = config.quote ?? "\"";
-      if (typeof separator !== "string" || separator.length !== 1) return fail("processor [csv] [separator] must be a single character");
-      if (typeof quote !== "string" || quote.length !== 1) return fail("processor [csv] [quote] must be a single character");
-      if (config.trim !== undefined && typeof config.trim !== "boolean") return fail("processor [csv] [trim] must be a boolean");
-      if (config.ignore_missing !== undefined && typeof config.ignore_missing !== "boolean") return fail("processor [csv] [ignore_missing] must be a boolean");
-      if (value === undefined || value === null) {
-        if (config.ignore_missing === true) return;
-        return fail(`field [${target}] is null, cannot process it.`);
-      }
-      if (typeof value !== "string") return fail(`field [${target}] of type [${typeof value}] cannot be cast to a string`);
-      try {
-        const values = parseIngestCsv(value, separator, quote, config.trim === true);
-        for (let index = 0; index < Math.min(values.length, targetFields.length); index += 1) {
-          const fieldValue = values[index]!;
-          if (fieldValue.length > 0) setFieldValue(source, targetFields[index] as string, fieldValue);
-          else if (config.empty_value !== undefined && config.empty_value !== null) setFieldValue(source, targetFields[index] as string, config.empty_value);
-        }
-      } catch (error) {
-        return fail(error instanceof Error ? error.message : String(error));
-      }
-    } else if (name === "foreach") {
+    const input = processorInput(source, name, config);
+    const processor = documentProcessors.get(name);
+    if (processor) return processor(input);
+
+    const { value, requiredField } = input;
+    if (name === "foreach") {
       const target = requiredField();
       if (config.ignore_missing !== undefined && typeof config.ignore_missing !== "boolean") {
         return fail("processor [foreach] [ignore_missing] must be a boolean");
@@ -13399,254 +13196,6 @@ export class ElasticsearchEngine {
       const valueToWrite = maxMatches === 1 ? enriched[0]! : enriched;
       const currentTarget = getFieldValue(source, targetField);
       setFieldValue(source, targetField, config.override === false ? mergeEnrichFields(currentTarget, valueToWrite) : valueToWrite);
-    } else if (name === "grok") {
-      const target = requiredField();
-      if (value === undefined || value === null) {
-        if (config.ignore_missing === true) return;
-        return fail(`field [${target}] is null or missing`);
-      }
-      if (typeof value !== "string") return fail(`field [${target}] must be a string for processor [grok]`);
-      if (!Array.isArray(config.patterns) || config.patterns.length === 0 || !config.patterns.every((pattern) => typeof pattern === "string")) {
-        return fail("processor [grok] requires a non-empty patterns array");
-      }
-      const rawDefinitions = asAliasOptions(config.pattern_definitions) ?? {};
-      const patternDefinitions: Record<string, string> = {};
-      for (const [patternName, patternDefinition] of Object.entries(rawDefinitions)) {
-        if (typeof patternDefinition !== "string") return fail(`processor [grok] pattern definition [${patternName}] must be a string`);
-        patternDefinitions[patternName] = patternDefinition;
-      }
-      let extracted: Record<string, unknown> | undefined;
-      try {
-        extracted = extractGrokFields(config.patterns as string[], value, patternDefinitions);
-      } catch (error) {
-        return fail(error instanceof Error ? error.message : String(error));
-      }
-      if (!extracted) return fail(`field [${target}] did not match any grok pattern`);
-      const targetField = typeof config.target_field === "string" ? config.target_field : "";
-      if (targetField) {
-        const result: DocumentSource = {};
-        for (const [path, captured] of Object.entries(extracted)) setFieldValue(result, path, captured);
-        setFieldValue(source, targetField, result);
-      } else {
-        for (const [path, captured] of Object.entries(extracted)) setFieldValue(source, path, captured);
-      }
-    } else if (name === "set") {
-      const target = requiredField();
-      if (config.override === false && getFieldValue(source, target) !== undefined) return;
-      const rawValue = config.copy_from === undefined ? config.value : getFieldValue(source, String(config.copy_from));
-      if (rawValue === undefined) return fail(`processor [set] has no value for field [${target}]`);
-      const output = typeof rawValue === "string"
-        ? rawValue.replace(/\{\{([^{}]+)\}\}/g, (_match, path: string) => String(getFieldValue(source, path.trim()) ?? ""))
-        : rawValue;
-      setFieldValue(source, target, output);
-    } else if (name === "remove") {
-      const fields = Array.isArray(config.field) ? config.field.map(String) : [requiredField()];
-      for (const target of fields) {
-        if (!removeFieldValue(source, target) && config.ignore_missing !== true) return fail(`field [${target}] not present as part of path [${target}]`);
-      }
-    } else if (name === "rename") {
-      const target = requiredField();
-      if (value === undefined) {
-        if (config.ignore_missing !== true) return fail(`field [${target}] not present as part of path [${target}]`);
-        return;
-      }
-      const destination = String(config.target_field ?? "");
-      if (!destination) return fail("processor [rename] requires target_field");
-      removeFieldValue(source, target);
-      setFieldValue(source, destination, value);
-    } else if (name === "append") {
-      const target = requiredField();
-      const additions = Array.isArray(config.value) ? config.value : [config.value];
-      const current = getFieldValue(source, target);
-      setFieldValue(source, target, current === undefined ? additions : [...(Array.isArray(current) ? current : [current]), ...additions]);
-    } else if (name === "convert") {
-      const target = requiredField();
-      if (value === undefined) return fail(`field [${target}] not present as part of path [${target}]`);
-      const convert = (entry: unknown): unknown => {
-        const type = String(config.type ?? "");
-        if (type === "string") return String(entry);
-        if (type === "boolean") {
-          if (entry === true || entry === false) return entry;
-          if (entry === "true" || entry === "1" || entry === 1) return true;
-          if (entry === "false" || entry === "0" || entry === 0) return false;
-          return fail(`cannot convert [${String(entry)}] to boolean`);
-        }
-        if (["integer", "long", "float", "double"].includes(type)) {
-          const number = Number(entry);
-          if (!Number.isFinite(number)) return fail(`cannot convert [${String(entry)}] to ${type}`);
-          return type === "integer" || type === "long" ? Math.trunc(number) : number;
-        }
-        return fail(`unsupported convert type [${type}]`);
-      };
-      setFieldValue(source, target, Array.isArray(value) ? value.map(convert) : convert(value));
-    } else if (["lowercase", "uppercase", "trim", "urldecode", "bytes", "html_strip"].includes(name)) {
-      const target = requiredField();
-      if (config.ignore_missing !== undefined && config.ignore_missing !== null && typeof config.ignore_missing !== "boolean") {
-        return fail("[ignore_missing] must be a boolean");
-      }
-      if (config.target_field !== undefined && config.target_field !== null && typeof config.target_field !== "string") {
-        return fail("[target_field] must be a string");
-      }
-      if (value === undefined || value === null) {
-        if (config.ignore_missing === true) return;
-        return fail(`field [${target}] is null, cannot process it.`);
-      }
-      const targetField = typeof config.target_field === "string" ? config.target_field : target;
-      const transform = (entry: unknown): unknown => {
-        if (typeof entry !== "string") {
-          return fail(`value [${String(entry)}] of type [${ingestJavaTypeName(entry)}] in list field [${target}] cannot be cast to [java.lang.String]`);
-        }
-        if (name === "lowercase") return entry.toLowerCase();
-        if (name === "uppercase") return entry.toUpperCase();
-        if (name === "trim") return entry.trim();
-        if (name === "html_strip") return stripIngestHtml(entry);
-        if (name === "bytes") return parseIngestByteSize(entry, target);
-        try {
-          return decodeURIComponent(entry.replace(/\+/gu, " "));
-        } catch {
-          return fail(`field [${target}] contains an invalid URL-encoded value`);
-        }
-      };
-      if (Array.isArray(value)) {
-        setFieldValue(source, targetField, value.map(transform));
-      } else if (typeof value !== "string") {
-        return fail(`field [${target}] of type [${ingestJavaTypeName(value)}] cannot be cast to [java.lang.String]`);
-      } else {
-        setFieldValue(source, targetField, transform(value));
-      }
-    } else if (name === "sort") {
-      const target = requiredField();
-      if (value === undefined) return fail(`field [${target}] not present as part of path [${target}]`);
-      if (value === null) return fail(`field [${target}] is null, cannot sort.`);
-      if (!Array.isArray(value)) {
-        return fail(`field [${target}] of type [${ingestJavaTypeName(value)}] cannot be cast to [java.util.List]`);
-      }
-      const compare = (left: unknown, right: unknown): number => {
-        if (typeof left !== typeof right || !["string", "number", "boolean"].includes(typeof left)) {
-          return fail(`values in field [${target}] cannot be compared`);
-        }
-        if (left === right) return 0;
-        if (typeof left === "string" && typeof right === "string") return left < right ? -1 : 1;
-        if (typeof left === "number" && typeof right === "number") return left < right ? -1 : 1;
-        if (typeof left === "boolean" && typeof right === "boolean") return left ? 1 : -1;
-        return 0;
-      };
-      const order = config.order ?? "asc";
-      if (order !== "asc" && order !== "desc") return fail("[order] must be [asc] or [desc]");
-      const sorted = [...value].sort((left, right) => (order === "asc" ? 1 : -1) * compare(left, right));
-      setFieldValue(source, typeof config.target_field === "string" ? config.target_field : target, sorted);
-    } else if (name === "kv") {
-      const renderTemplate = (template: string): string => template.replace(/\{\{([^{}]+)\}\}/gu,
-        (_match, path: string) => String(getFieldValue(source, path.trim()) ?? ""));
-      const fieldTemplate = typeof config.field === "string" ? config.field : "";
-      const sourceField = renderTemplate(fieldTemplate);
-      const kvValue = sourceField ? getFieldValue(source, sourceField) : undefined;
-      if (!sourceField || kvValue === undefined) {
-        if (config.ignore_missing === true) return;
-        return fail(`field [${sourceField}] doesn't exist`);
-      }
-      if (kvValue === null) {
-        if (config.ignore_missing === true) return;
-        return fail(`field [${sourceField}] is null, cannot extract key-value pairs.`);
-      }
-      if (typeof kvValue !== "string") return fail(`field [${sourceField}] must be a string for processor [kv]`);
-      const fieldSplit = typeof config.field_split === "string" ? config.field_split : "";
-      const valueSplit = typeof config.value_split === "string" ? config.value_split : "";
-      let fieldPattern: RegExp;
-      let valuePattern: RegExp;
-      let keyTrimPattern: RegExp | undefined;
-      let valueTrimPattern: RegExp | undefined;
-      try {
-        fieldPattern = new RegExp(fieldSplit, "gu");
-        valuePattern = new RegExp(valueSplit, "u");
-        if (typeof config.trim_key === "string") keyTrimPattern = new RegExp(`(^([${config.trim_key}]+))|([${config.trim_key}]+$)`, "gu");
-        if (typeof config.trim_value === "string") valueTrimPattern = new RegExp(`(^([${config.trim_value}]+))|([${config.trim_value}]+$)`, "gu");
-      } catch (error) {
-        return fail(error instanceof Error ? error.message : String(error));
-      }
-      const targetTemplate = typeof config.target_field === "string" ? renderTemplate(config.target_field) : "";
-      const prefix = typeof config.prefix === "string" ? config.prefix : "";
-      const outputPrefix = targetTemplate ? `${targetTemplate}.${prefix}` : prefix;
-      const includedKeys = Array.isArray(config.include_keys) ? new Set(config.include_keys as string[]) : undefined;
-      const excludedKeys = Array.isArray(config.exclude_keys) ? new Set(config.exclude_keys as string[]) : undefined;
-      const parts: string[] = [];
-      let previousEnd = 0;
-      for (const match of kvValue.matchAll(fieldPattern)) {
-        const delimiter = match[0];
-        const index = match.index ?? previousEnd;
-        if (delimiter.length === 0) {
-          if (index === 0 && previousEnd === 0) continue;
-          parts.push(kvValue.slice(previousEnd, index));
-          previousEnd = index;
-          continue;
-        }
-        parts.push(kvValue.slice(previousEnd, index));
-        previousEnd = index + delimiter.length;
-      }
-      parts.push(kvValue.slice(previousEnd));
-      while (parts.at(-1) === "") parts.pop();
-      const stripBrackets = (entry: string): string => config.strip_brackets === true
-        ? entry.replace(/(^[\(\[<"'])|([\]\)>"']$)/gu, "")
-        : entry;
-      for (const part of parts) {
-        const delimiter = valuePattern.exec(part);
-        if (!delimiter) return fail(`field [${sourceField}] does not contain value_split [${valueSplit}]`);
-        let key = part.slice(0, delimiter.index);
-        let extractedValue = part.slice(delimiter.index + delimiter[0].length);
-        if (keyTrimPattern) key = key.replace(keyTrimPattern, "");
-        if (includedKeys && !includedKeys.has(key) || excludedKeys?.has(key)) continue;
-        extractedValue = stripBrackets(extractedValue);
-        if (valueTrimPattern) extractedValue = extractedValue.replace(valueTrimPattern, "");
-        const targetField = `${outputPrefix}${key}`;
-        const existing = getFieldValue(source, targetField);
-        if (existing === undefined) setFieldValue(source, targetField, extractedValue);
-        else setFieldValue(source, targetField, [...(Array.isArray(existing) ? existing : [existing]), extractedValue]);
-      }
-    } else if (name === "uri_parts") {
-      const sourceField = requiredField();
-      if (value === undefined || value === null) {
-        if (config.ignore_missing === true) return;
-        return fail(`field [${sourceField}] is null or missing`);
-      }
-      if (typeof value !== "string") return fail(`field [${sourceField}] must be a string for processor [uri_parts]`);
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = Object.fromEntries(Object.entries(parseEsqlUriParts(value)).filter(([, part]) => part !== null));
-      } catch (error) {
-        return fail(error instanceof Error ? error.message : String(error));
-      }
-      if (config.keep_original !== false) parsed.original = value;
-      const targetField = typeof config.target_field === "string" ? config.target_field : "url";
-      if (config.remove_if_successful === true && targetField !== sourceField) removeFieldValue(source, sourceField);
-      setFieldValue(source, targetField, parsed);
-    } else if (name === "registered_domain") {
-      const sourceField = requiredField();
-      if (Object.hasOwn(config, "ignore_missing") && typeof config.ignore_missing !== "boolean") {
-        return fail("[ignore_missing] must be a boolean");
-      }
-      if (Object.hasOwn(config, "target_field") && typeof config.target_field !== "string") {
-        return fail("[target_field] must be a string");
-      }
-      const ignoreMissing = config.ignore_missing !== false;
-      const targetField = typeof config.target_field === "string" ? config.target_field : "";
-      if (value === undefined || value === null) {
-        if (ignoreMissing) return;
-        return value === undefined
-          ? fail(`field [${sourceField}] not present as part of path [${sourceField}]`)
-          : fail(`field [${sourceField}] is null`);
-      }
-      if (typeof value !== "string") {
-        return fail(`field [${sourceField}] of type [${ingestJavaTypeName(value)}] cannot be cast to [java.lang.String]`);
-      }
-      const domainInfo = parseEsqlRegisteredDomain(value);
-      if (!domainInfo) {
-        if (!ignoreMissing) return fail("unable to set domain information for document");
-        return;
-      }
-      for (const [fieldName, fieldValue] of Object.entries(domainInfo)) {
-        if (fieldValue === null) continue;
-        setFieldValue(source, targetField ? `${targetField}.${fieldName}` : fieldName, fieldValue);
-      }
     } else if (name === "user_agent") {
       const sourceField = requiredField();
       for (const property of ["ignore_missing", "extract_device_type"] as const) {
@@ -13703,99 +13252,6 @@ export class ElasticsearchEngine {
       if (propertySet.has("ORIGINAL")) parsed.original = value;
       if (propertySet.has("VERSION") && details.version !== null) parsed.version = details.version;
       setFieldValue(source, typeof config.target_field === "string" ? config.target_field : "user_agent", parsed);
-    } else if (name === "community_id") {
-      const fieldDefaults: Record<string, string> = {
-        source_ip: "source.ip",
-        source_port: "source.port",
-        destination_ip: "destination.ip",
-        destination_port: "destination.port",
-        iana_number: "network.iana_number",
-        transport: "network.transport",
-        icmp_type: "icmp.type",
-        icmp_code: "icmp.code",
-        target_field: "network.community_id",
-      };
-      for (const [property, defaultValue] of Object.entries(fieldDefaults)) {
-        if (Object.hasOwn(config, property) && config[property] !== null && typeof config[property] !== "string") {
-          return fail(`[${property}] property isn't a string, but of type [${ingestJavaTypeName(config[property])}]`);
-        }
-        fieldDefaults[property] = typeof config[property] === "string" ? config[property] as string : defaultValue;
-      }
-      if (Object.hasOwn(config, "ignore_missing") && typeof config.ignore_missing !== "boolean") {
-        return fail("[ignore_missing] property isn't a boolean");
-      }
-      const ignoreMissing = config.ignore_missing !== false;
-      const seedValue = config.seed ?? 0;
-      let seed: number;
-      try {
-        if (typeof seedValue === "number" && Number.isInteger(seedValue)) seed = seedValue;
-        else if (typeof seedValue === "string" && /^[+-]?\d+$/u.test(seedValue)) seed = Number(seedValue);
-        else throw new Error();
-        if (!Number.isSafeInteger(seed)) throw new Error();
-      } catch {
-        return fail(`[seed] property cannot be converted to an int [${String(seedValue)}]`);
-      }
-      if (seed < 0 || seed > 65535) return fail("[seed] must be a value between 0 and 65535");
-
-      const readAddress = (fieldName: string): string | null => {
-        const fieldValue = getFieldValue(source, fieldName);
-        if (fieldValue === undefined) {
-          if (ignoreMissing) return null;
-          const leaf = fieldName.split(".").at(-1) ?? fieldName;
-          return fail(`field [${leaf}] not present as part of path [${fieldName}]`);
-        }
-        if (fieldValue === null) return null;
-        if (typeof fieldValue !== "string") {
-          return fail(`field [${fieldName}] of type [${ingestJavaTypeName(fieldValue)}] cannot be cast to [java.lang.String]`);
-        }
-        return fieldValue;
-      };
-      const sourceIp = readAddress(fieldDefaults.source_ip!);
-      const destinationIp = readAddress(fieldDefaults.destination_ip!);
-      if (sourceIp === null || destinationIp === null) {
-        if (ignoreMissing) return;
-        return fail("unable to construct flow from document");
-      }
-
-      const ianaNumber = getFieldValue(source, fieldDefaults.iana_number!);
-      let protocol = ianaNumber;
-      if (protocol === undefined || protocol === null) {
-        protocol = getFieldValue(source, fieldDefaults.transport!);
-        if (protocol === undefined && !ignoreMissing) {
-          const fieldName = fieldDefaults.transport!;
-          const leaf = fieldName.split(".").at(-1) ?? fieldName;
-          return fail(`field [${leaf}] not present as part of path [${fieldName}]`);
-        }
-      }
-      if (protocol === undefined || protocol === null) {
-        if (ignoreMissing) return;
-        return fail("unable to construct flow from document");
-      }
-
-      const readOptional = (fieldName: string): unknown => getFieldValue(source, fieldName);
-      const readPort = (fieldName: string): unknown => {
-        const portValue = getFieldValue(source, fieldName);
-        if (portValue === undefined && !ignoreMissing) {
-          const leaf = fieldName.split(".").at(-1) ?? fieldName;
-          return fail(`field [${leaf}] not present as part of path [${fieldName}]`);
-        }
-        return portValue;
-      };
-      try {
-        const id = communityId(
-          sourceIp,
-          destinationIp,
-          protocol,
-          () => readPort(fieldDefaults.source_port!),
-          () => readPort(fieldDefaults.destination_port!),
-          readOptional(fieldDefaults.icmp_type!),
-          readOptional(fieldDefaults.icmp_code!),
-          seed,
-        );
-        setFieldValue(source, fieldDefaults.target_field!, id);
-      } catch (error) {
-        return fail(error instanceof Error ? error.message : String(error));
-      }
     } else if (name === "set_security_user") {
       const targetField = typeof config.field === "string" ? config.field : "";
       if (!targetField) return fail("processor [set_security_user] requires a field");
@@ -13864,191 +13320,6 @@ export class ElasticsearchEngine {
             : principal.authenticationType === "internal" ? "INTERNAL" : "REALM";
       }
       setFieldValue(source, targetField, user);
-    } else if (name === "fingerprint") {
-      const rawFields = config.fields;
-      if (!Array.isArray(rawFields) || !rawFields.every((entry) => typeof entry === "string")) {
-        return fail("[fields] must be an array of strings");
-      }
-      if (rawFields.length === 0) return fail("[fields] must specify at least one field");
-      for (const property of ["target_field", "salt", "method"] as const) {
-        if (Object.hasOwn(config, property) && typeof config[property] !== "string") {
-          return fail(`[${property}] must be a string`);
-        }
-      }
-      if (Object.hasOwn(config, "ignore_missing") && typeof config.ignore_missing !== "boolean") {
-        return fail("[ignore_missing] must be a boolean");
-      }
-      const method = typeof config.method === "string" ? config.method : "SHA-1";
-      const supportedMethods = ["MD5", "SHA-1", "SHA-256", "SHA-512", "MurmurHash3"];
-      if (!supportedMethods.includes(method)) {
-        return fail(`[${method}] must be one of the supported hash methods [${supportedMethods.join(", ")}]`);
-      }
-      const values: Array<{ field: string; value: unknown }> = [];
-      for (const sourceField of [...rawFields as string[]].sort()) {
-        const sourceValue = getFieldValue(source, sourceField);
-        if (sourceValue === undefined || sourceValue === null) {
-          if (config.ignore_missing === true) continue;
-          return fail(`missing field [${sourceField}] when calculating fingerprint`);
-        }
-        values.push({ field: sourceField, value: sourceValue });
-      }
-      if (values.length === 0) return;
-      const targetField = typeof config.target_field === "string" ? config.target_field : "fingerprint";
-      const salt = typeof config.salt === "string" ? config.salt : "";
-      try {
-        const numberTokens = filterJsonNumberTokens(source, jsonNumberTokensFor(source));
-        setFieldValue(source, targetField, fingerprintIngestFields(values, method, salt, numberTokens));
-      } catch (error) {
-        return fail(error instanceof Error ? error.message : String(error));
-      }
-    } else if (name === "network_direction") {
-      for (const property of ["source_ip", "destination_ip", "target_field", "internal_networks_field"] as const) {
-        if (Object.hasOwn(config, property) && typeof config[property] !== "string") {
-          return fail(`[${property}] must be a string`);
-        }
-      }
-      if (Object.hasOwn(config, "ignore_missing") && typeof config.ignore_missing !== "boolean") {
-        return fail("[ignore_missing] must be a boolean");
-      }
-      const sourceIpField = typeof config.source_ip === "string" ? config.source_ip : "source.ip";
-      const destinationIpField = typeof config.destination_ip === "string" ? config.destination_ip : "destination.ip";
-      const targetField = typeof config.target_field === "string" ? config.target_field : "network.direction";
-      const ignoreMissing = config.ignore_missing !== false;
-      const hasNetworks = Object.hasOwn(config, "internal_networks");
-      const internalNetworksField = typeof config.internal_networks_field === "string" ? config.internal_networks_field : undefined;
-      if (!hasNetworks && internalNetworksField === undefined) {
-        return fail("[internal_networks] or [internal_networks_field] must be specified");
-      }
-      if (hasNetworks && internalNetworksField !== undefined) {
-        return fail("[internal_networks] and [internal_networks_field] cannot both be used in the same processor");
-      }
-      let internalNetworks: string[];
-      if (internalNetworksField !== undefined) {
-        const configuredNetworks = getFieldValue(source, internalNetworksField);
-        if (configuredNetworks === undefined || configuredNetworks === null) {
-          if (ignoreMissing) return;
-          return fail("unable to calculate network direction from document");
-        }
-        if (!Array.isArray(configuredNetworks)) {
-          return fail(`field [${internalNetworksField}] of type [${ingestJavaTypeName(configuredNetworks)}] cannot be cast to [java.util.List]`);
-        }
-        if (!configuredNetworks.every((network) => typeof network === "string")) {
-          return fail(`field [${internalNetworksField}] must contain only strings`);
-        }
-        internalNetworks = configuredNetworks as string[];
-      } else {
-        if (!Array.isArray(config.internal_networks) || !config.internal_networks.every((network) => typeof network === "string")) {
-          return fail("[internal_networks] must be an array of strings");
-        }
-        internalNetworks = (config.internal_networks as string[]).map((template) => template.replace(/\{\{([^{}]+)\}\}/gu,
-          (_match, path: string) => String(getFieldValue(source, path.trim()) ?? "")));
-      }
-      const sourceIp = getFieldValue(source, sourceIpField);
-      const destinationIp = getFieldValue(source, destinationIpField);
-      if (sourceIp === undefined || sourceIp === null || destinationIp === undefined || destinationIp === null) {
-        if (ignoreMissing) return;
-        return fail("unable to calculate network direction from document");
-      }
-      if (typeof sourceIp !== "string") {
-        return fail(`field [${sourceIpField}] of type [${ingestJavaTypeName(sourceIp)}] cannot be cast to [java.lang.String]`);
-      }
-      if (typeof destinationIp !== "string") {
-        return fail(`field [${destinationIpField}] of type [${ingestJavaTypeName(destinationIp)}] cannot be cast to [java.lang.String]`);
-      }
-      try {
-        setFieldValue(source, targetField, networkDirection(sourceIp, destinationIp, internalNetworks));
-      } catch (error) {
-        return fail(error instanceof Error ? error.message : String(error));
-      }
-    } else if (name === "gsub") {
-      const target = requiredField();
-      if (typeof value !== "string") return fail(`field [${target}] must be a string for processor [gsub]`);
-      const pattern = new RegExp(String(config.pattern ?? ""), "g");
-      setFieldValue(source, target, value.replace(pattern, String(config.replacement ?? "")));
-    } else if (name === "split") {
-      const target = requiredField();
-      if (typeof value !== "string") return fail(`field [${target}] must be a string for processor [split]`);
-      setFieldValue(source, String(config.target_field ?? target), value.split(String(config.separator ?? ",")));
-    } else if (name === "join") {
-      const target = requiredField();
-      if (!Array.isArray(value)) return fail(`field [${target}] must be an array for processor [join]`);
-      setFieldValue(source, String(config.target_field ?? target), value.join(String(config.separator ?? ",")));
-    } else if (name === "json") {
-      const target = requiredField();
-      if (value === undefined) return fail(`field [${target}] not present as part of path [${target}]`);
-      const input = value === null ? "null" : String(value);
-      const allowDuplicateKeys = config.allow_duplicate_keys === true;
-      const strictJsonParsing = config.strict_json_parsing !== false;
-      let parsed: ReturnType<typeof parseIngestJson>;
-      try {
-        parsed = parseIngestJson(input, allowDuplicateKeys, strictJsonParsing);
-      } catch (error) {
-        return fail(error instanceof Error ? error.message : String(error));
-      }
-
-      const existingNumberTokens = jsonNumberTokensFor(source);
-      if (config.add_to_root === true) {
-        if (parsed.value === null || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
-          return fail("cannot add non-map fields to root of document");
-        }
-        const incoming = parsed.value as Record<string, unknown>;
-        const strategy = String(config.add_to_root_conflict_strategy ?? "replace").toLowerCase();
-        const merged = mergeIngestJsonRoot(source, incoming, strategy === "merge");
-        replaceIngestDocumentSource(source, merged);
-        attachJsonNumberTokens(source, mergeJsonNumberTokens(
-          existingNumberTokens,
-          incoming,
-          parsed.numberTokens,
-          source,
-        ));
-      } else {
-        const targetField = typeof config.target_field === "string" ? config.target_field : target;
-        const partial: DocumentSource = {};
-        setFieldValue(partial, targetField, parsed.value);
-        setFieldValue(source, targetField, parsed.value);
-        attachJsonNumberTokens(source, mergeJsonNumberTokens(
-          existingNumberTokens,
-          partial,
-          ingestJsonNumberTokensAtTarget(parsed.numberTokens, targetField),
-          source,
-        ));
-      }
-    } else if (name === "date") {
-      const target = requiredField();
-      if (value === undefined) return fail(`field [${target}] not present as part of path [${target}]`);
-      const input = value === null ? "null" : String(value);
-      if (!Array.isArray(config.formats) || !config.formats.every((format) => typeof format === "string")) {
-        return fail("processor [date] requires [formats] to be a list of strings");
-      }
-      const renderTemplate = (template: string): string => template.replace(
-        /\{\{\{\s*([^{}]+?)\s*\}\}\}|\{\{\s*([^{}]+?)\s*\}\}/gu,
-        (_match, unescaped: string | undefined, escaped: string | undefined) => {
-          const fieldName = (unescaped ?? escaped ?? "").trim();
-          const templateValue = getFieldValue(source, fieldName);
-          return templateValue === undefined || templateValue === null ? "" : String(templateValue);
-        },
-      );
-      const rawTimezone = typeof config.timezone === "string" ? renderTemplate(config.timezone) : "UTC";
-      const rawLocale = typeof config.locale === "string" ? renderTemplate(config.locale) : "ENGLISH";
-      const outputFormat = typeof config.output_format === "string" ? config.output_format : "yyyy-MM-dd'T'HH:mm:ss.SSSXXX";
-      try {
-        new Intl.DateTimeFormat("en-US", { timeZone: rawTimezone });
-        const locale = normalizeIngestLocale(rawLocale);
-        const parsed = parseIngestDateValue(value, config.formats as string[], rawTimezone, locale);
-        if (!parsed) {
-          throw new ApiError(
-            400,
-            "ingest_processor_exception",
-            `unable to parse date [${input}]`,
-            ingestDateParseFailureCause(input, config.formats as string[]),
-          );
-        }
-        const output = formatIngestIndexDate(parsed.date, outputFormat, rawTimezone, locale, parsed.nanosecond);
-        setFieldValue(source, String(config.target_field ?? "@timestamp"), output);
-      } catch (error) {
-        if (error instanceof ApiError) throw error;
-        throw new ApiError(400, "ingest_processor_exception", `unable to parse date [${input}]`, error);
-      }
     } else if (name === "fail") {
       return fail(String(config.message ?? "ingest pipeline processor failed"));
     } else {
